@@ -4386,7 +4386,11 @@ impl Gpu {
                             if bundle {
                                 shared.rife.set_pan_params(rpv_nn::RifePanParams {
                                     h_cam: cr.last_est.h_cam,
-                                    sigma_bg: -1.0,
+                                    sigma_bg: if cr.last_est.is_pan && cr.last_est.sigma_bg > 0.0 {
+                                        cr.last_est.sigma_bg
+                                    } else {
+                                        -1.0
+                                    },
                                     var_b_grain: cr.var_b_grain,
                                 });
                                 shared.rife.set_timestep_f32(0.5)?;

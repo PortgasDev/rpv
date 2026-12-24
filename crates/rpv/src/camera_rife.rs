@@ -1288,7 +1288,14 @@ impl CameraRife {
                     && cells_len > 0
                 {
                     let cells = coarse.read_cells(cells_len);
-                    let est = self.detector.detect_pair(&cells, gw, gh, iw, ih);
+                    let est = self.detector.detect_pair_scaled(
+                        &cells,
+                        gw,
+                        gh,
+                        iw,
+                        ih,
+                        shared.rife.internal_scale(),
+                    );
                     self.last_est = est;
                     self.last_finished_pan = est.is_pan;
                     self.last_pan = Some(PanReport {
@@ -1303,7 +1310,11 @@ impl CameraRife {
                     });
                     shared.rife.set_pan_params(RifePanParams {
                         h_cam: est.h_cam,
-                        sigma_bg: est.sigma_bg,
+                        sigma_bg: if est.is_pan && est.sigma_bg > 0.0 {
+                            est.sigma_bg
+                        } else {
+                            -1.0
+                        },
                         var_b_grain: self.var_b_grain,
                     });
                     if est.is_dup {

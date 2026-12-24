@@ -869,7 +869,7 @@ let base = ((4u * y + 2u) * cw + 4u * x + 2u) * 4u;
 part = part + fit[base];
 if (auto_sigma) {
 let dev = fit[base + 1u].x;
-let bin = u32(clamp(floor(dev / 15.0), 0.0, 15.0));
+let bin = u32(clamp(floor(dev / 46.0), 0.0, 15.0));
 atomicAdd(&hist_bin[bin], 1u);
 }
 }
@@ -887,7 +887,7 @@ let n = min(mh, 64u);
 for (var i = 0u; i < n; i++) { sum = sum + mean_part[i]; }
 mean = sum / f32(count);
 if (auto_sigma) {
-let half_cnt = (count * 65u + 99u) / 100u;
+let half_cnt = (count + 1u) / 2u;
 var acc = 0u;
 var med = 0u;
 for (var b = 0u; b < 16u; b++) {
@@ -919,8 +919,9 @@ for (var chunk = 0u; chunk < 8u; chunk++) {
     let v = fit[(cy * cw + cx) * 4u];
     let t = fit[(cy * cw + cx) * 4u + 1u];
     let e = abs(v - mu);
-    sv = vec2<f32>(clamp((nc(v.w * ((e.x + e.y) + e.z)) - 18.0 - noise_dev) * 0.0625, 0.0, 1.0),
-      clamp(nc(5.0 * max(t.x - noise_tex, 0.0)) / (t.y + 192.0 + noise_tex) - 1.0, 0.0, 1.0));
+    let fr_raw = clamp(nc(5.0 * max(t.x - noise_tex, 0.0)) / (t.y + 192.0 + noise_tex) - 1.0, 0.0, 1.0);
+    let fr = select(fr_raw, fr_raw * clamp(v.w * 2.0, 0.0, 1.0), p.sigma_bg != 0.0);
+    sv = vec2<f32>(clamp((nc(v.w * ((e.x + e.y) + e.z)) - 18.0 - noise_dev) * 0.0625, 0.0, 1.0), fr);
    }
   }
   cell_strip[i] = sv;
@@ -2150,7 +2151,8 @@ fn main(
  let plain_t = raw0 * (1.0 - p.t) + raw1 * p.t;
  var wg = 0.0;
  let mv = sqrt(max(fl.x * fl.x + fl.y * fl.y, fl.z * fl.z + fl.w * fl.w));
- let u_mv = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
+ let mv_t5 = 0.5 * mv / max(max(p.t, 1.0 - p.t), 0.5);
+ let u_mv = clamp((mv_t5 - 1.0) / 2.0, 0.0, 1.0);
  if (u_mv < 1.0) {
   var d_max = 0.0;
   for (var dy = -1; dy <= 1; dy++) {
@@ -2168,7 +2170,7 @@ fn main(
  let eq = cells(sx, sy);
  var hs = vec2<f32>(0.0);
  if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
- let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv - 0.5, 0.0, 1.0);
+ let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv_t5 - 0.5, 0.0, 1.0);
  var fr = 0.0;
  if (lock > 0.0) {
   let cw = p.pw / 8u;
@@ -2524,7 +2526,8 @@ fn main(
   let uv_plain = r0.yz * (1.0 - p.t) + r1.yz * p.t;
   var wg = 0.0;
   let mv = sqrt(max(fl.x * fl.x + fl.y * fl.y, fl.z * fl.z + fl.w * fl.w));
-  let u_mv = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
+  let mv_t5 = 0.5 * mv / max(max(p.t, 1.0 - p.t), 0.5);
+  let u_mv = clamp((mv_t5 - 1.0) / 2.0, 0.0, 1.0);
   if (u_mv < 1.0) {
    var d_max = 0.0;
    for (var dy = -1; dy <= 1; dy++) {
@@ -2543,7 +2546,7 @@ fn main(
   let eq = cells(sx, sy);
   var hs = vec2<f32>(0.0);
   if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
-  let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv - 0.5, 0.0, 1.0);
+  let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv_t5 - 0.5, 0.0, 1.0);
   var fr = 0.0;
   if (lock > 0.0) {
    let cw = p.pw / 8u;

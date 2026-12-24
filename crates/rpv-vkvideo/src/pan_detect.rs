@@ -179,6 +179,7 @@ pub struct PanDetector {
     run: u32,
     prev_w: Option<[f32; 4]>,
     in_pan: bool,
+    miss_streak: u8,
     tex_buf: Vec<TexSample>,
     rx: Vec<f32>,
     ry: Vec<f32>,
@@ -200,6 +201,7 @@ impl PanDetector {
             run: 0,
             prev_w: None,
             in_pan: false,
+            miss_streak: 0,
             tex_buf: Vec::with_capacity(4096),
             rx: Vec::with_capacity(r_cap),
             ry: Vec::with_capacity(r_cap),
@@ -221,6 +223,7 @@ impl PanDetector {
         self.run = 0;
         self.prev_w = None;
         self.in_pan = false;
+        self.miss_streak = 0;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -236,6 +239,7 @@ impl PanDetector {
         step: usize,
         cell_step: u32,
         tex_thresh: f32,
+        flow_scale: f32,
     ) -> (f32, u32, u32) {
         self.tex_buf.clear();
         self.sigma_buf.clear();
@@ -270,8 +274,8 @@ impl PanDetector {
                     mad_sum += c.diff_mad;
                     valid_cnt += 1;
 
-                    let u = c.fx1 - c.fx0;
-                    let v = c.fy1 - c.fy0;
+                    let u = (c.fx1 - c.fx0) * flow_scale;
+                    let v = (c.fy1 - c.fy0) * flow_scale;
                     let mag2 = u * u + v * v;
 
                     sig_rem -= 1;
@@ -323,7 +327,7 @@ impl PanDetector {
         (mad, valid_cnt, lowtex_valid)
     }
 
-    /// Classifies one frame pair from `extract_s8_flow` output (`gw * gh` cells).
+    /// Classifies one frame pair from `extract_s8_flow` output (`gw * gh` cells) at 1x scale.
     pub fn detect_pair(
         &mut self,
         cells: &[CoarseCell],
@@ -332,6 +336,21 @@ impl PanDetector {
         iw: u32,
         ih: u32,
     ) -> PanEstimate {
+        self.detect_pair_scaled(cells, gw, gh, iw, ih, 1)
+    }
+
+    /// Classifies one frame pair from `extract_s8_flow`, scaling flow to source-equivalent units
+    /// for thresholds when `internal_scale > 1` while returning `h_cam` in internal pixel units.
+    pub fn detect_pair_scaled(
+        &mut self,
+        cells: &[CoarseCell],
+        gw: u32,
+        gh: u32,
+        iw: u32,
+        ih: u32,
+        internal_scale: u32,
+    ) -> PanEstimate {
+        let flow_scale = internal_scale.max(1) as f32;
         let mut out = PanEstimate::default();
         let total = (gw as usize).saturating_mul(gh as usize);
         if total == 0 || cells.len() < total || iw == 0 || ih == 0 {
@@ -372,6 +391,7 @@ impl PanDetector {
             step,
             cell_step,
             self.cfg.tex_min,
+            flow_scale,
         );
         if self.tex_buf.len() < 48 && step > 1 {
             let step2 = (step / 2).max(1);
@@ -386,6 +406,7 @@ impl PanDetector {
                 step2,
                 cell_step,
                 self.cfg.tex_min,
+                flow_scale,
             );
         }
         if valid_cnt == 0 {
@@ -413,8 +434,9 @@ impl PanDetector {
             return out;
         }
         if self.tex_buf.len() < 16 {
-            (mad, valid_cnt, lowtex_valid) =
-                self.scan_grid(cells, gwu, ghu, cx0, cy0, inv_hx, inv_hy, 1, cell_step, 1.0);
+            (mad, valid_cnt, lowtex_valid) = self.scan_grid(
+                cells, gwu, ghu, cx0, cy0, inv_hx, inv_hy, 1, cell_step, 1.0, flow_scale,
+            );
             out.mad = mad;
             if valid_cnt == 0 {
                 self.reset();
@@ -454,80 +476,89 @@ impl PanDetector {
         );
         let nr64 = nr as u64;
         let early_exit_score = ((nr as u32) * 80) / 100;
-        let n4 = nr & !3;
         let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (n_tex as u64);
         let mov_m2_min = 0.81 * self.cfg.m_cam_min * self.cfg.m_cam_min;
         let mut best_score = 0u32;
         let mut best_sim = [0.0f32; 4]; // [tx, ty, s, r]
         let mut best_mov_score = 0u32;
         let mut best_mov_sim = [0.0f32; 4];
-        for _ in 0..self.cfg.ransac_iters {
-            let i = (((xorshift64(&mut rng) as u32) as u64 * nr64) >> 32) as usize;
-            let mut j = (((xorshift64(&mut rng) as u32) as u64 * nr64) >> 32) as usize;
-            if i == j {
-                j += 1;
-                if j == nr {
-                    j = 0;
+        let eval_cand = |cand: [f32; 4],
+                         best_score: &mut u32,
+                         best_sim: &mut [f32; 4],
+                         best_mov_score: &mut u32,
+                         best_mov_sim: &mut [f32; 4]| {
+            let score = score_sim(rx, ry, ru, rv, cand);
+            if score > *best_score {
+                *best_score = score;
+                *best_sim = cand;
+            }
+            let m_cand2 = cand[0] * cand[0]
+                + cand[1] * cand[1]
+                + (2.0 / 3.0) * (cand[2] * cand[2] + cand[3] * cand[3]);
+            if m_cand2 >= mov_m2_min && score > *best_mov_score {
+                *best_mov_score = score;
+                *best_mov_sim = cand;
+            }
+        };
+        // Warm-start with previous coherent camera model and pure translation median (aligned copy).
+        if let Some(pw) = self.prev_w {
+            eval_cand(
+                [pw[0], pw[1], pw[2] / SQRT_2_3, pw[3] / SQRT_2_3],
+                &mut best_score,
+                &mut best_sim,
+                &mut best_mov_score,
+                &mut best_mov_sim,
+            );
+        }
+        if best_score < early_exit_score && nr > 0 {
+            self.wdiff_scratch.clear();
+            self.wdiff_scratch.extend_from_slice(ru);
+            let med_u = median_f32(&mut self.wdiff_scratch);
+            self.wdiff_scratch.clear();
+            self.wdiff_scratch.extend_from_slice(rv);
+            let med_v = median_f32(&mut self.wdiff_scratch);
+            eval_cand(
+                [med_u, med_v, 0.0, 0.0],
+                &mut best_score,
+                &mut best_sim,
+                &mut best_mov_score,
+                &mut best_mov_sim,
+            );
+        }
+        if best_score < early_exit_score {
+            for _ in 0..self.cfg.ransac_iters {
+                let i = (((xorshift64(&mut rng) as u32) as u64 * nr64) >> 32) as usize;
+                let mut j = (((xorshift64(&mut rng) as u32) as u64 * nr64) >> 32) as usize;
+                if i == j {
+                    j += 1;
+                    if j == nr {
+                        j = 0;
+                    }
                 }
-            }
-            let (ax, ay, au, av) = (rx[i], ry[i], ru[i], rv[i]);
-            let dx = rx[j] - ax;
-            let dy = ry[j] - ay;
-            let d2 = dx * dx + dy * dy;
-            if d2 < 0.04 {
-                continue;
-            }
-            let du = ru[j] - au;
-            let dv = rv[j] - av;
-            let inv_d2 = 1.0 / d2;
-            let s = (dx * du + dy * dv) * inv_d2;
-            let r = (dx * dv - dy * du) * inv_d2;
-            let tx = au - s * ax + r * ay;
-            let ty = av - r * ax - s * ay;
-
-            let mut acc = [0u32; 4];
-            let mut k = 0usize;
-            while k < n4 {
-                for (m, slot) in acc.iter_mut().enumerate() {
-                    let idx = k + m;
-                    let x = rx[idx];
-                    let y = ry[idx];
-                    let pu = tx + s * x - r * y;
-                    let pv = ty + r * x + s * y;
-                    let pm2 = pu * pu + pv * pv;
-                    let thr2 = (0.0625 * pm2).max(1.0);
-                    let ex = pu - ru[idx];
-                    let ey = pv - rv[idx];
-                    let err2 = ex * ex + ey * ey;
-                    *slot += u32::from(err2 < thr2);
+                let (ax, ay, au, av) = (rx[i], ry[i], ru[i], rv[i]);
+                let dx = rx[j] - ax;
+                let dy = ry[j] - ay;
+                let d2 = dx * dx + dy * dy;
+                if d2 < 0.04 {
+                    continue;
                 }
-                k += 4;
-            }
-            let mut score = acc[0] + acc[1] + acc[2] + acc[3];
-            while k < nr {
-                let x = rx[k];
-                let y = ry[k];
-                let pu = tx + s * x - r * y;
-                let pv = ty + r * x + s * y;
-                let pm2 = pu * pu + pv * pv;
-                let thr2 = (0.0625 * pm2).max(1.0);
-                let ex = pu - ru[k];
-                let ey = pv - rv[k];
-                let err2 = ex * ex + ey * ey;
-                score += u32::from(err2 < thr2);
-                k += 1;
-            }
-            if score > best_score {
-                best_score = score;
-                best_sim = [tx, ty, s, r];
-            }
-            let m_cand2 = tx * tx + ty * ty + (2.0 / 3.0) * (s * s + r * r);
-            if m_cand2 >= mov_m2_min && score > best_mov_score {
-                best_mov_score = score;
-                best_mov_sim = [tx, ty, s, r];
-            }
-            if best_score >= early_exit_score {
-                break;
+                let du = ru[j] - au;
+                let dv = rv[j] - av;
+                let inv_d2 = 1.0 / d2;
+                let s = (dx * du + dy * dv) * inv_d2;
+                let r = (dx * dv - dy * du) * inv_d2;
+                let tx = au - s * ax + r * ay;
+                let ty = av - r * ax - s * ay;
+                eval_cand(
+                    [tx, ty, s, r],
+                    &mut best_score,
+                    &mut best_sim,
+                    &mut best_mov_score,
+                    &mut best_mov_sim,
+                );
+                if best_score >= early_exit_score {
+                    break;
+                }
             }
         }
         let m_best2 = best_sim[0] * best_sim[0]
@@ -535,6 +566,8 @@ impl PanDetector {
             + (2.0 / 3.0) * (best_sim[2] * best_sim[2] + best_sim[3] * best_sim[3]);
         if m_best2 < self.cfg.m_cam_min * self.cfg.m_cam_min
             && best_mov_score >= ((nr as u32) * 35) / 100
+            && (best_score < ((nr as u32) * 55) / 100
+                || candidate_quad_ok(&self.tex_buf, best_mov_sim) >= 3)
         {
             best_sim = best_mov_sim;
             best_score = best_mov_score;
@@ -682,18 +715,26 @@ impl PanDetector {
             if err2 <= (0.0625 * pm2).max(1.0) {
                 inl25 += 1;
                 q_inl25[q] += 1;
-                a00f += 1.0;
-                a01f += p.x;
-                a02f += p.y;
-                a11f += p.x * p.x;
-                a12f += p.x * p.y;
-                a22f += p.y * p.y;
-                bu0f += p.u;
-                bu1f += p.x * p.u;
-                bu2f += p.y * p.u;
-                bv0f += p.v;
-                bv1f += p.x * p.v;
-                bv2f += p.y * p.v;
+                let delta2 = (0.04 * pm2).max(0.5625);
+                let hw = if err2 <= delta2 {
+                    1.0
+                } else {
+                    (delta2 / err2).sqrt()
+                };
+                let hx = hw * p.x;
+                let hy = hw * p.y;
+                a00f += hw;
+                a01f += hx;
+                a02f += hy;
+                a11f += hx * p.x;
+                a12f += hx * p.y;
+                a22f += hy * p.y;
+                bu0f += hw * p.u;
+                bu1f += hx * p.u;
+                bu2f += hy * p.u;
+                bv0f += hw * p.v;
+                bv1f += hx * p.v;
+                bv2f += hy * p.v;
             }
             if p.mag2 < 0.1225 && p.diff_mad < 3.0 && pm2 >= 0.4225 {
                 still_bg += 1;
@@ -774,7 +815,7 @@ impl PanDetector {
                 let (pty, p21, p22) = solve(bv0, bv1, bv2);
                 let non_sim = ((p11 - p22) * (p11 - p22) + (p12 + p21) * (p12 + p21)).sqrt() as f32
                     / m_cam.max(1.0);
-                if non_sim <= 0.40
+                if non_sim <= 0.25
                     && ptx.is_finite()
                     && p11.is_finite()
                     && p12.is_finite()
@@ -797,7 +838,15 @@ impl PanDetector {
         let h3 = a21n * inv_hx;
         let h4 = a22n * inv_hy;
         let h5 = tyn - h3 * cx0 - h4 * cy0;
-        out.h_cam = [h0, h1, h2, h3, h4, h5];
+        let inv_scale = 1.0 / flow_scale;
+        out.h_cam = [
+            h0 * inv_scale,
+            h1 * inv_scale,
+            h2 * inv_scale,
+            h3 * inv_scale,
+            h4 * inv_scale,
+            h5 * inv_scale,
+        ];
 
         // Estimate shot noise floor sigma_bg from cached sigma_buf (zero rescan of cells).
         out.sigma_bg = estimate_sigma_bg(&self.sigma_buf, &mut self.wdiff_scratch, Some(out.sim4));
@@ -819,9 +868,9 @@ impl PanDetector {
         let pair_pan = motion_ok && spatial_ok;
         out.pair_pan = pair_pan;
 
-        // Invariant 4: 4D isometric temporal coherence, zero carry-over hold.
+        // Invariant 4: 4D isometric temporal coherence with bounded 1-pair exit hysteresis.
+        let w = [tx, ty, s * SQRT_2_3, r * SQRT_2_3];
         if pair_pan {
-            let w = [tx, ty, s * SQRT_2_3, r * SQRT_2_3];
             let coherent = self
                 .prev_w
                 .is_some_and(|pw| cos_4d(pw, w) >= self.cfg.temp_cos_min);
@@ -831,7 +880,18 @@ impl PanDetector {
                 self.run = 1;
             }
             self.prev_w = Some(w);
+            self.miss_streak = 0;
             self.in_pan = self.run >= self.cfg.min_run;
+        } else if self.in_pan
+            && !out.is_cut
+            && !out.is_dup
+            && self.miss_streak == 0
+            && m_cam >= 0.7 * self.cfg.m_cam_min
+            && out.a_still_bg <= 0.35
+            && out.a_still_bg_lowtex <= 0.45
+            && self.prev_w.is_some_and(|pw| cos_4d(pw, w) >= 0.70)
+        {
+            self.miss_streak = 1;
         } else {
             self.reset();
         }
@@ -839,6 +899,71 @@ impl PanDetector {
         out.is_pan = self.in_pan;
         out
     }
+}
+
+#[inline]
+fn score_sim(rx: &[f32], ry: &[f32], ru: &[f32], rv: &[f32], sim: [f32; 4]) -> u32 {
+    let [tx, ty, s, r] = sim;
+    let nr = rx.len();
+    let n4 = nr & !3;
+    let mut acc = [0u32; 4];
+    let mut k = 0usize;
+    while k < n4 {
+        for (m, slot) in acc.iter_mut().enumerate() {
+            let idx = k + m;
+            let x = rx[idx];
+            let y = ry[idx];
+            let pu = tx + s * x - r * y;
+            let pv = ty + r * x + s * y;
+            let pm2 = pu * pu + pv * pv;
+            let thr2 = (0.0625 * pm2).max(1.0);
+            let ex = pu - ru[idx];
+            let ey = pv - rv[idx];
+            let err2 = ex * ex + ey * ey;
+            *slot += u32::from(err2 < thr2);
+        }
+        k += 4;
+    }
+    let mut score = acc[0] + acc[1] + acc[2] + acc[3];
+    while k < nr {
+        let x = rx[k];
+        let y = ry[k];
+        let pu = tx + s * x - r * y;
+        let pv = ty + r * x + s * y;
+        let pm2 = pu * pu + pv * pv;
+        let thr2 = (0.0625 * pm2).max(1.0);
+        let ex = pu - ru[k];
+        let ey = pv - rv[k];
+        let err2 = ex * ex + ey * ey;
+        score += u32::from(err2 < thr2);
+        k += 1;
+    }
+    score
+}
+
+fn candidate_quad_ok(tex_buf: &[TexSample], sim: [f32; 4]) -> u8 {
+    let [tx, ty, s, r] = sim;
+    let mut q_tex = [0u32; 4];
+    let mut q_inl = [0u32; 4];
+    for p in tex_buf {
+        let q = usize::from(p.quad);
+        q_tex[q] += 1;
+        let pu = tx + s * p.x - r * p.y;
+        let pv = ty + r * p.x + s * p.y;
+        let pm2 = pu * pu + pv * pv;
+        let ex = pu - p.u;
+        let ey = pv - p.v;
+        if ex * ex + ey * ey <= (0.0625 * pm2).max(1.0) {
+            q_inl[q] += 1;
+        }
+    }
+    let mut ok = 0u8;
+    for q in 0..4 {
+        if q_tex[q] >= 3 && q_inl[q] * 4 >= q_tex[q] {
+            ok += 1;
+        }
+    }
+    ok
 }
 
 #[inline]
@@ -1289,6 +1414,81 @@ mod tests {
             (e2.sim4[0] - 2.0).abs() < 0.15 && e2.sim4[1].abs() < 0.15,
             "sim4={:?}",
             e2.sim4
+        );
+    }
+
+    #[test]
+    fn one_pair_exit_hysteresis_behavior() {
+        let (iw, ih) = (640u32, 384u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+        let pan = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(4.0, 0.0, 0.0, 0.0, xn, yn, 6.0, 1.0)
+        });
+        // Marginal coherent pair: ~20% still background (fails still_bg_max=0.18, passes <=0.35),
+        // coherent direction with pan, m_cam >= 0.7 * m_cam_min.
+        let marginal = make_grid(gw, gh, iw, ih, |cx, cy, xn, yn| {
+            if (cx * 3 + cy * 5) % 10 == 0 {
+                sim_cell(0.0, 0.0, 0.0, 0.0, xn, yn, 1.0, 0.5)
+            } else {
+                sim_cell(4.0, 0.0, 0.0, 0.0, xn, yn, 6.0, 1.0)
+            }
+        });
+        let cut = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(4.0, 0.0, 0.0, 0.0, xn, yn, 50.0, 30.0)
+        });
+
+        let mut det = PanDetector::new(PanConfig::default());
+        assert!(!det.detect_pair(&pan, gw, gh, iw, ih).is_pan);
+        let e2 = det.detect_pair(&pan, gw, gh, iw, ih);
+        assert!(e2.is_pan);
+        let saved_prev = det.prev_w;
+
+        // First marginal pair holds pan without overwriting prev_w.
+        let m1 = det.detect_pair(&marginal, gw, gh, iw, ih);
+        assert!(!m1.pair_pan && m1.is_pan && m1.run == e2.run, "m1={m1:?}");
+        assert_eq!(det.prev_w, saved_prev);
+        assert_eq!(det.miss_streak, 1);
+
+        // Second consecutive marginal pair drops pan and resets.
+        let m2 = det.detect_pair(&marginal, gw, gh, iw, ih);
+        assert!(!m2.is_pan && m2.run == 0, "m2={m2:?}");
+
+        // Cut immediately resets even on the first miss.
+        let _ = det.detect_pair(&pan, gw, gh, iw, ih);
+        assert!(det.detect_pair(&pan, gw, gh, iw, ih).is_pan);
+        let c = det.detect_pair(&cut, gw, gh, iw, ih);
+        assert!(c.is_cut && !c.is_pan && c.run == 0, "c={c:?}");
+
+        // Before min_run is reached, a marginal pair resets instead of holding.
+        let _ = det.detect_pair(&pan, gw, gh, iw, ih);
+        let m_early = det.detect_pair(&marginal, gw, gh, iw, ih);
+        assert!(!m_early.is_pan && m_early.run == 0, "m_early={m_early:?}");
+    }
+
+    #[test]
+    fn detect_pair_scaled_matches_1x_thresholds_and_internal_h_cam() {
+        let (iw, ih) = (640u32, 384u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+        // Source pan is (1.6, 0.0) px; at internal_scale=2 the flow is (0.8, 0.0) internal px,
+        // which fails 1x m_cam_min=1.0 but passes with internal_scale=2 and emits h_cam ~ 0.8.
+        let cells = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(0.8, 0.0, 0.0, 0.0, xn, yn, 4.0, 1.0)
+        });
+
+        let mut det_1x = PanDetector::new(PanConfig::default());
+        let _ = det_1x.detect_pair(&cells, gw, gh, iw, ih);
+        assert!(!det_1x.detect_pair(&cells, gw, gh, iw, ih).is_pan);
+
+        let mut det_2x = PanDetector::new(PanConfig::default());
+        let e1 = det_2x.detect_pair_scaled(&cells, gw, gh, iw, ih, 2);
+        let e2 = det_2x.detect_pair_scaled(&cells, gw, gh, iw, ih, 2);
+        assert!(e1.pair_pan && e2.is_pan, "e1={e1:?} e2={e2:?}");
+        assert!((e2.m_cam - 1.6).abs() < 0.05, "m_cam={}", e2.m_cam);
+        let du_center = e2.h_cam[0] * 320.0 + e2.h_cam[1] * 192.0 + e2.h_cam[2];
+        let dv_center = e2.h_cam[3] * 320.0 + e2.h_cam[4] * 192.0 + e2.h_cam[5];
+        assert!(
+            (du_center - 0.8).abs() < 0.05 && dv_center.abs() < 0.05,
+            "h_cam center=({du_center}, {dv_center})"
         );
     }
 }
