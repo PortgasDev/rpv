@@ -952,6 +952,7 @@ pub(super) enum PendingSliceKind {
     InstantHalf1 {
         pair: (u64, u64),
         t: f32,
+        half1_gen: u64,
     },
 }
 
@@ -1035,10 +1036,15 @@ pub(super) struct CameraRife {
     pub(super) primed_id: Option<u64>,
     pub(super) pair_a: Option<PairEp>,
     pub(super) pair_b: Option<PairEp>,
+    /// PTS (ns) of the start of the active held run (`pair_a`), kept across 2s/3s duplicates.
+    pub(super) pair_a_ns: Option<i64>,
     pub(super) generation: u64,
     pub(super) stage: PairStage,
     pub(super) pending_slice: Option<PendingSliceKind>,
     pub(super) half1_done: Option<((u64, u64), f32)>,
+    pub(super) half1_gen: u64,
+    pub(super) half1_submitted_at: Option<std::time::Instant>,
+    pub(super) half1_est_ns: u64,
     pub(super) last_pan: Option<PanReport>,
     pub(super) last_est: PanEstimate,
     pub(super) last_finished_pan: bool,
@@ -1079,10 +1085,14 @@ impl Default for CameraRife {
             primed_id: None,
             pair_a: None,
             pair_b: None,
+            pair_a_ns: None,
             generation: 0,
             stage: PairStage::Idle,
             pending_slice: None,
             half1_done: None,
+            half1_gen: 0,
+            half1_submitted_at: None,
+            half1_est_ns: 900_000,
             last_pan: None,
             last_est: PanEstimate::default(),
             last_finished_pan: false,
@@ -1125,10 +1135,13 @@ impl CameraRife {
         self.primed_id = None;
         self.pair_a = None;
         self.pair_b = None;
+        self.pair_a_ns = None;
         self.generation = 0;
         self.stage = PairStage::Idle;
         self.pending_slice = None;
         self.half1_done = None;
+        self.half1_gen = self.half1_gen.wrapping_add(1);
+        self.half1_submitted_at = None;
         self.last_pan = None;
         self.last_est = PanEstimate::default();
         self.last_finished_pan = false;
@@ -1211,6 +1224,36 @@ impl CameraRife {
         self.pair_b.as_ref().is_some_and(|b| b.id == pair.1) && self.is_dup_id(pair.0)
     }
 
+    pub(super) fn pan_report_matches(&self, pair: (u64, u64)) -> Option<PanReport> {
+        let rep = self.last_pan?;
+        let rp = rep.pair?;
+        if rp == pair || (rp.1 == pair.1 && self.is_dup_id(pair.0)) {
+            Some(rep)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn canonical_pair(&self, pair: (u64, u64)) -> (u64, u64) {
+        if self.matches_active_pair(pair) {
+            self.active_pair().unwrap_or(pair)
+        } else {
+            pair
+        }
+    }
+
+    pub(super) fn canonical_a_ns(&mut self, pair: (u64, u64), fallback_a_ns: i64) -> i64 {
+        if self.matches_active_pair(pair)
+            && self.pair_a.as_ref().is_some_and(|a| a.id != pair.0)
+        {
+            return self.pair_a_ns.unwrap_or(fallback_a_ns);
+        }
+        if self.pair_a.as_ref().is_some_and(|a| a.id == pair.0) {
+            self.pair_a_ns = Some(fallback_a_ns);
+        }
+        fallback_a_ns
+    }
+
     pub(super) fn protect_ids(&self) -> [Option<u64>; 2] {
         [
             self.pair_a.as_ref().map(|e| e.id),
@@ -1270,6 +1313,7 @@ impl CameraRife {
                         self.pair_b = None;
                         self.stage = PairStage::Idle;
                         self.half1_done = None;
+                        self.half1_gen = self.half1_gen.wrapping_add(1);
                     } else {
                         self.primed_id = Some(pair.1);
                         if est.is_pan {
@@ -1283,6 +1327,7 @@ impl CameraRife {
                             self.checked_non_pan_b = Some(pair.1);
                             self.stage = PairStage::Idle;
                             self.half1_done = None;
+                            self.half1_gen = self.half1_gen.wrapping_add(1);
                         }
                     }
                 } else {
@@ -1295,8 +1340,21 @@ impl CameraRife {
                     self.stage = PairStage::Ready;
                 }
             }
-            PendingSliceKind::InstantHalf1 { pair, t } => {
-                if self.active_pair() == Some(pair) && self.stage == PairStage::Ready {
+            PendingSliceKind::InstantHalf1 { pair, t, half1_gen } => {
+                if let Some(started) = self.half1_submitted_at.take() {
+                    let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    if elapsed > 0 {
+                        self.half1_est_ns = if self.half1_est_ns == 0 {
+                            elapsed
+                        } else {
+                            (self.half1_est_ns * 3 + elapsed) / 4
+                        };
+                    }
+                }
+                if half1_gen == self.half1_gen
+                    && self.active_pair() == Some(pair)
+                    && self.stage == PairStage::Ready
+                {
                     self.half1_done = Some((pair, t));
                 }
             }
@@ -1472,7 +1530,7 @@ pub(super) fn should_handover(
         b_ns
     };
     let steps_to_next_synth = if stride <= 1 {
-        1i64
+        2i64
     } else {
         stride
             .saturating_sub(built_ago.unwrap_or(0).min(255) as u8)
@@ -1500,17 +1558,20 @@ mod tests {
         assert!(should_handover(
             false, 0, 6_000_000, 41_700_000, 1, None, true
         ));
-        // Exact pacing switches at b_ns.
+        // Exact pacing switches at b_ns (Stride-1 hands over 2 refreshes ahead).
         assert!(!should_handover(
             true, 10_000_000, 6_000_000, 41_700_000, 1, None, false
         ));
-        assert!(should_handover(
-            true, 36_000_000, 6_000_000, 41_700_000, 1, None, false
+        assert!(!should_handover(
+            true, 29_000_000, 6_000_000, 41_700_000, 1, None, false
         ));
-        // Nearest pacing switches at b_ns - interval/2 (38.7 ms).
+        assert!(should_handover(
+            true, 30_000_000, 6_000_000, 41_700_000, 1, None, false
+        ));
+        // Nearest pacing switches at b_ns - interval/2 (38.7 ms), 2 refreshes ahead at Stride-1.
         assert!(!should_handover(
             true,
-            32_000_000,
+            26_000_000,
             6_000_000,
             41_700_000,
             1,
@@ -1519,7 +1580,7 @@ mod tests {
         ));
         assert!(should_handover(
             true,
-            33_000_000,
+            27_000_000,
             6_000_000,
             41_700_000,
             1,
@@ -1656,5 +1717,54 @@ mod tests {
         assert!(!cr.can_synth_pair((10, 20)));
         cr.stage = PairStage::Ready;
         assert!(cr.can_synth_pair((10, 20)));
+    }
+
+    #[test]
+    fn dup_hold_preserves_pan_report_and_a_ns() {
+        let dummy_ep = |id: u64| PairEp {
+            id,
+            views: [vk::ImageView::null(); 3],
+            layout: vk::ImageLayout::GENERAL,
+            spec: RifeSrcSpec {
+                extent: [1920, 1080],
+                crop: [0, 0],
+                chroma: ChromaLayout::Planar420,
+                plane_count: 3,
+                bit_depth: 8,
+                high_aligned: false,
+                transfer: Transfer::Sdr,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+            },
+            is_cpu: false,
+            gpu: None,
+        };
+        let mut cr = CameraRife {
+            pair_a: Some(dummy_ep(10)),
+            pair_b: Some(dummy_ep(40)),
+            pair_a_ns: Some(1_000_000_000),
+            last_pan: Some(PanReport {
+                pair: Some((10, 40)),
+                is_pan: true,
+                is_dup: false,
+                is_cut: false,
+                run: 4,
+                m_cam: 6.0,
+                sigma_bg: 1.5,
+                h_cam: [0.0, 0.0, 6.0, 0.0, 0.0, 0.0],
+            }),
+            stage: PairStage::Ready,
+            ..CameraRife::default()
+        };
+        cr.last_est.is_pan = true;
+        cr.record_dup(20);
+        cr.record_dup(30);
+        // Duplicate A2=20 and A3=30 match (A1=10, B1=40) and preserve A1's timestamp.
+        assert!(cr.pan_report_matches((20, 40)).is_some_and(|r| r.is_pan));
+        assert!(cr.pan_report_matches((30, 40)).is_some_and(|r| r.is_pan));
+        assert!(cr.pan_report_matches((30, 50)).is_none());
+        assert_eq!(cr.canonical_pair((20, 40)), (10, 40));
+        assert_eq!(cr.canonical_a_ns((20, 40), 1_041_708_000), 1_000_000_000);
+        assert_eq!(cr.canonical_a_ns((30, 40), 1_083_416_000), 1_000_000_000);
     }
 }

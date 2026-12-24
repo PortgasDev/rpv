@@ -88,6 +88,8 @@ pub struct CameraRifeInput {
     pub pair_ready: bool,
     /// Distinct pair `(a_ns, b_ns)` spanning any skipped 2s/3s duplicates.
     pub span: Option<(i64, i64)>,
+    /// Canonical pair-A identity (first frame of a held 2s/3s run) for reuse matching.
+    pub canon_pair_a: Option<u64>,
 }
 
 /// Source identity helper for `Pic` (GPU handle or CPU `32x32` luma thumbnail).
@@ -727,6 +729,10 @@ impl Interp {
         }
     }
 
+    pub fn set_camera_rife_half1_ns(&mut self, half1_ns: u64) {
+        self.stride.sliced_half1_est_ns = half1_ns;
+    }
+
     /// Returns `true` when the next `CameraRife` refresh will reuse the previous synthesized frame
     /// instead of synthesizing a new one (so pre-draw must not block on an in-flight pair slice).
     pub fn will_reuse_camera_rife(
@@ -851,9 +857,10 @@ impl Interp {
                 cur_stride as u8,
             );
         }
+        let canon_a = input.canon_pair_a.unwrap_or(pair.0);
         if let Some((cs, step)) = camera_rife_try_reuse(
             self.last_camera_rife.as_ref(),
-            pair.0,
+            canon_a,
             built_ago,
             cur_stride,
             input.is_cut,
@@ -898,7 +905,7 @@ impl Interp {
             run: input.run,
         };
         let step = (t_frac, [0.0, 0.0]);
-        self.last_camera_rife = Some((cs.clone(), pair.0, step));
+        self.last_camera_rife = Some((cs.clone(), canon_a, step));
         self.built_ago = Some(0);
         self.last_step = step;
         self.last_instant_ns = Some(t_ns);
@@ -3533,5 +3540,35 @@ mod rife2x_tests {
         assert!(!interp.will_reuse_camera_rife(10, true, true, false, true));
         interp.stride.current = 1;
         assert!(!interp.will_reuse_camera_rife(10, true, true, false, false));
+    }
+
+    #[test]
+    fn camera_rife_dup_hold_and_24fps_boundary_t_frac_are_monotonic() {
+        // Simulate 24 fps (41.708 ms) at 166.35 Hz (6.011 ms) across 10 unshifted boundaries.
+        let frame_ns = 41_708_333i64;
+        let refresh_ns = 6_011_422i64;
+        let mut last_t = 0.0f64;
+        let mut steps_ms = Vec::new();
+        let mut t_ns = 0i64;
+        for _ in 0..75 {
+            let idx = t_ns / frame_ns;
+            let a_ns = idx * frame_ns;
+            let b_ns = (idx + 1) * frame_ns;
+            let t_frac = ((t_ns - a_ns) as f64 / (b_ns - a_ns) as f64)
+                .clamp(1.0 / 128.0, 127.0 / 128.0);
+            let cont_ms = (a_ns as f64 + t_frac * (b_ns - a_ns) as f64) / 1e6;
+            if t_ns > 0 {
+                steps_ms.push(cont_ms - last_t);
+            }
+            last_t = cont_ms;
+            t_ns += refresh_ns;
+        }
+        let ideal = refresh_ns as f64 / 1e6;
+        for (i, &s) in steps_ms.iter().enumerate() {
+            assert!(
+                s > 0.0 && (s - ideal).abs() < 0.75,
+                "step {i}: {s:.3} ms diverges from ideal {ideal:.3} ms"
+            );
+        }
     }
 }

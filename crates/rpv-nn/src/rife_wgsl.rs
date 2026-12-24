@@ -2098,7 +2098,16 @@ fn main(
   let lx = f32(id.x - p.ox);
   let ly = f32(id.y - p.oy);
   pos_out = vec2<f32>(lx + 0.5, ly + 0.5);
-  base_a = textureSampleLevel(canvas0, samp, canvas_uv(pos_out), 0.0).xyz;
+  sx = pos_out.x * to_src.x - 0.5;
+  sy = pos_out.y * to_src.y - 0.5;
+  let du_cam = p.h0 * sx + p.h1 * sy + p.h2;
+  let dv_cam = p.h3 * sx + p.h4 * sy + p.h5;
+  let a_pos = clamp(
+   pos_out - p.t * vec2<f32>(du_cam, dv_cam) * to_out,
+   vec2<f32>(0.5),
+   vec2<f32>(f32(p.ow) - 0.5, f32(p.oh) - 0.5),
+  );
+  base_a = catmull_rom_5tap(canvas0, a_pos).xyz;
  }
  if (do_grain) {
   sm_base[(l.y + 1u) * 10u + (l.x + 1u)] = sqrt(max(base_a, vec3<f32>(0.0)));
@@ -2461,7 +2470,16 @@ fn main(
   uv_base = s0.yz * m + s1.yz * (1.0 - m);
  } else if (in_pic) {
   pos = vec2<f32>(f32(id.x) + 0.5, f32(id.y) + 0.5);
-  let s0 = load_yuv_at(y0_tex, u0_tex, v0_tex, id.xy, pos, semiplanar, is_gbr, p.flags);
+  sx = pos.x * to_src.x - 0.5;
+  sy = pos.y * to_src.y - 0.5;
+  let du_cam = p.h0 * sx + p.h1 * sy + p.h2;
+  let dv_cam = p.h3 * sx + p.h4 * sy + p.h5;
+  let a_pos = clamp(
+   pos - p.t * vec2<f32>(du_cam, dv_cam) * to_out,
+   vec2<f32>(0.5),
+   vec2<f32>(f32(p.sw) - 0.5, f32(p.sh) - 0.5),
+  );
+  let s0 = sample_yuv_warped(y0_tex, u0_tex, v0_tex, a_pos, semiplanar, is_gbr, p.flags);
   y_base = s0.x;
   uv_base = s0.yz;
  }

@@ -4099,7 +4099,7 @@ impl App {
                     phase as f64 / 1e9
                 };
                 let select_at = selection_position
-                    + if held {
+                    + if held || self.interp.camera_rife {
                         0.0
                     } else {
                         gpu.refresh_period_ns() as f64 / 2e9 * self.speed
@@ -4108,6 +4108,11 @@ impl App {
             };
             let audio_delay_s = f64::from(self.audio_delay_ms) / 1000.0;
             let select_at = (select_at + audio_delay_s).max(0.0);
+            let shown_at = if self.interp.camera_rife {
+                (shown_at + audio_delay_s).max(0.0)
+            } else {
+                shown_at
+            };
             let had_current = media.current.is_some();
             if let Err(e) = media.advance(select_at) {
                 return self.fail(el, e);
@@ -4242,18 +4247,25 @@ impl App {
                     let (picture, synth, slice) = gpu.picture_cost_ns();
                     self.interp.set_picture_cost(picture, synth, slice);
                     if camera_rife {
+                        self.interp
+                            .set_camera_rife_half1_ns(gpu.camera_rife_half1_est_ns());
                         let to_ns = |f: &rpv::playback::Frame| {
                             (rpv::playback::seconds(f.pts(), media.time_base) * 1e9).round() as i64
                         };
                         let dist_ids = gpu
                             .camera_rife_resolve_distinct_pair(source, media.upcoming())
-                            .map(|(fa, fb)| (fa.identity(), fb.identity(), to_ns(fa), to_ns(fb)));
+                            .map(|(fa, fb)| {
+                                let raw_pair = (fa.identity(), fb.identity());
+                                let a_ns = gpu.camera_rife_canonical_a_ns(raw_pair, to_ns(fa));
+                                (fa.identity(), fb.identity(), a_ns, to_ns(fb))
+                            });
                         let pair_ids = dist_ids.map(|(a, b, _, _)| (a, b));
-                        let cur_rep = gpu.camera_rife_pan_report();
+                        let canon_pair_a = pair_ids.map(|p| gpu.camera_rife_canonical_pair(p).0);
+                        let cur_rep = pair_ids.and_then(|p| gpu.camera_rife_pan_report_for(p));
                         if let Some(p) = pair_ids
                             && !self.interp.will_reuse_camera_rife(
-                                p.0,
-                                cur_rep.is_some_and(|r| r.pair == Some(p)),
+                                canon_pair_a.unwrap_or(p.0),
+                                cur_rep.is_some(),
                                 cur_rep.is_some_and(|r| r.is_pan),
                                 cur_rep.is_some_and(|r| r.is_cut),
                                 cur_rep.is_some_and(|r| r.is_dup),
@@ -4261,11 +4273,10 @@ impl App {
                         {
                             gpu.camera_rife_wait_pending_pair(p);
                         }
-                        let rep = gpu.camera_rife_pan_report();
+                        let rep = pair_ids.and_then(|p| gpu.camera_rife_pan_report_for(p));
                         let span = dist_ids.map(|(_, _, a_ns, b_ns)| (a_ns, b_ns));
                         let pair_ready = pair_ids.is_some_and(|p| gpu.camera_rife_can_synth(p));
                         if let (Some((a_id, b_id, a_ns, b_ns)), Some(r)) = (dist_ids, rep)
-                            && r.pair == Some((a_id, b_id))
                             && r.is_pan
                             && pair_ready
                             && self.interp.want_camera_rife_dump(a_ns, b_ns)
@@ -4331,16 +4342,18 @@ impl App {
                                 }
                             }
                         }
-                        let rep_matches = rep.filter(|r| pair_ids.is_some() && r.pair == pair_ids);
+                        let rep_matches = rep;
                         let in_flight_pan = rep_matches.is_none()
-                            && rep.is_some_and(|r| r.is_pan)
+                            && gpu.camera_rife_pan_report().is_some_and(|r| r.is_pan)
                             && pair_ids.is_some_and(|p| gpu.camera_rife_in_flight_pair(p));
                         let input = rpv::interp::CameraRifeInput {
                             pan_pair: pair_ids,
                             is_pan: rep_matches.is_some_and(|r| r.is_pan) || in_flight_pan,
                             is_dup: rep_matches.is_some_and(|r| r.is_dup),
                             is_cut: rep_matches.is_some_and(|r| r.is_cut),
-                            run: rep.map_or(0, |r| r.run),
+                            run: rep_matches
+                                .or_else(|| gpu.camera_rife_pan_report())
+                                .map_or(0, |r| r.run),
                             m_cam: rep_matches.map_or(0.0, |r| r.m_cam),
                             sigma_bg: rep_matches.map_or(0.0, |r| r.sigma_bg),
                             h_cam_xy: rep_matches.map_or([0.0, 0.0], |r| [r.h_cam[2], r.h_cam[5]]),
@@ -4349,6 +4362,7 @@ impl App {
                             last_was_sliced: gpu.camera_rife_last_was_sliced(),
                             pair_ready,
                             span,
+                            canon_pair_a,
                         };
                         let (cs, kind) = self.interp.poll_and_pick_camera_rife(
                             media,
@@ -5013,7 +5027,10 @@ impl App {
                                 .or_else(|| {
                                     media
                                         .upcoming()
-                                        .find(|f| !saved_ids.contains(&Some(f.identity())))
+                                        .find(|f| {
+                                            !saved_ids.contains(&Some(f.identity()))
+                                                && !gpu.camera_rife_is_dup_id(f.identity())
+                                        })
                                         .map(rpv::playback::Frame::identity)
                                 })
                         } else {
@@ -5022,7 +5039,10 @@ impl App {
                     } else {
                         media
                             .upcoming()
-                            .find(|f| !saved_ids.contains(&Some(f.identity())))
+                            .find(|f| {
+                                !saved_ids.contains(&Some(f.identity()))
+                                    && !gpu.camera_rife_is_dup_id(f.identity())
+                            })
                             .map(rpv::playback::Frame::identity)
                     };
                     next_id
@@ -5265,7 +5285,7 @@ impl App {
                             let b_ns = to_ns(fb);
                             let t_ns = (shown_at * 1e9).round() as i64;
                             let next_t_ns = t_ns.saturating_add(interp_period as i64);
-                            let a_ns = to_ns(fa);
+                            let a_ns = gpu.camera_rife_canonical_a_ns((a_id, b_id), to_ns(fa));
                             let stride = self.interp.stride().min(255) as u8;
                             let next_t = (stride >= 2
                                 && self.interp.next_refresh_will_synth()
@@ -5277,7 +5297,7 @@ impl App {
                                 });
                             let is_cut = kind == rpv::interp::Kind::HoldCut;
                             let built_ago = self.interp.built_ago();
-                            let nearest = self.settings.pacing != rpv::pacing::Mode::Exact;
+                            let nearest = false;
                             let next_b_ns = nb.map(to_ns);
                             gpu.camera_rife_submit(
                                 fa,

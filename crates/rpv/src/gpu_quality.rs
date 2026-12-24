@@ -3472,12 +3472,34 @@ impl Gpu {
         camera_rife::no_coop_mode(self.quality_coop)
     }
 
-    pub fn camera_rife_last_was_sliced(&mut self) -> bool {
-        std::mem::take(&mut self.quality_neural.camera_rife.last_was_sliced)
+    pub fn camera_rife_last_was_sliced(&self) -> bool {
+        self.quality_neural.camera_rife.last_was_sliced
+    }
+
+    pub fn camera_rife_half1_est_ns(&self) -> u64 {
+        self.quality_neural.camera_rife.half1_est_ns
+    }
+
+    pub fn camera_rife_is_dup_id(&self, id: u64) -> bool {
+        self.quality_neural.camera_rife.is_dup_id(id)
     }
 
     pub fn camera_rife_pan_report(&self) -> Option<camera_rife::PanReport> {
         self.quality_neural.camera_rife.pan_report()
+    }
+
+    pub fn camera_rife_pan_report_for(&self, pair: (u64, u64)) -> Option<camera_rife::PanReport> {
+        self.quality_neural.camera_rife.pan_report_matches(pair)
+    }
+
+    pub fn camera_rife_canonical_pair(&self, pair: (u64, u64)) -> (u64, u64) {
+        self.quality_neural.camera_rife.canonical_pair(pair)
+    }
+
+    pub fn camera_rife_canonical_a_ns(&mut self, pair: (u64, u64), fallback_a_ns: i64) -> i64 {
+        self.quality_neural
+            .camera_rife
+            .canonical_a_ns(pair, fallback_a_ns)
     }
 
     pub fn camera_rife_engaged(&self) -> bool {
@@ -4108,6 +4130,9 @@ impl Gpu {
             }
         }
         let cur_pair = (frame_a.identity(), frame_b.identity());
+        let next_pair_frames = next_a
+            .zip(next_b)
+            .filter(|(na, nb)| (na.identity(), nb.identity()) != cur_pair);
         if !new_picture && self.quality_neural.camera_rife.engaged {
             if self.try_submit_restore_finalize(
                 frame_b,
@@ -4122,7 +4147,24 @@ impl Gpu {
                 (cr.matches_active_pair(cur_pair) && cr.stage == camera_rife::PairStage::Ready)
                     || cr.checked_non_pan_b == Some(cur_pair.1)
             };
+            let handover_urgent = next_pair_frames.is_some_and(|(na, nb)| {
+                let np = (na.identity(), nb.identity());
+                let cr = &self.quality_neural.camera_rife;
+                cr.checked_non_pan_b != Some(np.1)
+                    && !(cr.matches_active_pair(np) && cr.stage == camera_rife::PairStage::Ready)
+                    && cr.matches_active_pair(cur_pair)
+                    && camera_rife::should_handover(
+                        cr.last_est.is_pan,
+                        t_ns,
+                        interval_ns,
+                        b_ns,
+                        stride,
+                        built_ago,
+                        nearest,
+                    )
+            });
             if cur_decided
+                && !handover_urgent
                 && let Some(nb) = next_b
                 && self.try_submit_restore_finalize(
                     nb,
@@ -4143,10 +4185,12 @@ impl Gpu {
             self.quality_neural.camera_rife.checked_non_pan_b = None;
             self.quality_neural.camera_rife.stage = camera_rife::PairStage::Idle;
             self.quality_neural.camera_rife.half1_done = None;
+            self.quality_neural.camera_rife.half1_gen = self
+                .quality_neural
+                .camera_rife
+                .half1_gen
+                .wrapping_add(1);
         }
-        let next_pair_frames = next_a
-            .zip(next_b)
-            .filter(|(na, nb)| (na.identity(), nb.identity()) != cur_pair);
         let already_handed_over = next_pair_frames.is_some_and(|(na, nb)| {
             self.quality_neural
                 .camera_rife
@@ -4288,8 +4332,10 @@ impl Gpu {
                         cr.generation = run_gen;
                         cr.pair_a = Some(ep_a.clone());
                         cr.pair_b = None;
+                        cr.pair_a_ns = (target_pair != cur_pair).then_some(b_ns);
                         cr.stage = camera_rife::PairStage::Idle;
                         cr.half1_done = None;
+                        cr.half1_gen = cr.half1_gen.wrapping_add(1);
                         (
                             camera_rife::PendingSliceKind::PrimeA { a_id: ep_a.id },
                             run_gen,
@@ -4350,8 +4396,12 @@ impl Gpu {
                         cr.generation = run_gen;
                         cr.pair_a = Some(ep_a);
                         cr.pair_b = Some(ep_b);
+                        if target_pair != cur_pair {
+                            cr.pair_a_ns = Some(b_ns);
+                        }
                         cr.stage = camera_rife::PairStage::Detecting;
                         cr.half1_done = None;
+                        cr.half1_gen = cr.half1_gen.wrapping_add(1);
                         (
                             camera_rife::PendingSliceKind::Detect {
                                 pair: target_pair,
@@ -4382,8 +4432,14 @@ impl Gpu {
                     unsafe {
                         shared.rife.record_instant_range(run_gen, cb, t, half1)?;
                     }
+                    cr.half1_gen = cr.half1_gen.wrapping_add(1);
+                    cr.half1_submitted_at = Some(std::time::Instant::now());
                     (
-                        camera_rife::PendingSliceKind::InstantHalf1 { pair: active, t },
+                        camera_rife::PendingSliceKind::InstantHalf1 {
+                            pair: active,
+                            t,
+                            half1_gen: cr.half1_gen,
+                        },
                         run_gen,
                         false,
                     )
@@ -4456,15 +4512,19 @@ impl Gpu {
         let run_gen = cr.generation;
         unsafe {
             if let Some((p, t_pred)) = cr.half1_done.take()
-                && Some(p) == cr.active_pair()
+                && cr.matches_active_pair(p)
                 && (t_pred - cs.t).abs() <= 0.03
             {
                 let (_, half2) = shared.rife.instant_flow_split_steps();
                 shared
                     .rife
                     .record_instant_range(run_gen, cb, t_pred, half2)?;
+                cr.half1_gen = cr.half1_gen.wrapping_add(1);
+                cr.last_was_sliced = true;
             } else {
+                cr.half1_gen = cr.half1_gen.wrapping_add(1);
                 shared.rife.record_instant(run_gen, cb, cs.t)?;
+                cr.last_was_sliced = false;
             }
         }
         let out_buf = if camera_rife::can_use_final_yuv(shared.size) {
@@ -6677,9 +6737,20 @@ impl Gpu {
                     self.wait_pending_restore_finalize();
                 }
                 let grain_opt = self.quality_options.grain;
+                let canon_a = self
+                    .quality_neural
+                    .camera_rife
+                    .canonical_pair(pair)
+                    .0;
                 let (mut slot_a, mut slot_b, held, stores) = {
                     let q = self.quality.as_ref().unwrap();
-                    let slot_a = q.find_saved(&base_a, raw_a, raw_a, grain_opt);
+                    let slot_a = q
+                        .find_saved(&base_a, raw_a, raw_a, grain_opt)
+                        .or_else(|| {
+                            (canon_a != raw_a)
+                                .then(|| q.find_saved(&base_a, canon_a, canon_a, grain_opt))
+                                .flatten()
+                        });
                     let slot_b = q.find_saved(&base_b, raw_b, raw_b, grain_opt);
                     let s = q.slicer.as_ref();
                     let finished = neural_slices::finished(s, raw_b, raw_b);
@@ -6946,17 +7017,22 @@ impl Gpu {
                                 .ok_or("missing shared rife")?;
                             let cr = &mut self.quality_neural.camera_rife;
                             let run_gen = cr.generation;
-                            if let Some((p, t_pred)) = cr.half1_done.take()
-                                && p == pair
-                                && (t_pred - cs.t).abs() <= 0.03
-                            {
-                                let (_, half2) = shared.rife.instant_flow_split_steps();
-                                shared
-                                    .rife
-                                    .record_instant_range(run_gen, cb, t_pred, half2)?;
-                                cr.last_was_sliced = true;
-                            } else {
-                                shared.rife.record_instant(run_gen, cb, cs.t)?;
+                            if !held {
+                                if let Some((p, t_pred)) = cr.half1_done.take()
+                                    && cr.matches_active_pair(p)
+                                    && (t_pred - cs.t).abs() <= 0.03
+                                {
+                                    let (_, half2) = shared.rife.instant_flow_split_steps();
+                                    shared
+                                        .rife
+                                        .record_instant_range(run_gen, cb, t_pred, half2)?;
+                                    cr.half1_gen = cr.half1_gen.wrapping_add(1);
+                                    cr.last_was_sliced = true;
+                                } else {
+                                    cr.half1_gen = cr.half1_gen.wrapping_add(1);
+                                    shared.rife.record_instant(run_gen, cb, cs.t)?;
+                                    cr.last_was_sliced = false;
+                                }
                             }
                             let target = camera_rife::canvas_target(
                                 view_a,
@@ -7060,7 +7136,8 @@ impl Gpu {
                 if need_encode {
                     q.saved_overlay = Some(overlay_token);
                     q.last_synth_id = None;
-                    self.quality_neural.camera_rife.last_drawn_synth_id = Some(cs.id);
+                    self.quality_neural.camera_rife.last_drawn_synth_id =
+                        (!held).then_some(cs.id);
                 }
                 self.video_pts = Some(cs.pts);
                 self.frame = (f + 1) % FRAMES_IN_FLIGHT;
