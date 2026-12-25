@@ -809,59 +809,68 @@ fn update_row(
         Some(v) => format!("{} {v}", Msg::VersionLabel.text(lang)),
         None => Msg::VersionLabel.text(lang).to_owned(),
     };
-    let (label, mark, alpha, act) = match &data.update {
-        UpdateUi::Available(v) => (
-            Msg::UpdateAvailable.fill(lang, v),
-            dot_mark,
-            Some(1.0),
-            Some(Action::UpdateApply),
-        ),
-        UpdateUi::Downloading(v, Some(pct)) => (
-            Msg::UpdateDownloading.fill(lang, format!("{v} · {pct}%")),
+    let (label, mark, alpha, act) = if crate::update::managed_package().is_some() {
+        (
+            Msg::UpdateManaged.text(lang).to_owned(),
             0.0,
-            Some(DIM),
+            Some(FAINT),
             None,
-        ),
-        UpdateUi::Downloading(v, None) => (
-            Msg::UpdateDownloadingPlain.fill(lang, v),
-            0.0,
-            Some(DIM),
-            None,
-        ),
-        UpdateUi::Installing(_) => (
-            Msg::UpdateInstalling.text(lang).to_owned(),
-            0.0,
-            Some(DIM),
-            None,
-        ),
-        UpdateUi::Failed(kind) => (
-            format!(
-                "{} · {}",
-                super::text::update_error_msg(*kind).text(lang),
-                Msg::UpdateRetry.text(lang)
+        )
+    } else {
+        match &data.update {
+            UpdateUi::Available(v) => (
+                Msg::UpdateAvailable.fill(lang, v),
+                dot_mark,
+                Some(1.0),
+                Some(Action::UpdateApply),
             ),
-            0.0,
-            Some(1.0),
-            Some(Action::UpdateApply),
-        ),
-        UpdateUi::Checking => (
-            Msg::UpdateChecking.text(lang).to_owned(),
-            0.0,
-            Some(DIM),
-            None,
-        ),
-        UpdateUi::UpToDate => (
-            Msg::UpdateUpToDate.text(lang).to_owned(),
-            0.0,
-            None,
-            Some(Action::UpdateCheck),
-        ),
-        UpdateUi::None => (
-            Msg::UpdateCheck.text(lang).to_owned(),
-            0.0,
-            None,
-            Some(Action::UpdateCheck),
-        ),
+            UpdateUi::Downloading(v, Some(pct)) => (
+                Msg::UpdateDownloading.fill(lang, format!("{v} · {pct}%")),
+                0.0,
+                Some(DIM),
+                None,
+            ),
+            UpdateUi::Downloading(v, None) => (
+                Msg::UpdateDownloadingPlain.fill(lang, v),
+                0.0,
+                Some(DIM),
+                None,
+            ),
+            UpdateUi::Installing(_) => (
+                Msg::UpdateInstalling.text(lang).to_owned(),
+                0.0,
+                Some(DIM),
+                None,
+            ),
+            UpdateUi::Failed(kind) => (
+                format!(
+                    "{} · {}",
+                    super::text::update_error_msg(*kind).text(lang),
+                    Msg::UpdateRetry.text(lang)
+                ),
+                0.0,
+                Some(1.0),
+                Some(Action::UpdateApply),
+            ),
+            UpdateUi::Checking => (
+                Msg::UpdateChecking.text(lang).to_owned(),
+                0.0,
+                Some(DIM),
+                None,
+            ),
+            UpdateUi::UpToDate => (
+                Msg::UpdateUpToDate.text(lang).to_owned(),
+                0.0,
+                None,
+                Some(Action::UpdateCheck),
+            ),
+            UpdateUi::None => (
+                Msg::UpdateCheck.text(lang).to_owned(),
+                0.0,
+                None,
+                Some(Action::UpdateCheck),
+            ),
+        }
     };
     let room = (width - mark).max(0.0);
     let shown = fit(&label, &cfg.choice, room, measure);
@@ -895,6 +904,8 @@ pub(super) fn op(
     measure: &mut Measure,
 ) -> f32 {
     let start = p.items.len();
+    let hits_start = p.hits.len();
+    let locked_update = key == Key::AutoUpdate && crate::update::managed_package().is_some();
     let size = cfg.choice.size;
     // The choices: their words, each with the room before it (a dot or a rank) and its color.
     let languages: Option<&[LanguageChoice]> = match key {
@@ -929,6 +940,8 @@ pub(super) fn op(
             // The language row shows the language the interface speaks, whatever set it.
             let active = if key == Key::UiLang {
                 p.lang as usize
+            } else if locked_update {
+                1
             } else {
                 view.values.active(key)
             };
@@ -950,6 +963,12 @@ pub(super) fn op(
     );
     if key == Key::ImageEdgeUpscale && !view.values.image_quality {
         // The contour upscale belongs to the image graph, which "Original" turns off.
+        for item in &mut p.items[start..] {
+            *item = moved(item.clone(), 0, 0.45);
+        }
+    }
+    if locked_update {
+        p.hits.truncate(hits_start);
         for item in &mut p.items[start..] {
             *item = moved(item.clone(), 0, 0.45);
         }

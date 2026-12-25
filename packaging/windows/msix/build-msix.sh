@@ -30,16 +30,17 @@ fi
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/rpv-msix-stage.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
-cp -f "$RPV_EXE" "$STAGE/rpv.exe"
-mkdir -p "$STAGE/Assets" "$STAGE/models"
+mkdir -p "$STAGE/bin" "$STAGE/Assets" "$STAGE/share/rpv/models"
+cp -f "$RPV_EXE" "$STAGE/bin/rpv.exe"
 cp -f "$SCRIPT_DIR/Assets/"*.png "$STAGE/Assets/"
-cp -f "$REPO_ROOT/packaging/models/"* "$STAGE/models/"
+cp -f "$REPO_ROOT/packaging/models/"* "$STAGE/share/rpv/models/"
 
 # Copy default config and disable self-updates for Microsoft Store compliance.
-sed 's/^auto-update=.*/auto-update=no/' "$REPO_ROOT/packaging/rpv.conf" >"$STAGE/rpv.conf"
-if ! grep -q '^auto-update=no$' "$STAGE/rpv.conf"; then
-  printf '\nauto-update=no\n' >>"$STAGE/rpv.conf"
+sed 's/^auto-update=.*/auto-update=no/' "$REPO_ROOT/packaging/rpv.conf" >"$STAGE/share/rpv/rpv.conf"
+if ! grep -q '^auto-update=no$' "$STAGE/share/rpv/rpv.conf"; then
+  printf '\nauto-update=no\n' >>"$STAGE/share/rpv/rpv.conf"
 fi
+printf 'msix\n' >"$STAGE/share/rpv/managed-package"
 
 # Render AppxManifest.xml with caller-supplied identity fields.
 python3 - "$SCRIPT_DIR/AppxManifest.xml" "$STAGE/AppxManifest.xml" "$MSIX_NAME" "$MSIX_PUBLISHER" "$MSIX_VERSION" <<'PY'

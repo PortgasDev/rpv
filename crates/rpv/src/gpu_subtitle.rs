@@ -1124,6 +1124,7 @@ mod tests {
                         false,
                         false,
                         None,
+                        None,
                     )
                     .unwrap();
                     assert_eq!(

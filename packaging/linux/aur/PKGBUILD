@@ -49,7 +49,7 @@ image-neural=auto
 interp=camera
 pacing=nearest
 cadence-dedup=off
-sub-style=Crunchyroll
+sub-style=Default
 sub-style-ass=off
 auto-update=no
 EOF

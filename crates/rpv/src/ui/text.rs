@@ -176,6 +176,7 @@ messages! {
     UpdateCheck => ["Procurar atualização", "Check for updates", "检查更新", "アップデートを確認"],
     UpdateChecking => ["Verificando…", "Checking…", "正在检查…", "確認中…"],
     UpdateUpToDate => ["Atualizado", "Up to date", "已是最新", "最新です"],
+    UpdateManaged => ["Gerenciado pelo pacote", "Managed by package", "由安装包管理", "パッケージ管理"],
     UpdateReady => ["Nova versão {}", "Version {} ready", "新版本 {}", "新バージョン {}"],
     UpdateAction => ["Atualizar", "Update", "更新", "更新"],
     UpdateRetry => ["Tentar de novo", "Retry", "重试", "再試行"],

@@ -2949,6 +2949,71 @@ fn normalize_install_dir(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Returns the package manager owning this install (`"flatpak"`, `"msix"`, `"aur"`, or
+/// `"package"`), disabling self-update when updates must come from a store or distro package.
+pub fn managed_package() -> Option<&'static str> {
+    static MANAGED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MANAGED.get_or_init(|| {
+        let exe = std::env::current_exe().ok();
+        let flatpak_id = std::env::var("FLATPAK_ID").ok();
+        let has_flatpak_info = Path::new("/.flatpak-info").exists();
+        managed_package_from(
+            exe.as_deref(),
+            flatpak_id.as_deref(),
+            has_flatpak_info,
+            has_msix_identity(),
+        )
+    })
+}
+
+fn managed_package_from(
+    exe: Option<&Path>,
+    flatpak_id: Option<&str>,
+    has_flatpak_info: bool,
+    has_msix_identity: bool,
+) -> Option<&'static str> {
+    if flatpak_id.is_some_and(|v| !v.trim().is_empty()) || has_flatpak_info {
+        return Some("flatpak");
+    }
+    if has_msix_identity {
+        return Some("msix");
+    }
+    let marker = exe?.parent()?.parent()?.join("share/rpv/managed-package");
+    let raw = fs::read_to_string(marker).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some("package");
+    }
+    if trimmed.eq_ignore_ascii_case("flatpak") {
+        Some("flatpak")
+    } else if trimmed.eq_ignore_ascii_case("msix") || trimmed.eq_ignore_ascii_case("store") {
+        Some("msix")
+    } else if trimmed.eq_ignore_ascii_case("aur") {
+        Some("aur")
+    } else {
+        Some("package")
+    }
+}
+
+#[cfg(windows)]
+fn has_msix_identity() -> bool {
+    const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFullName(package_full_name_length: *mut u32, buffer: *mut u16) -> i32;
+    }
+    let mut len: u32 = 0;
+    // SAFETY: passing null buffer with length 0 queries the required size and returns
+    // APPMODEL_ERROR_NO_PACKAGE when the process has no MSIX package identity.
+    let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+    rc != APPMODEL_ERROR_NO_PACKAGE
+}
+
+#[cfg(not(windows))]
+fn has_msix_identity() -> bool {
+    false
+}
+
 /// Returns `true` when `exe_path` resides inside the Inno Setup `InstallLocation` directory
 /// (`{app}\rpv.exe` or `{app}\bin\rpv.exe`, as installed by `packaging/windows/rpv.iss`).
 pub fn install_location_matches(reg_location: &str, exe_path: &Path) -> bool {
@@ -3573,7 +3638,7 @@ impl Updater {
     }
 
     pub fn maybe_check_background(&mut self, enabled: bool) {
-        if !enabled || self.in_flight {
+        if !enabled || self.in_flight || managed_package().is_some() {
             return;
         }
         let Some(current) = current_version() else {
@@ -3590,7 +3655,7 @@ impl Updater {
     /// A check that bypasses the interval and keeps errors quiet: opening the settings asks for
     /// one, so the panel's update row is current.
     pub fn check_quietly(&mut self) {
-        if self.in_flight || !matches!(self.status, Status::Idle) {
+        if self.in_flight || !matches!(self.status, Status::Idle) || managed_package().is_some() {
             return;
         }
         if let Some(current) = current_version() {
@@ -3599,7 +3664,7 @@ impl Updater {
     }
 
     pub fn check_now(&mut self) {
-        if self.in_flight {
+        if self.in_flight || managed_package().is_some() {
             return;
         }
         let current = current_version().unwrap_or_else(|| "0.0.0".to_owned());
@@ -3674,7 +3739,7 @@ impl Updater {
     }
 
     pub fn start_install(&mut self) {
-        if self.in_flight {
+        if self.in_flight || managed_package().is_some() {
             return;
         }
         let release = match (&self.status, &self.last_release) {
@@ -4960,5 +5025,49 @@ mod tests {
         assert!(rel.asset_url.ends_with(platform_asset_name()));
         assert!(rel.checksums_url.is_some());
         assert!(rel.checksums_sig_url.is_some());
+    }
+
+    #[test]
+    fn managed_package_detects_flatpak_msix_and_marker() {
+        let dir = std::env::temp_dir().join(format!("rpv-managed-test-{}", std::process::id()));
+        let bin = dir.join("bin");
+        let share = dir.join("share/rpv");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&share).unwrap();
+        let exe = bin.join("rpv");
+
+        assert_eq!(managed_package_from(Some(&exe), None, false, false), None);
+        assert_eq!(
+            managed_package_from(Some(&exe), Some("io.github.pedronalis.rpv"), false, false),
+            Some("flatpak")
+        );
+        assert_eq!(
+            managed_package_from(Some(&exe), None, true, false),
+            Some("flatpak")
+        );
+        assert_eq!(
+            managed_package_from(Some(&exe), None, false, true),
+            Some("msix")
+        );
+
+        let marker = share.join("managed-package");
+        fs::write(&marker, "msix\n").unwrap();
+        assert_eq!(
+            managed_package_from(Some(&exe), None, false, false),
+            Some("msix")
+        );
+        fs::write(&marker, "aur\n").unwrap();
+        assert_eq!(
+            managed_package_from(Some(&exe), None, false, false),
+            Some("aur")
+        );
+        fs::write(&marker, "snap\n").unwrap();
+        assert_eq!(
+            managed_package_from(Some(&exe), None, false, false),
+            Some("package")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

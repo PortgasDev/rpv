@@ -48,6 +48,9 @@ struct Opts {
     cadence_dedup: Option<bool>,
     /// `--fullscreen`: open in fullscreen rather than windowed.
     fullscreen: bool,
+    help: bool,
+    version: bool,
+    gpu: Option<String>,
     bench_interp: bool,
     bench_interp_out: Option<std::path::PathBuf>,
     bench_native_only: bool,
@@ -123,6 +126,9 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
         settings.image_grain = opts.image_grain.unwrap_or(false);
         settings.image_chroma_guided = opts.image_chroma_guided.unwrap_or(false);
     }
+    if rpv::update::managed_package().is_some() {
+        settings.auto_update = false;
+    }
     settings
 }
 
@@ -157,6 +163,9 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         interp: None,
         cadence_dedup: None,
         fullscreen: false,
+        help: false,
+        version: false,
+        gpu: None,
         bench_interp: false,
         bench_interp_out: None,
         bench_native_only: false,
@@ -166,6 +175,15 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
     let mut args = args.peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "-h" | "--help" => opts.help = true,
+            "-V" | "--version" => opts.version = true,
+            "--gpu" => {
+                opts.gpu = Some(
+                    args.next()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("--gpu requires an adapter index or name")?,
+                );
+            }
             "--fullscreen" => opts.fullscreen = true,
             "--bench-interp" => {
                 opts.bench_interp = true;
@@ -180,10 +198,10 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--bench-compare" => {
                 let a = args
                     .next()
-                    .ok_or("--bench-compare precisa de <antes.json> <depois.json>")?;
+                    .ok_or("--bench-compare requires <before.json> <after.json>")?;
                 let b = args
                     .next()
-                    .ok_or("--bench-compare precisa de <antes.json> <depois.json>")?;
+                    .ok_or("--bench-compare requires <before.json> <after.json>")?;
                 opts.bench_compare = Some((a.into(), b.into()));
             }
             "--hdr" => {
@@ -221,7 +239,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                     args.next()
                         .as_deref()
                         .and_then(rpv::neural::NeuralKey::parse)
-                        .ok_or("--image-neural precisa de off, auto, anime ou film")?,
+                        .ok_or("--image-neural requires off, auto, anime, or film")?,
                 )
             }
             "--image-denoise" => {
@@ -245,7 +263,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--text-font" => opts.text_font = Some(args.next().ok_or("missing font")?.into()),
             "--ui-test" => {
                 opts.ui_test = Some(rpv::ui::Screen::from_arg(
-                    &args.next().ok_or("--ui-test precisa do nome da tela")?,
+                    &args.next().ok_or("--ui-test requires a screen name")?,
                 )?)
             }
             "--ui-lang" => {
@@ -253,7 +271,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                     args.next()
                         .as_deref()
                         .and_then(rpv::ui::UiLang::parse)
-                        .ok_or("--ui-lang precisa de pt, en, zh ou ja")?,
+                        .ok_or("--ui-lang requires pt, en, zh, or ja")?,
                 )
             }
             "--test-pattern" => opts.test_pattern = true,
@@ -262,7 +280,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                     args.next()
                         .as_deref()
                         .and_then(rpv::settings::auto)
-                        .ok_or("--cadence-dedup precisa de auto ou off")?,
+                        .ok_or("--cadence-dedup requires auto or off")?,
                 )
             }
             "--pacing" => {
@@ -270,7 +288,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                     args.next()
                         .as_deref()
                         .and_then(rpv::pacing::Mode::parse)
-                        .ok_or("--pacing precisa de auto, nearest ou exact")?,
+                        .ok_or("--pacing requires auto, nearest, or exact")?,
                 )
             }
             "--interp" => {
@@ -278,32 +296,32 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                     args.next()
                         .as_deref()
                         .and_then(rpv::interp::Mode::parse)
-                        .ok_or("--interp precisa de off, steady, camera ou all")?,
+                        .ok_or("--interp requires off, steady, camera, or all")?,
                 )
             }
             "--dump-frame" => {
                 opts.dump_frame = Some(args.next().ok_or("missing dump path")?.into())
             }
             "--log-timing" => {
-                opts.log_timing = Some(args.next().ok_or("--log-timing precisa de um caminho")?)
+                opts.log_timing = Some(args.next().ok_or("--log-timing requires a path")?)
             }
             "--monitor" => {
                 opts.monitor = Some(
                     args.next()
-                        .ok_or("--monitor precisa do nome da saída (ex.: DP-4)")?,
+                        .ok_or("--monitor requires an output name (e.g. DP-4)")?,
                 )
             }
             "--duration" => {
                 let s: f64 = args
                     .next()
                     .and_then(|s| s.parse().ok())
-                    .ok_or("--duration precisa de segundos")?;
+                    .ok_or("--duration requires seconds")?;
                 if !s.is_finite() || s < 0.0 || s > 1e9 {
-                    return Err("duração inválida".into());
+                    return Err("invalid duration".into());
                 }
                 opts.duration = Some(Duration::from_secs_f64(s));
             }
-            other if other.starts_with('-') => return Err(format!("opção desconhecida: {other}")),
+            other if other.starts_with('-') => return Err(format!("unknown option: {other}")),
             path if opts.file.is_none() => opts.file = Some(path.into()),
             _ => return Err("only one input file is accepted".into()),
         }
@@ -3007,6 +3025,7 @@ impl App {
                     self.settings.image_grain,
                     self.settings.image_chroma_guided,
                     None,
+                    self.opts.gpu.as_deref(),
                 )
                 .map_err(|e| e.to_string())?,
             );
@@ -3157,6 +3176,9 @@ impl App {
         choice: Option<u8>,
     ) {
         use rpv::settings::{Key, Settings};
+        if key == Key::AutoUpdate && rpv::update::managed_package().is_some() {
+            return;
+        }
         let by_hand = rpv::fit::chosen_by_hand(key) && self.profiles.is_some();
         let before = self.settings.clone();
         match key {
@@ -6305,6 +6327,7 @@ impl ApplicationHandler for App {
             self.settings.image_grain,
             self.settings.image_chroma_guided,
             self.startup_crash_escalation,
+            self.opts.gpu.as_deref(),
         ) {
             Ok(mut g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
@@ -6946,6 +6969,92 @@ impl ApplicationHandler for App {
     }
 }
 
+fn print_help() {
+    println!(
+        "rpv {} - local Vulkan 1.3 video player
+
+Usage:
+  rpv [OPTIONS] [FILE]
+
+Options:
+  -h, --help                Show this help and exit
+  -V, --version             Show version and exit
+      --gpu <INDEX|NAME>    Select Vulkan GPU by index or substring (or RPV_GPU)
+      --fullscreen          Start in fullscreen
+      --hwdec <auto|no>     Hardware decoding mode
+      --image-quality       Enable image restoration pipeline
+      --image-neural <off|auto|anime|film>
+      --interp <off|steady|camera|all>
+      --pacing <auto|nearest|exact>
+      --cadence-dedup <auto|off>
+      --hdr                 Enable HDR test/pipeline mode
+      --ui-lang <pt|en|zh|ja>
+      --monitor <NAME>      Target monitor output
+      --duration <SECS>     Stop after SECS seconds
+      --log-timing <PATH>   Write frame timing CSV
+      --dump-frame <PATH>   Dump frame image
+      --test-pattern        Render test pattern
+      --bench-interp [OUT]  Run interpolation benchmark
+      --bench-compare <BEFORE.json> <AFTER.json>",
+        rpv::update::current_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+    );
+}
+
+#[cfg(windows)]
+fn attach_parent_console_for_cli() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+        fn GetStdHandle(id: u32) -> *mut std::ffi::c_void;
+    }
+    let has_cli_flag = std::env::args().skip(1).any(|a| {
+        matches!(
+            a.as_str(),
+            "-h" | "--help" | "-V" | "--version" | "--bench-interp" | "--bench-compare"
+        )
+    });
+    if !has_cli_flag {
+        return;
+    }
+    // SAFETY: attaching to the launching console only when stdout/stderr are unset.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let err = GetStdHandle(STD_ERROR_HANDLE);
+        if (out.is_null() || out as isize == -1) && (err.is_null() || err as isize == -1) {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn show_startup_error_box(msg: &str) {
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_OK: u32 = 0x0000_0000;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            kind: u32,
+        ) -> i32;
+    }
+    let caption: Vec<u16> = "rpv\0".encode_utf16().collect();
+    let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated UTF-16 buffers outlive the modal MessageBoxW call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 /// Without a console (opened from Explorer, a shortcut or "Open with") the player's messages go to
 /// `%LOCALAPPDATA%\rpv\log.txt`, the file testers send back; the previous one becomes
 /// `log-anterior.txt`.
@@ -7102,6 +7211,7 @@ fn main() -> ExitCode {
     let opened_at = std::env::var_os("RPV_TRACE_OPEN").map(|_| Instant::now());
     #[cfg(windows)]
     {
+        attach_parent_console_for_cli();
         log_without_console();
         rpv::crash_win32::install();
     }
@@ -7121,6 +7231,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if opts.help {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    if opts.version {
+        let ver = rpv::update::current_version()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        println!("rpv {ver}");
+        return ExitCode::SUCCESS;
+    }
     if opts.bench_interp || opts.bench_compare.is_some() {
         return run_bench_cli(&opts);
     }
@@ -7431,6 +7551,10 @@ fn main() -> ExitCode {
     match (result, app.error, flushed) {
         (Err(e), _, _) | (_, Some(e), _) => {
             eprintln!("rpv: {e}");
+            #[cfg(windows)]
+            if app.gpu.is_none() && !app.opts.automated() {
+                show_startup_error_box(&e);
+            }
             ExitCode::FAILURE
         }
         (_, _, Err(e)) => {
@@ -8014,6 +8138,17 @@ mod subtitle_clock_tests {
         let opts = args(&["movie.mkv"]);
         assert!(!opts.automated());
         assert_eq!(run_settings(mine.clone(), &opts), mine);
+        // Help, version, GPU selector and English error strings.
+        assert!(args(&["-h"]).help);
+        assert!(args(&["--help"]).help);
+        assert!(args(&["-V"]).version);
+        assert!(args(&["--version"]).version);
+        assert_eq!(args(&["--gpu", "1"]).gpu.as_deref(), Some("1"));
+        assert!(
+            parse_args_from(["--bogus".to_owned()].into_iter())
+                .err()
+                .is_some_and(|e| e.contains("unknown option"))
+        );
     }
     #[test]
     fn a_click_on_the_active_choice_does_nothing_and_the_name_cycles() {

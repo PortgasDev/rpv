@@ -239,6 +239,7 @@ impl Gpu {
         grain: bool,
         chroma_guided: bool,
         crash_escalation: Option<u8>,
+        gpu_override: Option<&str>,
     ) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
@@ -267,7 +268,7 @@ impl Gpu {
             #[cfg(unix)]
             RawDisplayHandle::Xcb(_) => khr::xcb_surface::NAME.as_ptr(),
             RawDisplayHandle::Windows(_) => khr::win32_surface::NAME.as_ptr(),
-            other => return Err(format!("sistema de janelas não suportado: {other:?}").into()),
+            other => return Err(format!("unsupported windowing system: {other:?}").into()),
         });
         let app = vk::ApplicationInfo::default()
             .application_name(c"rpv")
@@ -286,7 +287,9 @@ impl Gpu {
             create_surface(&entry, &instance, display, window.window_handle()?.as_raw())?
         };
 
-        let (pdev, family) = pick_device(&instance, &surface_fn, surface)?;
+        let env_gpu = std::env::var("RPV_GPU").ok();
+        let gpu_pref = gpu_override.or(env_gpu.as_deref()).filter(|s| !s.trim().is_empty());
+        let (pdev, family) = pick_device(&instance, &surface_fn, surface, gpu_pref)?;
         let available: Vec<String> =
             unsafe { instance.enumerate_device_extension_properties(pdev)? }
                 .iter()
@@ -326,7 +329,8 @@ impl Gpu {
         let has_cache_control = q13.pipeline_creation_cache_control != 0;
         if q13.dynamic_rendering == 0 || q13.synchronization2 == 0 {
             return Err(
-                "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
+                "selected GPU does not support Vulkan 1.3 dynamic rendering and synchronization2"
+                    .into(),
             );
         }
 
@@ -2274,11 +2278,53 @@ fn pick_device(
     instance: &ash::Instance,
     surface_fn: &khr::surface::Instance,
     surface: vk::SurfaceKHR,
+    gpu_override: Option<&str>,
 ) -> Res<(vk::PhysicalDevice, u32)> {
+    let want_idx = gpu_override.and_then(|s| s.trim().parse::<usize>().ok());
+    let want_name = gpu_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && want_idx.is_none())
+        .map(str::to_ascii_lowercase);
     let mut best = None;
-    for pdev in unsafe { instance.enumerate_physical_devices()? } {
+    for (idx, pdev) in unsafe { instance.enumerate_physical_devices()? }
+        .into_iter()
+        .enumerate()
+    {
         let props = unsafe { instance.get_physical_device_properties(pdev) };
         if props.api_version < vk::API_VERSION_1_3 {
+            continue;
+        }
+        let dev_name = props
+            .device_name_as_c_str()
+            .unwrap_or(c"")
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let explicit_match = match (want_idx, want_name.as_deref()) {
+            (Some(target), _) => idx == target,
+            (None, Some(substr)) => dev_name.contains(substr),
+            (None, None) => false,
+        };
+        if gpu_override.is_some() && !explicit_match {
+            continue;
+        }
+        let is_software = props.device_type == vk::PhysicalDeviceType::CPU
+            || dev_name.contains("llvmpipe")
+            || dev_name.contains("lavapipe")
+            || dev_name.contains("swiftshader");
+        // Never fall back silently to a software rasterizer unless explicitly requested.
+        if is_software && gpu_override.is_none() {
+            continue;
+        }
+        let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut feats = vk::PhysicalDeviceFeatures2::default()
+            .push(&mut q13)
+            .push(&mut q12);
+        unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
+        if q13.dynamic_rendering == 0
+            || q13.synchronization2 == 0
+            || q12.timeline_semaphore == 0
+        {
             continue;
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
@@ -2303,8 +2349,16 @@ fn pick_device(
             best = Some((score, pdev, family));
         }
     }
-    best.map(|(_, p, f)| (p, f))
-        .ok_or_else(|| "nenhuma placa com Vulkan 1.3 consegue desenhar nesta janela".into())
+    best.map(|(_, p, f)| (p, f)).ok_or_else(|| {
+        match gpu_override {
+            Some(sel) => format!(
+                "no Vulkan 1.3 GPU matching '{sel}' supports dynamic rendering, synchronization2, timeline semaphores, and this window"
+            )
+            .into(),
+            None => "no hardware Vulkan 1.3 GPU supports dynamic rendering, synchronization2, timeline semaphores, and this window"
+                .into(),
+        }
+    })
 }
 
 unsafe fn create_surface(
