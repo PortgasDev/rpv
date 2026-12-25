@@ -107,7 +107,7 @@
             "name": "Why does Windows SmartScreen warn on rpv-setup.exe?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "The installer does not yet carry a paid Authenticode signing certificate. Every release publishes SHA256SUMS.txt signed with Ed25519 (SHA256SUMS.txt.sig) alongside the installer so you can verify both the signature and file hash before running it."
+              "text": "The Windows installer is not signed yet (Microsoft Store packaging is in progress). Every release publishes SHA256SUMS.txt signed with Ed25519 (SHA256SUMS.txt.sig) alongside the installer so you can verify both the signature and file hash before running it."
             }
           }
         ]
@@ -599,7 +599,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         </article>
         <article class="faq-item">
           <h3>Why does Windows SmartScreen warn on rpv-setup.exe?</h3>
-          <p>The installer does not yet carry a paid Authenticode signing certificate. Every release publishes <code>SHA256SUMS.txt</code> signed with Ed25519 (<code>SHA256SUMS.txt.sig</code>) alongside the installer so you can verify both the signature and file hash before running it.</p>
+          <p>The Windows installer is not signed yet (Microsoft Store packaging is in progress). Every release publishes <code>SHA256SUMS.txt</code> signed with Ed25519 (<code>SHA256SUMS.txt.sig</code>) alongside the installer so you can verify both the signature and file hash before running it.</p>
         </article>
       </div>
     </section>
@@ -607,7 +607,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
     <footer>
       <span>Open source under GPL-3.0-or-later. Frames captured directly from 1440p Vulkan output (rpv v0.3.0 and mpv 0.41 + Anime4K Mode A) for demonstration.</span>
-      <span><a href="https://github.com/pedronalis/rpv/releases">Releases &amp; SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">Guide</a> · <a href="blog/psnr-and-gpu-clocks.html">Engineering Blog</a> · <a href="vs/svp.html">vs SVP</a> · <a href="vs/anime4k.html">vs Anime4K</a> · <a href="vs/lossless-scaling.html">vs Lossless Scaling</a> · <a href="vs/madvr.html">vs madVR</a> · <a href="vs/vlc-mpv.html">vs VLC &amp; mpv</a> · <a href="guide/480p-anime-on-1440p-monitor.html">480p on a 1440p monitor</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussions</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">Releases &amp; SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">Guide</a> · <a href="blog/zero-ffmpeg-rust-vulkan-anime-pans.html">Zero-FFmpeg Essay</a> · <a href="blog/psnr-and-gpu-clocks.html">PSNR &amp; Clocks</a> · <a href="vs/svp.html">vs SVP</a> · <a href="vs/anime4k.html">vs Anime4K</a> · <a href="vs/lossless-scaling.html">vs Lossless Scaling</a> · <a href="vs/madvr.html">vs madVR</a> · <a href="vs/vlc-mpv.html">vs VLC &amp; mpv</a> · <a href="guide/480p-anime-on-1440p-monitor.html">480p on a 1440p monitor</a> · <a href="privacy.html">Privacy</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussions</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
     </footer>
   </div>
 
@@ -686,6 +686,19 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         document.querySelectorAll("button[data-zoom]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
       });
     });
+
+    (function promoteOsButton() {
+      const ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
+      if (/linux/i.test(ua) && !/android/i.test(ua)) {
+        const winBtn = document.querySelector(".actions a[href$='rpv-setup.exe']");
+        const linuxBtn = document.querySelector(".actions a[href$='rpv-x86_64.AppImage']");
+        if (winBtn && linuxBtn && linuxBtn.parentElement === winBtn.parentElement) {
+          winBtn.classList.remove("primary");
+          linuxBtn.classList.add("primary");
+          linuxBtn.parentElement.insertBefore(linuxBtn, winBtn);
+        }
+      }
+    })();
   </script>
 </body>
 </html>

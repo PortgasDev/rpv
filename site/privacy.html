@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy | rpv video player</title>
+  <meta name="description" content="Privacy policy for rpv: zero telemetry, zero ads, zero accounts, and no personal data collection. Optional GitHub release update check only.">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/privacy.html">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="icon" href="favicon.ico" sizes="any">
+  <style>
+    :root {
+      --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f;
+      --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; line-height: 1.65; }
+    .wrap { max-width: 780px; margin: 0 auto; padding: 32px 20px 64px; }
+    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 28px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover { color: var(--accent); }
+    h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin-bottom: 10px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 24px; }
+    section { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px 22px; margin-bottom: 16px; }
+    h2 { font-size: 18px; margin-bottom: 8px; color: var(--text); }
+    p, li { color: var(--muted); font-size: 15px; margin-bottom: 10px; }
+    p:last-child, li:last-child { margin-bottom: 0; }
+    ul { margin-left: 20px; }
+    a { color: var(--accent); }
+    code { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; background: var(--surface-2); padding: 2px 5px; border-radius: 5px; border: 1px solid var(--border); color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav aria-label="Breadcrumb">
+      <a href="./">rpv Home</a>
+      <a href="blog/zero-ffmpeg-rust-vulkan-anime-pans.html">Zero-FFmpeg Essay</a>
+      <a href="blog/psnr-and-gpu-clocks.html">PSNR &amp; Clocks Essay</a>
+      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0)</a>
+    </nav>
+
+    <main>
+      <h1>Privacy Policy</h1>
+      <p class="meta">Last updated December 24, 2026 · Published by Pedro Guina Saltareli</p>
+
+      <section>
+        <h2>Summary</h2>
+        <p>rpv does not collect, store, transmit, or sell personal data. It has no user accounts, no advertising SDKs, no analytics, and no telemetry.</p>
+      </section>
+
+      <section>
+        <h2>Local files and settings</h2>
+        <p>Videos, audio files, subtitles, and playback positions stay strictly on your device. Settings and shader caches are written only to your local user configuration and cache folders (such as <code>~/.config/rpv/</code> on Linux or your Windows user profile directory).</p>
+      </section>
+
+      <section>
+        <h2>Network access</h2>
+        <p>The only network connection rpv can make is checking GitHub Releases (<code>api.github.com</code>) for a newer version when the player opens (at most once per hour) or when you open Settings. Update files are downloaded only if you choose to install them.</p>
+        <p>In Microsoft Store builds and Flathub builds, self-updating is disabled so updates come exclusively from the store. On standalone builds, turn off Auto-update in Settings or set <code>auto-update=no</code> in <code>rpv.conf</code> to keep rpv completely offline.</p>
+      </section>
+
+      <section>
+        <h2>Website and GitHub</h2>
+        <p>This website is hosted statically on GitHub Pages without cookies or third-party tracking scripts. If you open an issue or discussion on GitHub, GitHub's own privacy policy applies to that submission.</p>
+      </section>
+
+      <section>
+        <h2>Contact</h2>
+        <p>For privacy questions, open an issue at <a href="https://github.com/pedronalis/rpv/issues">github.com/pedronalis/rpv/issues</a>.</p>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

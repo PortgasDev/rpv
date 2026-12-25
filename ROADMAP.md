@@ -4,7 +4,7 @@
 
 <a id="english"></a>
 
-This roadmap lists the next improvements planned after `v0.4.0`. Priorities follow real playback issues seen on anime, movies, and varied hardware, rather than fixed calendar dates.
+This roadmap lists the next improvements planned after `v0.5.0`. Priorities follow real playback issues seen on anime, movies, and varied hardware, rather than fixed calendar dates.
 
 ## 1. Camera motion mode (`Câmera`)
 
@@ -43,7 +43,7 @@ This roadmap lists the next improvements planned after `v0.4.0`. Priorities foll
 
 <a id="português"></a>
 
-Este roadmap reúne os próximos passos planejados depois da `v0.4.0`. A ordem segue os problemas reais encontrados em animes, filmes e placas diferentes, sem datas fixas.
+Este roadmap reúne os próximos passos planejados depois da `v0.5.0`. A ordem segue os problemas reais encontrados em animes, filmes e placas diferentes, sem datas fixas.
 
 ## 1. Melhorias no modo Câmera
 

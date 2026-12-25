@@ -107,7 +107,7 @@
             "name": "为什么 Windows SmartScreen 会对 rpv-setup.exe 发出警告？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "安装程序目前还没有付费的 Authenticode 代码签名证书。每个版本都会在安装程序旁发布用 Ed25519 签名的 SHA256SUMS.txt（SHA256SUMS.txt.sig），你可以在运行前同时校验签名和文件哈希。"
+              "text": "Windows 安装程序目前尚未签名（Microsoft Store 打包正在进行中）。每个版本都会在安装程序旁发布用 Ed25519 签名的 SHA256SUMS.txt（SHA256SUMS.txt.sig），你可以在运行前同时校验签名和文件哈希。"
             }
           }
         ]
@@ -599,7 +599,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         </article>
         <article class="faq-item">
           <h3>为什么 Windows SmartScreen 会对 rpv-setup.exe 发出警告？</h3>
-          <p>安装程序目前还没有付费的 Authenticode 代码签名证书。每个版本都会在安装程序旁发布用 Ed25519 签名的 <code>SHA256SUMS.txt</code>（<code>SHA256SUMS.txt.sig</code>），你可以在运行前同时校验签名和文件哈希。</p>
+          <p>Windows 安装程序目前尚未签名（Microsoft Store 打包正在进行中）。每个版本都会在安装程序旁发布用 Ed25519 签名的 <code>SHA256SUMS.txt</code>（<code>SHA256SUMS.txt.sig</code>），你可以在运行前同时校验签名和文件哈希。</p>
         </article>
       </div>
     </section>
@@ -607,7 +607,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
     <footer>
       <span>以 GPL-3.0-or-later 开源。演示画面直接截取自 1440p Vulkan 输出（rpv v0.3.0 与 mpv 0.41 + Anime4K Mode A）。</span>
-      <span><a href="https://github.com/pedronalis/rpv/releases">版本与 SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">使用指南（英文）</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">技术博客</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC 与 mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">在1440p上看480p</a> · <a href="https://github.com/pedronalis/rpv/discussions">讨论区</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">版本与 SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">使用指南（英文）</a> · <a href="../blog/zero-ffmpeg-rust-vulkan-anime-pans.html" hreflang="en">无 FFmpeg 与运镜</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">PSNR 与时钟</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC 与 mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">在1440p上看480p</a> · <a href="../privacy.html" hreflang="en">隐私政策</a> · <a href="https://github.com/pedronalis/rpv/discussions">讨论区</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
     </footer>
   </div>
 
@@ -686,6 +686,19 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         document.querySelectorAll("button[data-zoom]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
       });
     });
+
+    (function promoteOsButton() {
+      const ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
+      if (/linux/i.test(ua) && !/android/i.test(ua)) {
+        const winBtn = document.querySelector(".actions a[href$='rpv-setup.exe']");
+        const linuxBtn = document.querySelector(".actions a[href$='rpv-x86_64.AppImage']");
+        if (winBtn && linuxBtn && linuxBtn.parentElement === winBtn.parentElement) {
+          winBtn.classList.remove("primary");
+          linuxBtn.classList.add("primary");
+          linuxBtn.parentElement.insertBefore(linuxBtn, winBtn);
+        }
+      }
+    })();
   </script>
 </body>
 </html>
