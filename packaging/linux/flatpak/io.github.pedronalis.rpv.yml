@@ -1,0 +1,51 @@
+id: io.github.pedronalis.rpv
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: rpv
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --socket=pulseaudio
+  - --filesystem=xdg-videos:ro
+  - --persist=.config/rpv
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/rpv/cargo
+
+modules:
+  - name: rpv
+    buildsystem: simple
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml
+      - cargo --offline build --release --bin rpv
+      - install -Dm755 target/release/rpv /app/bin/rpv
+      - install -d /app/share/rpv/models
+      - install -m644 packaging/models/* /app/share/rpv/models/
+      # Flathub owns updates; force auto-update=no inside the sandbox.
+      - sed 's/^auto-update=.*/auto-update=no/' packaging/rpv.conf > /app/share/rpv/rpv.conf
+      - sed 's/^Icon=rpv$/Icon=io.github.pedronalis.rpv/' packaging/linux/rpv.desktop > /app/share/applications/io.github.pedronalis.rpv.desktop
+      - install -Dm644 assets/icon/rpv-16.png /app/share/icons/hicolor/16x16/apps/io.github.pedronalis.rpv.png
+      - install -Dm644 assets/icon/rpv-24.png /app/share/icons/hicolor/24x24/apps/io.github.pedronalis.rpv.png
+      - install -Dm644 assets/icon/rpv-32.png /app/share/icons/hicolor/32x32/apps/io.github.pedronalis.rpv.png
+      - install -Dm644 assets/icon/rpv-48.png /app/share/icons/hicolor/48x48/apps/io.github.pedronalis.rpv.png
+      - install -Dm644 assets/icon/rpv-64.png /app/share/icons/hicolor/64x64/apps/io.github.pedronalis.rpv.png
+      - install -Dm644 assets/icon/rpv-128.png /app/share/icons/hicolor/128x128/apps/io.github.pedronalis.rpv.png
+      - install -Dm644 assets/icon/rpv-256.png /app/share/icons/hicolor/256x256/apps/io.github.pedronalis.rpv.png
+      - install -Dm644 assets/icon/rpv-512.png /app/share/icons/hicolor/512x512/apps/io.github.pedronalis.rpv.png
+      - install -Dm644 assets/icon/rpv.svg /app/share/icons/hicolor/scalable/apps/io.github.pedronalis.rpv.svg
+      - sed 's|<launchable type="desktop-id">rpv.desktop</launchable>|<launchable type="desktop-id">io.github.pedronalis.rpv.desktop</launchable>|' packaging/linux/rpv.appdata.xml > /app/share/metainfo/io.github.pedronalis.rpv.metainfo.xml
+    sources:
+      - type: git
+        url: https://github.com/pedronalis/rpv.git
+        tag: v0.5.0
+      # Generate offline crate sources from Cargo.lock before Flathub PR:
+      # python3 flatpak-cargo-generator.py Cargo.lock -o cargo-sources.json
+      - cargo-sources.json
