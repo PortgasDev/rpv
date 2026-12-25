@@ -267,6 +267,14 @@ impl Decoder {
         self.threads
     }
 
+    /// Cumulative worker threads spawned across the decoder's persistent pools.
+    /// Used by tests to verify pool reuse deterministically across parallel test runs.
+    pub fn worker_spawns(&self) -> usize {
+        self.frame_pool_workers.as_ref().map_or(0, |p| p.spawned())
+            + self.tile_pool.as_ref().map_or(0, |p| p.spawned())
+            + self.lf_pool.as_ref().map_or(0, |p| p.spawned())
+    }
+
     fn parser(&mut self) -> &mut Parser {
         self.parser.get_or_insert_with(|| {
             Parser::new(&StreamInfo {
