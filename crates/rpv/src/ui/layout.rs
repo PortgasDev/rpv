@@ -1919,10 +1919,10 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                 Notice::Interp(on) => (
                     Msg::Interpolation.text(p.lang),
                     match on {
-                        Some(crate::interp::Mode::Off) => Msg::OffFem,
+                        Some(crate::interp::Mode::Off) => Msg::OffMasc,
                         Some(crate::interp::Mode::Steady) => Msg::Light,
                         Some(crate::interp::Mode::Camera) => Msg::Camera,
-                        Some(crate::interp::Mode::All) => Msg::Full,
+                        Some(crate::interp::Mode::All) => Msg::FullMasc,
                         None => Msg::Unavailable,
                     }
                     .text(p.lang),
@@ -2666,7 +2666,7 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         Key::SubPosition => &[Bottom, Top],
         Key::AutoplayNext => &[AutoplayOn, OffMasc],
         Key::Pacing => &[Auto, Nearest],
-        Key::Interp => &[OffFem, Light, Camera, Full],
+        Key::Interp => &[OffMasc, Light, Camera, FullMasc],
         Key::ImageNeural => &[OffFem, KindAuto, Anime, Film],
     };
     msgs.iter().map(|m| m.text(lang)).collect()
@@ -3557,10 +3557,10 @@ mod tests {
         assert_eq!(at("Anime").3, white(1.0));
         assert_eq!(at("Automática").3, white(FAINT));
         assert!(at("Anime").2 > at("Redesenhada").2);
-        // Motion asks for "Completa", which the engine refuses: "Câmera" runs and "Completa"
+        // Motion asks for "Completo", which the engine refuses: "Câmera" runs and "Completo"
         // is struck through.
         assert_eq!(at("Câmera").3, white(1.0));
-        let full = at("Completa");
+        let full = at("Completo");
         assert_eq!(full.3, white(0.26));
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0

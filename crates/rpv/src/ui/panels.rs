@@ -516,6 +516,7 @@ pub(super) fn settings(
         let top = (318.0 * p.v(1.0)).max(start);
         return super::looks::page(p, state, view, &cfg, (top, bottom), measure);
     }
+    let tight_wide = !one && p.class == Class::Wide && p.height / p.density() <= 760.0;
     let (columns, top, heads): (Vec<Column>, f32, bool) = if one {
         let edge = p.v(EDGE);
         let width = if p.class == Class::Tall {
@@ -567,7 +568,15 @@ pub(super) fn settings(
         (vec![(edge, width, vec![open])], top, false)
     } else if p.class == Class::Wide {
         // Keep all three columns above the bar without scrolling on 16:9 screens.
-        cfg.pad = p.f(12.0, 6.0);
+        // Keep the 6 px pad floor so clickable rows stay >= FLOOR_TARGET (32 px).
+        cfg.pad = if tight_wide {
+            p.f(10.0, 6.0)
+        } else {
+            p.f(12.0, 6.0)
+        };
+        if tight_wide {
+            cfg.row_gap = p.f(4.0, 2.0);
+        }
         // Centred at its 16:9 width on an ultrawide window.
         let box_w = w.min(2560.0 * u);
         let left = (w - box_w) / 2.0 + 180.0 * u;
@@ -582,7 +591,12 @@ pub(super) fn settings(
                 vec![2, 4],
             ),
         ];
-        (columns, (230.0 * u).max(start), true)
+        let wide_top = if tight_wide {
+            start
+        } else {
+            (230.0 * u).max(start)
+        };
+        (columns, wide_top, true)
     } else {
         let side = p.f(180.0, 24.0);
         let gap = p.f(100.0, 32.0);
@@ -602,13 +616,21 @@ pub(super) fn settings(
             let (title, blocks) = &SECTIONS[section];
             if heads {
                 if n > 0 {
-                    y += p.f(40.0, 18.0);
+                    y += if tight_wide {
+                        p.f(20.0, 10.0)
+                    } else {
+                        p.f(40.0, 18.0)
+                    };
                 }
                 let line = 1.2 * cfg.head.size;
                 let baseline = baseline_in(y, line, cfg.head.size);
                 p.text(cfg.head, title.text(p.lang), x + 2.0 * u, baseline, 0.0);
                 rows.end(p, y, baseline, y + line);
-                y += line + p.f(18.0, 6.0);
+                y += line + if tight_wide {
+                    p.f(10.0, 4.0)
+                } else {
+                    p.f(18.0, 6.0)
+                };
             }
             for block in blocks.iter() {
                 y = match *block {
@@ -764,9 +786,14 @@ fn ladder(
         let baseline = baseline_in(y, line, style.size);
         p.text(style, name, word_x, baseline, 0.0);
         if step == Step::Refused {
-            // The font's strikeout, a quarter em over the baseline.
+            // Center strikeout on CJK ideographs (0.38 em) vs Latin lowercase x-height (0.25 em).
             let thick = (3.0 * lk).max(1.5 * d);
-            let mid = baseline - 0.25 * style.size;
+            let lift = if matches!(p.lang, super::text::UiLang::Ja | super::text::UiLang::Zh) {
+                0.38
+            } else {
+                0.25
+            };
+            let mid = baseline - lift * style.size;
             let right = word_x + measure(&style, name, 0.0);
             p.fill(
                 word_x,

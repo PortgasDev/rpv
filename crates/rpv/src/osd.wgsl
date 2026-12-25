@@ -58,13 +58,27 @@ fn ign_dither(pos: vec2<f32>) -> f32 {
 }
 fn shape(q: u32, local: vec2<f32>, screen_pos: vec2<f32>) -> vec4<f32> {
     let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
+    let flags = words[q+5u];
     let a = unpack(words[q+6u]); let b = unpack(words[q+4u]);
-    let horizontal = (words[q+5u] & 65536u) != 0u;
-    let along = clamp(select(local.y/size.y,local.x/size.x,horizontal),0.0,1.0);
-    let across = clamp(select(local.x/size.x,local.y/size.y,horizontal),0.0,1.0);
+    let horizontal = (flags & 65536u) != 0u;
+    let smooth_curve = (flags & 131072u) != 0u;
+    let radial_corner = (flags & 262144u) != 0u;
+    var along = clamp(select(local.y/size.y,local.x/size.x,horizontal),0.0,1.0);
+    var across = clamp(select(local.x/size.x,local.y/size.y,horizontal),0.0,1.0);
+    if smooth_curve {
+        along = along * along * (3.0 - 2.0 * along);
+        across = across * across * (3.0 - 2.0 * across);
+    }
     let premultiplied = mix(vec4(a.rgb*a.a,a.a),vec4(b.rgb*b.a,b.a),along);
-    let ramp = mix(f32((words[q+7u] >> 8u) & 255u),f32((words[q+7u] >> 16u) & 255u),across)/255.0;
-    let base_alpha = premultiplied.a*ramp*rounded(local,size,f32(words[q+5u] & 65535u)/16.0);
+    var ramp = mix(f32((words[q+7u] >> 8u) & 255u),f32((words[q+7u] >> 16u) & 255u),across)/255.0;
+    if radial_corner {
+        let corner = (flags >> 19u) & 3u;
+        let origin = vec2(select(0.0, size.x, (corner & 1u) != 0u), select(0.0, size.y, (corner & 2u) != 0u));
+        let d = length((local - origin) / max(size, vec2(1.0)));
+        let falloff = clamp(1.0 - d, 0.0, 1.0);
+        ramp = falloff * falloff * (3.0 - 2.0 * falloff);
+    }
+    let base_alpha = premultiplied.a*ramp*rounded(local,size,f32(flags & 65535u)/16.0);
     let alpha = select(base_alpha, clamp(base_alpha + ign_dither(screen_pos), 0.0, 1.0), base_alpha > 0.0 && base_alpha < 1.0 && !LINEAR);
     if premultiplied.a <= 0.0 { return vec4(0.0); }
     return vec4(overlay_rgb(premultiplied.rgb/premultiplied.a)*alpha,alpha);
@@ -75,8 +89,8 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     let ink = vec3(f32(color & 255u),f32((color >> 8u) & 255u),f32((color >> 16u) & 255u))/255.0;
     let opacity = f32(color >> 24u)/255.0;
     // Word 7, low byte: 0 subtitle glyph (outline and shadow), 1 solid quad, 2 shape,
-    // 3 interface glyph or icon (coverage only), 4 picture (straight RGBA atlas words, its
-    // corner radius in the second byte of word 7).
+    // 3 interface glyph or icon (coverage only; byte 1 = optional dark drop-shadow alpha),
+    // 4 picture (straight RGBA atlas words, its corner radius in the second byte of word 7).
     let kind = words[q+7u] & 255u;
     if kind == 1u { return vec4(overlay_rgb(ink)*opacity,opacity); }
     if kind == 2u { return shape(q,input.local,input.position.xy); }
@@ -88,7 +102,15 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     }
     let at = vec2<i32>(input.local);
     let alpha = coverage(q,at)*opacity;
-    if kind == 3u { return vec4(overlay_rgb(ink)*alpha,alpha); }
+    if kind == 3u {
+        let sh = f32((words[q+7u] >> 8u) & 255u)/255.0;
+        if sh > 0.0 {
+            let sh_a = coverage(q,at-vec2(1,1))*sh*opacity;
+            let out_a = alpha + sh_a * (1.0 - alpha);
+            return vec4(overlay_rgb(ink)*alpha,out_a);
+        }
+        return vec4(overlay_rgb(ink)*alpha,alpha);
+    }
     var outline = 0.0;
     let radius = i32(ceil(screen.radius));
     for (var y = -radius; y <= radius; y++) { for (var x = -radius; x <= radius; x++) {

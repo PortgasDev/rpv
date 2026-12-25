@@ -6448,7 +6448,19 @@ impl ApplicationHandler for App {
                     && self.seek_drag.is_none()
                     && self.volume_drag.is_none()
                 {
-                    let icon = resize_cursor(self.window_resize_dir(pos));
+                    let resize_dir = self.window_resize_dir(pos);
+                    let icon = if resize_dir.is_some() {
+                        resize_cursor(resize_dir)
+                    } else if rpv::ui::layout::hit(&self.hits, pos.0, pos.1).is_some_and(|h| {
+                        !matches!(
+                            h.action,
+                            rpv::ui::Action::Inside | rpv::ui::Action::Scroll(_, _)
+                        )
+                    }) {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    };
                     self.set_cursor_icon(icon);
                 }
             }

@@ -173,7 +173,12 @@ fn head(
 ) -> f32 {
     let line = 1.2 * cfg.head.size;
     let baseline = baseline_in(top, line, cfg.head.size);
-    let text = title.text(p.lang);
+    let label = if action == Some(Action::LooksBack) {
+        format!("‹ {}", title.text(p.lang))
+    } else {
+        title.text(p.lang).to_owned()
+    };
+    let text = label.as_str();
     let mut style = cfg.head;
     let target = FLOOR_TARGET * p.density();
     // A heading that answers a click keeps a whole target under its top.

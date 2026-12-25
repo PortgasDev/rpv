@@ -152,6 +152,7 @@ messages! {
     Light => ["Leve", "Light", "轻度", "軽め"],
     Camera => ["Câmera", "Camera", "运镜", "カメラワーク"],
     Full => ["Completa", "Full", "完整", "完全"],
+    FullMasc => ["Completo", "Full", "完整", "完全"],
     // Rows of the settings.
     UiLanguage => ["Idioma da interface", "Interface language", "界面语言", "表示言語"],
     PreferredAudio => ["Áudio preferido", "Preferred audio", "首选音频", "優先する音声言語"],
