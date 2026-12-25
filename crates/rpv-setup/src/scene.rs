@@ -572,7 +572,16 @@ impl Scene {
         );
 
         // Close.
-        d.rrect(674.0, 16.0, 30.0, 30.0, 7.0, WHITE, 0.14);
+        let close_hover = live && self.hover == Some(Hit::Close);
+        d.rrect(
+            674.0,
+            16.0,
+            30.0,
+            30.0,
+            7.0,
+            WHITE,
+            if close_hover { 0.24 } else { 0.14 },
+        );
         let x = vec![
             Seg {
                 a: [685.0, 27.0],
@@ -587,7 +596,7 @@ impl Scene {
                 butt: true,
             },
         ];
-        d.op(Shape::Strokes(x), WHITE, 0.84);
+        d.op(Shape::Strokes(x), WHITE, if close_hover { 1.0 } else { 0.84 });
         if live {
             d.hits.push(([674.0, 16.0, 30.0, 30.0], Hit::Close));
         }
