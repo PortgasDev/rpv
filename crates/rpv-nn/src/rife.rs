@@ -1112,6 +1112,37 @@ impl Rife {
         options: RifeOptions,
         shared_bank: Option<Arc<PipelineBank>>,
     ) -> Result<Rife> {
+        Self::new_with_options_and_bank_cancellable(
+            owner,
+            manifest,
+            manifest_sha256,
+            size,
+            source,
+            budget,
+            options,
+            shared_bank,
+            None,
+        )
+    }
+
+    /// Same as [`Rife::new_with_options_and_bank`], checking `stop` between stages and batching
+    /// all neural plan pipelines and auxiliary RIFE shaders into two unified lock-free compiles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options_and_bank_cancellable(
+        owner: Arc<dyn DeviceOwner>,
+        manifest: &Path,
+        manifest_sha256: &[u8; 32],
+        size: [u32; 2],
+        source: Option<(vk::Buffer, u64)>,
+        budget: u64,
+        options: RifeOptions,
+        shared_bank: Option<Arc<PipelineBank>>,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Rife> {
+        let cancelled = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
         let [src_w, src_h] = size;
         if src_w == 0 || src_h == 0 || src_w > 16384 || src_h > 16384 {
             return Err(inv("picture size"));
@@ -1509,7 +1540,21 @@ impl Rife {
         } else {
             None
         };
-        let head = Plan::finalize(
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // Batch #1: precompile the union of every pipeline needed by `head` and `blocks[0..5]`.
+        let mut all_plan_ids = head_prep.pipeline_ids();
+        for prep in &block_preps {
+            for id in prep.pipeline_ids() {
+                if !all_plan_ids.contains(&id) {
+                    all_plan_ids.push(id);
+                }
+            }
+        }
+        bank.precompile_cancellable(&all_plan_ids, stop)?;
+
+        let head = Plan::finalize_cancellable(
             owner.clone(),
             bank.clone(),
             Some(scratch.clone()),
@@ -1517,6 +1562,7 @@ impl Rife {
             head_bindings,
             vec![head_wt],
             0,
+            stop,
         )?;
 
         let mut blocks = Vec::with_capacity(5);
@@ -1530,7 +1576,7 @@ impl Rife {
                 let b = scratch.buffer(slot);
                 bindings[idx] = [b, b];
             }
-            let plan = Plan::finalize(
+            let plan = Plan::finalize_cancellable(
                 owner.clone(),
                 bank.clone(),
                 Some(scratch.clone()),
@@ -1538,6 +1584,7 @@ impl Rife {
                 bindings,
                 vec![out_pair, wt_pair],
                 0,
+                stop,
             )?;
             blocks.push(plan);
         }
@@ -1641,8 +1688,20 @@ impl Rife {
                         .size(PUSH_BYTES as u32)]),
                 None,
             )?;
-            let mut batch_passes = Vec::with_capacity(10);
-            let mut batch_words = Vec::with_capacity(10);
+            enum AuxSlot {
+                StdPass(usize),
+                YuvIn,
+                TmuFeatToTex,
+                TmuColour,
+                TmuInput(usize),
+                ExtColourGeneral,
+                ExtExtractS8,
+                ExtFinalCanvasFp32,
+                ExtFinalCanvasFp16,
+                ExtFinalYuv,
+            }
+            let mut aux_jobs: Vec<(AuxSlot, vk::PipelineLayout, Vec<u32>)> = Vec::new();
+            let mut selected_std = [false; 10];
             for (pass, &code) in PASSES.iter().enumerate().take(10usize) {
                 let selected = match pass {
                     0 if options.fused_frame_in || options.tmu_input => None,
@@ -1655,31 +1714,13 @@ impl Rife {
                     _ => Some(code),
                 };
                 if let Some(spv) = selected {
-                    batch_passes.push(pass);
-                    batch_words.push(crate::decode_spv(spv)?);
+                    selected_std[pass] = true;
+                    aux_jobs.push((AuxSlot::StdPass(pass), r.layout, crate::decode_spv(spv)?));
                 }
             }
-            let specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = batch_words
-                .iter()
-                .map(|words| rpv_image_vk::production::ComputePipelineSpec {
-                    layout: r.layout,
-                    words,
-                    entry: c"main",
-                    flags: vk::PipelineCreateFlags::empty(),
-                    required_subgroup_size: None,
-                })
-                .collect();
-            let compiled = rpv_image_vk::production::compile_compute_pipelines_cached(
-                &*r.owner, &specs, false,
-            )?;
             r.pipelines.resize(10, vk::Pipeline::null());
-            for (pass, pipe) in batch_passes.into_iter().zip(compiled) {
-                r.pipelines[pass] = pipe;
-            }
 
-            let active_std_passes = (0..10usize)
-                .filter(|&p| r.pipelines[p] != vk::Pipeline::null())
-                .count() as u32;
+            let active_std_passes = selected_std.iter().filter(|&&b| b).count() as u32;
             let sets_count = 2 * active_std_passes;
             r.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -1690,8 +1731,8 @@ impl Rife {
                 None,
             )?;
 
-            for pass in 0..10usize {
-                if r.pipelines[pass] == vk::Pipeline::null() {
+            for (pass, &active) in selected_std.iter().enumerate() {
+                if !active {
                     r.sets.push([vk::DescriptorSet::null(); 2]);
                     continue;
                 }
@@ -1838,18 +1879,7 @@ impl Rife {
                     (false, true) => PASSES[PASS_COLOUR_YUV_TMU],
                     (false, false) => PASSES[10],
                 };
-                let yuv_words = crate::decode_spv(pass_spv)?;
-                yuv.pipeline = rpv_image_vk::production::compile_compute_pipelines_cached(
-                    &*r.owner,
-                    &[rpv_image_vk::production::ComputePipelineSpec {
-                        layout: yuv.layout,
-                        words: &yuv_words,
-                        entry: c"main",
-                        flags: vk::PipelineCreateFlags::empty(),
-                        required_subgroup_size: None,
-                    }],
-                    false,
-                )?[0];
+                aux_jobs.push((AuxSlot::YuvIn, yuv.layout, crate::decode_spv(pass_spv)?));
                 let yuv_sets = 2 * FRAME_IN_SETS as u32;
                 let storage_per_set = if head0_meta.is_some() { 3 } else { 1 };
                 let mut pool_sizes = vec![
@@ -1949,11 +1979,10 @@ impl Rife {
                     None,
                 )?)
             };
-            let make_pass_set = |owner: &dyn DeviceOwner,
-                                 spv: &[u8],
-                                 spec: &[(u32, vk::DescriptorType)],
-                                 push_bytes: usize,
-                                 set_count: u32|
+            let make_pass_set_layout = |owner: &dyn DeviceOwner,
+                                        spec: &[(u32, vk::DescriptorType)],
+                                        push_bytes: usize,
+                                        set_count: u32|
              -> Result<PassSet> {
                 let d = owner.device();
                 let mut ps = PassSet::empty();
@@ -1980,18 +2009,6 @@ impl Rife {
                                 .size(push_bytes as u32)]),
                         None,
                     )?;
-                    let words = crate::decode_spv(spv)?;
-                    ps.pipeline = rpv_image_vk::production::compile_compute_pipelines_cached(
-                        owner,
-                        &[rpv_image_vk::production::ComputePipelineSpec {
-                            layout: ps.layout,
-                            words: &words,
-                            entry: c"main",
-                            flags: vk::PipelineCreateFlags::empty(),
-                            required_subgroup_size: None,
-                        }],
-                        false,
-                    )?[0];
                     let mut counts: std::collections::HashMap<vk::DescriptorType, u32> =
                         std::collections::HashMap::new();
                     for &(_, ty) in spec {
@@ -2047,13 +2064,17 @@ impl Rife {
                 let storage = vk::DescriptorType::STORAGE_BUFFER;
                 let s_img = vk::DescriptorType::SAMPLED_IMAGE;
                 let st_img = vk::DescriptorType::STORAGE_IMAGE;
-                tmu.feat_to_tex = make_pass_set(
+                tmu.feat_to_tex = make_pass_set_layout(
                     &*owner,
-                    PASSES[PASS_FEAT_TO_TEX],
                     &[(2, storage), (12, st_img)],
                     PUSH_BYTES,
                     2,
                 )?;
+                aux_jobs.push((
+                    AuxSlot::TmuFeatToTex,
+                    tmu.feat_to_tex.layout,
+                    crate::decode_spv(PASSES[PASS_FEAT_TO_TEX])?,
+                ));
                 for k in 0..2usize {
                     let bi = [vk::DescriptorBufferInfo::default()
                         .buffer(r.buffers[FEAT].0)
@@ -2078,13 +2099,17 @@ impl Rife {
                     );
                 }
                 if !options.fused_frame_in {
-                    tmu.colour_tmu = make_pass_set(
+                    tmu.colour_tmu = make_pass_set_layout(
                         &*owner,
-                        PASSES[PASS_COLOUR_TMU],
                         &[(10, storage), (11, storage), (12, st_img)],
                         PUSH_BYTES,
                         2,
                     )?;
+                    aux_jobs.push((
+                        AuxSlot::TmuColour,
+                        tmu.colour_tmu.layout,
+                        crate::decode_spv(PASSES[PASS_COLOUR_TMU])?,
+                    ));
                     let src_bi = [vk::DescriptorBufferInfo::default()
                         .buffer(source_buf)
                         .range(vk::WHOLE_SIZE)];
@@ -2155,7 +2180,6 @@ impl Rife {
                             .size(PUSH_BYTES as u32)]),
                     None,
                 )?;
-                let mut in_words = Vec::with_capacity(5);
                 for i in 0..5usize {
                     let spv = if use_fp16 {
                         PASSES[PASS_INPUT0_TMU_FP16 + i]
@@ -2164,22 +2188,12 @@ impl Rife {
                     } else {
                         PASSES[PASS_INPUT0_TMU + i]
                     };
-                    in_words.push(crate::decode_spv(spv)?);
+                    aux_jobs.push((
+                        AuxSlot::TmuInput(i),
+                        tmu.input_layout,
+                        crate::decode_spv(spv)?,
+                    ));
                 }
-                let specs: Vec<_> = in_words
-                    .iter()
-                    .map(|words| rpv_image_vk::production::ComputePipelineSpec {
-                        layout: tmu.input_layout,
-                        words,
-                        entry: c"main",
-                        flags: vk::PipelineCreateFlags::empty(),
-                        required_subgroup_size: None,
-                    })
-                    .collect();
-                let pipes = rpv_image_vk::production::compile_compute_pipelines_cached(
-                    &*r.owner, &specs, false,
-                )?;
-                tmu.input_pipelines.copy_from_slice(&pipes);
                 tmu.input_pool = d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .max_sets(10)
@@ -2275,21 +2289,15 @@ impl Rife {
                 let ext = ExtResources {
                     owner: owner.clone(),
                     sampler: samp,
-                    colour_general: make_pass_set(
+                    colour_general: make_pass_set_layout(
                         &*r.owner,
-                        PASSES[if options.tmu_input {
-                            PASS_COLOUR_GENERAL_TMU
-                        } else {
-                            PASS_COLOUR_GENERAL
-                        }],
                         &gen_spec,
                         PUSH_BYTES_GENERAL,
                         (2 * FRAME_IN_SETS) as u32,
                     )?,
                     pending_general: None,
-                    extract_s8: make_pass_set(
+                    extract_s8: make_pass_set_layout(
                         &*r.owner,
-                        PASSES[PASS_EXTRACT_S8_FLOW],
                         &[
                             (0, storage),
                             (1, storage),
@@ -2300,9 +2308,8 @@ impl Rife {
                         PUSH_BYTES,
                         2,
                     )?,
-                    final_canvas_fp32: make_pass_set(
+                    final_canvas_fp32: make_pass_set_layout(
                         &*r.owner,
-                        PASSES[PASS_FINAL_CANVAS_FP32],
                         &[
                             (0, s_img),
                             (1, s_img),
@@ -2321,9 +2328,8 @@ impl Rife {
                         PUSH_BYTES_CANVAS,
                         (2 * FRAME_IN_SETS) as u32,
                     )?,
-                    final_canvas_fp16: make_pass_set(
+                    final_canvas_fp16: make_pass_set_layout(
                         &*r.owner,
-                        PASSES[PASS_FINAL_CANVAS_FP16],
                         &[
                             (0, s_img),
                             (1, s_img),
@@ -2345,9 +2351,8 @@ impl Rife {
                     final_yuv: if options.canvas_only {
                         PassSet::empty()
                     } else {
-                        make_pass_set(
+                        make_pass_set_layout(
                             &*r.owner,
-                            PASSES[PASS_FINAL_YUV],
                             &[
                                 (0, s_img),
                                 (1, s_img),
@@ -2372,6 +2377,39 @@ impl Rife {
                         )?
                     },
                 };
+                aux_jobs.push((
+                    AuxSlot::ExtColourGeneral,
+                    ext.colour_general.layout,
+                    crate::decode_spv(
+                        PASSES[if options.tmu_input {
+                            PASS_COLOUR_GENERAL_TMU
+                        } else {
+                            PASS_COLOUR_GENERAL
+                        }],
+                    )?,
+                ));
+                aux_jobs.push((
+                    AuxSlot::ExtExtractS8,
+                    ext.extract_s8.layout,
+                    crate::decode_spv(PASSES[PASS_EXTRACT_S8_FLOW])?,
+                ));
+                aux_jobs.push((
+                    AuxSlot::ExtFinalCanvasFp32,
+                    ext.final_canvas_fp32.layout,
+                    crate::decode_spv(PASSES[PASS_FINAL_CANVAS_FP32])?,
+                ));
+                aux_jobs.push((
+                    AuxSlot::ExtFinalCanvasFp16,
+                    ext.final_canvas_fp16.layout,
+                    crate::decode_spv(PASSES[PASS_FINAL_CANVAS_FP16])?,
+                ));
+                if !options.canvas_only {
+                    aux_jobs.push((
+                        AuxSlot::ExtFinalYuv,
+                        ext.final_yuv.layout,
+                        crate::decode_spv(PASSES[PASS_FINAL_YUV])?,
+                    ));
+                }
                 // Pre-bind static buffers for colour_general, extract_s8, final_canvas, final_yuv.
                 for k in 0..2usize {
                     let info_rgb_k = [vk::DescriptorBufferInfo::default()
@@ -2545,6 +2583,45 @@ impl Rife {
                     }
                 }
                 r.ext = Some(ext);
+            }
+
+            // Batch #2: compile every auxiliary RIFE shader in one parallel lock-free batch.
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let aux_specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = aux_jobs
+                .iter()
+                .map(|(_, layout, words)| rpv_image_vk::production::ComputePipelineSpec {
+                    layout: *layout,
+                    words,
+                    entry: c"main",
+                    flags: vk::PipelineCreateFlags::empty(),
+                    required_subgroup_size: None,
+                })
+                .collect();
+            let aux_pipes =
+                rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+                    &*r.owner, &aux_specs, false, stop,
+                )?;
+            for ((slot, _, _), pipe) in aux_jobs.into_iter().zip(aux_pipes) {
+                match slot {
+                    AuxSlot::StdPass(idx) => r.pipelines[idx] = pipe,
+                    AuxSlot::YuvIn => r.yuv_in.as_mut().unwrap().pipeline = pipe,
+                    AuxSlot::TmuFeatToTex => r.tmu.as_mut().unwrap().feat_to_tex.pipeline = pipe,
+                    AuxSlot::TmuColour => r.tmu.as_mut().unwrap().colour_tmu.pipeline = pipe,
+                    AuxSlot::TmuInput(idx) => r.tmu.as_mut().unwrap().input_pipelines[idx] = pipe,
+                    AuxSlot::ExtColourGeneral => {
+                        r.ext.as_mut().unwrap().colour_general.pipeline = pipe
+                    }
+                    AuxSlot::ExtExtractS8 => r.ext.as_mut().unwrap().extract_s8.pipeline = pipe,
+                    AuxSlot::ExtFinalCanvasFp32 => {
+                        r.ext.as_mut().unwrap().final_canvas_fp32.pipeline = pipe
+                    }
+                    AuxSlot::ExtFinalCanvasFp16 => {
+                        r.ext.as_mut().unwrap().final_canvas_fp16.pipeline = pipe
+                    }
+                    AuxSlot::ExtFinalYuv => r.ext.as_mut().unwrap().final_yuv.pipeline = pipe,
+                }
             }
         }
         Ok(r)

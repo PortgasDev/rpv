@@ -97,6 +97,10 @@ pub struct Gpu {
     quality_requested: bool,
     quality_enabled: bool,
     quality_rotated: bool,
+    /// True while cold-cache `Quality` shaders compile in the background and `VideoGpu` presents frames.
+    quality_progressive_active: bool,
+    /// Forces synchronous `Quality` shader compilation on cold open (e.g. `--dump-frame`).
+    quality_sync_open: bool,
     quality_float_ok: bool,
     /// Why the image graph does not draw (the compatibility renderer), for the stats overlay.
     quality_off: Option<rpv::stats::QualityOff>,
@@ -740,6 +744,8 @@ impl Gpu {
             quality_requested,
             quality_enabled,
             quality_rotated: false,
+            quality_progressive_active: false,
+            quality_sync_open: false,
             quality_float_ok: float_ok,
             quality_off,
             quality_options: rpv::image_quality::Options {
@@ -918,10 +924,30 @@ impl Gpu {
         output::query_vram(&self.instance, self.pdev, self.has_memory_budget).0
     }
 
-    /// Format every overlay pass (subtitles, OSD) renders into. With the image
-    /// path enabled overlays target the float intermediate, never the swapchain.
+    /// True when the active draw targets the linear float canvas rather than `VideoGpu`.
+    pub(super) fn uses_linear_overlay(&self) -> bool {
+        self.quality_enabled && !self.quality_rotated && !self.quality_progressive_active
+    }
+
+    /// Forces synchronous `Quality` shader compilation on cold open (used by `--dump-frame`).
+    pub fn set_quality_sync_open(&mut self, sync: bool) {
+        self.quality_sync_open = sync;
+    }
+
+    /// Signals background shader/plan compilation workers to stop unstarted driver compiles.
+    pub fn signal_stop(&self) {
+        self.quality_neural.signal_stop();
+    }
+
+    /// True while any background shader/plan/RIFE compiler worker thread is still running.
+    pub fn has_compiling_workers(&self) -> bool {
+        self.quality_neural.has_compiling_workers()
+    }
+
+    /// Format every overlay pass (subtitles, OSD) renders into. With the linear image
+    /// path active overlays target the float intermediate, never the swapchain.
     pub(super) fn overlay_format(&self) -> vk::Format {
-        if self.quality_enabled {
+        if self.uses_linear_overlay() {
             self.quality.as_ref().map_or_else(
                 || self.default_linear_format(),
                 |q| q.pipeline.linear_format(),
@@ -1359,7 +1385,7 @@ impl Gpu {
             return Ok(false);
         }
         let source =
-            if self.quality_enabled {
+            if self.uses_linear_overlay() {
                 self.quality.as_ref().and_then(|q| q.rendered_canvas()).map(
                     |(image, format, extent)| (image, vk::ImageLayout::GENERAL, format, extent),
                 )
@@ -2116,6 +2142,8 @@ impl Drop for Gpu {
                 ));
                 std::mem::forget(self.quality_neural.nn_bank.take());
                 std::mem::forget(std::mem::take(&mut self.quality_neural.shader_cache));
+                std::mem::forget(self.quality_neural.quality_shader_job.take());
+                std::mem::forget(std::mem::take(&mut self.quality_neural.stale_shader_jobs));
                 std::mem::forget(self.decode_context.take());
                 return;
             }

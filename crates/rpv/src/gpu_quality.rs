@@ -229,6 +229,12 @@ pub(super) struct NeuralState {
     interp_setting: rpv::interp::Mode,
     /// In-flight post-present `RestoreFinalize` slice committed once its fence signals.
     pending_restore_finalize: Option<(Restore, Option<i64>)>,
+    /// Background cold-cache compiler for `PreparedShaders` so cold opens present via `VideoGpu`.
+    pub(super) quality_shader_job: Option<QualityShaderJob>,
+    /// Cancelled shader jobs kept until finished so threads holding `DeviceContext` never leak.
+    pub(super) stale_shader_jobs: Vec<(Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>,
+    /// Settings whose background shader compile returned a non-cancelled error (run sync fallback).
+    quality_shader_failed: Option<Settings>,
 }
 pub enum SynthDraw<'a> {
     Motion(&'a rpv::interp::CanvasSynth, &'a mut rpv_vkvideo::Motion),
@@ -355,6 +361,12 @@ impl Drop for DumpInputs {
 }
 /// Shared RIFE runner and the measured or cached step costs.
 type PairedParts = (camera_rife::SharedRife, plan_cost::PairedCosts);
+pub(super) struct QualityShaderJob {
+    settings: Settings,
+    done: std::sync::mpsc::Receiver<rpv_image_vk::Result<Arc<PreparedShaders>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
 struct CameraRifeJob {
     size: [u32; 2],
     done: std::sync::mpsc::Receiver<Result<camera_rife::SharedRife, String>>,
@@ -684,6 +696,9 @@ impl NeuralState {
             camera_rife_size: None,
             interp_setting: rpv::interp::Mode::Off,
             pending_restore_finalize: None,
+            quality_shader_job: None,
+            stale_shader_jobs: vec![],
+            quality_shader_failed: None,
         }
     }
     /// Frees the slice command buffers and fences; the device is idle.
@@ -766,8 +781,75 @@ impl NeuralState {
             job.done.take();
         }
     }
+    pub(super) fn reap_stale_shader_jobs(&mut self) {
+        let mut keep = Vec::new();
+        for (stop, thread) in self.stale_shader_jobs.drain(..) {
+            if thread.is_finished() {
+                let _ = thread.join();
+            } else {
+                keep.push((stop, thread));
+            }
+        }
+        self.stale_shader_jobs = keep;
+    }
+    pub(super) fn cancel_quality_shader_job(&mut self) {
+        if let Some(job) = self.quality_shader_job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(job.done);
+            self.stale_shader_jobs.push((job.stop, job.thread));
+        }
+        self.reap_stale_shader_jobs();
+    }
+    pub(super) fn signal_stop(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(job) = &self.quality_shader_job {
+            job.stop.store(true, Relaxed);
+        }
+        for (stop, _) in &self.stale_shader_jobs {
+            stop.store(true, Relaxed);
+        }
+        if let Some(job) = &self.job {
+            job.stop.store(true, Relaxed);
+        }
+        if let Some(job) = &self.paired_job {
+            job.stop.store(true, Relaxed);
+        }
+        if let Some(job) = &self.camera_rife_job {
+            job.stop.store(true, Relaxed);
+        }
+    }
+    pub(super) fn has_compiling_workers(&self) -> bool {
+        self.quality_shader_job
+            .as_ref()
+            .is_some_and(|j| !j.thread.is_finished())
+            || self
+                .stale_shader_jobs
+                .iter()
+                .any(|(_, t)| !t.is_finished())
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|j| !j.thread.is_finished())
+            || self
+                .paired_job
+                .as_ref()
+                .is_some_and(|j| !j.thread.is_finished())
+            || self
+                .camera_rife_job
+                .as_ref()
+                .is_some_and(|j| !j.thread.is_finished())
+    }
     /// Waits for the worker, if any, and drops what it made; the device must still be alive.
     pub(super) fn finish(&mut self) {
+        if let Some(job) = self.quality_shader_job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(job.done);
+            let _ = job.thread.join();
+        }
+        for (stop, thread) in self.stale_shader_jobs.drain(..) {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = thread.join();
+        }
         if let Some(job) = self.job.take() {
             job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = job.thread.join();
@@ -879,7 +961,7 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             .model
             .load()
             .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
-        let mut plan = rpv_nn::Plan::new_with_bank_options_public(
+        let mut plan = rpv_nn::Plan::new_with_bank_options_cancellable(
             owner.clone(),
             &parsed,
             r.extent,
@@ -888,6 +970,7 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             r.bank,
             r.net == Net::Restore1xAnime,
             true,
+            Some(stop),
         )
         .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
         // Free FP32 `Model::consts` from RAM as soon as weights are uploaded to GPU memory.
@@ -959,7 +1042,9 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
         if outcome.is_err() || stop.load(Relaxed) {
             return None;
         }
-        PreparedShaders::new(owner, &settings).ok().map(Arc::new)
+        PreparedShaders::new_cancellable(owner, &settings, Some(stop))
+            .ok()
+            .map(Arc::new)
     });
     Done {
         device_ok,
@@ -1902,6 +1987,9 @@ impl Gpu {
         self.quality_neural.unified_logged = None;
         self.quality_neural.scan_over = false;
         self.quality_neural.decided = None;
+        self.quality_neural.quality_shader_failed = None;
+        self.quality_neural.cancel_quality_shader_job();
+        self.quality_progressive_active = false;
         self.quality_rotated = false;
         // A plan of the next file's size is kept; the old file's run state is not.
         self.paired_event(neural_slices::PairedEvent::Seek);
@@ -3464,6 +3552,8 @@ impl Gpu {
             && n.job.is_none()
             && n.paired_job.is_none()
             && n.camera_rife_job.is_none()
+            && n.quality_shader_job.is_none()
+            && !self.quality_progressive_active
             && n.want.is_none()
             && !self.paired_engaged()
             && !self.neural_wants_own()
@@ -4705,6 +4795,11 @@ impl Gpu {
         let was_enabled = self.quality_enabled;
         let old_neural = self.quality_options.neural;
         let old_edge = self.quality_options.edge_upscale;
+        let old_deband = self.quality_options.deband;
+        let old_clean = self.quality_options.clean;
+        let old_dering = self.quality_options.dering;
+        let old_denoise = self.quality_options.denoise;
+        let old_chroma_guided = self.quality_options.chroma_guided;
 
         if was_enabled && new_enabled && self.quality_neural.paired.is_none() {
             // Presentation and slice slots retain the restoration graphs; the decode and
@@ -4720,9 +4815,8 @@ impl Gpu {
             self.restore_hdr()?;
             self.paired_event(neural_slices::PairedEvent::QualityOff);
         }
-        if !was_enabled && new_enabled {
-            // Leaving compatibility renderer: free its staging/output buffers immediately.
-            self.destroy_video();
+        if !new_enabled {
+            self.quality_neural.cancel_quality_shader_job();
         }
         if was_enabled != new_enabled {
             self.hdr_support_cache.invalidate();
@@ -4734,15 +4828,22 @@ impl Gpu {
         self.quality_requested = requested;
         self.quality_enabled = new_enabled;
         self.quality_rotated = false;
+        self.quality_progressive_active = false;
+        self.quality_neural.quality_shader_failed = None;
         self.quality_off = new_off;
         self.quality_options = rpv::image_quality::Options { target, ..opts };
 
-        // Preserve the live graph when staying on the float path without changing neural/edge;
+        // Preserve the live graph when staying on the float path without changing shader options;
         // `draw_quality` reuses it if `Settings` match and rebuilds automatically if not.
         let keep_quality = was_enabled
             && new_enabled
             && old_neural == opts.neural
             && old_edge == opts.edge_upscale
+            && old_deband == opts.deband
+            && old_clean == opts.clean
+            && old_dering == opts.dering
+            && old_denoise == opts.denoise
+            && old_chroma_guided == opts.chroma_guided
             && self.quality_neural.paired.is_none()
             && self.quality.is_some();
         if let Some(q) = self.quality.as_mut().filter(|_| keep_quality) {
@@ -5183,7 +5284,7 @@ impl Gpu {
         )
     }
     /// Computes a key for `frame` purely without mutating ramps, latches or neural state.
-    fn inspect_quality_key(
+    pub(super) fn inspect_quality_key(
         &self,
         frame: &Frame,
         overlay_token: u64,
@@ -5216,6 +5317,109 @@ impl Gpu {
         };
         Ok((key, wanted_net))
     }
+    pub(super) fn can_compile_quality_async(&self, settings: &Settings) -> bool {
+        let cached_or_prepared = self
+            .quality_neural
+            .prepared
+            .as_ref()
+            .is_some_and(|s| s.settings() == settings)
+            || self.quality_neural.has_cached_shaders(settings);
+        let failed_same = self.quality_neural.quality_shader_failed.as_ref() == Some(settings);
+        should_compile_quality_async(
+            self.decode_context.is_some(),
+            self.output_hdr()
+                || matches!(
+                    self.surface_state.config.target.transfer,
+                    rpv_image::OutputTransfer::H273(16 | 18)
+                ),
+            cached_or_prepared,
+            failed_same,
+            self.quality_sync_open || quality_sync_open_forced(),
+        )
+    }
+    pub(super) fn start_quality_shader_job(&mut self, settings: Settings) {
+        if self
+            .quality_neural
+            .quality_shader_job
+            .as_ref()
+            .is_some_and(|j| j.settings == settings)
+        {
+            return;
+        }
+        self.quality_neural.cancel_quality_shader_job();
+        let Some(ctx) = self.decode_context.clone() else {
+            return;
+        };
+        let owner: Arc<dyn DeviceOwner> = Arc::new(Owner {
+            ctx,
+            fma: self.quality_fma,
+            int8: self.quality_int8,
+            coop: self.quality_coop,
+            coop_k_tile: self.quality_coop_k_tile,
+            coop_subgroup: self.quality_coop_subgroup,
+            storage16: self.quality_storage16,
+            has_memory_budget: self.has_memory_budget,
+        });
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_settings = settings.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("rpv-quality-shaders".to_string())
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let res =
+                    PreparedShaders::new_cancellable(owner, &worker_settings, Some(&worker_stop))
+                        .map(Arc::new);
+                let _ = tx.send(res);
+            });
+        match spawned {
+            Ok(thread) => {
+                self.quality_neural.quality_shader_job = Some(QualityShaderJob {
+                    settings,
+                    done: rx,
+                    stop,
+                    thread,
+                });
+            }
+            Err(e) => {
+                eprintln!("rpv: quality shader thread spawn failed: {e}");
+                self.quality_neural.quality_shader_failed = Some(settings);
+            }
+        }
+    }
+    pub(super) fn poll_quality_shader_job(&mut self) {
+        self.quality_neural.reap_stale_shader_jobs();
+        let result = match self
+            .quality_neural
+            .quality_shader_job
+            .as_ref()
+            .map(|j| j.done.try_recv())
+        {
+            Some(Ok(res)) => Some(Ok(res)),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(Err(())),
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => None,
+        };
+        let Some(result) = result else {
+            return;
+        };
+        let job = self.quality_neural.quality_shader_job.take().unwrap();
+        let _ = job.thread.join();
+        match result {
+            Ok(Ok(shaders)) => {
+                self.quality_neural.cache_prepared_shaders(shaders);
+                self.quality_neural.quality_shader_failed = None;
+                self.must_present = true;
+                self.overlay_dirty = true;
+                self.subtitle_dirty = true;
+            }
+            Ok(Err(rpv_image_vk::Error::Cancelled)) => {}
+            Ok(Err(_)) | Err(()) => {
+                self.quality_neural.quality_shader_failed = Some(job.settings);
+                self.must_present = true;
+            }
+        }
+    }
     pub(super) fn prepare_quality_start(
         &mut self,
         frame: &Frame,
@@ -5233,6 +5437,54 @@ impl Gpu {
             Frame::Cpu(frame) => image_quality::canonical_len(frame)?,
             Frame::Gpu(_) => 0,
         };
+        if self.can_compile_quality_async(&key.settings) {
+            self.start_quality_shader_job(key.settings.clone());
+            let fast = self
+                .quality_neural
+                .quality_shader_job
+                .as_ref()
+                .map(|j| j.done.recv_timeout(std::time::Duration::from_millis(25)));
+            match fast {
+                Some(Ok(Ok(shaders))) => {
+                    if let Some(job) = self.quality_neural.quality_shader_job.take() {
+                        let _ = job.thread.join();
+                    }
+                    self.quality_neural.cache_prepared_shaders(shaders);
+                    self.quality_neural.quality_shader_failed = None;
+                    return self.rebuild_quality_for(&mut key, net, upload);
+                }
+                Some(Ok(Err(rpv_image_vk::Error::Cancelled))) => {
+                    if let Some(job) = self.quality_neural.quality_shader_job.take() {
+                        let _ = job.thread.join();
+                    }
+                    return Ok(());
+                }
+                Some(Ok(Err(_))) | Some(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) => {
+                    if let Some(job) = self.quality_neural.quality_shader_job.take() {
+                        let _ = job.thread.join();
+                        self.quality_neural.quality_shader_failed = Some(job.settings);
+                    }
+                    return self.rebuild_quality_for(&mut key, net, upload);
+                }
+                Some(Err(std::sync::mpsc::RecvTimeoutError::Timeout)) | None => {
+                    let was_linear = self.uses_linear_overlay();
+                    self.quality_progressive_active = true;
+                    self.quality_rotated = false;
+                    if was_linear != self.uses_linear_overlay() {
+                        let _ = self.ensure_osd_format();
+                        if let Err(e) = self.ensure_subtitle_format() {
+                            eprintln!("rpv: subtitle pipeline format: {e}");
+                        }
+                        self.overlay_dirty = true;
+                        self.subtitle_dirty = true;
+                    }
+                    if let Err(e) = self.prepare_classic_video(frame) {
+                        eprintln!("rpv: progressive intro fallback prepare: {e}");
+                    }
+                    return Ok(());
+                }
+            }
+        }
         self.rebuild_quality_for(&mut key, net, upload)
     }
     /// Computes a full key for `frame`, advancing compression/grain ramps in display order.
@@ -7810,6 +8062,25 @@ pub(super) fn is_fatal_quality_error(error: &rpv_image_vk::Error) -> bool {
         || (matches!(error, rpv_image_vk::Error::Vulkan(_)) && !is_oom(error))
 }
 
+fn quality_sync_open_forced() -> bool {
+    std::env::var_os("RPV_QUALITY_SYNC_OPEN").as_deref() == Some(std::ffi::OsStr::new("1"))
+        || std::env::var_os("RPV_PROOF_DUMP").is_some()
+        || std::env::var_os("RPV_INTERP_DUMP_ENCODED").is_some()
+        || std::env::var_os("RPV_INTERP_DUMP_PTS").is_some()
+        || std::env::var_os("RPV_INTERP_DUMP_EVERY").is_some()
+        || std::env::var_os("RPV_RIFE2X_DUMP").is_some()
+}
+
+fn should_compile_quality_async(
+    has_ctx: bool,
+    target_is_hdr: bool,
+    cached_or_prepared: bool,
+    failed_same: bool,
+    sync_forced: bool,
+) -> bool {
+    has_ctx && !target_is_hdr && !cached_or_prepared && !failed_same && !sync_forced
+}
+
 fn next_oom_step(has_paired: bool, has_neural: bool) -> OomStep {
     if has_paired {
         OomStep::DropPaired
@@ -8938,5 +9209,20 @@ fn trace_at(seq: u64, what: std::fmt::Arguments) {
     if tracing() {
         let ms = rpv_core::clock::monotonic_ns() as f64 / 1e6;
         eprintln!("rpv: rife2x trace {seq} {what} at {ms:.3}");
+    }
+}
+
+#[cfg(test)]
+mod progressive_open_tests {
+    use super::*;
+
+    #[test]
+    fn progressive_async_compile_gates_hdr_cache_failure_and_sync_override() {
+        assert!(should_compile_quality_async(true, false, false, false, false));
+        assert!(!should_compile_quality_async(false, false, false, false, false));
+        assert!(!should_compile_quality_async(true, true, false, false, false));
+        assert!(!should_compile_quality_async(true, false, true, false, false));
+        assert!(!should_compile_quality_async(true, false, false, true, false));
+        assert!(!should_compile_quality_async(true, false, false, false, true));
     }
 }

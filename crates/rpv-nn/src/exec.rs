@@ -6,7 +6,7 @@ use crate::{
     plan::tensor_bytes,
     variant::{Epi, Key},
 };
-use ash::vk::{self, TaggedStructure as _};
+use ash::vk;
 use rpv_image_vk::production::DeviceOwner;
 use std::{
     collections::HashMap,
@@ -272,7 +272,20 @@ impl PipelineBank {
         })
     }
 
-    fn precompile(&self, ids: &[PipelineId]) -> Result<()> {
+    #[allow(dead_code)]
+    pub(crate) fn precompile(&self, ids: &[PipelineId]) -> Result<()> {
+        self.precompile_cancellable(ids, None)
+    }
+
+    pub(crate) fn precompile_cancellable(
+        &self,
+        ids: &[PipelineId],
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let cancelled = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
         let missing: Vec<PipelineId> = {
             let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             let mut missing = Vec::new();
@@ -286,12 +299,11 @@ impl PipelineBank {
         if missing.is_empty() {
             return Ok(());
         }
-        if missing.len() == 1 {
-            self.get_or_create(missing[0])?;
-            return Ok(());
-        }
         let mut prepared = Vec::with_capacity(missing.len());
         for &id in &missing {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             prepared.push(self.prepare_spv(id)?);
         }
         let specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = prepared
@@ -311,7 +323,12 @@ impl PipelineBank {
             )
             .collect();
         let built = unsafe {
-            rpv_image_vk::production::compile_compute_pipelines_cached(&*self.owner, &specs, false)?
+            rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+                &*self.owner,
+                &specs,
+                false,
+                stop,
+            )?
         };
         let d = self.owner.device();
         let mut map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
@@ -338,49 +355,22 @@ impl PipelineBank {
         let d = self.owner.device();
         let (words, req_sg32, dispatch_base) = self.prepare_spv(id)?;
         let pipeline = unsafe {
-            let module =
-                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
-            let mut sg32_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(32);
-            let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            if req_sg32 {
-                stage = stage.push(&mut sg32_info);
-            }
-            let cache_guard = self
-                .owner
-                .pipeline_cache()
-                .map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-            let cache = cache_guard
-                .as_deref()
-                .copied()
-                .unwrap_or(vk::PipelineCache::null());
-            let made = d.create_compute_pipelines(
-                cache,
-                &[vk::ComputePipelineCreateInfo::default()
-                    // The convolutions run in row bands by `vkCmdDispatchBase`.
-                    .flags(if dispatch_base {
+            rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+                &*self.owner,
+                &[rpv_image_vk::production::ComputePipelineSpec {
+                    layout: self.layout,
+                    words: &words,
+                    entry: c"main",
+                    flags: if dispatch_base {
                         vk::PipelineCreateFlags::DISPATCH_BASE
                     } else {
                         vk::PipelineCreateFlags::empty()
-                    })
-                    .layout(self.layout)
-                    .stage(stage)],
+                    },
+                    required_subgroup_size: req_sg32.then_some(32),
+                }],
+                false,
                 None,
-            );
-            drop(cache_guard);
-            d.destroy_shader_module(module, None);
-            match made {
-                Ok(v) => v[0],
-                Err((partial, e)) => {
-                    for p in partial {
-                        d.destroy_pipeline(p, None);
-                    }
-                    return Err(e.into());
-                }
-            }
+            )?[0]
         };
         let mut map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&existing) = map.get(&id) {
@@ -566,6 +556,24 @@ impl PreparedPlan {
 
     pub(crate) fn step_count(&self) -> usize {
         self.steps.len()
+    }
+
+    /// Collects every base and variant `PipelineId` referenced by this prepared plan.
+    pub(crate) fn pipeline_ids(&self) -> Vec<PipelineId> {
+        let mut base_used = [false; SHADERS.len()];
+        for dispatch in self.steps.iter().flatten() {
+            if dispatch.pipeline < SHADERS.len() {
+                base_used[dispatch.pipeline] = true;
+            }
+        }
+        let mut needed_ids = Vec::with_capacity(base_used.len() + self.used.len());
+        for (idx, &needed) in base_used.iter().enumerate() {
+            if needed {
+                needed_ids.push(PipelineId::Base(idx));
+            }
+        }
+        needed_ids.extend_from_slice(&self.used);
+        needed_ids
     }
 }
 
@@ -1276,7 +1284,7 @@ impl Plan {
     ) -> Result<Plan> {
         let bank = Arc::new(PipelineBank::new(owner.clone())?);
         Self::new_with_bank_full(
-            owner, model, input, precision, budget, bank, false, true, true,
+            owner, model, input, precision, budget, bank, false, true, true, None,
         )
     }
 
@@ -1290,7 +1298,7 @@ impl Plan {
     ) -> Result<Plan> {
         let bank = Arc::new(PipelineBank::new(owner.clone())?);
         Self::new_with_bank_full(
-            owner, model, input, precision, budget, bank, true, true, true,
+            owner, model, input, precision, budget, bank, true, true, true, None,
         )
     }
 
@@ -1319,6 +1327,31 @@ impl Plan {
         luma_only: bool,
         ping_pong_output: bool,
     ) -> Result<Plan> {
+        Self::new_with_bank_options_cancellable(
+            owner,
+            model,
+            input,
+            precision,
+            budget,
+            bank,
+            luma_only,
+            ping_pong_output,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_bank_options_cancellable(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        bank: Arc<PipelineBank>,
+        luma_only: bool,
+        ping_pong_output: bool,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Plan> {
         Self::new_with_bank_full(
             owner,
             model,
@@ -1329,6 +1362,7 @@ impl Plan {
             luma_only,
             ping_pong_output,
             ping_pong_output,
+            stop,
         )
     }
 
@@ -1630,6 +1664,7 @@ impl Plan {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn finalize(
         owner: Arc<dyn DeviceOwner>,
         bank: Arc<PipelineBank>,
@@ -1638,6 +1673,29 @@ impl Plan {
         buffer_bindings: Vec<[vk::Buffer; 2]>,
         owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
         allocated: u64,
+    ) -> Result<Plan> {
+        Self::finalize_cancellable(
+            owner,
+            bank,
+            scratch,
+            prepared,
+            buffer_bindings,
+            owned_buffers,
+            allocated,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finalize_cancellable(
+        owner: Arc<dyn DeviceOwner>,
+        bank: Arc<PipelineBank>,
+        scratch: Option<Arc<ScratchPool>>,
+        prepared: PreparedPlan,
+        buffer_bindings: Vec<[vk::Buffer; 2]>,
+        owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+        allocated: u64,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Plan> {
         Self::finalize_with_shared(
             owner,
@@ -1648,6 +1706,7 @@ impl Plan {
             owned_buffers,
             Vec::new(),
             allocated,
+            stop,
         )
     }
 
@@ -1661,6 +1720,7 @@ impl Plan {
         owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
         shared_memories: Vec<vk::DeviceMemory>,
         allocated: u64,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Plan> {
         let layout = &prepared.layout;
         let input_buf = if prepared.input_packed {
@@ -1719,14 +1779,8 @@ impl Plan {
                 base_used[dispatch.pipeline] = true;
             }
         }
-        let mut needed_ids = Vec::with_capacity(base_used.len() + prepared.used.len());
-        for (idx, &needed) in base_used.iter().enumerate() {
-            if needed {
-                needed_ids.push(PipelineId::Base(idx));
-            }
-        }
-        needed_ids.extend_from_slice(&prepared.used);
-        plan.bank.precompile(&needed_ids)?;
+        let needed_ids = prepared.pipeline_ids();
+        plan.bank.precompile_cancellable(&needed_ids, stop)?;
         for (idx, &needed) in base_used.iter().enumerate() {
             if needed {
                 plan.pipelines
@@ -1837,7 +1891,7 @@ impl Plan {
         luma_only: bool,
     ) -> Result<Plan> {
         Self::new_with_bank_full(
-            owner, model, input, precision, budget, bank, luma_only, false, false,
+            owner, model, input, precision, budget, bank, luma_only, false, false, None,
         )
     }
 
@@ -1852,7 +1906,11 @@ impl Plan {
         luma_only: bool,
         keep_input: bool,
         ping_pong_output: bool,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Plan> {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
         let prepared = Self::prepare_options(
             &*owner, model, input, precision, budget, keep_input, luma_only, false,
         )?;
@@ -1958,6 +2016,7 @@ impl Plan {
             owned_buffers,
             shared_memories,
             allocated,
+            stop,
         )?;
         plan.keep_input = keep_input;
         Ok(plan)

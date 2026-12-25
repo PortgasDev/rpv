@@ -321,7 +321,7 @@ impl Gpu {
             }
         };
         let format = self.overlay_format();
-        let linear = self.quality_enabled;
+        let linear = self.uses_linear_overlay();
         let sc_format = self.sc.format;
         let interface_after_encode = self.interface_after_encode();
         self.with_pipeline_cache(|cache| {
@@ -340,7 +340,7 @@ impl Gpu {
     /// is kept too, never destroyed, so no frame in flight has to be waited for.
     pub(super) fn ensure_osd_format(&mut self) -> Res<()> {
         let wanted = self.overlay_format();
-        let linear = self.quality_enabled;
+        let linear = self.uses_linear_overlay();
         let Some(osd) = self.osd.as_mut() else {
             return Ok(());
         };
@@ -533,7 +533,7 @@ impl Gpu {
     /// Whether the interface items are drawn after encoding (see [`OsdGpu::interface`]). On an
     /// HDR swapchain they stay on the linear canvas, converted like subtitles.
     pub(super) fn interface_after_encode(&self) -> bool {
-        self.quality_enabled && self.sc.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+        self.uses_linear_overlay() && self.sc.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
     }
     pub(super) fn has_linear_overlay(&self, overlay: Option<&[u32]>) -> bool {
         !self.subtitle_frame.images.is_empty()
@@ -542,7 +542,8 @@ impl Gpu {
     }
     fn osd_params(&self, kinds: u32) -> [f32; 6] {
         let e = self.sc.extent;
-        let video_height = if let Some(q) = self.quality.as_ref().filter(|_| self.quality_enabled) {
+        let video_height =
+            if let Some(q) = self.quality.as_ref().filter(|_| self.uses_linear_overlay()) {
             q.pipeline.settings().output[1] as f32
         } else {
             self.video.as_ref().map_or(e.height as f32, |v| {
@@ -740,7 +741,7 @@ impl Gpu {
                     &self.device,
                     cb,
                     image,
-                    if self.quality_enabled {
+                    if self.uses_linear_overlay() {
                         (
                             vk::ImageLayout::GENERAL,
                             vk::PipelineStageFlags2::COMPUTE_SHADER
@@ -835,7 +836,7 @@ impl Gpu {
                         vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     ),
-                    if self.quality_enabled {
+                    if self.uses_linear_overlay() {
                         (
                             vk::ImageLayout::GENERAL,
                             vk::PipelineStageFlags2::COMPUTE_SHADER,
@@ -849,7 +850,7 @@ impl Gpu {
                         )
                     },
                 );
-            } else if !self.quality_enabled {
+            } else if !self.uses_linear_overlay() {
                 barrier(
                     &self.device,
                     cb,

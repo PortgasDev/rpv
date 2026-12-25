@@ -64,7 +64,7 @@ pub(super) fn build_shared_rife(
         internal_scale: 0,
         canvas_only: false,
     };
-    let rife = rpv_nn::Rife::new_with_options_and_bank(
+    let rife = rpv_nn::Rife::new_with_options_and_bank_cancellable(
         owner.clone(),
         manifest,
         hash,
@@ -73,6 +73,7 @@ pub(super) fn build_shared_rife(
         vram_budget,
         options,
         shared_bank,
+        Some(stop),
     )
     .map_err(e)?;
     closing()?;

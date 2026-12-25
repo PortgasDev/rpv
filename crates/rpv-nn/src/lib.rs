@@ -97,13 +97,17 @@ const ALIGN: u64 = 256;
 #[derive(Debug)]
 pub enum Error {
     Sha256Mismatch,
+    Cancelled,
     Invalid(String),
     TooLarge { needed: u64, budget: u64 },
     Vulkan(ash::vk::Result),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Cancelled => f.write_str("cancelled"),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl std::error::Error for Error {}
@@ -115,6 +119,7 @@ impl From<ash::vk::Result> for Error {
 impl From<rpv_image_vk::Error> for Error {
     fn from(e: rpv_image_vk::Error) -> Self {
         match e {
+            rpv_image_vk::Error::Cancelled => Self::Cancelled,
             rpv_image_vk::Error::Vulkan(r) => Self::Vulkan(r),
             other => Self::Invalid(other.to_string()),
         }

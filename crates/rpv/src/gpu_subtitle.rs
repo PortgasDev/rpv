@@ -289,7 +289,7 @@ impl Gpu {
     /// mask store stays, so nothing is reallocated or waited on.
     pub(super) fn ensure_subtitle_format(&mut self) -> Res<()> {
         let wanted = self.overlay_format();
-        let linear = self.quality_enabled;
+        let linear = self.uses_linear_overlay();
         let Some(s) = self.subtitles.as_mut() else {
             self.subtitles = Some(self.create_subtitles()?);
             self.subtitle_dirty = true;
@@ -353,7 +353,7 @@ impl Gpu {
                 layout: vk::PipelineLayout::null(),
                 pipeline: vk::Pipeline::null(),
                 format: self.overlay_format(),
-                linear: self.quality_enabled,
+                linear: self.uses_linear_overlay(),
                 spare: vec![],
                 uploaded_bytes: 0,
                 frame: Frame::default(),
@@ -405,21 +405,14 @@ impl Gpu {
             // Storage and staging buffers stay unallocated (0 B) until the first subtitle frame
             // arrives, then grow geometrically from 4 MiB up to `LIMIT` (128 MiB).
             self.with_pipeline_cache(|cache| -> Res<()> {
-                out.pipeline = pipeline(
-                    &self.device,
-                    cache,
-                    out.layout,
-                    self.quality_enabled,
-                    out.format,
-                )?;
+                let linear = self.uses_linear_overlay();
+                out.pipeline = pipeline(&self.device, cache, out.layout, linear, out.format)?;
                 // Prebuilt here, before the media clock: turning the 2x network on or off flips the
                 // canvas between fp16 and fp32, and compiling then cost a visible pause.
-                if let Some(other) =
-                    super::osd::other_linear(out.format).filter(|_| self.quality_enabled)
-                {
+                if let Some(other) = super::osd::other_linear(out.format).filter(|_| linear) {
                     out.spare = vec![(
-                        (other, self.quality_enabled),
-                        pipeline(&self.device, cache, out.layout, self.quality_enabled, other)?,
+                        (other, linear),
+                        pipeline(&self.device, cache, out.layout, linear, other)?,
                     )];
                 }
                 Ok(())

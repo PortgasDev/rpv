@@ -668,7 +668,7 @@ impl Gpu {
         self.prepare_classic_video(frame)
     }
 
-    fn prepare_classic_video(&mut self, frame: &Frame) -> Res<()> {
+    pub(super) fn prepare_classic_video(&mut self, frame: &Frame) -> Res<()> {
         let rotation = frame.rotation_degrees();
         let [width, height] =
             rpv::display_shape::rotated_dimensions([frame.width(), frame.height()], rotation);
@@ -720,15 +720,67 @@ impl Gpu {
         self.still = false;
         self.black_drawn = false;
         if self.quality_enabled && frame.rotation_degrees() == 0 {
-            let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
-            if drawn.is_err()
-                && let Some(q) = self.quality.as_mut()
-            {
-                q.pipeline.forget_shift();
+            self.poll_quality_shader_job();
+            let progressive = if self.quality.is_none() {
+                self.inspect_quality_key(frame, 0, allow_gentle_cleanup)
+                    .ok()
+                    .filter(|(key, _)| self.can_compile_quality_async(&key.settings))
+                    .map(|(key, _)| key.settings)
+            } else {
+                None
+            };
+            if let Some(settings) = progressive {
+                self.start_quality_shader_job(settings);
+                let was_linear = self.uses_linear_overlay();
+                self.quality_progressive_active = true;
+                self.quality_rotated = false;
+                if was_linear != self.uses_linear_overlay() {
+                    self.ensure_osd_format()?;
+                    if let Err(e) = self.ensure_subtitle_format() {
+                        eprintln!("rpv: subtitle pipeline format: {e}");
+                    }
+                    self.overlay_dirty = true;
+                    self.subtitle_dirty = true;
+                }
+            } else {
+                if self.quality_progressive_active || self.quality_rotated {
+                    let was_linear = self.uses_linear_overlay();
+                    self.quality_progressive_active = false;
+                    self.quality_rotated = false;
+                    self.wait_all_fences()?;
+                    self.destroy_video();
+                    self.video_pts = None;
+                    if was_linear != self.uses_linear_overlay() {
+                        self.ensure_osd_format()?;
+                        if let Err(e) = self.ensure_subtitle_format() {
+                            eprintln!("rpv: subtitle pipeline format: {e}");
+                        }
+                        self.overlay_dirty = true;
+                        self.subtitle_dirty = true;
+                    }
+                    self.must_present = true;
+                }
+                let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
+                if drawn.is_err()
+                    && let Some(q) = self.quality.as_mut()
+                {
+                    q.pipeline.forget_shift();
+                }
+                return drawn;
             }
-            return drawn;
+        } else {
+            let was_linear = self.uses_linear_overlay();
+            self.quality_rotated = self.quality_enabled && frame.rotation_degrees() != 0;
+            self.quality_progressive_active = false;
+            if was_linear != self.uses_linear_overlay() {
+                self.ensure_osd_format()?;
+                if let Err(e) = self.ensure_subtitle_format() {
+                    eprintln!("rpv: subtitle pipeline format: {e}");
+                }
+                self.overlay_dirty = true;
+                self.subtitle_dirty = true;
+            }
         }
-        self.quality_rotated = self.quality_enabled;
         let f = self.frame;
         self.wait_slot_fence(f)?;
         self.quality_neural.camera_rife.in_flight_video[f].clear();
@@ -1528,7 +1580,7 @@ impl Gpu {
     }
     /// Diagnostic readback of the actual interpolation output before subtitles.
     pub fn interp_picture(&self) -> Res<Option<(Vec<u8>, [u32; 2])>> {
-        if self.quality_enabled && !self.quality_rotated {
+        if self.uses_linear_overlay() {
             return self.encoded_picture();
         }
         let Some(v) = &self.video else {

@@ -903,6 +903,19 @@ impl Motion {
         height: u32,
         interval_ns: u64,
     ) -> Result<Self> {
+        Self::new_cancellable(ctx, width, height, interval_ns, None)
+    }
+
+    pub fn new_cancellable(
+        ctx: &Arc<DeviceContext>,
+        width: u32,
+        height: u32,
+        interval_ns: u64,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Invalid("cancelled".into()));
+        }
         let scale = Self::scale_for(width, height);
         let flow_extent = Self::flow_extent(width, height, scale);
         // 4x4 vectors, bilinear between them: 6x faster than 1x1 and steadier on camera motion.
@@ -912,7 +925,7 @@ impl Motion {
             .optical_flow
             .filter(|_| std::env::var_os("RPV_TEST_NO_OPTICAL_FLOW").is_none());
         let Some((flow_family, _)) = accelerator else {
-            return Self::init(ctx, width, height, scale, grid, None, true);
+            return Self::init(ctx, width, height, scale, grid, None, true, stop);
         };
         // Measured 12/11 on the 3080 Ti, both directions, per million flow pixels.
         let pixels = flow_extent.width as f64 * flow_extent.height as f64 / 1e6;
@@ -955,14 +968,27 @@ impl Motion {
             grid,
             Some((of, session, flow_commands)),
             true,
+            stop,
         )
     }
 
     /// Lightweight engine for frame-pair luma differences only (`rife2x` / `camera_rife`): requires
     /// no optical flow hardware or queue and skips vector/pyramid allocations.
     pub fn new_diff_only(ctx: &Arc<DeviceContext>, width: u32, height: u32) -> Result<Self> {
+        Self::new_diff_only_cancellable(ctx, width, height, None)
+    }
+
+    pub fn new_diff_only_cancellable(
+        ctx: &Arc<DeviceContext>,
+        width: u32,
+        height: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Invalid("cancelled".into()));
+        }
         let scale = Self::scale_for(width, height);
-        Self::init(ctx, width, height, scale, 4, None, false)
+        Self::init(ctx, width, height, scale, 4, None, false, stop)
     }
 
     fn flow_extent(width: u32, height: u32, scale: u32) -> vk::Extent2D {
@@ -1006,6 +1032,7 @@ impl Motion {
             CommandPool,
         )>,
         estimate: bool,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         let flow_extent = Self::flow_extent(width, height, scale);
         let compute = CommandPool::new(ctx, ctx.compute_family)?;
@@ -1036,7 +1063,10 @@ impl Motion {
         let stats_readback =
             Buffer::new(ctx, stats_bytes, vk::BufferUsageFlags::TRANSFER_DST, None)?;
         let diff_only = of.is_none() && !estimate;
-        let resources = Self::create_pipelines(ctx, width, diff_only)?;
+        let resources = Self::create_pipelines(ctx, width, diff_only, stop)?;
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Invalid("cancelled".into()));
+        }
         let mut m = Self {
             ctx: ctx.clone(),
             of,
@@ -1115,7 +1145,11 @@ impl Motion {
         ctx: &Arc<DeviceContext>,
         width: u32,
         diff_only: bool,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Arc<MotionPipelines>> {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Invalid("cancelled".into()));
+        }
         let linear_sampler = unsafe {
             ctx.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -1430,6 +1464,9 @@ impl Motion {
             jobs.sort_by_key(|&(index, _)| !matches!(index, SYNTH_LUMA | SYNTH_CHROMA));
             let mut decoded_words = Vec::with_capacity(jobs.len());
             for &(_, (bytes, _, patch_fp16)) in &jobs {
+                if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Err(Error::Invalid("cancelled".into()));
+                }
                 let mut words = rpv_image_vk::decompress_spv(bytes)
                     .map_err(|e| Error::Invalid(format!("motion shader decompress: {e}")))?;
                 if patch_fp16 {
@@ -1450,10 +1487,11 @@ impl Motion {
                     },
                 )
                 .collect();
-            let built = rpv_image_vk::production::compile_compute_pipelines_cached(
+            let built = rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
                 ctx.as_ref(),
                 &specs,
                 true,
+                stop,
             )
             .map_err(|e| Error::Invalid(format!("motion pipeline build: {e}")))?;
             for (&(index, _), pipeline) in jobs.iter().zip(built) {

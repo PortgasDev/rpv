@@ -6332,6 +6332,7 @@ impl ApplicationHandler for App {
             self.opts.gpu.as_deref(),
         ) {
             Ok(mut g) => {
+                g.set_quality_sync_open(self.opts.dump_frame.is_some());
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
                 // Hyprland maps a fullscreen request tiled and sends the fullscreen size only
                 // after the first buffer: a black one, so the first picture is built at that size.
@@ -7553,11 +7554,37 @@ fn main() -> ExitCode {
     }
     app.pending_open = None;
     app.playback = None;
-    app.interp.release();
-    app.gpu = None; // drain the GPU before the window goes away
+    app.interp.signal_stop();
+    if let Some(gpu) = &app.gpu {
+        gpu.signal_stop();
+    }
+    let exit_started = Instant::now();
     // The sound fades out instead of being cut when the process ends.
     rpv::audio::wait_for_stopped_outputs();
     let flushed = app.log.as_mut().map_or(Ok(()), |l| l.flush());
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    let exit_budget = Duration::from_millis(80);
+    while (app.interp.building()
+        || app
+            .gpu
+            .as_ref()
+            .is_some_and(gpu::Gpu::has_compiling_workers))
+        && exit_started.elapsed() < exit_budget
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let workers_stuck = app.interp.building()
+        || app
+            .gpu
+            .as_ref()
+            .is_some_and(gpu::Gpu::has_compiling_workers);
+    let has_error = result.is_err() || app.error.is_some() || flushed.is_err();
+    if should_fast_exit(workers_stuck, app.relaunch_on_exit.is_some(), has_error) {
+        fast_exit_process(0);
+    }
+    app.interp.release();
+    app.gpu = None; // drain the GPU before the window goes away
     if let Some(path) = app.relaunch_on_exit.take()
         && let Err(e) = rpv::update::relaunch_appimage(&path)
     {
@@ -7577,6 +7604,40 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         _ => ExitCode::SUCCESS,
+    }
+}
+
+fn should_fast_exit(workers_stuck: bool, has_relaunch: bool, has_error: bool) -> bool {
+    workers_stuck && !has_relaunch && !has_error
+}
+
+fn fast_exit_process(code: i32) -> ! {
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code);
+    }
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn TerminateProcess(handle: isize, exit_code: u32) -> i32;
+        }
+        TerminateProcess(GetCurrentProcess(), code as u32);
+        std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod fast_exit_tests {
+    use super::should_fast_exit;
+
+    #[test]
+    fn fast_exit_only_triggers_when_workers_stuck_without_relaunch_or_error() {
+        assert!(should_fast_exit(true, false, false));
+        assert!(!should_fast_exit(false, false, false));
+        assert!(!should_fast_exit(true, true, false));
+        assert!(!should_fast_exit(true, false, true));
+        assert!(!should_fast_exit(true, true, true));
     }
 }
 

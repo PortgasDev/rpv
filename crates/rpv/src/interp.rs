@@ -384,7 +384,12 @@ pub trait Invented {
     ) -> Option<GpuFrame>;
 }
 
-type MotionBuild = std::thread::JoinHandle<rpv_core::Result<Motion>>;
+struct MotionBuild {
+    thread: std::thread::JoinHandle<rpv_core::Result<Motion>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    size: (u32, u32),
+    diff_only: bool,
+}
 
 struct EncodedDump {
     dir: PathBuf,
@@ -449,7 +454,7 @@ pub struct Interp {
     motion: Option<Motion>,
     /// The engine being built on another thread for a size: its shaders compile while the first
     /// picture's do. Nothing is interpolated until it is in.
-    building: Option<(MotionBuild, (u32, u32), bool)>,
+    building: Option<MotionBuild>,
     /// The device `motion` (or the one being built) was built on.
     device: Option<Arc<DeviceContext>>,
     size: (u32, u32),
@@ -550,7 +555,13 @@ impl Interp {
     pub fn building(&self) -> bool {
         self.building
             .as_ref()
-            .is_some_and(|(build, _, _)| !build.is_finished())
+            .is_some_and(|b| !b.thread.is_finished())
+    }
+    /// Signals an active background motion build to cancel unstarted shader compilations.
+    pub fn signal_stop(&self) {
+        if let Some(b) = &self.building {
+            b.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     /// What a draw of a new picture costs on the device, the image graph included, and the
     /// network slice every refresh carries: each built picture is one draw, so they are built
@@ -642,8 +653,9 @@ impl Interp {
     }
     /// Waits for the engine being built and drops it: its thread holds the device.
     fn drop_building(&mut self) {
-        if let Some((build, _, _)) = self.building.take() {
-            let _ = build.join();
+        if let Some(build) = self.building.take() {
+            build.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = build.thread.join();
         }
     }
     /// Takes in the engine built on another thread once it is done (`wait`: waits for it).
@@ -651,16 +663,26 @@ impl Interp {
         if !self
             .building
             .as_ref()
-            .is_some_and(|(build, _, _)| wait || build.is_finished())
+            .is_some_and(|b| wait || b.thread.is_finished())
         {
             return Ok(());
         }
-        let (build, size, _) = self.building.take().unwrap();
+        let build = self.building.take().unwrap();
+        let was_stopping = build.stop.load(std::sync::atomic::Ordering::Relaxed);
         let motion = build
+            .thread
             .join()
-            .map_err(|_| rpv_core::Error::Invalid("motion engine build panicked".into()))??;
+            .map_err(|_| rpv_core::Error::Invalid("motion engine build panicked".into()))?;
+        let motion = match motion {
+            Ok(m) => m,
+            Err(e) if was_stopping => {
+                let _ = e;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         self.motion = Some(motion);
-        self.size = size;
+        self.size = build.size;
         self.reset();
         Ok(())
     }
@@ -1696,9 +1718,11 @@ impl Interp {
         };
         if self.motion.is_none() || self.size != size {
             self.motion = None;
-            if self.building.as_ref().is_some_and(|(_, s, diff_only)| {
-                *s != size || (*diff_only && !self.rife2x && !self.camera_rife)
-            }) {
+            if self
+                .building
+                .as_ref()
+                .is_some_and(|b| b.size != size || (b.diff_only && !self.rife2x && !self.camera_rife))
+            {
                 self.drop_building();
             }
             // The flow's quality level follows the time between source pictures.
@@ -1719,16 +1743,32 @@ impl Interp {
                     model.map(GpuFrame::extent),
                     self.rife2x || self.camera_rife,
                 );
-                let build = std::thread::spawn(move || {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let worker_stop = std::sync::Arc::clone(&stop);
+                let thread = std::thread::spawn(move || {
                     let mut motion = if diff_only {
-                        Motion::new_diff_only(&device, size.0, size.1)?
+                        Motion::new_diff_only_cancellable(&device, size.0, size.1, Some(&worker_stop))?
                     } else {
-                        Motion::new(&device, size.0, size.1, source_ns)?
+                        Motion::new_cancellable(
+                            &device,
+                            size.0,
+                            size.1,
+                            source_ns,
+                            Some(&worker_stop),
+                        )?
                     };
+                    if worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(rpv_core::Error::Invalid("cancelled".into()));
+                    }
                     motion.prepare(ten, decoded)?;
                     Ok(motion)
                 });
-                self.building = Some((build, size, diff_only));
+                self.building = Some(MotionBuild {
+                    thread,
+                    stop,
+                    size,
+                    diff_only,
+                });
                 self.device = Some(ctx.clone());
             }
             // Not built yet: this frame is fed once it is.
