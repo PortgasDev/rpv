@@ -4438,7 +4438,6 @@ impl Gpu {
                         shared.rife.record_instant_range(run_gen, cb, t, half1)?;
                     }
                     cr.half1_gen = cr.half1_gen.wrapping_add(1);
-                    cr.half1_submitted_at = Some(std::time::Instant::now());
                     (
                         camera_rife::PendingSliceKind::InstantHalf1 {
                             pair: active,

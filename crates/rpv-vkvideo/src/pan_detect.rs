@@ -862,9 +862,19 @@ impl PanDetector {
             && out.dir_quad_ok >= 3
             && out.a_still_bg <= 0.03
             && wdiff_med <= 0.45 * mad.max(0.5);
-        let spatial_ok = out.a_still_bg <= self.cfg.still_bg_max
-            && out.a_still_bg_lowtex <= self.cfg.still_bg_lowtex_max
-            && (primary_ok || parallax_ok);
+        // Strong multi-quadrant camera pans can retain a static painted wall on one side (~20-30%
+        // of cells) once FP16 removes INT8 DC bias on zero-flow backdrop cells.
+        let strong_pan_static_wall = primary_ok
+            && m_cam >= 6.0
+            && mad >= 5.0
+            && out.inlier_frac_25 >= 0.45
+            && out.quad_ok_25 >= 3
+            && out.a_still_bg <= 0.30
+            && out.a_still_bg_lowtex <= 0.36;
+        let still_ok = (out.a_still_bg <= self.cfg.still_bg_max
+            && out.a_still_bg_lowtex <= self.cfg.still_bg_lowtex_max)
+            || strong_pan_static_wall;
+        let spatial_ok = still_ok && (primary_ok || parallax_ok);
         let pair_pan = motion_ok && spatial_ok;
         out.pair_pan = pair_pan;
 
@@ -1490,5 +1500,59 @@ mod tests {
             (du_center - 0.8).abs() < 0.05 && dv_center.abs() < 0.05,
             "h_cam center=({du_center}, {dv_center})"
         );
+    }
+
+    #[test]
+    fn strong_vertical_pan_with_static_wall_detects_in_fp16_distribution() {
+        // Mirrors gnosia_677 under FP16 flow: -17 px/frame vertical pan across 3-4 quadrants
+        // with a static painted left wall (~26% textured and ~34% lowtex zero-flow cells).
+        let (iw, ih) = (1920u32, 1080u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+        let cells = make_grid(gw, gh, iw, ih, |cx, cy, xn, yn| {
+            let static_wall = cx < gw * 26 / 100;
+            let lowtex_still = cx >= gw * 26 / 100 && cx < gw * 34 / 100 && cy % 2 == 0;
+            if static_wall {
+                sim_cell(0.0, 0.0, 0.0, 0.0, xn, yn, 1.0, 0.5)
+            } else if lowtex_still {
+                let mut c = sim_cell(0.0, 0.0, 0.0, 0.0, xn, yn, 1.0, 0.5);
+                c.tex_grad = 1.2;
+                c
+            } else {
+                sim_cell(0.0, -17.0, 0.0, 0.0, xn, yn, 14.0, 1.1)
+            }
+        });
+        let mut det = PanDetector::new(PanConfig::default());
+        let e1 = det.detect_pair(&cells, gw, gh, iw, ih);
+        let e2 = det.detect_pair(&cells, gw, gh, iw, ih);
+        assert!(
+            e1.a_still_bg > 0.18 && e1.a_still_bg_lowtex > 0.26,
+            "test must exceed base still-bg thresholds: e1={e1:?}"
+        );
+        assert!(e1.pair_pan && e2.is_pan, "e1={e1:?} e2={e2:?}");
+        assert!(e2.quad_ok_25 >= 3 && e2.inlier_frac_25 >= 0.45, "e2={e2:?}");
+    }
+
+    #[test]
+    fn static_camera_with_half_zero_flow_backdrop_is_rejected() {
+        // Negative control: moving foreground across >=50% static zero-flow backdrop must stay rejected.
+        let (iw, ih) = (1920u32, 1080u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+        let cells = make_grid(gw, gh, iw, ih, |cx, cy, xn, yn| {
+            let static_bg = cx < gw / 2;
+            let lowtex_bg = cx >= gw / 2 && cx < gw * 55 / 100 && cy % 2 == 0;
+            if static_bg {
+                sim_cell(0.0, 0.0, 0.0, 0.0, xn, yn, 1.0, 0.5)
+            } else if lowtex_bg {
+                let mut c = sim_cell(0.0, 0.0, 0.0, 0.0, xn, yn, 1.0, 0.5);
+                c.tex_grad = 1.2;
+                c
+            } else {
+                sim_cell(0.0, -17.0, 0.0, 0.0, xn, yn, 14.0, 1.1)
+            }
+        });
+        let mut det = PanDetector::new(PanConfig::default());
+        let e1 = det.detect_pair(&cells, gw, gh, iw, ih);
+        let e2 = det.detect_pair(&cells, gw, gh, iw, ih);
+        assert!(!e1.pair_pan && !e2.is_pan, "e1={e1:?} e2={e2:?}");
     }
 }

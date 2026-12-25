@@ -789,26 +789,63 @@ impl Interp {
         self.last_taps = 1;
         self.encoded_dump_tag = None;
         self.lock_shift = None;
-        let built_ago = self.built_ago.take().map(|n| n + 1);
         if held {
+            let _ = self.built_ago.take();
             self.stride.note_hold(interval_ns);
             return (None, Kind::HoldOff);
         }
         let Some(frame_a) = media.current.as_ref() else {
+            let _ = self.built_ago.take();
             return (None, Kind::HoldGap);
         };
         let Some(frame_b) = media.upcoming().next() else {
+            let _ = self.built_ago.take();
             return (None, Kind::HoldGap);
         };
         let to_ns = |f: &Frame| (seconds(f.pts(), media.time_base) * 1e9).round() as i64;
         let (a_ns, b_ns) = input
             .span
             .unwrap_or_else(|| (to_ns(frame_a), to_ns(frame_b)));
+        self.poll_and_pick_camera_rife_pair(
+            a_ns,
+            b_ns,
+            (frame_a.identity(), frame_b.identity()),
+            frame_a.width(),
+            frame_a.height(),
+            media.time_base,
+            t,
+            interval_ns,
+            false,
+            input,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_and_pick_camera_rife_pair(
+        &mut self,
+        a_ns: i64,
+        b_ns: i64,
+        pair_ids: (u64, u64),
+        width: u32,
+        height: u32,
+        time_base: rpv_core::Rational,
+        t: f64,
+        interval_ns: u64,
+        held: bool,
+        input: CameraRifeInput,
+    ) -> (Option<CameraRifeSynth>, Kind) {
+        self.proof_pause = std::time::Duration::ZERO;
+        self.last_taps = 1;
+        self.encoded_dump_tag = None;
+        self.lock_shift = None;
+        let built_ago = self.built_ago.take().map(|n| n + 1);
+        if held {
+            self.stride.note_hold(interval_ns);
+            return (None, Kind::HoldOff);
+        }
         let t_ns = (t * 1e9).round() as i64;
-        let pair = input
-            .pan_pair
-            .unwrap_or((frame_a.identity(), frame_b.identity()));
-        let pixels = f64::from(frame_a.width()) * f64::from(frame_a.height());
+        let pair = input.pan_pair.unwrap_or(pair_ids);
+        let pixels = f64::from(width) * f64::from(height);
         let min_floor = if input.no_coop || (pixels > 1920.0 * 1080.0 && interval_ns <= 10_000_000)
         {
             2
@@ -888,7 +925,7 @@ impl Interp {
         let t_frac = ((t_ns - a_ns) as f64 / (b_ns - a_ns).max(1) as f64)
             .clamp(1.0 / 128.0, 127.0 / 128.0) as f32;
         let pts = ((a_ns + ((b_ns - a_ns) as f64 * f64::from(t_frac)).round() as i64) as f64 / 1e9
-            * (media.time_base.den as f64 / media.time_base.num.max(1) as f64))
+            * (time_base.den as f64 / time_base.num.max(1) as f64))
             .round() as i64;
         if let Some(enc) = self.encoded_dump.as_mut()
             && enc.want(a_ns, b_ns, t_ns)
@@ -3544,31 +3581,183 @@ mod rife2x_tests {
 
     #[test]
     fn camera_rife_dup_hold_and_24fps_boundary_t_frac_are_monotonic() {
-        // Simulate 24 fps (41.708 ms) at 166.35 Hz (6.011 ms) across 10 unshifted boundaries.
+        // Drive the real Interp state machine at 166.35 Hz (6.011 ms) across 24 fps (41.708 ms).
         let frame_ns = 41_708_333i64;
-        let refresh_ns = 6_011_422i64;
-        let mut last_t = 0.0f64;
-        let mut steps_ms = Vec::new();
+        let refresh_ns = 6_011_422u64;
+        let tb = rpv_core::Rational {
+            num: 1,
+            den: 1_000_000,
+        };
+        let base_input = |pair: (u64, u64)| CameraRifeInput {
+            pan_pair: Some(pair),
+            is_pan: true,
+            is_dup: false,
+            is_cut: false,
+            run: 3,
+            m_cam: 6.0,
+            sigma_bg: 0.5,
+            h_cam_xy: [6.0, 0.0],
+            rep_ready: true,
+            no_coop: false,
+            last_was_sliced: false,
+            pair_ready: true,
+            span: None,
+            canon_pair_a: Some(pair.0),
+        };
+
+        let mut interp = Interp::new(Mode::Camera);
+        let mut last_cont_ms = 0.0f64;
+        let mut last_pts = -1i64;
+        let mut last_idx = -1i64;
+        let mut last_t_in_pair = 0.0f32;
         let mut t_ns = 0i64;
-        for _ in 0..75 {
+        let ideal = refresh_ns as f64 / 1e6;
+
+        for i in 0..75 {
             let idx = t_ns / frame_ns;
             let a_ns = idx * frame_ns;
             let b_ns = (idx + 1) * frame_ns;
-            let t_frac =
-                ((t_ns - a_ns) as f64 / (b_ns - a_ns) as f64).clamp(1.0 / 128.0, 127.0 / 128.0);
-            let cont_ms = (a_ns as f64 + t_frac * (b_ns - a_ns) as f64) / 1e6;
-            if t_ns > 0 {
-                steps_ms.push(cont_ms - last_t);
-            }
-            last_t = cont_ms;
-            t_ns += refresh_ns;
-        }
-        let ideal = refresh_ns as f64 / 1e6;
-        for (i, &s) in steps_ms.iter().enumerate() {
-            assert!(
-                s > 0.0 && (s - ideal).abs() < 0.75,
-                "step {i}: {s:.3} ms diverges from ideal {ideal:.3} ms"
+            let pair = (100 + idx as u64, 101 + idx as u64);
+            let (cs_opt, kind) = interp.poll_and_pick_camera_rife_pair(
+                a_ns,
+                b_ns,
+                pair,
+                1920,
+                1080,
+                tb,
+                t_ns as f64 / 1e9,
+                refresh_ns,
+                false,
+                base_input(pair),
             );
+            assert_eq!(kind, Kind::Interp, "refresh {i}");
+            let cs = cs_opt.expect("CameraRifeSynth");
+            assert!(
+                cs.pts > last_pts,
+                "refresh {i}: pts {} <= {}",
+                cs.pts,
+                last_pts
+            );
+            if idx == last_idx {
+                assert!(
+                    cs.t > last_t_in_pair,
+                    "refresh {i}: t {} <= {}",
+                    cs.t,
+                    last_t_in_pair
+                );
+            }
+            let cont_ms = (a_ns as f64 + f64::from(cs.t) * (b_ns - a_ns) as f64) / 1e6;
+            if i > 0 {
+                let step_ms = cont_ms - last_cont_ms;
+                assert!(
+                    step_ms > 0.0 && (step_ms - ideal).abs() < 0.75,
+                    "step {i}: {step_ms:.3} ms diverges from ideal {ideal:.3} ms"
+                );
+            }
+            last_cont_ms = cont_ms;
+            last_pts = cs.pts;
+            last_idx = idx;
+            last_t_in_pair = cs.t;
+            t_ns += refresh_ns as i64;
         }
+
+        // State transitions through the real state machine.
+        let p = (500, 501);
+        let (o, k) = interp.poll_and_pick_camera_rife_pair(
+            0,
+            frame_ns,
+            p,
+            1920,
+            1080,
+            tb,
+            0.01,
+            refresh_ns,
+            true,
+            base_input(p),
+        );
+        assert!(o.is_none() && k == Kind::HoldOff, "held -> ({o:?}, {k:?})");
+
+        let mut cut = base_input(p);
+        cut.is_cut = true;
+        let (o, k) = interp.poll_and_pick_camera_rife_pair(
+            0, frame_ns, p, 1920, 1080, tb, 0.01, refresh_ns, false, cut,
+        );
+        assert!(o.is_none() && k == Kind::HoldCut, "cut -> ({o:?}, {k:?})");
+
+        let mut dup = base_input(p);
+        dup.is_dup = true;
+        let (o, k) = interp.poll_and_pick_camera_rife_pair(
+            0, frame_ns, p, 1920, 1080, tb, 0.01, refresh_ns, false, dup,
+        );
+        assert!(o.is_none() && k == Kind::HoldDup, "dup -> ({o:?}, {k:?})");
+
+        let mut hold = base_input(p);
+        hold.is_pan = false;
+        let (o, k) = interp.poll_and_pick_camera_rife_pair(
+            0, frame_ns, p, 1920, 1080, tb, 0.01, refresh_ns, false, hold,
+        );
+        assert!(
+            o.is_none() && k == Kind::Source,
+            "non-pan -> ({o:?}, {k:?})"
+        );
+
+        let mut late = base_input(p);
+        late.pair_ready = false;
+        let (o, k) = interp.poll_and_pick_camera_rife_pair(
+            0, frame_ns, p, 1920, 1080, tb, 0.01, refresh_ns, false, late,
+        );
+        assert!(o.is_none() && k == Kind::LatePair, "late -> ({o:?}, {k:?})");
+
+        // Stride-2 reuse & handover: no_coop=true forces stride 2.
+        let mut s2 = Interp::new(Mode::Camera);
+        let mut s2_in = base_input((900, 901));
+        s2_in.no_coop = true;
+        let (f1, k1) = s2.poll_and_pick_camera_rife_pair(
+            0,
+            frame_ns,
+            (900, 901),
+            1920,
+            1080,
+            tb,
+            0.006,
+            refresh_ns,
+            false,
+            s2_in,
+        );
+        let f1 = f1.expect("first stride-2 synth");
+        assert_eq!(k1, Kind::Interp);
+        assert_eq!(f1.stride, 2);
+
+        let (f2, k2) = s2.poll_and_pick_camera_rife_pair(
+            0,
+            frame_ns,
+            (900, 901),
+            1920,
+            1080,
+            tb,
+            0.012,
+            refresh_ns,
+            false,
+            s2_in,
+        );
+        let f2 = f2.expect("reused stride-2 synth");
+        assert_eq!(k2, Kind::Interp);
+        assert_eq!(f2.id, f1.id, "second refresh must reuse stride-2 synth");
+
+        let (f3, k3) = s2.poll_and_pick_camera_rife_pair(
+            0,
+            frame_ns,
+            (900, 901),
+            1920,
+            1080,
+            tb,
+            0.018,
+            refresh_ns,
+            false,
+            s2_in,
+        );
+        let f3 = f3.expect("rebuilt stride-2 synth");
+        assert_eq!(k3, Kind::Interp);
+        assert_ne!(f3.id, f1.id, "third refresh must rebuild stride-2 synth");
     }
 }

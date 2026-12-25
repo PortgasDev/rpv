@@ -1043,7 +1043,7 @@ pub(super) struct CameraRife {
     pub(super) pending_slice: Option<PendingSliceKind>,
     pub(super) half1_done: Option<((u64, u64), f32)>,
     pub(super) half1_gen: u64,
-    pub(super) half1_submitted_at: Option<std::time::Instant>,
+    /// Conservative GPU estimate for `InstantHalf1` (ns) until GPU timestamps measure it directly.
     pub(super) half1_est_ns: u64,
     pub(super) last_pan: Option<PanReport>,
     pub(super) last_est: PanEstimate,
@@ -1091,7 +1091,6 @@ impl Default for CameraRife {
             pending_slice: None,
             half1_done: None,
             half1_gen: 0,
-            half1_submitted_at: None,
             half1_est_ns: 900_000,
             last_pan: None,
             last_est: PanEstimate::default(),
@@ -1141,7 +1140,6 @@ impl CameraRife {
         self.pending_slice = None;
         self.half1_done = None;
         self.half1_gen = self.half1_gen.wrapping_add(1);
-        self.half1_submitted_at = None;
         self.last_pan = None;
         self.last_est = PanEstimate::default();
         self.last_finished_pan = false;
@@ -1350,16 +1348,6 @@ impl CameraRife {
                 }
             }
             PendingSliceKind::InstantHalf1 { pair, t, half1_gen } => {
-                if let Some(started) = self.half1_submitted_at.take() {
-                    let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    if elapsed > 0 {
-                        self.half1_est_ns = if self.half1_est_ns == 0 {
-                            elapsed
-                        } else {
-                            (self.half1_est_ns * 3 + elapsed) / 4
-                        };
-                    }
-                }
                 if half1_gen == self.half1_gen
                     && self.active_pair() == Some(pair)
                     && self.stage == PairStage::Ready

@@ -2588,7 +2588,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let (g1, s1) = r.push(false);
         r.run(q, f, g1, s1)?;
         r.confirm(g1);
-        let (inst_samples, _) = timed(gpu, 1, 20, 100, false, &mut |cb, queries| {
+        let (inst_samples, after_idle_ms) = timed(gpu, 1, 20, 100, true, &mut |cb, queries| {
             unsafe {
                 gpu.device
                     .cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
@@ -2602,6 +2602,29 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             }
             Ok(())
         })?;
+        // 15-frame post-2s-idle ramp on the exact same record_instant path.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let (cold_ramp_samples, _) = timed(gpu, 1, 0, 15, false, &mut |cb, queries| {
+            unsafe {
+                gpu.device
+                    .cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
+                r.record_instant(g1, cb, 0.5)?;
+                gpu.device.cmd_write_timestamp(
+                    cb,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    queries,
+                    1,
+                );
+            }
+            Ok(())
+        })?;
+        let cold_ramp_ms: Vec<f64> = cold_ramp_samples.iter().map(|s| s[0]).collect();
+        let cold_first_ms = cold_ramp_ms.first().copied().unwrap_or(f64::NAN);
+        let cold_last_ms = cold_ramp_ms.last().copied().unwrap_or(f64::NAN);
+        let cold_max_ms = cold_ramp_ms.iter().copied().fold(0.0f64, |a, b| a.max(b));
+        let no_coop = rpv_nn::coop_disabled();
+        let cold_pass = no_coop || after_idle_ms.is_some_and(|v| v.is_finite() && v <= 12.0);
+        all_ok &= cold_pass;
         let record_instant_ms = median(inst_samples.iter().map(|s| s[0]).collect());
         let ms = r.measure_steps(q, f, gpu.tick_mask.count_ones(), 20, 100)?;
         let names = r.step_names();
@@ -2612,7 +2635,6 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             .filter(|(n, _)| n.starts_with("input") || n.starts_with("block"))
             .map(|(_, m)| *m)
             .sum();
-        let no_coop = rpv_nn::coop_disabled();
         let fp16_active = gpu.coop_matrix_fp16()
             && !no_coop
             && !rpv_nn::generic_forced()
@@ -2626,6 +2648,11 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             !no_coop,
             fp16_active,
             r.allocated_bytes() >> 20
+        );
+        println!(
+            "{} 1080p cold (after 2s idle): after_2s_idle={:.3} ms (gate <= 12.00 ms) ramp15 first={cold_first_ms:.3} max={cold_max_ms:.3} last={cold_last_ms:.3} ms",
+            if cold_pass { "pass" } else { "FAIL" },
+            after_idle_ms.unwrap_or(f64::NAN),
         );
         let mut fc_rows = Vec::new();
         for &[cw, ch] in &[[2560u32, 1440u32], [3840u32, 2160u32]] {
@@ -2709,8 +2736,14 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         }
         report.insert("timing_1080p".into(), json!({
             "coop": !no_coop, "record_instant_ms": record_instant_ms,
+            "after_2s_idle_ms": after_idle_ms,
+            "cold_first_ms": cold_first_ms,
+            "cold_max_ms": cold_max_ms,
+            "cold_last_ms": cold_last_ms,
+            "cold_ramp_ms": cold_ramp_ms,
+            "cold_pass": cold_pass,
             "total_ms": total_ms, "block0_4_steps_ms": block_steps_ms,
-            "allocated_bytes": r.allocated_bytes(), "pass": timing_pass,
+            "allocated_bytes": r.allocated_bytes(), "pass": timing_pass && cold_pass,
             "steps": names.iter().zip(&ms).map(|(n, m)| json!({"name": n, "ms": m})).collect::<Vec<_>>(),
             "final_canvas": fc_rows,
         }));
