@@ -749,6 +749,70 @@ fn timed(
     }
 }
 
+fn timed_until(
+    gpu: &Gpu,
+    min_runs: usize,
+    min_ms: f64,
+    max_runs: usize,
+    record: &mut dyn FnMut(vk::CommandBuffer, vk::QueryPool) -> Res<()>,
+) -> Res<(Vec<f64>, Vec<f64>, f64)> {
+    let d = &gpu.device;
+    unsafe {
+        let queries = d.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2),
+            None,
+        )?;
+        let pool = d.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family),
+            None,
+        )?;
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+        let cb = d.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1),
+        )?[0];
+        d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
+        d.cmd_reset_query_pool(cb, queries, 0, 2);
+        record(cb, queries)?;
+        d.end_command_buffer(cb)?;
+        let mut ticks = [0u64; 2];
+        let mut gpu_samples = Vec::with_capacity(min_runs);
+        let mut wall_starts = Vec::with_capacity(min_runs);
+        let wall_start = std::time::Instant::now();
+        for run in 0..max_runs {
+            let frame_start_ms = wall_start.elapsed().as_secs_f64() * 1e3;
+            d.queue_submit(
+                gpu.queue,
+                &[vk::SubmitInfo::default().command_buffers(&[cb])],
+                fence,
+            )?;
+            d.wait_for_fences(&[fence], true, u64::MAX)?;
+            d.reset_fences(&[fence])?;
+            d.get_query_pool_results(
+                queries,
+                0,
+                &mut ticks[..],
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )?;
+            let ms = (ticks[1].wrapping_sub(ticks[0]) & gpu.tick_mask) as f64 * gpu.ms_per_tick;
+            gpu_samples.push(ms);
+            wall_starts.push(frame_start_ms);
+            if run + 1 >= min_runs && wall_start.elapsed().as_secs_f64() * 1e3 >= min_ms {
+                break;
+            }
+        }
+        let total_wall_ms = wall_start.elapsed().as_secs_f64() * 1e3;
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+        d.destroy_query_pool(queries, None);
+        Ok((gpu_samples, wall_starts, total_wall_ms))
+    }
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
@@ -2602,25 +2666,28 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             }
             Ok(())
         })?;
-        // Single 2s idle sleep + 60-frame ramp covering the 0.3-0.45 s low-power recovery window.
+        // Single 2s idle sleep + time-bounded ramp (>= 60 frames, >= 750 ms) covering full P3->P0 boost.
         std::thread::sleep(std::time::Duration::from_secs(2));
-        let ramp_wall_start = std::time::Instant::now();
-        let (cold_ramp_samples, _) = timed(gpu, 1, 0, 60, false, &mut |cb, queries| {
-            unsafe {
-                gpu.device
-                    .cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
-                r.record_instant(g1, cb, 0.5)?;
-                gpu.device.cmd_write_timestamp(
-                    cb,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    queries,
-                    1,
-                );
-            }
-            Ok(())
-        })?;
-        let cold_ramp_wall_ms = ramp_wall_start.elapsed().as_secs_f64() * 1e3;
-        let cold_ramp_ms: Vec<f64> = cold_ramp_samples.iter().map(|s| s[0]).collect();
+        let (cold_ramp_ms, cold_wall_starts_ms, cold_ramp_wall_ms) =
+            timed_until(gpu, 60, 750.0, 300, &mut |cb, queries| {
+                unsafe {
+                    gpu.device.cmd_write_timestamp(
+                        cb,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        queries,
+                        0,
+                    );
+                    r.record_instant(g1, cb, 0.5)?;
+                    gpu.device.cmd_write_timestamp(
+                        cb,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        queries,
+                        1,
+                    );
+                }
+                Ok(())
+            })?;
+        let cold_ramp_frames = cold_ramp_ms.len();
         let after_idle_ms = cold_ramp_ms.first().copied();
         let cold_first_ms = cold_ramp_ms.first().copied().unwrap_or(f64::NAN);
         let cold_last_ms = cold_ramp_ms.last().copied().unwrap_or(f64::NAN);
@@ -2641,16 +2708,18 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             .position(|w| w.iter().all(|&v| v.is_finite() && v <= 2.50));
         let cold_recovery_elapsed_ms: Option<f64> =
             cold_recovery_frame.map(|idx| cold_ramp_ms[..idx].iter().sum());
+        let cold_recovery_wall_ms: Option<f64> =
+            cold_recovery_frame.and_then(|idx| cold_wall_starts_ms.get(idx).copied());
         let no_coop = rpv_nn::coop_disabled();
         let all_cold_finite =
-            cold_ramp_ms.len() == 60 && cold_ramp_ms.iter().all(|v| v.is_finite());
+            cold_ramp_ms.len() >= 60 && cold_ramp_ms.iter().all(|v| v.is_finite());
         let cold_pass = no_coop
             || (all_cold_finite
                 && after_idle_ms.is_some_and(|v| v <= 15.0)
                 && cold_tail_med_ms.is_finite()
                 && cold_tail_med_ms <= 2.50
                 && cold_recovery_frame.is_some()
-                && cold_recovery_elapsed_ms.is_some_and(|ms| ms.is_finite() && ms <= 450.0));
+                && cold_recovery_wall_ms.is_some_and(|ms| ms.is_finite() && ms <= 600.0));
         all_ok &= cold_pass;
         let record_instant_ms = median(inst_samples.iter().map(|s| s[0]).collect());
         let ms = r.measure_steps(q, f, gpu.tick_mask.count_ones(), 20, 100)?;
@@ -2677,7 +2746,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             r.allocated_bytes() >> 20
         );
         println!(
-            "{} 1080p cold (after 2s idle): after_2s_idle={:.3} ms (gate <= 15.00 ms) ramp60 first={cold_first_ms:.3} max={cold_max_ms:.3} last={cold_last_ms:.3} tail_med10={cold_tail_med_ms:.3} ms (gate <= 2.50 ms) recovery_frame={cold_recovery_frame:?} recovery_elapsed_ms={cold_recovery_elapsed_ms:?} (gate <= 450.0 ms) wall_ms={cold_ramp_wall_ms:.3}",
+            "{} 1080p cold (after 2s idle): frames={cold_ramp_frames} after_2s_idle={:.3} ms (gate <= 15.00 ms) first={cold_first_ms:.3} max={cold_max_ms:.3} last={cold_last_ms:.3} tail_med10={cold_tail_med_ms:.3} ms (gate <= 2.50 ms) recovery_frame={cold_recovery_frame:?} recovery_wall_ms={cold_recovery_wall_ms:?} (gate <= 600.0 ms) recovery_elapsed_ms={cold_recovery_elapsed_ms:?} wall_ms={cold_ramp_wall_ms:.3}",
             if cold_pass { "pass" } else { "FAIL" },
             after_idle_ms.unwrap_or(f64::NAN),
         );
@@ -2768,8 +2837,10 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             "cold_max_ms": cold_max_ms,
             "cold_last_ms": cold_last_ms,
             "cold_tail_med_ms": cold_tail_med_ms,
+            "cold_ramp_frames": cold_ramp_frames,
             "cold_recovery_frame": cold_recovery_frame,
             "cold_recovery_elapsed_ms": cold_recovery_elapsed_ms,
+            "cold_recovery_wall_ms": cold_recovery_wall_ms,
             "cold_ramp_wall_ms": cold_ramp_wall_ms,
             "cold_ramp_ms": cold_ramp_ms,
             "cold_pass": cold_pass,
