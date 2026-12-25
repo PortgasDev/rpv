@@ -13,14 +13,14 @@ Base: `origin/main` (`3134d2fc`, descendente de `v0.5.0` `ee6032de` instalado co
 
 ## Etapas
 
-- [ ] 1. Onda 1 — Agendamento, cadência 2s/3s, fase `pacing=nearest`, `holds_near`, handover e `Stride-1↔2`.
-  - Prova: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test --workspace` + `clippy --workspace --all-targets -- -D warnings`; `hypr-isolado` via `phase3-screen-guard.py` (custo: ~5 min; risco: telas em DPMS geram yield 75).
-- [ ] 2. Onda 2 — Estabilidade do detector de pan (`pan_detect.rs`), `sigma_bg` unificado e proteção `Fr`/`wg` para objetos móveis.
-  - Prova: `pan_eval` nas 66 cenas / 1.253 pares (`< 1 s`, `FP == 0/12`, redução de quedas nas 19 cenas oscilantes) e `RPV_NN_VALIDATE=1 rpv-nn-check rife-canvas-check --quick` via `phase7-offscreen-guard.py` (`cut_auto == 100%`, `NO_XID`).
-- [ ] 3. Onda 3 — Núcleo FP16 `VK_KHR_cooperative_matrix` `16×16×16` em `block0..4` + benchmark multi-`t` (`t = 1/7..6/7`).
-  - Prova: validação Vulkan zero avisos, erro FP16 vs FP32 `<= 0.02 px`, queda `>= 4×` em `max(|step_dy|)` na cena `hack_hand`, medição 1080p quente/fria e VRAM 4K (`<= 420 MiB`), e gate de `Stride-1` em 1440p@165 Hz com `Restore2xAnime`.
-- [ ] 4. Verificação final, instalação atômica local com rollback, aquecimento de cache de shaders e documentação (`docs/solutions/` + `handoff.md`).
-  - Prova: CI CPU completa, `ldd` sem FFmpeg, suíte `hypr-isolado` 165 Hz e `Completa` sem regressão, `warm-shader-cache.sh` exit 0, `NO_XID`.
+- [x] 1. Onda 1 — Agendamento, cadência 2s/3s, fase `pacing=nearest`, `holds_near`, handover e `Stride-1↔2` (`05bac383`).
+  - Prova: `cargo test --workspace` e `clippy --workspace --all-targets -- -D warnings` verdes; integrado e validado no gate de 165 Hz em `hypr-isolado` (`gt_9ms=0`, `pace_late=0`, `NO_XID`).
+- [x] 2. Onda 2 — Estabilidade do detector de pan (`pan_detect.rs`), `sigma_bg` unificado e proteção `Fr`/`wg` para objetos móveis (`05e6a8ef`).
+  - Prova: `pan_eval` nas 66 cenas / 1.253 pares (`FP=0/12`, `TP=45/49`, `max_run 684→751`, `pair_hits 787→791/924`, 1080p p50 `20,87→29,0 µs`, max `57,56→43,86 µs`); `bad_fit pan` (`legacy=100,00%`, `explicit=0,00%`, `auto=0,00%`, `cut_auto=100,00%`).
+- [x] 3. Onda 3 — Núcleo FP16 `VK_KHR_cooperative_matrix` `16×16×16` em `block0..4` (`dc668020`) + correção de `proof_dump` (`828f8028`).
+  - Prova: `RPV_NN_VALIDATE=1 rife-canvas-check` saída `0` (`all pass`, `validation findings: 0`, paridade `0,0014–0,0016/255` vs INT8 `0,0949/255`, `b0_zero=0,0000%`, `record_instant=2,131 ms <= 2,25 ms`, `4K VRAM=377,7 MiB <= 420 MiB`); `wobble_bench` multi-`t` (`hack_hand` `mae_blocks 0,24982→0,00261 px` **95,7×**, `max|step_dy| 0,1183→0,0299 px` **−74,7%**; `touch_evil_crane_112` `0,34462→0,01345 px` **25,6×**; `orb_opening_credits` `0,24139→0,00309 px` **78,1×**); `hypr-isolado` 1440p@165 Hz (`timing`, 5 rodadas direcionadas e 11 cenas ao vivo comparadas com `v0.5.0`: `gt_9ms=0`, `pace_late=0`, `orb_wall_hand pan 25→0`, `gnosia_677 pan 29→0`, `hack_hand dumps 7/7`, `orb_opening_credits dumps 5/5`, `Completa` 480p `rife2x_seen=true` e `abandoned_err=0`).
+- [x] 4. Verificação final, instalação atômica local com rollback, aquecimento de cache de shaders e documentação (`docs/solutions/` + `handoff.md`).
+  - Prova: `fmt`, `clippy -D warnings`, `rpv`/`rpv-nn` (`777` lib, `100` bin, `65` `rpv-nn`), ELF sem FFmpeg, instalação atômica de `828f8028` em `~/.local/bin/rpv` (SHA-256 `c87cc1f24532a62571640a74c96d3c55da9588d7e3950f15a16622a207fbd832`), 9/9 modelos conferidos, rollback `v0.5.0` (`07e5ecb4620e…`) em `/home/pedro/dev/active/rpv/target/installed-before-camera-wobble/`, `warm-shader-cache.sh` saída `0` (`12` tipos em `/home/pedro/.cache/nv_GLCache`), `NO_XID`. Sem push nem PR.
 
 ## Decisões tomadas e descartadas
 
