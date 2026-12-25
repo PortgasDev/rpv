@@ -17,9 +17,11 @@
   <a href="https://ko-fi.com/pedronalis"><img alt="在 Ko-fi 上支持 rpv" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8C%81%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
 
+# rpv：支持 GPU 超分修复与运镜插帧的电影、剧集和动画播放器
+
 rpv 播放你电脑里已有的视频（电影、剧集、动画、老 DVD 压制版），并用显卡清除压缩造成的损伤。色块、色带和振铃会被去掉，颗粒会保留下来。在动画上它还能更进一步，用我们自己训练的网络把画面重绘到两倍尺寸。运镜模式让平移镜头更流畅，而在动画上，作画依然按原来的节拍变化。
 
-Windows 10/11 只需一个 39.7 MiB 的安装程序（另提供 34.6 MiB 便携版 zip），Linux 是一个 35.9 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[最新版本](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/zh-CN/)。
+Windows 10/11 只需一个 39.7 MiB 的安装程序（另提供 34.6 MiB 便携版 zip），Linux 是一个 35.9 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[v0.5.0 版本](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/zh-CN/)。
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="下载 Windows 版" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
@@ -30,9 +32,18 @@ Windows 10/11 只需一个 39.7 MiB 的安装程序（另提供 34.6 MiB 便携�
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/zh-CN/">1440p 交互式前后对比滑块</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">YouTube 演示视频</a> · <a href="https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html">1440p 看 480p 指南</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
 
+<p align="center"><img alt="60 fps 运动对比：原片 24 fps vs RIFE 4.26 手部重影 vs rpv 运镜模式" src="site/assets/vs-motion-camera.png" width="900"></p>
+
+<p align="center"><sub>rpv v0.3.0 引擎中间帧（t = 0.5）：完整 RIFE 4.26 会在 12 fps 角色换帧时把手指拉成重影，而运镜模式保持作画清晰，同时让 7.1 px/帧的斜向平移平滑推进。自 v0.5.0 起，运镜模式已统一为 RIFE-Canvas（RIFE 4.26，1080p 热态 1.63 ms）。</sub></p>
+
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 <p align="center"><sub>运镜模式对比：原片（24 fps）vs rpv 运镜模式（60 fps）连续平移画面。</sub></p>
+
+<p align="center">
+  <img alt="rpv 播放栏界面" src="docs/guide/img/playback-bar-en.png" width="440">
+  <img alt="rpv 设置面板" src="docs/guide/img/settings-en.png" width="440">
+</p>
 
 ## 电影、剧集与动画
 
@@ -52,11 +63,7 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 
 <p align="center"><img alt="1440p 实拍对比：原片 vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 2 倍重绘" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
 
-<p align="center"><sub>压缩 720p（3 倍裁切）与 480p（3.5 倍裁切）动画的 1440p 同帧对比：Anime4K Mode A (HQ) 会抹平皮肤与背景原有的颗粒感，而 rpv v0.3.0 在去色块的同时保留颗粒。<a href="https://pedronalis.github.io/rpv/zh-CN/">体验 1440p Anime4K vs rpv 交互滑块</a>。</sub></p>
-
-<p align="center"><img alt="60 fps 运动对比：原片 24 fps vs RIFE 4.26 手部重影 vs rpv 运镜模式 CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
-
-<p align="center"><sub>rpv v0.3.0 引擎中间帧（t = 0.5）：完整 RIFE 4.26 会在 12 fps 角色换帧时把手指拉成重影，而运镜模式（CamFlow v1，1080p 热态 0.77 ms / 98 MiB 显存）保持作画清晰，同时让 7.1 px/帧的斜向平移平滑推进。参见 <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> 与 <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英文）。</sub></p>
+<p align="center"><sub>压缩 720p（3 倍裁切）与 480p（3.5 倍裁切）动画的 1440p 同帧对比：Anime4K Mode A (HQ) 会抹平皮肤与背景原有的颗粒感，而 rpv v0.3.0 在去色块的同时保留颗粒。<a href="https://pedronalis.github.io/rpv/zh-CN/">体验 1440p Anime4K vs rpv 交互滑块</a>。参见 <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> 与 <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英文）。</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -87,6 +94,12 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 
 ## 从零构建，无 FFmpeg 依赖
 
+| 阶段 / 构建 | 480p | 720p | 1080p | 备注 |
+| --- | ---: | ---: | ---: | --- |
+| `Redrawn 2x`（317 KB） | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti，Vulkan `rgba16f`，保留颗粒 |
+| `Camera`（`RIFE-Canvas` 4.26） | - | - | 1.63 ms | 热态，跳过 12 fps 角色换帧 |
+| 热启动 | - | - | 0.6–1.0 s | 着色器已缓存，零 FFmpeg 依赖 |
+
 - **纯 Rust 解复用与软件解码器：** 支持 MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg；H.264（含 10-bit Hi10p）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora；AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA 等。
 - **Vulkan Video 硬件解码：** H.264、HEVC、AV1 与 VP9 通过 Vulkan Video（`ash`）解码，硬件不支持时自动交由 Rust 软件解码器处理。
 - **自研 WGSL/SPIR-V 神经网络管线：** `Restore1xAnime`、`Restore2xAnime` 与基于 RIFE 4.26 的 `RIFE-Canvas` 运镜插帧直接运行在 Vulkan 线性 `rgba16f` 管线中（支持时启用 INT8 协同矩阵加速），并与插帧模块统一调度每帧 GPU 预算。
@@ -98,6 +111,8 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 - 支持 Vulkan 1.3 的显卡。
 
 ## 安装
+
+> **国内下载提示：** 如果直接访问 GitHub Releases 较慢，可先在第三方代理/镜像服务中粘贴 `v0.5.0` 发布文件地址下载，下载后务必用下方 Ed25519 公钥与 `SHA256SUMS.txt` 校验文件完整性。
 
 **Windows：** 下载 `rpv-setup.exe`（39.7 MiB）并打开，发布页也提供 34.6 MiB 便携版 zip，也可通过 Scoop 安装：
 

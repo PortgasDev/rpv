@@ -19,14 +19,7 @@
 
 rpv plays the videos already on your computer (movies, series, anime, old DVD rips) and uses the graphics card to clean up compression damage. Blocks, banding and ringing go away, and the grain stays. On anime it goes further as a real-time 2x GPU upscaler that redraws compressed 480p and 720p frames with a network we trained ourselves. Camera mode handles frame interpolation on continuous pans (`RIFE-Canvas` on RIFE 4.26, 1.63 ms warm per interpolated instant at 1080p) while anime drawings keep their own timing.
 
-It's one 39.7 MiB installer for Windows 10/11 or a 35.9 MiB AppImage for Linux, with no mpv shaders to set up. GPL-3.0-or-later, no ads, no telemetry. Get it from the [latest release](https://github.com/pedronalis/rpv/releases/tag/v0.5.0), or try the [before/after slider](https://pedronalis.github.io/rpv/) first.
-
-| Pass / Build | 480p | 720p | 1080p | Notes |
-| --- | ---: | ---: | ---: | --- |
-| `Redrawn 2x` (317 KB neural) | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
-| `Camera` (`RIFE-Canvas` 4.26) | - | - | 1.63 ms | Warm GPU, skips 12 fps character steps |
-| Cold-to-warm launch | - | - | 0.6 to 1.0 s | Shader cache warm, zero FFmpeg deps |
-| Binaries (`v0.5.0`) | - | - | 35.9 / 39.7 MiB | Linux AppImage / Windows setup, Ed25519-signed |
+It's one 39.7 MiB installer for Windows 10/11 or a 35.9 MiB AppImage for Linux, with no mpv shaders to set up. GPL-3.0-or-later, no ads, no telemetry. Get it from the [v0.5.0 release](https://github.com/pedronalis/rpv/releases/tag/v0.5.0), or try the [before/after slider](https://pedronalis.github.io/rpv/) first.
 
 ## Download and see it
 
@@ -39,9 +32,18 @@ It's one 39.7 MiB installer for Windows 10/11 or a 35.9 MiB AppImage for Linux, 
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/">Interactive 1440p before/after slider</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">Demo video on YouTube</a> · <a href="https://pedronalis.github.io/rpv/guide/480p-anime-on-1440p-monitor.html">480p on 1440p guide</a> · Captured from rpv's 1440p GPU output for demonstration.</p>
 
+<p align="center"><img alt="60 fps motion comparison of Original 24 fps vs Full RIFE 4.26 smearing 12 fps drawings vs rpv Camera mode CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
+
+<p align="center"><sub>Engine midpoint dumps (t = 0.5) captured on rpv v0.3.0: Full RIFE 4.26 smears a 12 fps character hand into double ghost fingers, while Camera mode keeps drawings crisp and advances a 7.1 px/frame diagonal pan smoothly. Starting in v0.5.0, Camera mode runs on unified RIFE-Canvas (RIFE 4.26, 1.63 ms warm per interpolated instant at 1080p).</sub></p>
+
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 <p align="center"><sub>Camera motion mode: Original (24 fps) vs rpv Camera mode (60 fps) on a continuous pan.</sub></p>
+
+<p align="center">
+  <img alt="rpv playback bar interface" src="docs/guide/img/playback-bar-en.png" width="440">
+  <img alt="rpv settings panel" src="docs/guide/img/settings-en.png" width="440">
+</p>
 
 ## Movies, series and anime
 
@@ -61,11 +63,7 @@ rpv is a complete player with 2x restoration and frame interpolation built in. A
 
 <p align="center"><img alt="1440p comparison of Original 720p and 480p anime vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redrawn 2x" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
 
-<p align="center"><sub>Aligned 1440p captures on compressed 720p (3x crop) and 480p (3.5x crop) anime: Anime4K Mode A (HQ) smooths out native skin and wall grain, while rpv v0.3.0 removes blocks and keeps grain intact. <a href="https://pedronalis.github.io/rpv/">Drag the full 1440p Anime4K vs rpv slider</a> or read the <a href="https://pedronalis.github.io/rpv/vs/anime4k.html">full Anime4K comparison</a>.</sub></p>
-
-<p align="center"><img alt="60 fps motion comparison of Original 24 fps vs Full RIFE 4.26 smearing 12 fps drawings vs rpv Camera mode CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
-
-<p align="center"><sub>Engine midpoint dumps (t = 0.5) captured on rpv v0.3.0: Full RIFE 4.26 smears a 12 fps character hand into double ghost fingers, while Camera mode (CamFlow v1 on v0.3.0, 0.77 ms warm / 98 MiB VRAM) keeps drawings crisp and advances a 7.1 px/frame diagonal pan smoothly. Starting in v0.5.0, Camera mode runs on unified RIFE-Canvas (RIFE 4.26, 1.63 ms warm per interpolated instant at 1080p). See <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> and <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>.</sub></p>
+<p align="center"><sub>Aligned 1440p captures on compressed 720p (3x crop) and 480p (3.5x crop) anime: Anime4K Mode A (HQ) smooths out native skin and wall grain, while rpv v0.3.0 removes blocks and keeps grain intact. <a href="https://pedronalis.github.io/rpv/">Drag the full 1440p Anime4K vs rpv slider</a> or read the <a href="https://pedronalis.github.io/rpv/vs/anime4k.html">full Anime4K comparison</a>. See also <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> and <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>.</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -95,6 +93,13 @@ rpv is a complete player with 2x restoration and frame interpolation built in. A
 - **Four languages.** English, Português, 简体中文 and 日本語, chosen in the installer and in the settings.
 
 ## Built from scratch, no FFmpeg
+
+| Pass / Build | 480p | 720p | 1080p | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `Redrawn 2x` (317 KB neural) | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
+| `Camera` (`RIFE-Canvas` 4.26) | - | - | 1.63 ms | Warm GPU, skips 12 fps character steps |
+| Cold-to-warm launch | - | - | 0.6 to 1.0 s | Shader cache warm, zero FFmpeg deps |
+| Binaries (`v0.5.0`) | - | - | 35.9 / 39.7 MiB | Linux AppImage / Windows setup, Ed25519-signed |
 
 - **Pure-Rust demuxers and software decoders:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (including 10-bit Hi10p), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA, and more.
 - **Vulkan Video hardware decode:** H.264, HEVC, AV1, and VP9 decode through `ash` / Vulkan Video, falling back automatically to Rust software decoders when needed.

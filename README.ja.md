@@ -17,9 +17,11 @@
   <a href="https://ko-fi.com/pedronalis"><img alt="Ko-fi で rpv を支援する" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8F%B4%E3%81%99%E3%82%8B-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
 
+# rpv: 映画・ドラマ・アニメ向け GPU 高画質化・フレーム補間プレーヤー
+
 rpv は、パソコンにある動画（映画、ドラマ、アニメ、古い DVD のリッピング）を再生し、圧縮で傷んだ画質をグラフィックカードできれいにします。ブロックノイズ、バンディング、リンギングを取り除き、グレインは残します。アニメではさらに、私たちが自分で学習させたネットワークで、画面を 2 倍のサイズに再描画できます。カメラワークモードはパンを滑らかにし、アニメでは作画が本来のタイミングのまま動きます。
 
-Windows 10/11 向けは 39.7 MiB のインストーラー 1 つ（34.6 MiB のポータブル zip あり）、Linux 向けは 35.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
+Windows 10/11 向けは 39.7 MiB のインストーラー 1 つ（34.6 MiB のポータブル zip あり）、Linux 向けは 35.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[v0.5.0 リリース](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
@@ -30,9 +32,18 @@ Windows 10/11 向けは 39.7 MiB のインストーラー 1 つ（34.6 MiB の�
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/ja/">1440p インタラクティブ比較スライダー</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">YouTube デモ動画</a> · <a href="https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html">480p を 1440p で見るガイド</a> · デモ用に rpv の 1440p GPU 出力から直接取得しています。</p>
 
+<p align="center"><img alt="60 fps 動き比較：オリジナル 24 fps vs RIFE 4.26 の手の残像 vs rpv カメラワークモード" src="site/assets/vs-motion-camera.png" width="900"></p>
+
+<p align="center"><sub>rpv v0.3.0 エンジンの中間フレーム（t = 0.5）：完全補間 RIFE 4.26 は 12 fps の作画切り替えで指を二重に滲ませますが、カメラワークモードは作画を鮮明に保ったまま 7.1 px/フレームの斜めパンを滑らかに補間します。v0.5.0 ではカメラワークモードを統合 RIFE-Canvas（RIFE 4.26、1080p ウォーム時 1.63 ms）へ移行しました。</sub></p>
+
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 <p align="center"><sub>カメラワーク補間：オリジナル（24 fps）vs rpv カメラワーク（60 fps）の連続パン比較。</sub></p>
+
+<p align="center">
+  <img alt="rpv 再生バー UI" src="docs/guide/img/playback-bar-en.png" width="440">
+  <img alt="rpv 設定パネル" src="docs/guide/img/settings-en.png" width="440">
+</p>
 
 ## 映画・ドラマ・アニメ
 
@@ -52,11 +63,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 <p align="center"><img alt="1440p 比較：オリジナル vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 2 倍再描画" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
 
-<p align="center"><sub>圧縮された 720p（3 倍切り抜き）と 480p（3.5 倍切り抜き）アニメの 1440p 比較：Anime4K Mode A (HQ) は肌や壁の自然なグレインまで平坦化しますが、rpv v0.3.0 はブロックノイズを除きつつグレインを残します。<a href="https://pedronalis.github.io/rpv/ja/">1440p Anime4K vs rpv スライダーを試す</a>。</sub></p>
-
-<p align="center"><img alt="60 fps 動き比較：オリジナル 24 fps vs RIFE 4.26 の手の残像 vs rpv カメラワークモード CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
-
-<p align="center"><sub>rpv v0.3.0 エンジンの中間フレーム（t = 0.5）：完全補間 RIFE 4.26 は 12 fps の作画切り替えで指を二重に滲ませますが、カメラワークモード（CamFlow v1、1080p ウォーム時 0.77 ms / VRAM 98 MiB）は作画を鮮明に保ったまま 7.1 px/フレームの斜めパンを滑らかに補間します。<a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a>、<a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英語）。</sub></p>
+<p align="center"><sub>圧縮された 720p（3 倍切り抜き）と 480p（3.5 倍切り抜き）アニメの 1440p 比較：Anime4K Mode A (HQ) は肌や壁の自然なグレインまで平坦化しますが、rpv v0.3.0 はブロックノイズを除きつつグレインを残します。<a href="https://pedronalis.github.io/rpv/ja/">1440p Anime4K vs rpv スライダーを試す</a>。<a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a>、<a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英語）。</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -86,6 +93,12 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 - **4 つの言語。** English、Português、简体中文、日本語。インストーラーと設定で選べます。
 
 ## FFmpeg なしのゼロベース設計
+
+| パス / ビルド | 480p | 720p | 1080p | 備考 |
+| --- | ---: | ---: | ---: | --- |
+| `Redrawn 2x`（317 KB） | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti、Vulkan `rgba16f`、グレイン保持 |
+| `Camera`（`RIFE-Canvas` 4.26） | - | - | 1.63 ms | ウォーム時、12 fps 作画を維持 |
+| ウォーム起動 | - | - | 0.6〜1.0 s | シェーダーキャッシュ済み、FFmpeg 不要 |
 
 - **純 Rust 製デマルチプレクサー＆ソフトウェアデコーダー：** MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg、H.264（10bit Hi10p 含む）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora、AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA などを自前で処理。
 - **Vulkan Video ハードウェアデコード：** H.264、HEVC、AV1、VP9 は Vulkan Video（`ash`）でデコードし、非対応の映像は自動的に Rust ソフトウェアデコーダーへフォールバック。
