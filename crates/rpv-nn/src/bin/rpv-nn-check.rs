@@ -2588,7 +2588,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let (g1, s1) = r.push(false);
         r.run(q, f, g1, s1)?;
         r.confirm(g1);
-        let (inst_samples, after_idle_ms) = timed(gpu, 1, 20, 100, true, &mut |cb, queries| {
+        let (inst_samples, _) = timed(gpu, 1, 20, 100, false, &mut |cb, queries| {
             unsafe {
                 gpu.device
                     .cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
@@ -2602,8 +2602,9 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             }
             Ok(())
         })?;
-        // 60-frame post-2s-idle ramp covering the full 0.3-0.45 s low-power recovery window.
+        // Single 2s idle sleep + 60-frame ramp covering the 0.3-0.45 s low-power recovery window.
         std::thread::sleep(std::time::Duration::from_secs(2));
+        let ramp_wall_start = std::time::Instant::now();
         let (cold_ramp_samples, _) = timed(gpu, 1, 0, 60, false, &mut |cb, queries| {
             unsafe {
                 gpu.device
@@ -2618,10 +2619,21 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             }
             Ok(())
         })?;
+        let cold_ramp_wall_ms = ramp_wall_start.elapsed().as_secs_f64() * 1e3;
         let cold_ramp_ms: Vec<f64> = cold_ramp_samples.iter().map(|s| s[0]).collect();
+        let after_idle_ms = cold_ramp_ms.first().copied();
         let cold_first_ms = cold_ramp_ms.first().copied().unwrap_or(f64::NAN);
         let cold_last_ms = cold_ramp_ms.last().copied().unwrap_or(f64::NAN);
-        let cold_max_ms = cold_ramp_ms.iter().copied().fold(0.0f64, |a, b| a.max(b));
+        let cold_max_ms = cold_ramp_ms
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, |a, b| {
+                if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    a.max(b)
+                }
+            });
         let tail_start = cold_ramp_ms.len().saturating_sub(10);
         let cold_tail_med_ms = median(cold_ramp_ms[tail_start..].to_vec());
         let cold_recovery_frame = cold_ramp_ms
@@ -2630,10 +2642,15 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let cold_recovery_elapsed_ms: Option<f64> =
             cold_recovery_frame.map(|idx| cold_ramp_ms[..idx].iter().sum());
         let no_coop = rpv_nn::coop_disabled();
+        let all_cold_finite =
+            cold_ramp_ms.len() == 60 && cold_ramp_ms.iter().all(|v| v.is_finite());
         let cold_pass = no_coop
-            || (after_idle_ms.is_some_and(|v| v.is_finite() && v <= 12.0)
+            || (all_cold_finite
+                && after_idle_ms.is_some_and(|v| v <= 15.0)
                 && cold_tail_med_ms.is_finite()
-                && cold_tail_med_ms <= 2.50);
+                && cold_tail_med_ms <= 2.50
+                && cold_recovery_frame.is_some()
+                && cold_recovery_elapsed_ms.is_some_and(|ms| ms.is_finite() && ms <= 450.0));
         all_ok &= cold_pass;
         let record_instant_ms = median(inst_samples.iter().map(|s| s[0]).collect());
         let ms = r.measure_steps(q, f, gpu.tick_mask.count_ones(), 20, 100)?;
@@ -2660,7 +2677,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             r.allocated_bytes() >> 20
         );
         println!(
-            "{} 1080p cold (after 2s idle): after_2s_idle={:.3} ms (gate <= 12.00 ms) ramp60 first={cold_first_ms:.3} max={cold_max_ms:.3} last={cold_last_ms:.3} tail_med10={cold_tail_med_ms:.3} ms (gate <= 2.50 ms) recovery_frame={cold_recovery_frame:?} recovery_elapsed_ms={cold_recovery_elapsed_ms:?}",
+            "{} 1080p cold (after 2s idle): after_2s_idle={:.3} ms (gate <= 15.00 ms) ramp60 first={cold_first_ms:.3} max={cold_max_ms:.3} last={cold_last_ms:.3} tail_med10={cold_tail_med_ms:.3} ms (gate <= 2.50 ms) recovery_frame={cold_recovery_frame:?} recovery_elapsed_ms={cold_recovery_elapsed_ms:?} (gate <= 450.0 ms) wall_ms={cold_ramp_wall_ms:.3}",
             if cold_pass { "pass" } else { "FAIL" },
             after_idle_ms.unwrap_or(f64::NAN),
         );
@@ -2753,6 +2770,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             "cold_tail_med_ms": cold_tail_med_ms,
             "cold_recovery_frame": cold_recovery_frame,
             "cold_recovery_elapsed_ms": cold_recovery_elapsed_ms,
+            "cold_ramp_wall_ms": cold_ramp_wall_ms,
             "cold_ramp_ms": cold_ramp_ms,
             "cold_pass": cold_pass,
             "total_ms": total_ms, "block0_4_steps_ms": block_steps_ms,

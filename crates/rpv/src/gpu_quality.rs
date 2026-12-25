@@ -4189,6 +4189,7 @@ impl Gpu {
             self.quality_neural.camera_rife.checked_non_pan_b = None;
             self.quality_neural.camera_rife.stage = camera_rife::PairStage::Idle;
             self.quality_neural.camera_rife.half1_done = None;
+            self.quality_neural.camera_rife.last_was_sliced = false;
             self.quality_neural.camera_rife.half1_gen =
                 self.quality_neural.camera_rife.half1_gen.wrapping_add(1);
         }
@@ -4437,6 +4438,8 @@ impl Gpu {
                     unsafe {
                         shared.rife.record_instant_range(run_gen, cb, t, half1)?;
                     }
+                    // GPU intermediates now belong to `t`; drop any cached completion for a prior t.
+                    cr.half1_done = None;
                     cr.half1_gen = cr.half1_gen.wrapping_add(1);
                     (
                         camera_rife::PendingSliceKind::InstantHalf1 {

@@ -2302,20 +2302,33 @@ impl AudioControl {
             dump();
             return Duration::ZERO;
         }
+        struct ProofPauseGuard<'a> {
+            state: &'a Mutex<State>,
+            start: Instant,
+        }
+        impl Drop for ProofPauseGuard<'_> {
+            fn drop(&mut self) {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let end = Instant::now();
+                // A concurrent seek may have established a new anchor during the dump.
+                let anchor = s.anchor;
+                s.anchor += end.saturating_duration_since(self.start.max(anchor));
+                s.proof_pause = None;
+            }
+        }
         let start = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             s.proof_pause = Some(now);
             now
         };
+        let guard = ProofPauseGuard {
+            state: &self.state,
+            start,
+        };
         dump();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let end = Instant::now();
-        // A concurrent seek may have established a new anchor during the dump.
-        let anchor = s.anchor;
-        s.anchor += end.saturating_duration_since(start.max(anchor));
-        s.proof_pause = None;
-        end.duration_since(start)
+        drop(guard);
+        start.elapsed()
     }
 
     fn clock_locked(&self, s: &State) -> f64 {
