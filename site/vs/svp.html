@@ -178,8 +178,8 @@
 
       <section>
         <h2>How do I install rpv and verify the download?</h2>
-        <p>On Windows, download the 39.7 MiB installer (<code>rpv-setup.exe</code>) or 34.6 MiB portable zip from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">latest GitHub release</a>; on Linux, download the 35.9 MiB <code>rpv-x86_64.AppImage</code> (with <code>.zsync</code> delta updates). Every release signs <code>SHA256SUMS.txt</code> with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
-        <p>SmartScreen warns because the installer does not carry a paid Authenticode certificate yet. Check the signature and the hash with:</p>
+        <p>On Windows, download the 39.7 MiB installer (<code>rpv-setup.exe</code>) or 34.6 MiB portable zip from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">v0.5.0 GitHub release</a>; on Linux, download the 35.9 MiB <code>rpv-x86_64.AppImage</code> (with <code>.zsync</code> delta updates). Every release signs <code>SHA256SUMS.txt</code> with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
+        <p>SmartScreen warns because the Windows installer is not signed yet (Microsoft Store packaging is in progress). Check the signature and the hash with:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
         <p>The pinned public key and the full specifications are on the <a href="../#specs-heading">rpv home page</a>. Also see the <a href="../guide/480p-anime-on-1440p-monitor.html">480p anime on a 1440p monitor guide</a> and <a href="lossless-scaling.html">rpv vs Lossless Scaling</a>.</p>

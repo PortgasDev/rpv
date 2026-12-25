@@ -107,7 +107,7 @@
             "name": "rpv-setup.exe で Windows SmartScreen の警告が出るのはなぜですか？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "インストーラーにはまだ有料の Authenticode 署名証明書がありません。各リリースでは Ed25519 で署名した SHA256SUMS.txt（SHA256SUMS.txt.sig）をインストーラーと一緒に公開しているので、実行前に署名とハッシュを確認できます。"
+              "text": "Windows インストーラーはまだ未署名です（Microsoft Store 版のパッケージ化を進めています）。各リリースでは Ed25519 で署名した SHA256SUMS.txt（SHA256SUMS.txt.sig）をインストーラーと一緒に公開しているので、実行前に署名とハッシュを確認できます。"
             }
           }
         ]
@@ -599,7 +599,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         </article>
         <article class="faq-item">
           <h3>rpv-setup.exe で Windows SmartScreen の警告が出るのはなぜですか？</h3>
-          <p>インストーラーにはまだ有料の Authenticode 署名証明書がありません。各リリースでは Ed25519 で署名した <code>SHA256SUMS.txt</code>（<code>SHA256SUMS.txt.sig</code>）をインストーラーと一緒に公開しているので、実行前に署名とハッシュを確認できます。</p>
+          <p>Windows インストーラーはまだ未署名です（Microsoft Store 版のパッケージ化を進めています）。各リリースでは Ed25519 で署名した <code>SHA256SUMS.txt</code>（<code>SHA256SUMS.txt.sig</code>）をインストーラーと一緒に公開しているので、実行前に署名とハッシュを確認できます。</p>
         </article>
       </div>
     </section>
@@ -607,7 +607,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
     <footer>
       <span>GPL-3.0-or-later のオープンソースソフトウェア。フレームはデモ用に 1440p Vulkan 出力（rpv v0.3.0 および mpv 0.41 + Anime4K Mode A）から直接キャプチャしたものです。</span>
-      <span><a href="https://github.com/pedronalis/rpv/releases">リリースと SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">ガイド（英語）</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">技術ブログ</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC・mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">480pを1440pで見る</a> · <a href="https://github.com/pedronalis/rpv/discussions">ディスカッション</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">リリースと SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">ガイド（英語）</a> · <a href="../blog/zero-ffmpeg-rust-vulkan-anime-pans.html" hreflang="en">技術記事（FFmpeg なし）</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">PSNR とクロック</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC・mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">480pを1440pで見る</a> · <a href="../privacy.html" hreflang="en">プライバシー</a> · <a href="https://github.com/pedronalis/rpv/discussions">ディスカッション</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
     </footer>
   </div>
 
@@ -686,6 +686,19 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         document.querySelectorAll("button[data-zoom]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
       });
     });
+
+    (function promoteOsButton() {
+      const ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
+      if (/linux/i.test(ua) && !/android/i.test(ua)) {
+        const winBtn = document.querySelector(".actions a[href$='rpv-setup.exe']");
+        const linuxBtn = document.querySelector(".actions a[href$='rpv-x86_64.AppImage']");
+        if (winBtn && linuxBtn && linuxBtn.parentElement === winBtn.parentElement) {
+          winBtn.classList.remove("primary");
+          linuxBtn.classList.add("primary");
+          linuxBtn.parentElement.insertBefore(linuxBtn, winBtn);
+        }
+      }
+    })();
   </script>
 </body>
 </html>

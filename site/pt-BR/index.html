@@ -107,7 +107,7 @@
             "name": "Por que o SmartScreen do Windows avisa no rpv-setup.exe?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "O instalador ainda não tem certificado Authenticode pago. Toda versão publica o SHA256SUMS.txt assinado com Ed25519 (SHA256SUMS.txt.sig) junto do instalador, para você conferir a assinatura e o hash antes de rodar. No aviso, clique em Mais informações e depois em Executar assim mesmo."
+              "text": "O instalador do Windows ainda não tem assinatura digital (o pacote da Microsoft Store está em andamento). Toda versão publica o SHA256SUMS.txt assinado com Ed25519 (SHA256SUMS.txt.sig) junto do instalador, para você conferir a assinatura e o hash antes de rodar. No aviso, clique em Mais informações e depois em Executar assim mesmo."
             }
           }
         ]
@@ -599,7 +599,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         </article>
         <article class="faq-item">
           <h3>Por que o SmartScreen do Windows avisa no rpv-setup.exe?</h3>
-          <p>O instalador ainda não tem certificado Authenticode pago. Toda versão publica o <code>SHA256SUMS.txt</code> assinado com Ed25519 (<code>SHA256SUMS.txt.sig</code>) junto do instalador, para você conferir a assinatura e o hash antes de rodar. No aviso, clique em Mais informações e depois em Executar assim mesmo.</p>
+          <p>O instalador do Windows ainda não tem assinatura digital (o pacote da Microsoft Store está em andamento). Toda versão publica o <code>SHA256SUMS.txt</code> assinado com Ed25519 (<code>SHA256SUMS.txt.sig</code>) junto do instalador, para você conferir a assinatura e o hash antes de rodar. No aviso, clique em Mais informações e depois em Executar assim mesmo.</p>
         </article>
       </div>
     </section>
@@ -607,7 +607,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
     <footer>
       <span>Código aberto sob GPL-3.0-or-later. Quadros capturados direto da saída 1440p Vulkan (rpv v0.3.0 e mpv 0.41 + Anime4K Mode A), para demonstração.</span>
-      <span><a href="https://github.com/pedronalis/rpv/releases">Versões e SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">Guia</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">Blog de engenharia</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC e mpv</a> · <a href="guia/anime-480p-em-monitor-1440p.html">480p num monitor 1440p</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussões</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">Versões e SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">Guia</a> · <a href="../blog/zero-ffmpeg-rust-vulkan-anime-pans.html" hreflang="en">Sem FFmpeg e pans</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">PSNR e clocks</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC e mpv</a> · <a href="guia/anime-480p-em-monitor-1440p.html">480p num monitor 1440p</a> · <a href="../privacy.html" hreflang="en">Privacidade</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussões</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
     </footer>
   </div>
 
@@ -686,6 +686,19 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         document.querySelectorAll("button[data-zoom]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
       });
     });
+
+    (function promoteOsButton() {
+      const ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
+      if (/linux/i.test(ua) && !/android/i.test(ua)) {
+        const winBtn = document.querySelector(".actions a[href$='rpv-setup.exe']");
+        const linuxBtn = document.querySelector(".actions a[href$='rpv-x86_64.AppImage']");
+        if (winBtn && linuxBtn && linuxBtn.parentElement === winBtn.parentElement) {
+          winBtn.classList.remove("primary");
+          linuxBtn.classList.add("primary");
+          linuxBtn.parentElement.insertBefore(linuxBtn, winBtn);
+        }
+      }
+    })();
   </script>
 </body>
 </html>
