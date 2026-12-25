@@ -792,6 +792,40 @@ class Analysis(unittest.TestCase):
         self.assertEqual((code, scene['verdict']), (1, 'regression'), scene)
         self.assertGreater(scene['gates']['interpolated']['candidate'], 2)
 
+    def test_hold_only_control_frozen_entry_without_dumps(self):
+        def run_ctrl(cand_held, hold_only):
+            tmp = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tmp)
+            write_plain(tmp / 'ref/plain', held=T[:-1], camflow=0)
+            write_plain(tmp / 'cand/plain', held=cand_held, camflow=0)
+            scene = dict(name='hold_ctrl', metric='control', complaint='', video='v', start=1., duration=1.,
+                         tracks=[0, 0], profile='original')
+            frozen_entry = dict(entry((), None), pairs=[])
+            if hold_only:
+                frozen_entry['hold_only'] = True
+            item = {'scene': scene, 'list': frozen_entry,
+                    'baseline': {'plain': str(tmp / 'ref/plain'), 'dumps': None},
+                    'candidate': {'plain': str(tmp / 'cand/plain'), 'dumps': None}}
+            (tmp / 'run.json').write_text(json.dumps({
+                'tier': 'quick', 'scenes': [item], 'candidate': {'sha256': 'c', 'models_sha256': 'm', 'pts': True},
+                'baseline': {'sha256': 'b', 'models_sha256': 'm', 'pts': True}}))
+            run = json.loads((tmp / 'run.json').read_text())
+            for role in ('baseline', 'candidate'):
+                cr.finish(cr.job_for(scene, dict(run[role], bin='test', models='models'),
+                                     item[role]['plain'], 'plain', frozen_entry))
+            code = cr.analyze(tmp)
+            report = json.loads((tmp / 'report.json').read_text())
+            return code, report['scenes'][0]
+
+        code, scene = run_ctrl(T[:-1], True)
+        self.assertEqual((code, scene['verdict']), (0, 'pass'), scene)
+        self.assertEqual(scene['gates']['display_changed']['candidate'], 0)
+        code, scene = run_ctrl(T[:2], True)
+        self.assertEqual((code, scene['verdict']), (1, 'regression'), scene)
+        self.assertGreater(scene['gates']['display_changed']['candidate'], 3)
+        code, scene = run_ctrl(T[:-1], False)
+        self.assertEqual((code, scene['verdict']), (3, 'invalid'), scene)
+
 
 if __name__ == '__main__':
     unittest.main()

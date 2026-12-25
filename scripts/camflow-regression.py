@@ -1245,7 +1245,7 @@ def analyze_pairs(item, result, ref, cand):
     both = sorted(per['candidate'])
     result['pairs'] = {'listed': len(entry['pairs']), 'baseline': len(per['baseline']),
                        'candidate': len(both), 'both': len(both)}
-    if not both and (entry['pairs'] or metric == 'control'):
+    if not both and (entry['pairs'] or (metric == 'control' and not entry.get('hold_only'))):
         return dict(result, verdict='invalid', invalid='no listed pair reached both builds')
     totals = {}
     for who in per:
