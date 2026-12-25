@@ -68,6 +68,9 @@ unsafe impl DeviceOwner for Owner {
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         self.coop_subgroup
     }
+    fn coop_matrix_fp16(&self) -> bool {
+        self.coop && self.ctx.coop_matrix_fp16()
+    }
     fn storage16_enabled(&self) -> bool {
         self.storage16
     }
@@ -1628,10 +1631,11 @@ impl Gpu {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                     driver: properties.driver_version,
-                    shaders: rpv_nn::shaders_digest(
+                    shaders: rpv_nn::shaders_digest_ext(
                         self.quality_coop && !rpv_nn::coop_disabled(),
                         rpv_nn::generic_forced(),
                         paired,
+                        self.quality_coop_fp16,
                     ),
                     plan_layout,
                     paired,
@@ -4185,11 +4189,8 @@ impl Gpu {
             self.quality_neural.camera_rife.checked_non_pan_b = None;
             self.quality_neural.camera_rife.stage = camera_rife::PairStage::Idle;
             self.quality_neural.camera_rife.half1_done = None;
-            self.quality_neural.camera_rife.half1_gen = self
-                .quality_neural
-                .camera_rife
-                .half1_gen
-                .wrapping_add(1);
+            self.quality_neural.camera_rife.half1_gen =
+                self.quality_neural.camera_rife.half1_gen.wrapping_add(1);
         }
         let already_handed_over = next_pair_frames.is_some_and(|(na, nb)| {
             self.quality_neural
@@ -6741,20 +6742,14 @@ impl Gpu {
                     self.wait_pending_restore_finalize();
                 }
                 let grain_opt = self.quality_options.grain;
-                let canon_a = self
-                    .quality_neural
-                    .camera_rife
-                    .canonical_pair(pair)
-                    .0;
+                let canon_a = self.quality_neural.camera_rife.canonical_pair(pair).0;
                 let (mut slot_a, mut slot_b, held, stores) = {
                     let q = self.quality.as_ref().unwrap();
-                    let slot_a = q
-                        .find_saved(&base_a, raw_a, raw_a, grain_opt)
-                        .or_else(|| {
-                            (canon_a != raw_a)
-                                .then(|| q.find_saved(&base_a, canon_a, canon_a, grain_opt))
-                                .flatten()
-                        });
+                    let slot_a = q.find_saved(&base_a, raw_a, raw_a, grain_opt).or_else(|| {
+                        (canon_a != raw_a)
+                            .then(|| q.find_saved(&base_a, canon_a, canon_a, grain_opt))
+                            .flatten()
+                    });
                     let slot_b = q.find_saved(&base_b, raw_b, raw_b, grain_opt);
                     let s = q.slicer.as_ref();
                     let finished = neural_slices::finished(s, raw_b, raw_b);
@@ -7140,8 +7135,7 @@ impl Gpu {
                 if need_encode {
                     q.saved_overlay = Some(overlay_token);
                     q.last_synth_id = None;
-                    self.quality_neural.camera_rife.last_drawn_synth_id =
-                        (!held).then_some(cs.id);
+                    self.quality_neural.camera_rife.last_drawn_synth_id = (!held).then_some(cs.id);
                 }
                 self.video_pts = Some(cs.pts);
                 self.frame = (f + 1) % FRAMES_IN_FLIGHT;

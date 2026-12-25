@@ -1243,9 +1243,7 @@ impl CameraRife {
     }
 
     pub(super) fn canonical_a_ns(&mut self, pair: (u64, u64), fallback_a_ns: i64) -> i64 {
-        if self.matches_active_pair(pair)
-            && self.pair_a.as_ref().is_some_and(|a| a.id != pair.0)
-        {
+        if self.matches_active_pair(pair) && self.pair_a.as_ref().is_some_and(|a| a.id != pair.0) {
             return self.pair_a_ns.unwrap_or(fallback_a_ns);
         }
         if self.pair_a.as_ref().is_some_and(|a| a.id == pair.0) {

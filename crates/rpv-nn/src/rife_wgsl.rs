@@ -477,11 +477,19 @@ pub fn input_wgsl(i: usize) -> String {
     input_wgsl_mode(i, false)
 }
 
-#[allow(clippy::needless_range_loop)]
 pub fn input_wgsl_mode(i: usize, pad32: bool) -> String {
+    input_wgsl_ext(i, pad32, false)
+}
+
+pub fn input_wgsl_fp16(i: usize) -> String {
+    input_wgsl_ext(i, i > 0, true)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn input_wgsl_ext(i: usize, pad32: bool, fp16: bool) -> String {
     assert!(!(i == 0 && pad32));
     let s = SCALES[i];
-    let use_v4 = i == 0 || pad32;
+    let use_v4 = fp16 || i == 0 || pad32;
     let dst_ty = if use_v4 { "vec4<u32>" } else { "u32" };
     let mut out = header_with_extra(", ten: u32, uv: u32, t: f32") + &bindings(i, dst_ty);
     out += "@group(0) @binding(9) var<storage, read> prm: array<vec4<f32>>;
@@ -492,12 +500,20 @@ pub fn input_wgsl_mode(i: usize, pad32: bool) -> String {
     for j in 0..i {
         out += &block_planes(j, j + 1 == i, true);
     }
-    out += "fn pk(v: vec4<f32>, q: u32) -> u32 {
+    if fp16 {
+        out += "fn pk16(a: f32, b: f32) -> u32 {
+return pack2x16float(vec2<f32>(clamp(a, -65504.0, 65504.0), clamp(b, -65504.0, 65504.0)));
+}
+";
+    } else {
+        out += "fn pk(v: vec4<f32>, q: u32) -> u32 {
 let c = vec4<i32>(clamp(round((v * prm[2u * q]) / prm[2u * q + 1u]), vec4<f32>(-127.0), vec4<f32>(127.0)));
 return (bitcast<u32>(c.x) & 0xffu) | ((bitcast<u32>(c.y) & 0xffu) << 8u) | ((bitcast<u32>(c.z) & 0xffu) << 16u)
   | (bitcast<u32>(c.w) << 24u);
 }
-@compute @workgroup_size(8, 8, 1)
+";
+    }
+    out += "@compute @workgroup_size(8, 8, 1)
 fn main(
  @builtin(global_invocation_id) id: vec3<u32>,
  @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -611,7 +627,37 @@ flow = flow + {wt} * (fl{n} / {s}.0);
         })
         .collect();
     let quads = kinds.len().div_ceil(4);
-    if i == 0 {
+    if fp16 {
+        let mut pairs: Vec<String> = (0..kinds.len() / 2)
+            .map(|p| format!("pk16({}, {})", values[2 * p], values[2 * p + 1]))
+            .collect();
+        if i == 0 {
+            debug_assert_eq!(pairs.len(), 8);
+            out += "let o = (id.y * gw + id.x) * 2u;\n";
+            out += &format!(
+                "dst[o] = vec4<u32>({}, {}, {}, {});\n",
+                pairs[0], pairs[1], pairs[2], pairs[3]
+            );
+            out += &format!(
+                "dst[o + 1u] = vec4<u32>({}, {}, {}, {});\n",
+                pairs[4], pairs[5], pairs[6], pairs[7]
+            );
+        } else {
+            debug_assert_eq!(pairs.len(), 14);
+            pairs.push("0u".into());
+            pairs.push("0u".into());
+            out += "let o = (id.y * gw + id.x) * 4u;\n";
+            for v in 0..4 {
+                out += &format!(
+                    "dst[o + {v}u] = vec4<u32>({}, {}, {}, {});\n",
+                    pairs[4 * v],
+                    pairs[4 * v + 1],
+                    pairs[4 * v + 2],
+                    pairs[4 * v + 3]
+                );
+            }
+        }
+    } else if i == 0 {
         let words: Vec<String> = (0..4)
             .map(|q| {
                 format!(
@@ -1629,11 +1675,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 
 /// TMU variant of [`input_wgsl_mode`]: reads `pic0/1` and `feat0/1` from `rgba16float` textures
 /// via hardware bilinear sampling (`textureSampleLevel` for `i >= 1`, exact `textureLoad` for `i == 0`).
-#[allow(clippy::needless_range_loop)]
 pub fn input_tmu_wgsl_mode(i: usize, pad32: bool) -> String {
+    input_tmu_wgsl_ext(i, pad32, false)
+}
+
+pub fn input_tmu_wgsl_fp16(i: usize) -> String {
+    input_tmu_wgsl_ext(i, i > 0, true)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn input_tmu_wgsl_ext(i: usize, pad32: bool, fp16: bool) -> String {
     assert!(!(i == 0 && pad32));
     let s = SCALES[i];
-    let use_v4 = i == 0 || pad32;
+    let use_v4 = fp16 || i == 0 || pad32;
     let dst_ty = if use_v4 { "vec4<u32>" } else { "u32" };
     let kinds = kinds(i);
     let quads = kinds.len().div_ceil(4);
@@ -1659,14 +1713,29 @@ pub fn input_tmu_wgsl_mode(i: usize, pad32: bool) -> String {
         let max_ew = (8 * s).div_ceil(SCALES[j]) + 2;
         out += &block_planes_cap(j, j + 1 == i, true, (max_ew * max_ew) as usize);
     }
-    out += &format!(
-        "var<workgroup> sm_mul: array<vec4<f32>, {quads}>;
-fn uv_of(px: f32, py: f32) -> vec2<f32> {{
+    if !fp16 {
+        out += &format!("var<workgroup> sm_mul: array<vec4<f32>, {quads}>;\n");
+    }
+    out += "fn uv_of(px: f32, py: f32) -> vec2<f32> {
  let cx = clamp(px, 0.0, f32(p.pw - 1u));
  let cy = clamp(py, 0.0, f32(p.ph - 1u));
  return vec2<f32>((cx + 0.5) / f32(p.pw), (cy + 0.5) / f32(p.ph));
-}}
-fn pk(v: vec4<f32>, q: u32) -> u32 {{
+}
+";
+    if fp16 {
+        out += "fn pk16(a: f32, b: f32) -> u32 {
+ return pack2x16float(vec2<f32>(clamp(a, -65504.0, 65504.0), clamp(b, -65504.0, 65504.0)));
+}
+@compute @workgroup_size(8, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+";
+    } else {
+        out += &format!(
+            "fn pk(v: vec4<f32>, q: u32) -> u32 {{
  let c = vec4<i32>(clamp(round(v * sm_mul[q]), vec4<f32>(-127.0), vec4<f32>(127.0)));
  return pack4xI8(c);
 }}
@@ -1678,10 +1747,13 @@ fn main(
 ) {{
 if (li < {quads}u) {{ sm_mul[li] = prm[2u * li] / prm[2u * li + 1u]; }}
 "
-    );
+        );
+    }
     let base = if s == 1 { 0 } else { s / 2 - 1 };
     if i == 0 {
-        out += "workgroupBarrier();\n";
+        if !fp16 {
+            out += "workgroupBarrier();\n";
+        }
     } else {
         let off_hi = if s == 1 { 0 } else { 1 };
         let px_lo = format!("(wg_id.x * 8u * {s}u + {base}u)");
@@ -1807,7 +1879,37 @@ let flow = fl;
             }
         })
         .collect();
-    if i == 0 {
+    if fp16 {
+        let mut pairs: Vec<String> = (0..kinds.len() / 2)
+            .map(|p| format!("pk16({}, {})", values[2 * p], values[2 * p + 1]))
+            .collect();
+        if i == 0 {
+            debug_assert_eq!(pairs.len(), 8);
+            out += "let o = (id.y * gw + id.x) * 2u;\n";
+            out += &format!(
+                "dst[o] = vec4<u32>({}, {}, {}, {});\n",
+                pairs[0], pairs[1], pairs[2], pairs[3]
+            );
+            out += &format!(
+                "dst[o + 1u] = vec4<u32>({}, {}, {}, {});\n",
+                pairs[4], pairs[5], pairs[6], pairs[7]
+            );
+        } else {
+            debug_assert_eq!(pairs.len(), 14);
+            pairs.push("0u".into());
+            pairs.push("0u".into());
+            out += "let o = (id.y * gw + id.x) * 4u;\n";
+            for v in 0..4 {
+                out += &format!(
+                    "dst[o + {v}u] = vec4<u32>({}, {}, {}, {});\n",
+                    pairs[4 * v],
+                    pairs[4 * v + 1],
+                    pairs[4 * v + 2],
+                    pairs[4 * v + 3]
+                );
+            }
+        }
+    } else if i == 0 {
         let words: Vec<String> = (0..4)
             .map(|q| {
                 format!(
@@ -2672,7 +2774,7 @@ fn main(
     out
 }
 
-/// All 36 compiled RIFE passes (`rife.rs` includes them by index/name).
+/// All 46 compiled RIFE passes (`rife.rs` includes them by index/name).
 pub fn passes() -> Vec<(String, String)> {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl_mode(i, false))));
@@ -2696,6 +2798,8 @@ pub fn passes() -> Vec<(String, String)> {
     v.push(("final_canvas_fp32".into(), final_canvas_wgsl(false)));
     v.push(("final_canvas_fp16".into(), final_canvas_wgsl(true)));
     v.push(("final_yuv".into(), final_yuv_wgsl()));
+    v.extend((0..5).map(|i| (format!("input{i}_fp16"), input_wgsl_fp16(i))));
+    v.extend((0..5).map(|i| (format!("input{i}_tmu_fp16"), input_tmu_wgsl_fp16(i))));
     v
 }
 

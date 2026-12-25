@@ -28,6 +28,11 @@ pub fn coop_disabled() -> bool {
     std::env::var_os("RPV_NN_NO_COOP").is_some_and(|v| v == "1")
 }
 
+/// `RPV_NN_RIFE_INT8=1` forces RIFE `block0..4` onto INT8 cooperative matrix (A/B fallback).
+pub fn rife_int8_forced() -> bool {
+    std::env::var_os("RPV_NN_RIFE_INT8").is_some_and(|v| v != "0")
+}
+
 /// `RPV_NN_FUSE2` overrides 2-layer vertical fusion (`1` = on, `0` = off, unset = default policy).
 pub fn fuse2_mode() -> Option<bool> {
     match std::env::var("RPV_NN_FUSE2").ok().as_deref() {
@@ -40,7 +45,12 @@ pub fn fuse2_mode() -> Option<bool> {
 /// Stable SHA-256 digest of the shaders selected for this device/mode: restoration and RIFE digests
 /// are tracked independently so editing one never invalidates the other's cached costs.
 pub fn shaders_digest(coop: bool, generic: bool, paired: bool) -> [u8; 32] {
-    let mut bytes = Vec::with_capacity(36);
+    shaders_digest_ext(coop, generic, paired, false)
+}
+
+/// [`shaders_digest`] including whether RIFE uses FP16 cooperative matrix (`paired == true`).
+pub fn shaders_digest_ext(coop: bool, generic: bool, paired: bool, coop_fp16: bool) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(38);
     bytes.extend_from_slice(if paired {
         &RIFE_SHADERS_DIGEST
     } else {
@@ -49,7 +59,11 @@ pub fn shaders_digest(coop: bool, generic: bool, paired: bool) -> [u8; 32] {
     bytes.push(u8::from(coop));
     bytes.push(u8::from(generic));
     bytes.push(u8::from(paired));
-    if !paired && coop && !generic {
+    if paired {
+        bytes.push(u8::from(
+            coop && !generic && coop_fp16 && !rife_int8_forced(),
+        ));
+    } else if coop && !generic {
         bytes.push(match fuse2_mode() {
             Some(true) => 2,
             Some(false) => 0,

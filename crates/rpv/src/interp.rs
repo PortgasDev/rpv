@@ -3554,8 +3554,8 @@ mod rife2x_tests {
             let idx = t_ns / frame_ns;
             let a_ns = idx * frame_ns;
             let b_ns = (idx + 1) * frame_ns;
-            let t_frac = ((t_ns - a_ns) as f64 / (b_ns - a_ns) as f64)
-                .clamp(1.0 / 128.0, 127.0 / 128.0);
+            let t_frac =
+                ((t_ns - a_ns) as f64 / (b_ns - a_ns) as f64).clamp(1.0 / 128.0, 127.0 / 128.0);
             let cont_ms = (a_ns as f64 + t_frac * (b_ns - a_ns) as f64) / 1e6;
             if t_ns > 0 {
                 steps_ms.push(cont_ms - last_t);

@@ -127,9 +127,145 @@ pub(crate) fn pack_int8_conv_coop(
     out
 }
 
+/// Converts `f32` to IEEE-754 binary16 bits (round-to-nearest-even, clamped to `[-65504, 65504]`, NaN -> 0).
+pub(crate) fn f32_to_f16_bits(x: f32) -> u16 {
+    if !x.is_finite() {
+        return if x.is_nan() {
+            0
+        } else if x.is_sign_negative() {
+            0xfbff // -65504.0
+        } else {
+            0x7bff // +65504.0
+        };
+    }
+    let c = x.clamp(-65504.0, 65504.0);
+    let bits = c.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0 {
+        return sign;
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7bff;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        // Subnormal: shift implicit 1 bit + mantissa right by (1 - new_exp + 13).
+        let shift = (14 - new_exp) as u32;
+        let full = mant | 0x0080_0000;
+        let q = full >> shift;
+        let rem = full & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let round = if rem > half || (rem == half && (q & 1) != 0) {
+            1
+        } else {
+            0
+        };
+        return sign | (q + round) as u16;
+    }
+    let q = mant >> 13;
+    let rem = mant & 0x1fff;
+    let round = if rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0) {
+        1
+    } else {
+        0
+    };
+    let res = (new_exp as u32) << 10 | q;
+    sign | ((res + round) as u16)
+}
+
+/// Packs OIHW `f32` weights (`cout`, `cin`, `k`, `k`) into the `16x16x16` FP16 cooperative-matrix
+/// layout (`8 u32` = `16 f16` per column), optionally multiplying each input channel by `in_unscale[ci]`.
+pub(crate) fn pack_fp16_conv_coop(
+    w: &[f32],
+    cout: usize,
+    cin: usize,
+    k: usize,
+    in_unscale: Option<&[f32]>,
+) -> Vec<u32> {
+    let k_chunks = cin.div_ceil(16);
+    let n_tiles = cout.div_ceil(16);
+    let taps = k * k;
+    let mut out = vec![0u32; k_chunks * taps * n_tiles * 16 * 8];
+    for o in 0..cout {
+        for ci in 0..cin {
+            let scale = in_unscale.map_or(1.0, |u| u[ci]);
+            let kc = ci / 16;
+            let ci_loc = ci % 16;
+            let wl = ci_loc / 2;
+            let half = ci_loc % 2;
+            let nt = o / 16;
+            let ol = o % 16;
+            for tap in 0..taps {
+                let val = w[(o * cin + ci) * taps + tap] * scale;
+                let idx = (((kc * taps + tap) * n_tiles + nt) * 16 + ol) * 8 + wl;
+                out[idx] |= u32::from(f32_to_f16_bits(val)) << (16 * half);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod coop_pack_tests {
     use super::*;
+
+    #[test]
+    fn f32_to_f16_bits_handles_special_values_and_ties_to_even() {
+        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f32_to_f16_bits(1.0), 0x3c00);
+        assert_eq!(f32_to_f16_bits(-1.0), 0xbc00);
+        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
+        assert_eq!(f32_to_f16_bits(f32::NAN), 0x0000);
+        assert_eq!(f32_to_f16_bits(1e9), 0x7bff);
+        assert_eq!(f32_to_f16_bits(-1e9), 0xfbff);
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7bff);
+        // Smallest positive subnormal: 2^-24
+        assert_eq!(f32_to_f16_bits(2f32.powi(-24)), 0x0001);
+        assert_eq!(f32_to_f16_bits(2f32.powi(-25)), 0x0000); // tie to even (0)
+        // 1.0 + 2^-11 is exact tie between 1.0 (even) and 1.0+2^-10 (odd) -> 1.0
+        assert_eq!(f32_to_f16_bits(1.0 + 2f32.powi(-11)), 0x3c00);
+        // (1.0 + 2^-10) + 2^-11 ties to even (1.0 + 2^-9)
+        assert_eq!(
+            f32_to_f16_bits(1.0 + 2f32.powi(-10) + 2f32.powi(-11)),
+            0x3c02
+        );
+    }
+
+    #[test]
+    fn pack_fp16_conv_coop_pads_and_applies_unscale() {
+        let (cin, cout, k) = (28usize, 32usize, 3usize);
+        let w: Vec<f32> = (0..(cout * cin * k * k))
+            .map(|i| ((i as i32 * 5 % 101) - 50) as f32 * 0.0625)
+            .collect();
+        let unscale: Vec<f32> = (0..cin)
+            .map(|c| if c % 2 == 0 { 2.0 } else { 0.5 })
+            .collect();
+        let packed = pack_fp16_conv_coop(&w, cout, cin, k, Some(&unscale));
+        assert_eq!(packed.len(), 2 * 9 * 2 * 16 * 8);
+        let read_half = |tap: usize, o: usize, ci: usize| -> u16 {
+            let idx =
+                (((ci / 16) * 9 + tap) * 2 + (o / 16)) * 16 * 8 + (o % 16) * 8 + (ci % 16) / 2;
+            ((packed[idx] >> (16 * (ci % 2))) & 0xffff) as u16
+        };
+        for o in 0..cout {
+            for ci in 0..32 {
+                for tap in 0..9 {
+                    let want = if ci < cin {
+                        f32_to_f16_bits(w[(o * cin + ci) * 9 + tap] * unscale[ci])
+                    } else {
+                        0
+                    };
+                    assert_eq!(read_half(tap, o, ci), want, "o={o} ci={ci} tap={tap}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn pack_int8_conv_coop_pads_and_places_columns() {

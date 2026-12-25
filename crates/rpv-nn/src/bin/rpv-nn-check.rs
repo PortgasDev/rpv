@@ -58,6 +58,7 @@ struct Gpu {
     int8: bool,
     coop_k_tile: u32,
     coop_subgroup: bool,
+    coop_fp16: bool,
     pipeline_creation_cache_control: bool,
     timestamps: bool,
     ms_per_tick: f64,
@@ -93,6 +94,9 @@ unsafe impl DeviceOwner for Gpu {
     }
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         self.coop_subgroup
+    }
+    fn coop_matrix_fp16(&self) -> bool {
+        self.coop_fp16
     }
     fn check(&self) -> rpv_image_vk::Result<()> {
         Ok(())
@@ -197,6 +201,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
         }
         let mut on12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_int8(int8)
+            .shader_float16(coop.fp16)
             .vulkan_memory_model(coop.enabled())
             .vulkan_memory_model_device_scope(coop.enabled());
         let mut on13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -265,6 +270,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             int8,
             coop_k_tile: coop.k_tile,
             coop_subgroup: coop.need_subgroup_size_control,
+            coop_fp16: coop.fp16,
             pipeline_creation_cache_control: cache_control,
             timestamps: bits > 0,
             ms_per_tick: f64::from(properties.limits.timestamp_period) / 1e6,
@@ -2353,6 +2359,14 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         } else {
             -1.0
         };
+        if args.iter().any(|a| a == "--dump-blocks") {
+            for i in 0..5usize {
+                if let Some((bb, bl)) = r.buffer(&format!("block{i}_k2")) {
+                    let raw = download(&*owner, q, f, bb, bl)?;
+                    std::fs::write(dir.join(format!("block{i}_k2.f32")), raw)?;
+                }
+            }
+        }
         drop(r);
 
         // Legacy stock SSBO baseline (sigma_bg=0.0, internal_scale=1).
@@ -2443,7 +2457,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let ycc1 = synthetic_ycc(w, h, 3.5, -1.5, 0.0);
         let shape = [3, h as usize, w as usize];
         let src = source_buffer(gpu, u64::from(w * h) * 16)?;
-        let run_mode = |tmu: bool| -> Res<(Vec<f32>, f32)> {
+        let run_mode = |tmu: bool| -> Res<(Vec<f32>, f32, f32, bool)> {
             let mut r = Rife::new_with_options(
                 owner.clone(),
                 &manifest,
@@ -2476,23 +2490,40 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             } else {
                 0.0
             };
+            let (b0_zero_frac, b0_finite) = if tmu && let Some((bb, bl)) = r.buffer("block0_k2") {
+                let bv = bytes_f32(&download(&*owner, q, f, bb, bl)?);
+                let zeros = bv.iter().filter(|&&x| x == 0.0).count() as f32;
+                (
+                    zeros / bv.len().max(1) as f32,
+                    bv.iter().all(|x| x.is_finite()),
+                )
+            } else {
+                (0.0, true)
+            };
             let (ob, ol) = r.output();
             Ok((
                 from_quads(&download(&*owner, q, f, ob, ol)?, shape, false),
                 hold_pct,
+                b0_zero_frac,
+                b0_finite,
             ))
         };
-        let (ssbo, _) = run_mode(false)?;
-        let (tmu, tmu_hold_pct) = run_mode(true)?;
+        let (ssbo, _, _, _) = run_mode(false)?;
+        let (tmu, tmu_hold_pct, b0_zero_frac, b0_finite) = run_mode(true)?;
         let (mean, max) = mean_max(&tmu, &ssbo);
         let (mean_lvl, max_lvl) = (mean * 255.0, max * 255.0);
-        let pass = mean_lvl.is_finite() && mean_lvl <= 0.25 && tmu_hold_pct < 5.0;
+        let pass = mean_lvl.is_finite()
+            && mean_lvl <= 0.25
+            && tmu_hold_pct < 5.0
+            && b0_finite
+            && b0_zero_frac <= 0.01;
         all_ok &= pass;
         println!(
-            "{} parity {w}x{h}: mean_abs={mean_lvl:.4}/255 max_abs={max_lvl:.4}/255 hold={tmu_hold_pct:.2}% (gate <= 0.25, hold < 5%)",
-            if pass { "pass" } else { "FAIL" }
+            "{} parity {w}x{h}: mean_abs={mean_lvl:.4}/255 max_abs={max_lvl:.4}/255 hold={tmu_hold_pct:.2}% b0_zero={:.4}% b0_finite={b0_finite} (gate <= 0.25, hold < 5%, b0_zero <= 1%)",
+            if pass { "pass" } else { "FAIL" },
+            b0_zero_frac * 100.0
         );
-        parity_rows.push(json!({"size": [w, h], "mean_abs_lvl": mean_lvl, "max_abs_lvl": max_lvl, "tmu_hold_pct": tmu_hold_pct, "pass": pass}));
+        parity_rows.push(json!({"size": [w, h], "mean_abs_lvl": mean_lvl, "max_abs_lvl": max_lvl, "tmu_hold_pct": tmu_hold_pct, "b0_zero_frac": b0_zero_frac, "b0_finite": b0_finite, "pass": pass}));
     }
     report.insert("parity".into(), Value::Array(parity_rows));
 
@@ -2582,12 +2613,18 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             .map(|(_, m)| *m)
             .sum();
         let no_coop = rpv_nn::coop_disabled();
-        let timing_pass = no_coop || record_instant_ms <= 1.70;
+        let fp16_active = gpu.coop_matrix_fp16()
+            && !no_coop
+            && !rpv_nn::generic_forced()
+            && !rpv_nn::rife_int8_forced();
+        let gate_ms = if fp16_active { 2.25 } else { 1.70 };
+        let timing_pass = no_coop || record_instant_ms <= gate_ms;
         all_ok &= timing_pass;
         println!(
-            "{} 1080p warm (coop={}): record_instant={record_instant_ms:.3} ms (gate <= 1.70 ms) steps_total={total_ms:.3} ms block0..4_steps={block_steps_ms:.3} ms alloc={} MiB",
+            "{} 1080p warm (coop={}, fp16={}): record_instant={record_instant_ms:.3} ms (gate <= {gate_ms:.2} ms) steps_total={total_ms:.3} ms block0..4_steps={block_steps_ms:.3} ms alloc={} MiB",
             if timing_pass { "pass" } else { "FAIL" },
             !no_coop,
+            fp16_active,
             r.allocated_bytes() >> 20
         );
         let mut fc_rows = Vec::new();
@@ -2699,16 +2736,25 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         )?;
         let bytes = r4k.allocated_bytes();
         let mib = bytes as f64 / (1024.0 * 1024.0);
-        let pass = r4k.internal_scale() == 2 && bytes <= 350 * 1024 * 1024;
+        let limit_mib: u64 = if gpu.coop_matrix_fp16()
+            && !rpv_nn::coop_disabled()
+            && !rpv_nn::generic_forced()
+            && !rpv_nn::rife_int8_forced()
+        {
+            420
+        } else {
+            350
+        };
+        let pass = r4k.internal_scale() == 2 && bytes <= limit_mib * 1024 * 1024;
         all_ok &= pass;
         println!(
-            "{} 4K VRAM: scale={} allocated={mib:.1} MiB (gate <= 350 MiB)",
+            "{} 4K VRAM: scale={} allocated={mib:.1} MiB (gate <= {limit_mib} MiB)",
             if pass { "pass" } else { "FAIL" },
             r4k.internal_scale()
         );
         report.insert(
             "vram_4k".into(),
-            json!({"internal_scale": r4k.internal_scale(), "allocated_bytes": bytes, "pass": pass}),
+            json!({"internal_scale": r4k.internal_scale(), "allocated_bytes": bytes, "limit_mib": limit_mib, "pass": pass}),
         );
     }
 

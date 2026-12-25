@@ -126,6 +126,10 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         false
     }
+    /// Whether `VK_KHR_cooperative_matrix` `16x16x16` `FLOAT16 x FLOAT16 -> FLOAT32` is enabled.
+    fn coop_matrix_fp16(&self) -> bool {
+        false
+    }
     /// Estimated available device-local VRAM in bytes, or None if unavailable.
     fn available_vram_bytes(&self) -> Option<u64> {
         None

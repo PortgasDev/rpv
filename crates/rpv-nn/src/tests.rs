@@ -2271,13 +2271,18 @@ fn rife_passes_compile_and_validate() {
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         if let Some(rest) = name.strip_prefix("input") {
+            let fp16 = rest.ends_with("_fp16");
+            let rest = rest.trim_end_matches("_fp16");
             let p32 = rest.ends_with("_p32");
             let idx: usize = rest
                 .trim_end_matches("_p32")
                 .trim_end_matches("_tmu")
                 .parse()
                 .unwrap_or_else(|_| panic!("bad input pass {name}"));
-            if idx == 0 {
+            if fp16 {
+                let want = if idx == 0 { 2 } else { 4 };
+                assert_eq!(source.matches("dst[o").count(), want, "{name}");
+            } else if idx == 0 {
                 assert_eq!(source.matches("dst[").count(), 1, "{name}");
             } else if p32 {
                 assert_eq!(source.matches("dst[o").count(), 2, "{name}");
@@ -2313,7 +2318,10 @@ fn rife_passes_compile_and_validate() {
             "{name}: header"
         );
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let target_env = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
+        let target_env = if source.contains("pack4xI8")
+            || source.contains("dot4I8Packed")
+            || source.contains("pack2x16float")
+        {
             "vulkan1.3"
         } else {
             "vulkan1.1"
@@ -2625,7 +2633,7 @@ fn parse_header_only_matches_full_parse_and_rejects_corrupted_weights() {
 #[test]
 fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
     let passes = super::rife_wgsl::passes();
-    assert_eq!(passes.len(), 36);
+    assert_eq!(passes.len(), 46);
     for (name, src) in &passes {
         let m = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name} wgsl parse: {}", e.emit_to_string(src)));

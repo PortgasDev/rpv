@@ -22,8 +22,9 @@ use std::{ops::Range, path::Path, sync::Arc};
 
 /// The compiled passes in pipeline order (`rife_wgsl::passes`):
 /// 0..17 legacy (`colour`, `input0..4`, `final`, `fit`, `hold`, `close`, `colour_yuv`, `final_420`,
-/// `input1..4_p32`, `colour_yuv_head0`), 17..36 Wave 1 TMU/general/canvas/yuv passes.
-static PASSES: [&[u8]; 36] = [
+/// `input1..4_p32`, `colour_yuv_head0`), 17..36 Wave 1 TMU/general/canvas/yuv passes,
+/// 36..46 Wave 3 FP16 input passes (`input0..4_fp16`, `input0..4_tmu_fp16`).
+static PASSES: [&[u8]; 46] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
@@ -66,6 +67,16 @@ static PASSES: [&[u8]; 36] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final_canvas_fp32.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final_canvas_fp16.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final_yuv.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input2_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input3_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input4_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0_tmu_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1_tmu_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input2_tmu_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input3_tmu_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input4_tmu_fp16.spv.z")),
 ];
 const PASS_COLOUR_TMU: usize = 17;
 const PASS_COLOUR_YUV_TMU: usize = 18;
@@ -79,6 +90,8 @@ const PASS_EXTRACT_S8_FLOW: usize = 32;
 const PASS_FINAL_CANVAS_FP32: usize = 33;
 const PASS_FINAL_CANVAS_FP16: usize = 34;
 const PASS_FINAL_YUV: usize = 35;
+const PASS_INPUT0_FP16: usize = 36;
+const PASS_INPUT0_TMU_FP16: usize = 41;
 
 const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, `ten` and `uv` for
@@ -1171,6 +1184,11 @@ impl Rife {
             return Err(inv("head: plan shapes differ from the passes"));
         }
 
+        let use_fp16 = owner.coop_matrix_fp16()
+            && !crate::coop_disabled()
+            && !crate::generic_forced()
+            && !crate::rife_int8_forced();
+        let elem_bytes = if use_fp16 { 2u64 } else { 1u64 };
         let mut block_preps = Vec::with_capacity(5);
         let mut block_pad32 = [false; 5];
         for (i, &s) in SCALES.iter().enumerate() {
@@ -1182,14 +1200,24 @@ impl Rife {
             } else {
                 208
             };
-            let prep =
-                Plan::prepare_pad32(&*owner, &model, [gw, gh], Precision::Int8, budget, false)?;
             let cin = rife_wgsl::kinds(i).len() as u32;
+            let prep = if use_fp16 {
+                let unscale: Vec<f32> = (0..cin as usize)
+                    .map(|c| {
+                        let gain = parts[1 + i].params[8 * (c / 4) + (c % 4)];
+                        let scale = parts[1 + i].params[8 * (c / 4) + 4];
+                        gain / scale
+                    })
+                    .collect();
+                Plan::prepare_block_fp16(&*owner, &model, [gw, gh], budget, &unscale)?
+            } else {
+                Plan::prepare_pad32(&*owner, &model, [gw, gh], Precision::Int8, budget, false)?
+            };
             let input_cin = if prep.pad_input_32 { 32 } else { cin };
             if !prep.input_packed
                 || prep.input_shape != [cin, gh, gw]
                 || prep.layout.buffer_bytes[prep.layout.packed_of[0]]
-                    != u64::from(gw * gh * input_cin)
+                    != u64::from(gw * gh * input_cin) * elem_bytes
                 || prep.output_size != [expected_cout, gh / 4 + 1, gw / 4 + 1]
             {
                 return Err(inv(format!(
@@ -1619,6 +1647,7 @@ impl Rife {
                 let selected = match pass {
                     0 if options.fused_frame_in || options.tmu_input => None,
                     1..=5 if options.tmu_input => None,
+                    p @ 1..=5 if use_fp16 => Some(PASSES[PASS_INPUT0_FP16 + p - 1]),
                     p @ 2..=5 if block_pad32[p - 1] => Some(PASSES[10 + p]),
                     6 if options.canvas_only => None,
                     6 if fused_frame_out => Some(PASSES[11]),
@@ -2128,7 +2157,9 @@ impl Rife {
                 )?;
                 let mut in_words = Vec::with_capacity(5);
                 for i in 0..5usize {
-                    let spv = if i > 0 && block_pad32[i] {
+                    let spv = if use_fp16 {
+                        PASSES[PASS_INPUT0_TMU_FP16 + i]
+                    } else if i > 0 && block_pad32[i] {
                         PASSES[PASS_INPUT1_TMU_P32 + i - 1]
                     } else {
                         PASSES[PASS_INPUT0_TMU + i]

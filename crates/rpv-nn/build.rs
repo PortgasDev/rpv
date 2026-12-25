@@ -239,7 +239,10 @@ fn main() {
     println!("cargo:rerun-if-changed=src/rife_wgsl.rs");
     for (name, source) in rife_wgsl::passes() {
         let label = format!("nn-rife-{name}.spv.z");
-        let spv_ver = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
+        let spv_ver = if source.contains("pack4xI8")
+            || source.contains("dot4I8Packed")
+            || source.contains("pack2x16float")
+        {
             (1, 6)
         } else {
             (1, 0)

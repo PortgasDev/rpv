@@ -108,6 +108,7 @@ pub struct Gpu {
     quality_coop: bool,
     quality_coop_k_tile: u32,
     quality_coop_subgroup: bool,
+    quality_coop_fp16: bool,
     quality_float16: bool,
     quality_storage16: bool,
     has_memory_budget: bool,
@@ -451,6 +452,7 @@ impl Gpu {
         let quality_coop_k_tile = quality_coop_support.k_tile;
         let quality_coop = quality_coop_k_tile > 0;
         let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
+        let quality_coop_fp16 = quality_coop_support.fp16;
         let quality_storage16 = has_storage16;
         let has_memory_budget = has(ext::memory_budget::NAME);
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
@@ -526,6 +528,7 @@ impl Gpu {
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(video_requirements.is_some())
             .shader_int8(quality_int8)
+            .shader_float16(quality_coop_fp16)
             .vulkan_memory_model(quality_coop)
             .vulkan_memory_model_device_scope(quality_coop);
         let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
@@ -747,6 +750,7 @@ impl Gpu {
             quality_coop,
             quality_coop_k_tile,
             quality_coop_subgroup,
+            quality_coop_fp16,
             quality_float16,
             quality_storage16,
             has_memory_budget,

@@ -14,12 +14,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Arithmetic of the convolutions: float32, or the int8 simulation of `lab/nn/FORMAT.md` (a model without an
-/// `int8` header key has no int8 form).
+/// Arithmetic of the convolutions: float32, int8 simulation, or FP16 `VK_KHR_cooperative_matrix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Precision {
     Fp32,
     Int8,
+    Fp16,
 }
 
 const PUSH_WORDS: usize = 24;
@@ -96,6 +96,7 @@ fn is_conv(pipeline: usize) -> bool {
 pub(crate) enum PipelineId {
     Base(usize),
     Variant(Key, u32, bool, u8, bool),
+    VariantFp16(Key, u8, bool),
     Fused2(u32, u32, bool, bool),
 }
 
@@ -247,6 +248,11 @@ impl PipelineBank {
             ),
             PipelineId::Variant(k, k_tile, prelu_neg1, grid_hint, pad_src_32) if k_tile > 0 => (
                 coop_spv::emit_conv(k, k_tile, prelu_neg1, grid_hint, pad_src_32),
+                need_sg32,
+                true,
+            ),
+            PipelineId::VariantFp16(k, grid_hint, pad_src_32) => (
+                coop_spv::emit_conv_fp16(k, grid_hint, pad_src_32),
                 need_sg32,
                 true,
             ),
@@ -537,6 +543,7 @@ pub(crate) struct PreparedPlan {
     #[allow(dead_code)]
     pub(crate) coop_k_tile: u32,
     pub(crate) pad_input_32: bool,
+    pub(crate) packed_elem_bytes: u64,
 }
 
 impl PreparedPlan {
@@ -862,6 +869,7 @@ fn build_steps(
     coop_k_tile: &[u32],
     small_grid: &[u8],
     pad_input_32: bool,
+    fp16: bool,
     prelu_neg1: &[bool],
     used: &[PipelineId],
     weights: usize,
@@ -941,13 +949,17 @@ fn build_steps(
                 continue;
             }
             let key = forms.key(model, i);
-            let pid = PipelineId::Variant(
-                key,
-                coop_k_tile[i],
-                prelu_neg1[i],
-                small_grid[i],
-                pad_input_32 && i == 0,
-            );
+            let pid = if fp16 {
+                PipelineId::VariantFp16(key, small_grid[i], pad_input_32 && i == 0)
+            } else {
+                PipelineId::Variant(
+                    key,
+                    coop_k_tile[i],
+                    prelu_neg1[i],
+                    small_grid[i],
+                    pad_input_32 && i == 0,
+                )
+            };
             let pipeline = SHADERS.len() + used.iter().position(|&id| id == pid).unwrap();
             let src = if key.fin { buf(a) } else { layout.packed_of[a] };
             let tail = forms.tail[i];
@@ -974,7 +986,10 @@ fn build_steps(
                 c1[0],
                 c1[1],
             ];
-            let groups = if coop_k_tile[i] > 0 {
+            let groups = if fp16 {
+                words.extend([ow, oh, 1.0f32.to_bits()]);
+                coop_spv::dispatch_groups_fp16(key, ow, oh, small_grid[i])
+            } else if coop_k_tile[i] > 0 {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
                 coop_spv::dispatch_groups(key, coop_k_tile[i], ow, oh, small_grid[i])
             } else if key.original() {
@@ -1338,8 +1353,28 @@ impl Plan {
         budget: u64,
         keep_input: bool,
     ) -> Result<PreparedPlan> {
-        Self::prepare_options(
-            owner, model, input, precision, budget, keep_input, false, true,
+        Self::prepare_options_ext(
+            owner, model, input, precision, budget, keep_input, false, true, None,
+        )
+    }
+
+    pub(crate) fn prepare_block_fp16(
+        owner: &dyn DeviceOwner,
+        model: &Model,
+        input: [u32; 2],
+        budget: u64,
+        conv0_in_unscale: &[f32],
+    ) -> Result<PreparedPlan> {
+        Self::prepare_options_ext(
+            owner,
+            model,
+            input,
+            Precision::Fp16,
+            budget,
+            false,
+            false,
+            true,
+            Some(conv0_in_unscale),
         )
     }
 
@@ -1354,33 +1389,64 @@ impl Plan {
         luma_only: bool,
         allow_pad_32: bool,
     ) -> Result<PreparedPlan> {
+        Self::prepare_options_ext(
+            owner,
+            model,
+            input,
+            precision,
+            budget,
+            keep_input,
+            luma_only,
+            allow_pad_32,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_options_ext(
+        owner: &dyn DeviceOwner,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        keep_input: bool,
+        luma_only: bool,
+        allow_pad_32: bool,
+        conv0_in_unscale: Option<&[f32]>,
+    ) -> Result<PreparedPlan> {
         let int8 = precision == Precision::Int8;
-        if int8 && !model.has_int8 {
+        let fp16 = precision == Precision::Fp16;
+        if (int8 || fp16) && !model.has_int8 {
             return Err(inv("the model has no int8 form"));
+        }
+        if fp16 && !owner.coop_matrix_fp16() {
+            return Err(inv("device lacks FP16 cooperative matrix"));
         }
         owner
             .check()
             .map_err(|e| inv(format!("device is not usable: {e}")))?;
         // A device created without shaderInt8 and shaderIntegerDotProduct never gets a packed variant (its
         // pipelines would need them); the generic loop is the same arithmetic in float, 80-300 times slower.
-        let variants = !generic_only() && owner.int8_dot_enabled();
-        let mut forms = if int8 {
+        let variants = fp16 || (!generic_only() && owner.int8_dot_enabled());
+        let mut forms = if int8 || fp16 {
             Forms::int8_with_luma(model, variants, luma_only)?
         } else {
             Forms::floats(model)
         };
-        let coop_tile = if int8 && variants && !no_coop() {
+        let coop_tile = if fp16 {
+            16
+        } else if int8 && variants && !no_coop() {
             owner.coop_matrix_k_tile()
         } else {
             0
         };
-        if coop_tile > 0 {
+        if !fp16 && coop_tile > 0 {
             let fuse = crate::fuse2_mode().unwrap_or(false);
             forms.fuse_pairs(model, fuse, fuse);
         }
         let pad_input_32 = allow_pad_32
-            && coop_tile == 32
-            && int8
+            && (fp16 || coop_tile == 32)
+            && (int8 || fp16)
             && variants
             && forms.variant.first().copied().unwrap_or(false)
             && !forms.fin.first().copied().unwrap_or(true)
@@ -1390,12 +1456,37 @@ impl Plan {
                 Some(Op::Conv2d { cin, stride, k, .. })
                     if *cin > 16
                         && *cin < 32
-                        && coop_spv::eligible(forms.key(model, 0))
+                        && (if fp16 {
+                            coop_spv::eligible_fp16(forms.key(model, 0), true)
+                        } else {
+                            coop_spv::eligible(forms.key(model, 0))
+                        })
                         && (1..=3).contains(k)
                         && (1..=2).contains(stride)
             );
-        let layout =
-            model.plan_with_input_pinned(input, budget, &forms, keep_input, pad_input_32)?;
+        if fp16 {
+            for i in 0..model.nodes.len() {
+                if forms.variant[i] && !forms.skipped[i] {
+                    let k = forms.key(model, i);
+                    let p32 = pad_input_32 && i == 0;
+                    if !coop_spv::eligible_fp16(k, p32) {
+                        return Err(inv(format!(
+                            "layer {i} ({}) ineligible for FP16 coop",
+                            k.name()
+                        )));
+                    }
+                }
+            }
+        }
+        let packed_elem_bytes = if fp16 { 2u64 } else { 1u64 };
+        let layout = model.plan_with_input_pinned(
+            input,
+            budget,
+            &forms,
+            keep_input,
+            pad_input_32,
+            packed_elem_bytes,
+        )?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms
             .variant
@@ -1405,7 +1496,12 @@ impl Plan {
             .collect();
         let coop_conv: Vec<u32> = (0..model.nodes.len())
             .map(|i| {
-                if forms.variant[i] && coop_tile > 0 && coop_spv::eligible(forms.key(model, i)) {
+                if fp16 && forms.variant[i] {
+                    16
+                } else if forms.variant[i]
+                    && coop_tile > 0
+                    && coop_spv::eligible(forms.key(model, i))
+                {
                     coop_tile
                 } else {
                     0
@@ -1421,7 +1517,11 @@ impl Plan {
                 } else if coop_conv[i] > 0 {
                     let key = forms.key(model, i);
                     if key.stride == 1 {
-                        let [gx, gy, gz] = coop_spv::dispatch_groups(key, coop_conv[i], ow, oh, 3);
+                        let [gx, gy, gz] = if fp16 {
+                            coop_spv::dispatch_groups_fp16(key, ow, oh, 3)
+                        } else {
+                            coop_spv::dispatch_groups(key, coop_conv[i], ow, oh, 3)
+                        };
                         if (!ow.is_multiple_of(32) && ow.is_multiple_of(16) && gz <= 2)
                             || u64::from(gx) * u64::from(gy) * u64::from(gz) < 320
                         {
@@ -1439,7 +1539,7 @@ impl Plan {
             .collect();
         let prelu_neg1: Vec<bool> = (0..model.nodes.len())
             .map(|i| {
-                if coop_conv[i] > 0 && forms.tail[i].epi == Epi::Prelu {
+                if !fp16 && coop_conv[i] > 0 && forms.tail[i].epi == Epi::Prelu {
                     let Operand::Const(c) = model.nodes[forms.tail[i].consts[0]].inputs[1] else {
                         unreachable!()
                     };
@@ -1452,12 +1552,21 @@ impl Plan {
                 }
             })
             .collect();
-        let (blob, offsets) = pack::weight_blob(model, int8, &packed_weights, &coop_conv)?;
+        let (blob, offsets) = pack::weight_blob_ext(
+            model,
+            int8,
+            fp16,
+            &packed_weights,
+            &coop_conv,
+            conv0_in_unscale,
+        )?;
         let weights = layout.buffer_bytes.len();
-        let in_scales = model.in_scales(int8);
+        let in_scales = model.in_scales(int8 || fp16);
         let mut used: Vec<PipelineId> = Vec::new();
         for i in (0..model.nodes.len()).filter(|&i| forms.variant[i] && !forms.skipped[i]) {
-            let id = if let Some((j, _)) = forms.fused_pair[i] {
+            let id = if fp16 {
+                PipelineId::VariantFp16(forms.key(model, i), small_grid[i], pad_input_32 && i == 0)
+            } else if let Some((j, _)) = forms.fused_pair[i] {
                 let Op::Conv2d { cout: ch, .. } = model.nodes[i].op else {
                     unreachable!()
                 };
@@ -1484,6 +1593,7 @@ impl Plan {
             &coop_conv,
             &small_grid,
             pad_input_32,
+            fp16,
             &prelu_neg1,
             &used,
             weights,
@@ -1516,6 +1626,7 @@ impl Plan {
             output_idx,
             coop_k_tile: coop_tile,
             pad_input_32,
+            packed_elem_bytes,
         })
     }
 
@@ -1564,7 +1675,7 @@ impl Plan {
             } else {
                 c.div_ceil(4)
             };
-            u64::from(h) * u64::from(w) * u64::from(cq) * 4
+            u64::from(h) * u64::from(w) * u64::from(cq) * 4 * prepared.packed_elem_bytes
         } else {
             tensor_bytes(layout.shapes[0])?
         };
@@ -2729,6 +2840,9 @@ impl Plan {
                 1e-3,
                 [5, 7],
             ),
+            Precision::Fp16 => {
+                return Err(inv("self_test does not support Fp16"));
+            }
         };
         let floats = |b: &[u8]| -> Vec<f32> {
             b.as_chunks::<4>()

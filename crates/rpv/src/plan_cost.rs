@@ -74,6 +74,7 @@ impl Key {
         bytes.push(match self.precision {
             rpv_nn::Precision::Fp32 => 0,
             rpv_nn::Precision::Int8 => 1,
+            rpv_nn::Precision::Fp16 => 2,
         });
         bytes.extend(self.driver.to_le_bytes());
         bytes.extend(self.shaders);

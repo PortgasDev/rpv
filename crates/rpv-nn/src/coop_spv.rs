@@ -5,12 +5,14 @@
 use crate::variant::{Epi, Key};
 use ash::vk::{self, TaggedStructure as _};
 
-/// Runtime support state for INT8 subgroup cooperative matrix compute.
+/// Runtime support state for INT8 and FP16 subgroup cooperative matrix compute.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CoopMatrixSupport {
     /// Supported INT8 cooperative-matrix K dimension (`32` for 16x16x32, `16` for 16x16x16, or `0`).
     pub k_tile: u32,
     pub need_subgroup_size_control: bool,
+    /// Whether `16x16x16` `FLOAT16 x FLOAT16 -> FLOAT32` subgroup cooperative matrix is supported.
+    pub fp16: bool,
 }
 
 impl CoopMatrixSupport {
@@ -124,10 +126,46 @@ pub unsafe fn probe_coop_matrix_int8(
         return denied;
     };
 
+    let has_fp16 = f12.shader_float16 != 0
+        && mat_props.iter().any(|p| {
+            p.m_size == 16
+                && p.n_size == 16
+                && p.k_size == 16
+                && p.a_type == vk::ComponentTypeKHR::FLOAT16
+                && p.b_type == vk::ComponentTypeKHR::FLOAT16
+                && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                && p.scope == vk::ScopeKHR::SUBGROUP
+                && p.saturating_accumulation == vk::FALSE
+        });
+
     CoopMatrixSupport {
         k_tile,
         need_subgroup_size_control,
+        fp16: has_fp16,
     }
+}
+
+/// Whether `key` is eligible for the FP16 `16x16x16` cooperative-matrix path (`RIFE block0..4`).
+pub(crate) fn eligible_fp16(key: Key, pad_src_32: bool) -> bool {
+    let cin_eff = if pad_src_32 && key.cin < 32 {
+        32
+    } else {
+        key.cin
+    };
+    !key.fin
+        && cin_eff >= 16
+        && cin_eff.is_multiple_of(16)
+        && key.cout >= 16
+        && key.cout.is_multiple_of(16)
+        && (1..=3).contains(&key.k)
+        && (1..=2).contains(&key.stride)
+        && matches!(key.epi, Epi::None | Epi::Lrelu | Epi::ResL)
+}
+
+/// Dispatch workgroup counts `(gx, gy, gz)` for FP16 cooperative-matrix convolution.
+pub(crate) fn dispatch_groups_fp16(key: Key, ow: u32, oh: u32, grid_hint: u8) -> [u32; 3] {
+    dispatch_groups(key, 32, ow, oh, grid_hint)
 }
 
 /// Whether `cin`/`k`/`stride`/`k_tile` uses 2-tap horizontal K-packing inside `k_tile=32`.
@@ -306,6 +344,7 @@ const MAGIC_NUMBER: u32 = 0x0723_0203;
 const VERSION_1_6: u32 = 0x0001_0600;
 
 const CAP_SHADER: u32 = 1;
+const CAP_FLOAT16: u32 = 9;
 const CAP_INT8: u32 = 39;
 const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
 const CAP_COOP_MATRIX_KHR: u32 = 6022;
@@ -341,6 +380,8 @@ const GLSL_FMAX: u32 = 40;
 const GLSL_FCLAMP: u32 = 43;
 const GLSL_TANH: u32 = 21;
 const GLSL_FMA: u32 = 50;
+const GLSL_PACK_HALF_2X16: u32 = 58;
+const GLSL_UNPACK_HALF_2X16: u32 = 62;
 
 const OP_EXTENSION: u16 = 10;
 const OP_EXT_INST_IMPORT: u16 = 11;
@@ -370,6 +411,7 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_CONVERT_F_TO_S: u16 = 110;
@@ -1984,6 +2026,836 @@ pub fn emit_conv(
     b.finish()
 }
 
+/// Emits a validated SPIR-V 1.6 compute module executing packed-FP16 convolution `key` using
+/// `VK_KHR_cooperative_matrix` `16x16x16` (`FLOAT16 x FLOAT16 -> FLOAT32`) subgroup MMA.
+/// Storage buffers stay `u32`/`vec2<u32>`/`vec4<u32>` (no `storageBuffer16BitAccess` required).
+pub(crate) fn emit_conv_fp16(key: Key, grid_hint: u8, pad_src_32: bool) -> Vec<u32> {
+    assert!(
+        eligible_fp16(key, pad_src_32),
+        "{key:?} (pad32={pad_src_32}) is not eligible for coop_spv fp16"
+    );
+    let (tile_w, tile_h, tile_n) = tile_shape(key, 32, grid_hint);
+    let rows_per_sg = tile_h / 4;
+    let m_tiles = tile_w / 16;
+    let n_tiles = tile_n / 16;
+    let cin_eff = if pad_src_32 && key.cin < 32 {
+        32
+    } else {
+        key.cin
+    };
+    let b_wpc_v4 = 2u32;
+    let b_tile_v4 = 32u32; // 16 cols * 2 vec4<u32>
+    let oq = key.cout / 4;
+    let n_tiles_total = key.cout / 16;
+    let taps = key.k * key.k;
+    let pad = key.k / 2;
+    let in_h = (tile_h - 1) * key.stride + key.k;
+    let in_w = (tile_w - 1) * key.stride + key.k;
+    let k_chunks_16 = cin_eff / 16;
+    let in_pixels = in_h * in_w;
+    let k_step: u32 =
+        if k_chunks_16.is_multiple_of(2) && (in_pixels * 16).max(WG_C_WORDS) * 4 <= 32768 {
+            2
+        } else {
+            1
+        };
+    let k_outer = k_chunks_16 / k_step;
+    let vecs_per_pix = 2 * k_step; // 4 (k_step=2) or 2 (k_step=1)
+    let src_vecs_per_pix = k_chunks_16 * 2;
+    let raw_words_per_col = vecs_per_pix * 4; // 16 or 8
+    let pad_words_per_col = (vecs_per_pix + 1) * 4; // 20 or 12
+    let want_double = key.stride == 1
+        && k_outer >= 2
+        && (2 * in_pixels * raw_words_per_col).max(WG_C_WORDS) * 4 <= 32768;
+    let want_res_smem = key.epi == Epi::ResL
+        && k_outer == 1
+        && key.stride == 1
+        && key.cin == key.cout
+        && (in_pixels * raw_words_per_col + WG_C_WORDS) * 4 <= 32768;
+    let pad_fits = if want_double {
+        (2 * in_pixels * pad_words_per_col).max(WG_C_WORDS) * 4 <= 32768
+    } else if want_res_smem {
+        (in_pixels * pad_words_per_col + WG_C_WORDS) * 4 <= 32768
+    } else {
+        (in_pixels * pad_words_per_col).max(WG_C_WORDS) * 4 <= 32768
+    };
+    let words_per_col = if pad_fits {
+        pad_words_per_col
+    } else {
+        raw_words_per_col
+    };
+    let a_wpc_v4 = words_per_col / 4; // 5 or 4 (k_step=2); 3 or 2 (k_step=1)
+    let wg_a_words = in_pixels * words_per_col;
+    let wg_a_v4_len = wg_a_words / 4;
+    let double_buf = want_double;
+    let res_from_smem = want_res_smem;
+    let total_wg_a_words = if double_buf {
+        2 * wg_a_words
+    } else {
+        wg_a_words
+    };
+    let wg_smem_v4_len = if res_from_smem {
+        (wg_a_words + WG_C_WORDS).div_ceil(4)
+    } else {
+        total_wg_a_words.max(WG_C_WORDS).div_ceil(4)
+    };
+    let total_load_vecs = in_pixels * vecs_per_pix;
+    let needs_lrelu = matches!(key.epi, Epi::Lrelu | Epi::ResL);
+
+    let mut b = SpvBuilder::new();
+    b.cap(CAP_SHADER);
+    b.cap(CAP_FLOAT16);
+    b.cap(CAP_VULKAN_MEMORY_MODEL);
+    b.cap(CAP_COOP_MATRIX_KHR);
+    b.ext("SPV_KHR_cooperative_matrix");
+    b.ext("SPV_KHR_vulkan_memory_model");
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(ADDR_LOGICAL, MEM_VULKAN);
+
+    let t_void = b.id();
+    b.type_res(OP_TYPE_VOID, t_void, &[]);
+    let t_bool = b.id();
+    b.type_res(OP_TYPE_BOOL, t_bool, &[]);
+    let t_u32 = b.id();
+    b.type_res(OP_TYPE_INT, t_u32, &[32, 0]);
+    let t_i32 = b.id();
+    b.type_res(OP_TYPE_INT, t_i32, &[32, 1]);
+    let t_f16 = b.id();
+    b.type_res(OP_TYPE_FLOAT, t_f16, &[16]);
+    let t_f32 = b.id();
+    b.type_res(OP_TYPE_FLOAT, t_f32, &[32]);
+
+    let t_v2u32 = b.tc(OP_TYPE_VECTOR, &[t_u32, 2]);
+    let t_v3u32 = b.tc(OP_TYPE_VECTOR, &[t_u32, 3]);
+    let t_v4u32 = b.tc(OP_TYPE_VECTOR, &[t_u32, 4]);
+    let t_v2f32 = b.tc(OP_TYPE_VECTOR, &[t_f32, 2]);
+    let t_v4f32 = b.tc(OP_TYPE_VECTOR, &[t_f32, 4]);
+    let t_v4bool = b.tc(OP_TYPE_VECTOR, &[t_bool, 4]);
+    let t_fn = b.tc(OP_TYPE_FUNCTION, &[t_void]);
+
+    let c_u = |b: &mut SpvBuilder, v: u32| -> u32 { b.tc_ty(OP_CONSTANT, t_u32, &[v]) };
+    let c_i = |b: &mut SpvBuilder, v: i32| -> u32 { b.tc_ty(OP_CONSTANT, t_i32, &[v as u32]) };
+    let c_f = |b: &mut SpvBuilder, v: f32| -> u32 { b.tc_ty(OP_CONSTANT, t_f32, &[v.to_bits()]) };
+
+    let c_u0 = c_u(&mut b, 0);
+    let c_u1 = c_u(&mut b, 1);
+    let c_u2 = c_u(&mut b, 2);
+    let c_u3 = c_u(&mut b, 3);
+    let c_u4 = c_u(&mut b, 4);
+    let c_u5 = c_u(&mut b, 5);
+    let c_u6 = c_u(&mut b, 6);
+    let c_u8 = c_u(&mut b, 8);
+    let c_u10 = c_u(&mut b, 10);
+    let c_u11 = c_u(&mut b, 11);
+    let c_u16 = c_u(&mut b, 16);
+    let c_u31 = c_u(&mut b, 31);
+    let c_u_wg_c_sg_v4 = c_u(&mut b, WG_C_PER_SG / 4);
+    let c_u5_stride_c = c_u(&mut b, WG_C_STRIDE / 4);
+    let c_u_smem_v4_len = c_u(&mut b, wg_smem_v4_len);
+    let c_u_wg_a_v4_len = c_u(&mut b, wg_a_v4_len);
+    let c_u_load_vecs = c_u(&mut b, total_load_vecs);
+    let c_u_vecs_per_pix = c_u(&mut b, vecs_per_pix);
+    let c_u_vecs_shift = if vecs_per_pix == 4 { c_u2 } else { c_u1 };
+    let c_u_vecs_mask = if vecs_per_pix == 4 { c_u3 } else { c_u1 };
+    let c_u_src_vecs = c_u(&mut b, src_vecs_per_pix);
+    let c_u_wpc_v4 = c_u(&mut b, a_wpc_v4);
+    let c_u_b_wpc_v4 = c_u(&mut b, b_wpc_v4);
+    let c_u_b_tile_v4 = c_u(&mut b, b_tile_v4);
+    let c_u_taps = c_u(&mut b, taps);
+    let c_u_sem = c_u(&mut b, 264);
+    let c_u_stride_a_v4 = c_u(&mut b, a_wpc_v4 * key.stride);
+    let c_u_tile_w = c_u(&mut b, tile_w);
+    let c_u_tile_h = c_u(&mut b, tile_h);
+    let c_u_rows_per_sg = c_u(&mut b, rows_per_sg);
+    let c_u_in_w = c_u(&mut b, in_w);
+    let c_u_oq = c_u(&mut b, oq);
+    let c_u_kc = c_u(&mut b, k_outer);
+    let c_u_nt_tot = c_u(&mut b, n_tiles_total);
+    let c_u_nt_last = c_u(&mut b, n_tiles_total - 1);
+    let c_u_n_tiles = c_u(&mut b, n_tiles);
+    let c_u_stride = c_u(&mut b, key.stride);
+    let c_i_pad = c_i(&mut b, pad as i32);
+    let c_i0 = c_i(&mut b, 0);
+
+    let c_v4u0 = b.tc_ty(OP_CONSTANT_NULL, t_v4u32, &[]);
+    let c_f0 = c_f(&mut b, 0.0);
+    let c_v4f0 = b.tc_ty(OP_CONSTANT_COMPOSITE, t_v4f32, &[c_f0, c_f0, c_f0, c_f0]);
+    let c_f_nmax = c_f(&mut b, -65504.0);
+    let c_f_pmax = c_f(&mut b, 65504.0);
+    let c_v4f_nmax = b.tc_ty(
+        OP_CONSTANT_COMPOSITE,
+        t_v4f32,
+        &[c_f_nmax, c_f_nmax, c_f_nmax, c_f_nmax],
+    );
+    let c_v4f_pmax = b.tc_ty(
+        OP_CONSTANT_COMPOSITE,
+        t_v4f32,
+        &[c_f_pmax, c_f_pmax, c_f_pmax, c_f_pmax],
+    );
+
+    let t_mat_a = b.tc(OP_TYPE_COOP_MATRIX_KHR, &[t_f16, c_u3, c_u16, c_u16, c_u0]);
+    let t_mat_b = b.tc(OP_TYPE_COOP_MATRIX_KHR, &[t_f16, c_u3, c_u16, c_u16, c_u1]);
+    let t_mat_c = b.tc(OP_TYPE_COOP_MATRIX_KHR, &[t_f32, c_u3, c_u16, c_u16, c_u2]);
+    let c_zero_c = b.tc_ty(OP_CONSTANT_NULL, t_mat_c, &[]);
+
+    let p_in_v3u32 = b.tc(OP_TYPE_POINTER, &[SC_INPUT, t_v3u32]);
+    let p_in_u32 = b.tc(OP_TYPE_POINTER, &[SC_INPUT, t_u32]);
+    let v_wgid = b.tc_ty(OP_VARIABLE, p_in_v3u32, &[SC_INPUT]);
+    let v_lid = b.tc_ty(OP_VARIABLE, p_in_u32, &[SC_INPUT]);
+    b.decorate(v_wgid, DEC_BUILTIN, &[BI_WORKGROUP_ID]);
+    b.decorate(v_lid, DEC_BUILTIN, &[BI_LOCAL_INVOCATION_INDEX]);
+
+    let t_arr_wg_smem = b.tc(OP_TYPE_ARRAY, &[t_v4u32, c_u_smem_v4_len]);
+    let p_arr_wg_smem = b.tc(OP_TYPE_POINTER, &[SC_WORKGROUP, t_arr_wg_smem]);
+    let p_wg_v4u32 = b.tc(OP_TYPE_POINTER, &[SC_WORKGROUP, t_v4u32]);
+    let v_wg_smem = b.tc_ty(OP_VARIABLE, p_arr_wg_smem, &[SC_WORKGROUP]);
+
+    let t_rt_v4u = b.tc(OP_TYPE_RUNTIME_ARRAY, &[t_v4u32]);
+    b.decorate(t_rt_v4u, DEC_ARRAY_STRIDE, &[16]);
+    let t_ssbo_v4u_ro = b.tc(OP_TYPE_STRUCT, &[t_rt_v4u]);
+    b.decorate(t_ssbo_v4u_ro, DEC_BLOCK, &[]);
+    b.member_decorate(t_ssbo_v4u_ro, 0, DEC_OFFSET, &[0]);
+    b.member_decorate(t_ssbo_v4u_ro, 0, DEC_NON_WRITABLE, &[]);
+    let p_ssbo_v4u_ro = b.tc(OP_TYPE_POINTER, &[SC_STORAGE_BUFFER, t_ssbo_v4u_ro]);
+    let p_sb_v4u32 = b.tc(OP_TYPE_POINTER, &[SC_STORAGE_BUFFER, t_v4u32]);
+    let p_sb_u32 = b.tc(OP_TYPE_POINTER, &[SC_STORAGE_BUFFER, t_u32]);
+
+    let v_src = b.tc_ty(OP_VARIABLE, p_ssbo_v4u_ro, &[SC_STORAGE_BUFFER]);
+    b.decorate(v_src, DEC_DESCRIPTOR_SET, &[0]);
+    b.decorate(v_src, DEC_BINDING, &[0]);
+
+    let v_wts = b.tc_ty(OP_VARIABLE, p_ssbo_v4u_ro, &[SC_STORAGE_BUFFER]);
+    b.decorate(v_wts, DEC_DESCRIPTOR_SET, &[0]);
+    b.decorate(v_wts, DEC_BINDING, &[5]);
+
+    let mut interfaces = vec![v_wgid, v_lid, v_wg_smem, v_src, v_wts];
+
+    let (v_pdst, p_sb_v2u32) = if key.pout {
+        let t_rt_v2u = b.tc(OP_TYPE_RUNTIME_ARRAY, &[t_v2u32]);
+        b.decorate(t_rt_v2u, DEC_ARRAY_STRIDE, &[8]);
+        let t_ssbo_v2u_rw = b.tc(OP_TYPE_STRUCT, &[t_rt_v2u]);
+        b.decorate(t_ssbo_v2u_rw, DEC_BLOCK, &[]);
+        b.member_decorate(t_ssbo_v2u_rw, 0, DEC_OFFSET, &[0]);
+        let p_ssbo_v2u_rw = b.tc(OP_TYPE_POINTER, &[SC_STORAGE_BUFFER, t_ssbo_v2u_rw]);
+        let p_el = b.tc(OP_TYPE_POINTER, &[SC_STORAGE_BUFFER, t_v2u32]);
+        let v = b.tc_ty(OP_VARIABLE, p_ssbo_v2u_rw, &[SC_STORAGE_BUFFER]);
+        b.decorate(v, DEC_DESCRIPTOR_SET, &[0]);
+        b.decorate(v, DEC_BINDING, &[1]);
+        interfaces.push(v);
+        (Some(v), p_el)
+    } else {
+        (None, 0)
+    };
+
+    let (v_dst, p_sb_v4f) = if key.fout {
+        let t_rt_v4f = b.tc(OP_TYPE_RUNTIME_ARRAY, &[t_v4f32]);
+        b.decorate(t_rt_v4f, DEC_ARRAY_STRIDE, &[16]);
+        let t_rw = b.tc(OP_TYPE_STRUCT, &[t_rt_v4f]);
+        b.decorate(t_rw, DEC_BLOCK, &[]);
+        b.member_decorate(t_rw, 0, DEC_OFFSET, &[0]);
+        let p_rw = b.tc(OP_TYPE_POINTER, &[SC_STORAGE_BUFFER, t_rw]);
+        let p_el = b.tc(OP_TYPE_POINTER, &[SC_STORAGE_BUFFER, t_v4f32]);
+        let v = b.tc_ty(OP_VARIABLE, p_rw, &[SC_STORAGE_BUFFER]);
+        b.decorate(v, DEC_DESCRIPTOR_SET, &[0]);
+        b.decorate(v, DEC_BINDING, &[4]);
+        interfaces.push(v);
+        (Some(v), p_el)
+    } else {
+        (None, 0)
+    };
+
+    // PushConstant struct: exact same 13-word layout as emit_conv.
+    let t_pc = b.tc(
+        OP_TYPE_STRUCT,
+        &[
+            t_u32, t_u32, t_u32, t_u32, t_u32, t_f32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32,
+            t_f32,
+        ],
+    );
+    b.decorate(t_pc, DEC_BLOCK, &[]);
+    for m in 0..13u32 {
+        b.member_decorate(t_pc, m, DEC_OFFSET, &[m * 4]);
+    }
+    let p_pc_struct = b.tc(OP_TYPE_POINTER, &[SC_PUSH_CONSTANT, t_pc]);
+    let p_pc_u32 = b.tc(OP_TYPE_POINTER, &[SC_PUSH_CONSTANT, t_u32]);
+    let v_pc = b.tc_ty(OP_VARIABLE, p_pc_struct, &[SC_PUSH_CONSTANT]);
+    interfaces.push(v_pc);
+
+    let p_fn_matc = b.tc(OP_TYPE_POINTER, &[SC_FUNCTION, t_mat_c]);
+    let p_fn_u32 = b.tc(OP_TYPE_POINTER, &[SC_FUNCTION, t_u32]);
+
+    let main_id = b.id();
+    b.entry_point(EXEC_MODEL_GLCOMPUTE, main_id, "main", &interfaces);
+    b.exec_mode(main_id, EXEC_MODE_LOCAL_SIZE, &[128, 1, 1]);
+
+    b.fn_void(OP_FUNCTION, &[t_void, main_id, 0, t_fn]);
+    let entry_lbl = b.id();
+    b.label(entry_lbl);
+
+    let mut acc_vars = [[[0u32; 4]; 2]; 2];
+    for ry in acc_vars.iter_mut().take(rows_per_sg as usize) {
+        for row in ry.iter_mut().take(m_tiles as usize) {
+            for slot in row.iter_mut().take(n_tiles as usize) {
+                *slot = b.fn_inst(OP_VARIABLE, p_fn_matc, &[SC_FUNCTION]);
+            }
+        }
+    }
+    let v_kc = if k_outer > 1 {
+        b.fn_inst(OP_VARIABLE, p_fn_u32, &[SC_FUNCTION])
+    } else {
+        0
+    };
+
+    for ry in acc_vars.iter().take(rows_per_sg as usize) {
+        for row in ry.iter().take(m_tiles as usize) {
+            for &acc in row.iter().take(n_tiles as usize) {
+                b.fn_void(OP_STORE, &[acc, c_zero_c]);
+            }
+        }
+    }
+
+    let wgid = b.fn_inst(OP_LOAD, t_v3u32, &[v_wgid]);
+    let wg_x = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[wgid, 0]);
+    let wg_y = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[wgid, 1]);
+    let wg_z = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[wgid, 2]);
+    let lid = b.fn_inst(OP_LOAD, t_u32, &[v_lid]);
+    let sg = b.fn_inst(OP_SHR_U, t_u32, &[lid, c_u5]);
+    let lane = b.fn_inst(OP_BIT_AND, t_u32, &[lid, c_u31]);
+
+    let ox_wg = b.fn_inst(OP_IMUL, t_u32, &[wg_x, c_u_tile_w]);
+    let oy_wg = b.fn_inst(OP_IMUL, t_u32, &[wg_y, c_u_tile_h]);
+    let n_tile_base = b.fn_inst(OP_IMUL, t_u32, &[wg_z, c_u_n_tiles]);
+    let sg_row_base = if rows_per_sg == 1 {
+        sg
+    } else {
+        b.fn_inst(OP_IMUL, t_u32, &[sg, c_u_rows_per_sg])
+    };
+
+    let pc_load_u32 = |b: &mut SpvBuilder, idx_c: u32| -> u32 {
+        let p = b.fn_inst(OP_ACCESS_CHAIN, p_pc_u32, &[v_pc, idx_c]);
+        b.fn_inst(OP_LOAD, t_u32, &[p])
+    };
+    let p_w = pc_load_u32(&mut b, c_u0);
+    let p_h = pc_load_u32(&mut b, c_u1);
+    let p_w_off = pc_load_u32(&mut b, c_u2);
+    let p_b_off = pc_load_u32(&mut b, c_u4);
+    let p_c0 = if needs_lrelu {
+        pc_load_u32(&mut b, c_u6)
+    } else {
+        0
+    };
+    let p_ow = pc_load_u32(&mut b, c_u10);
+    let p_oh = pc_load_u32(&mut b, c_u11);
+
+    let p_w_i = b.fn_inst(OP_BITCAST, t_i32, &[p_w]);
+    let p_h_i = b.fn_inst(OP_BITCAST, t_i32, &[p_h]);
+    let ox_wg_s = b.fn_inst(OP_IMUL, t_u32, &[ox_wg, c_u_stride]);
+    let oy_wg_s = b.fn_inst(OP_IMUL, t_u32, &[oy_wg, c_u_stride]);
+    let ox_wg_si = b.fn_inst(OP_BITCAST, t_i32, &[ox_wg_s]);
+    let oy_wg_si = b.fn_inst(OP_BITCAST, t_i32, &[oy_wg_s]);
+    let gx0 = b.fn_inst(OP_ISUB, t_i32, &[ox_wg_si, c_i_pad]);
+    let gy0 = b.fn_inst(OP_ISUB, t_i32, &[oy_wg_si, c_i_pad]);
+
+    let emit_k_chunk = |b: &mut SpvBuilder, ko_cur: u32| {
+        let buf_v4_base = if double_buf {
+            let parity = b.fn_inst(OP_BIT_AND, t_u32, &[ko_cur, c_u1]);
+            b.fn_inst(OP_IMUL, t_u32, &[parity, c_u_wg_a_v4_len])
+        } else {
+            0
+        };
+        let q_vec_base = if k_outer == 1 {
+            c_u0
+        } else {
+            b.fn_inst(OP_IMUL, t_u32, &[ko_cur, c_u_vecs_per_pix])
+        };
+
+        // Statically unrolled cooperative load eliminates inner divergent loop-exit reconvergence.
+        for iter in 0..total_load_vecs.div_ceil(128) {
+            let idx_cur = if iter == 0 {
+                lid
+            } else {
+                let c_off = c_u(b, iter * 128);
+                b.fn_inst(OP_IADD, t_u32, &[lid, c_off])
+            };
+            let partial = (iter + 1) * 128 > total_load_vecs;
+            let ld_body = b.id();
+            let ld_then = b.id();
+            let ld_merge = b.id();
+            let slot_end = if partial { b.id() } else { 0 };
+            if partial {
+                let idx_ok = b.fn_inst(OP_ULT, t_bool, &[idx_cur, c_u_load_vecs]);
+                b.fn_void(OP_SELECTION_MERGE, &[slot_end, 0]);
+                b.fn_void(OP_BRANCH_CONDITIONAL, &[idx_ok, ld_body, slot_end]);
+            } else {
+                b.fn_void(OP_BRANCH, &[ld_body]);
+            }
+
+            b.label(ld_body);
+            let pix = b.fn_inst(OP_SHR_U, t_u32, &[idx_cur, c_u_vecs_shift]);
+            let v_i = b.fn_inst(OP_BIT_AND, t_u32, &[idx_cur, c_u_vecs_mask]);
+            let ly = b.fn_inst(OP_UDIV, t_u32, &[pix, c_u_in_w]);
+            let lx = b.fn_inst(OP_UMOD, t_u32, &[pix, c_u_in_w]);
+            let lx_i = b.fn_inst(OP_BITCAST, t_i32, &[lx]);
+            let ly_i = b.fn_inst(OP_BITCAST, t_i32, &[ly]);
+            let gx = b.fn_inst(OP_IADD, t_i32, &[gx0, lx_i]);
+            let gy = b.fn_inst(OP_IADD, t_i32, &[gy0, ly_i]);
+            let q_global = if k_outer == 1 {
+                v_i
+            } else {
+                b.fn_inst(OP_IADD, t_u32, &[q_vec_base, v_i])
+            };
+
+            let ok_x0 = b.fn_inst(OP_SGE, t_bool, &[gx, c_i0]);
+            let ok_x1 = b.fn_inst(OP_SLT, t_bool, &[gx, p_w_i]);
+            let ok_y0 = b.fn_inst(OP_SGE, t_bool, &[gy, c_i0]);
+            let ok_y1 = b.fn_inst(OP_SLT, t_bool, &[gy, p_h_i]);
+            let ok_x = b.fn_inst(OP_LOGICAL_AND, t_bool, &[ok_x0, ok_x1]);
+            let ok_y = b.fn_inst(OP_LOGICAL_AND, t_bool, &[ok_y0, ok_y1]);
+            let ok_xy = b.fn_inst(OP_LOGICAL_AND, t_bool, &[ok_x, ok_y]);
+
+            b.fn_void(OP_SELECTION_MERGE, &[ld_merge, 0]);
+            b.fn_void(OP_BRANCH_CONDITIONAL, &[ok_xy, ld_then, ld_merge]);
+
+            b.label(ld_then);
+            let gx_u = b.fn_inst(OP_BITCAST, t_u32, &[gx]);
+            let gy_u = b.fn_inst(OP_BITCAST, t_u32, &[gy]);
+            let row_off = b.fn_inst(OP_IMUL, t_u32, &[gy_u, p_w]);
+            let pix_g = b.fn_inst(OP_IADD, t_u32, &[row_off, gx_u]);
+            let q_off = b.fn_inst(OP_IMUL, t_u32, &[pix_g, c_u_src_vecs]);
+            let src_idx = b.fn_inst(OP_IADD, t_u32, &[q_off, q_global]);
+            let src_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_sb_v4u32, &[v_src, c_u0, src_idx]);
+            let loaded = b.fn_inst(OP_LOAD, t_v4u32, &[src_ptr, MEM_ACCESS_NON_PRIVATE_POINTER]);
+            b.fn_void(OP_BRANCH, &[ld_merge]);
+
+            b.label(ld_merge);
+            let val_phi = b.id();
+            push_inst(
+                &mut b.funcs,
+                OP_PHI,
+                &[t_v4u32, val_phi, loaded, ld_then, c_v4u0, ld_body],
+            );
+            let pix_v4 = b.fn_inst(OP_IMUL, t_u32, &[pix, c_u_wpc_v4]);
+            let pix_v4 = if double_buf {
+                b.fn_inst(OP_IADD, t_u32, &[pix_v4, buf_v4_base])
+            } else {
+                pix_v4
+            };
+            let wg_a_v4 = b.fn_inst(OP_IADD, t_u32, &[pix_v4, v_i]);
+            let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, wg_a_v4]);
+            b.fn_void(
+                OP_STORE,
+                &[wg_a_ptr, val_phi, MEM_ACCESS_NON_PRIVATE_POINTER],
+            );
+            if partial {
+                b.fn_void(OP_BRANCH, &[slot_end]);
+                b.label(slot_end);
+            }
+        }
+        b.fn_void(OP_CONTROL_BARRIER, &[c_u2, c_u2, c_u_sem]);
+
+        let mut nt_clamped_arr = [0u32; 4];
+        #[allow(clippy::needless_range_loop)]
+        for n in 0..n_tiles as usize {
+            let raw_nt = if n == 0 {
+                n_tile_base
+            } else {
+                let c_n = c_u(b, n as u32);
+                b.fn_inst(OP_IADD, t_u32, &[n_tile_base, c_n])
+            };
+            nt_clamped_arr[n] =
+                b.fn_inst(OP_EXT_INST, t_u32, &[glsl, GLSL_UMIN, raw_nt, c_u_nt_last]);
+        }
+        let sg_stride_base = b.fn_inst(OP_IMUL, t_u32, &[sg_row_base, c_u_stride]);
+        let mut b_tiles = [0u32; 4];
+        for kk in 0..k_step {
+            let kc16 = if k_outer == 1 {
+                c_u(b, kk)
+            } else if k_step == 1 {
+                ko_cur
+            } else {
+                let base = b.fn_inst(OP_IMUL, t_u32, &[ko_cur, c_u2]);
+                if kk == 0 {
+                    base
+                } else {
+                    b.fn_inst(OP_IADD, t_u32, &[base, c_u1])
+                }
+            };
+            let kc_taps = if k_chunks_16 > 1 {
+                b.fn_inst(OP_IMUL, t_u32, &[kc16, c_u_taps])
+            } else {
+                0
+            };
+            for ky in 0..key.k {
+                for kx in 0..key.k {
+                    let tap = ky * key.k + kx;
+                    let kc_tap_base = if k_chunks_16 == 1 {
+                        c_u(b, tap)
+                    } else if tap == 0 {
+                        kc_taps
+                    } else {
+                        let c_tap = c_u(b, tap);
+                        b.fn_inst(OP_IADD, t_u32, &[kc_taps, c_tap])
+                    };
+                    let tile_global = b.fn_inst(OP_IMUL, t_u32, &[kc_tap_base, c_u_nt_tot]);
+                    #[allow(clippy::needless_range_loop)]
+                    for n in 0..n_tiles as usize {
+                        let tile_abs = b.fn_inst(OP_IADD, t_u32, &[tile_global, nt_clamped_arr[n]]);
+                        let wt_v4_rel = b.fn_inst(OP_IMUL, t_u32, &[tile_abs, c_u_b_tile_v4]);
+                        let w_off_v4 = b.fn_inst(OP_SHR_U, t_u32, &[p_w_off, c_u2]);
+                        let wt_v4_idx = b.fn_inst(OP_IADD, t_u32, &[w_off_v4, wt_v4_rel]);
+                        let p_b = b.fn_inst(OP_ACCESS_CHAIN, p_sb_v4u32, &[v_wts, c_u0, wt_v4_idx]);
+                        b_tiles[n] = b.fn_inst(
+                            OP_COOP_MATRIX_LOAD_KHR,
+                            t_mat_b,
+                            &[p_b, c_u1, c_u_b_wpc_v4, MEM_ACCESS_NON_PRIVATE_POINTER],
+                        );
+                    }
+                    for ry in 0..rows_per_sg {
+                        let row_off_px = ry * key.stride + ky;
+                        let ly_base = if row_off_px == 0 {
+                            sg_stride_base
+                        } else {
+                            let c_rp = c_u(b, row_off_px);
+                            b.fn_inst(OP_IADD, t_u32, &[sg_stride_base, c_rp])
+                        };
+                        let row_wg_off = b.fn_inst(OP_IMUL, t_u32, &[ly_base, c_u_in_w]);
+                        #[allow(clippy::needless_range_loop)]
+                        for m in 0..m_tiles as usize {
+                            let x_loc = (m as u32) * 16 * key.stride + kx;
+                            let a_pix = if x_loc == 0 {
+                                row_wg_off
+                            } else {
+                                let c_xl = c_u(b, x_loc);
+                                b.fn_inst(OP_IADD, t_u32, &[row_wg_off, c_xl])
+                            };
+                            let a_v4 = b.fn_inst(OP_IMUL, t_u32, &[a_pix, c_u_wpc_v4]);
+                            let a_v4 = if double_buf {
+                                b.fn_inst(OP_IADD, t_u32, &[a_v4, buf_v4_base])
+                            } else {
+                                a_v4
+                            };
+                            let a_v4 = if kk > 0 {
+                                let c_k_off = c_u(b, kk * 2);
+                                b.fn_inst(OP_IADD, t_u32, &[a_v4, c_k_off])
+                            } else {
+                                a_v4
+                            };
+                            let p_a = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, a_v4]);
+                            let mat_a = b.fn_inst(
+                                OP_COOP_MATRIX_LOAD_KHR,
+                                t_mat_a,
+                                &[p_a, c_u0, c_u_stride_a_v4, MEM_ACCESS_NON_PRIVATE_POINTER],
+                            );
+                            #[allow(clippy::needless_range_loop)]
+                            for n in 0..n_tiles as usize {
+                                let cur =
+                                    b.fn_inst(OP_LOAD, t_mat_c, &[acc_vars[ry as usize][m][n]]);
+                                // Floating-point cooperative MMA: NO signed-int operand bits!
+                                let nxt = b.fn_inst(
+                                    OP_COOP_MATRIX_MUL_ADD_KHR,
+                                    t_mat_c,
+                                    &[mat_a, b_tiles[n], cur],
+                                );
+                                b.fn_void(OP_STORE, &[acc_vars[ry as usize][m][n], nxt]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if k_outer == 1 {
+        emit_k_chunk(&mut b, c_u0);
+        if !res_from_smem {
+            b.fn_void(OP_CONTROL_BARRIER, &[c_u2, c_u2, c_u_sem]);
+        }
+    } else {
+        b.fn_void(OP_STORE, &[v_kc, c_u0]);
+        let kc_hdr = b.id();
+        let kc_chk = b.id();
+        let kc_body = b.id();
+        let kc_cnt = b.id();
+        let kc_end = b.id();
+        b.fn_void(OP_BRANCH, &[kc_hdr]);
+
+        b.label(kc_hdr);
+        b.fn_void(OP_LOOP_MERGE, &[kc_end, kc_cnt, 0]);
+        b.fn_void(OP_BRANCH, &[kc_chk]);
+
+        b.label(kc_chk);
+        let kc_cur = b.fn_inst(OP_LOAD, t_u32, &[v_kc]);
+        let kc_cond = b.fn_inst(OP_ULT, t_bool, &[kc_cur, c_u_kc]);
+        b.fn_void(OP_BRANCH_CONDITIONAL, &[kc_cond, kc_body, kc_end]);
+
+        b.label(kc_body);
+        emit_k_chunk(&mut b, kc_cur);
+        if !double_buf {
+            b.fn_void(OP_CONTROL_BARRIER, &[c_u2, c_u2, c_u_sem]);
+        }
+        b.fn_void(OP_BRANCH, &[kc_cnt]);
+
+        b.label(kc_cnt);
+        let kc_next = b.fn_inst(OP_IADD, t_u32, &[kc_cur, c_u1]);
+        b.fn_void(OP_STORE, &[v_kc, kc_next]);
+        b.fn_void(OP_BRANCH, &[kc_hdr]);
+
+        b.label(kc_end);
+        if double_buf {
+            b.fn_void(OP_CONTROL_BARRIER, &[c_u2, c_u2, c_u_sem]);
+        }
+    }
+
+    let wg_c_sg_base_v4 = b.fn_inst(OP_IMUL, t_u32, &[sg, c_u_wg_c_sg_v4]);
+    let sg_c_base_v4 = if res_from_smem {
+        b.fn_inst(OP_IADD, t_u32, &[wg_c_sg_base_v4, c_u_wg_a_v4_len])
+    } else {
+        wg_c_sg_base_v4
+    };
+    let slope_v4 = if needs_lrelu {
+        let slope_f = b.fn_inst(OP_BITCAST, t_f32, &[p_c0]);
+        b.fn_inst(
+            OP_COMPOSITE_CONSTRUCT,
+            t_v4f32,
+            &[slope_f, slope_f, slope_f, slope_f],
+        )
+    } else {
+        0
+    };
+    let q_loc = b.fn_inst(OP_BIT_AND, t_u32, &[lane, c_u3]);
+    let flat_row_0 = b.fn_inst(OP_SHR_U, t_u32, &[lane, c_u2]);
+    let flat_row_1 = b.fn_inst(OP_IADD, t_u32, &[flat_row_0, c_u8]);
+    let total_tiles = (n_tiles as usize) * (rows_per_sg as usize) * (m_tiles as usize);
+    let mut tile_seq = 0usize;
+    let n_tile_quads = b.fn_inst(OP_IMUL, t_u32, &[n_tile_base, c_u4]);
+
+    #[allow(clippy::needless_range_loop)]
+    for n in 0..n_tiles as usize {
+        let n_q_base = (n as u32) * 4;
+        let n_plus_q = if n_q_base == 0 {
+            q_loc
+        } else {
+            let c_nq = c_u(&mut b, n_q_base);
+            b.fn_inst(OP_IADD, t_u32, &[q_loc, c_nq])
+        };
+        let o_quad = b.fn_inst(OP_IADD, t_u32, &[n_tile_quads, n_plus_q]);
+        let oq_lt_oq = b.fn_inst(OP_ULT, t_bool, &[o_quad, c_u_oq]);
+
+        let h_hdr = b.id();
+        let h_then = b.id();
+        let h_merge = b.id();
+        b.fn_void(OP_BRANCH, &[h_hdr]);
+        b.label(h_hdr);
+        b.fn_void(OP_SELECTION_MERGE, &[h_merge, 0]);
+        b.fn_void(OP_BRANCH_CONDITIONAL, &[oq_lt_oq, h_then, h_merge]);
+
+        b.label(h_then);
+        let o_ch = b.fn_inst(OP_IMUL, t_u32, &[o_quad, c_u4]);
+        let wi = b.fn_inst(OP_IADD, t_u32, &[p_b_off, o_ch]);
+        let v4_i = b.fn_inst(OP_SHR_U, t_u32, &[wi, c_u2]);
+        let bptr = b.fn_inst(OP_ACCESS_CHAIN, p_sb_v4u32, &[v_wts, c_u0, v4_i]);
+        let braw = b.fn_inst(OP_LOAD, t_v4u32, &[bptr, MEM_ACCESS_NON_PRIVATE_POINTER]);
+        let bias_loaded = b.fn_inst(OP_BITCAST, t_v4f32, &[braw]);
+        b.fn_void(OP_BRANCH, &[h_merge]);
+
+        b.label(h_merge);
+        let bias_v = b.id();
+        push_inst(
+            &mut b.funcs,
+            OP_PHI,
+            &[t_v4f32, bias_v, bias_loaded, h_then, c_v4f0, h_hdr],
+        );
+
+        for ry in 0..rows_per_sg {
+            let sg_row = if ry == 0 {
+                sg_row_base
+            } else {
+                let c_ry = c_u(&mut b, ry);
+                b.fn_inst(OP_IADD, t_u32, &[sg_row_base, c_ry])
+            };
+            let oy = b.fn_inst(OP_IADD, t_u32, &[oy_wg, sg_row]);
+            let oy_lt_oh = b.fn_inst(OP_ULT, t_bool, &[oy, p_oh]);
+            let oy_row_off = b.fn_inst(OP_IMUL, t_u32, &[oy, p_ow]);
+            let oy_and_oq = b.fn_inst(OP_LOGICAL_AND, t_bool, &[oy_lt_oh, oq_lt_oq]);
+            let ly_res_row = if res_from_smem {
+                let ly_res = if pad == 0 {
+                    sg_row
+                } else {
+                    let c_pad = c_u(&mut b, pad);
+                    b.fn_inst(OP_IADD, t_u32, &[sg_row, c_pad])
+                };
+                b.fn_inst(OP_IMUL, t_u32, &[ly_res, c_u_in_w])
+            } else {
+                0
+            };
+
+            #[allow(clippy::needless_range_loop)]
+            for m in 0..m_tiles as usize {
+                tile_seq += 1;
+                let mat = b.fn_inst(OP_LOAD, t_mat_c, &[acc_vars[ry as usize][m][n]]);
+                let p_c_store = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, sg_c_base_v4]);
+                b.fn_void(
+                    OP_COOP_MATRIX_STORE_KHR,
+                    &[
+                        p_c_store,
+                        mat,
+                        c_u0,
+                        c_u5_stride_c,
+                        MEM_ACCESS_NON_PRIVATE_POINTER,
+                    ],
+                );
+                b.fn_void(OP_CONTROL_BARRIER, &[c_u3, c_u2, c_u_sem]);
+
+                for row in [flat_row_0, flat_row_1] {
+                    let m_row_base = (m as u32) * 16;
+                    let row_off_wg = if m_row_base == 0 {
+                        row
+                    } else {
+                        let c_mr = c_u(&mut b, m_row_base);
+                        b.fn_inst(OP_IADD, t_u32, &[row, c_mr])
+                    };
+                    let ox = b.fn_inst(OP_IADD, t_u32, &[ox_wg, row_off_wg]);
+                    let ox_lt_ow = b.fn_inst(OP_ULT, t_bool, &[ox, p_ow]);
+                    let valid = b.fn_inst(OP_LOGICAL_AND, t_bool, &[ox_lt_ow, oy_and_oq]);
+
+                    let ep_then = b.id();
+                    let ep_merge = b.id();
+                    b.fn_void(OP_SELECTION_MERGE, &[ep_merge, 0]);
+                    b.fn_void(OP_BRANCH_CONDITIONAL, &[valid, ep_then, ep_merge]);
+
+                    b.label(ep_then);
+                    let row5 = b.fn_inst(OP_IMUL, t_u32, &[row, c_u5_stride_c]);
+                    let rc_v4 = b.fn_inst(OP_IADD, t_u32, &[row5, q_loc]);
+                    let c_tile_v4 = b.fn_inst(OP_IADD, t_u32, &[sg_c_base_v4, rc_v4]);
+                    let pc = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, c_tile_v4]);
+                    let acc_vu = b.fn_inst(OP_LOAD, t_v4u32, &[pc, MEM_ACCESS_NON_PRIVATE_POINTER]);
+                    let acc_vf = b.fn_inst(OP_BITCAST, t_v4f32, &[acc_vu]);
+                    let mut y = b.fn_inst(OP_FADD, t_v4f32, &[acc_vf, bias_v]);
+
+                    let opix = b.fn_inst(OP_IADD, t_u32, &[oy_row_off, ox]);
+                    let opix_q = b.fn_inst(OP_IMUL, t_u32, &[opix, c_u_oq]);
+                    let o_idx = b.fn_inst(OP_IADD, t_u32, &[opix_q, o_quad]);
+
+                    match key.epi {
+                        Epi::None => {}
+                        Epi::Lrelu => {
+                            let gt = b.fn_inst(OP_FORD_GT, t_v4bool, &[y, c_v4f0]);
+                            let ys = b.fn_inst(OP_FMUL, t_v4f32, &[y, slope_v4]);
+                            y = b.fn_inst(OP_SELECT, t_v4f32, &[gt, y, ys]);
+                        }
+                        Epi::ResL => {
+                            let (u_lo, u_hi) = if res_from_smem {
+                                let lx_res = if pad == 0 {
+                                    row_off_wg
+                                } else {
+                                    let c_pad = c_u(&mut b, pad);
+                                    b.fn_inst(OP_IADD, t_u32, &[row_off_wg, c_pad])
+                                };
+                                let a_pix = b.fn_inst(OP_IADD, t_u32, &[ly_res_row, lx_res]);
+                                let a_base = b.fn_inst(OP_IMUL, t_u32, &[a_pix, c_u_wpc_v4]);
+                                let q_v4 = b.fn_inst(OP_SHR_U, t_u32, &[o_quad, c_u1]);
+                                let a_v4 = b.fn_inst(OP_IADD, t_u32, &[a_base, q_v4]);
+                                let p_h =
+                                    b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, a_v4]);
+                                let h_v4 = b.fn_inst(
+                                    OP_LOAD,
+                                    t_v4u32,
+                                    &[p_h, MEM_ACCESS_NON_PRIVATE_POINTER],
+                                );
+                                let e0 = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[h_v4, 0]);
+                                let e1 = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[h_v4, 1]);
+                                let e2 = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[h_v4, 2]);
+                                let e3 = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[h_v4, 3]);
+                                let half = b.fn_inst(OP_BIT_AND, t_u32, &[o_quad, c_u1]);
+                                let is_hi = b.fn_inst(OP_IEQUAL, t_bool, &[half, c_u1]);
+                                (
+                                    b.fn_inst(OP_SELECT, t_u32, &[is_hi, e2, e0]),
+                                    b.fn_inst(OP_SELECT, t_u32, &[is_hi, e3, e1]),
+                                )
+                            } else {
+                                // Unpack 4 x f16 from v_src (array<vec4<u32>>): quad o_idx occupies 2 u32s.
+                                let v4_idx = b.fn_inst(OP_SHR_U, t_u32, &[o_idx, c_u1]);
+                                let half = b.fn_inst(OP_BIT_AND, t_u32, &[o_idx, c_u1]);
+                                let w_lo = b.fn_inst(OP_SHL, t_u32, &[half, c_u1]);
+                                let w_hi = b.fn_inst(OP_IADD, t_u32, &[w_lo, c_u1]);
+                                let p_lo = b.fn_inst(
+                                    OP_ACCESS_CHAIN,
+                                    p_sb_u32,
+                                    &[v_src, c_u0, v4_idx, w_lo],
+                                );
+                                let p_hi = b.fn_inst(
+                                    OP_ACCESS_CHAIN,
+                                    p_sb_u32,
+                                    &[v_src, c_u0, v4_idx, w_hi],
+                                );
+                                (
+                                    b.fn_inst(
+                                        OP_LOAD,
+                                        t_u32,
+                                        &[p_lo, MEM_ACCESS_NON_PRIVATE_POINTER],
+                                    ),
+                                    b.fn_inst(
+                                        OP_LOAD,
+                                        t_u32,
+                                        &[p_hi, MEM_ACCESS_NON_PRIVATE_POINTER],
+                                    ),
+                                )
+                            };
+                            let h01 = b.fn_inst(
+                                OP_EXT_INST,
+                                t_v2f32,
+                                &[glsl, GLSL_UNPACK_HALF_2X16, u_lo],
+                            );
+                            let h23 = b.fn_inst(
+                                OP_EXT_INST,
+                                t_v2f32,
+                                &[glsl, GLSL_UNPACK_HALF_2X16, u_hi],
+                            );
+                            let h_v =
+                                b.fn_inst(OP_VECTOR_SHUFFLE, t_v4f32, &[h01, h23, 0, 1, 2, 3]);
+                            let z = b.fn_inst(OP_FADD, t_v4f32, &[y, h_v]);
+                            let gt = b.fn_inst(OP_FORD_GT, t_v4bool, &[z, c_v4f0]);
+                            let zs = b.fn_inst(OP_FMUL, t_v4f32, &[z, slope_v4]);
+                            y = b.fn_inst(OP_SELECT, t_v4f32, &[gt, z, zs]);
+                        }
+                        _ => unreachable!(),
+                    }
+
+                    if let Some(dst_v) = v_dst {
+                        let d_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_sb_v4f, &[dst_v, c_u0, o_idx]);
+                        b.fn_void(OP_STORE, &[d_ptr, y, MEM_ACCESS_NON_PRIVATE_POINTER]);
+                    }
+                    if let Some(pdst_v) = v_pdst {
+                        let yc = b.fn_inst(
+                            OP_EXT_INST,
+                            t_v4f32,
+                            &[glsl, GLSL_FCLAMP, y, c_v4f_nmax, c_v4f_pmax],
+                        );
+                        let y01 = b.fn_inst(OP_VECTOR_SHUFFLE, t_v2f32, &[yc, yc, 0, 1]);
+                        let y23 = b.fn_inst(OP_VECTOR_SHUFFLE, t_v2f32, &[yc, yc, 2, 3]);
+                        let h0 = b.fn_inst(OP_EXT_INST, t_u32, &[glsl, GLSL_PACK_HALF_2X16, y01]);
+                        let h1 = b.fn_inst(OP_EXT_INST, t_u32, &[glsl, GLSL_PACK_HALF_2X16, y23]);
+                        let pk = b.fn_inst(OP_COMPOSITE_CONSTRUCT, t_v2u32, &[h0, h1]);
+                        let pd_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_sb_v2u32, &[pdst_v, c_u0, o_idx]);
+                        b.fn_void(OP_STORE, &[pd_ptr, pk, MEM_ACCESS_NON_PRIVATE_POINTER]);
+                    }
+
+                    b.fn_void(OP_BRANCH, &[ep_merge]);
+                    b.label(ep_merge);
+                }
+
+                if tile_seq < total_tiles {
+                    b.fn_void(OP_CONTROL_BARRIER, &[c_u3, c_u2, c_u_sem]);
+                }
+            }
+        }
+    }
+
+    b.fn_void(OP_RETURN, &[]);
+    b.fn_void(OP_FUNCTION_END, &[]);
+    b.finish()
+}
+
 /// Emits a validated SPIR-V 1.6 compute module fusing two sequential `ch -> ch` `3x3 s=1 p=1`
 /// PReLU packed-INT8 convolutions (`ch ∈ {24, 32}`) with the intermediate (`34 x 10 x 8`) kept
 /// strictly inside workgroup shared memory (`wg_mid`) and zero-padded at image edges and cols
@@ -3316,6 +4188,63 @@ mod tests {
                         &format!("fused2 ch{ch} k{k_tile} neg1=({neg1_a},{neg1_b})"),
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn emits_valid_spirv_for_fp16_rife_blocks() {
+        let cases = [
+            // block0..4 conv0.0 (pad_src_32 for cin=28)
+            (16, 96, 3, 2, Epi::Lrelu, false, true, false),
+            (28, 64, 3, 2, Epi::Lrelu, false, true, true),
+            (28, 48, 3, 2, Epi::Lrelu, false, true, true),
+            (28, 32, 3, 2, Epi::Lrelu, false, true, true),
+            (28, 16, 3, 2, Epi::Lrelu, false, true, true),
+            // conv0.1
+            (96, 192, 3, 2, Epi::Lrelu, false, true, false),
+            (64, 128, 3, 2, Epi::Lrelu, false, true, false),
+            (48, 96, 3, 2, Epi::Lrelu, false, true, false),
+            (32, 64, 3, 2, Epi::Lrelu, false, true, false),
+            (16, 32, 3, 2, Epi::Lrelu, false, true, false),
+            // convblock ResL
+            (192, 192, 3, 1, Epi::ResL, false, true, false),
+            (128, 128, 3, 1, Epi::ResL, false, true, false),
+            (96, 96, 3, 1, Epi::ResL, false, true, false),
+            (64, 64, 3, 1, Epi::ResL, false, true, false),
+            (32, 32, 3, 1, Epi::ResL, false, true, false),
+            // lastconv k=2 (including pruned block4 cout=80)
+            (192, 208, 2, 1, Epi::None, true, false, false),
+            (128, 208, 2, 1, Epi::None, true, false, false),
+            (96, 208, 2, 1, Epi::None, true, false, false),
+            (64, 208, 2, 1, Epi::None, true, false, false),
+            (32, 208, 2, 1, Epi::None, true, false, false),
+            (32, 80, 2, 1, Epi::None, true, false, false),
+        ];
+        for (cin, cout, k, stride, epi, fout, pout, pad32) in cases {
+            let key = Key {
+                cin,
+                cout,
+                k,
+                fin: false,
+                epi,
+                fout,
+                pout,
+                stride,
+                split: 0,
+                px: 1,
+                tile: false,
+            };
+            assert!(eligible_fp16(key, pad32), "not eligible: {key:?}");
+            for grid_hint in [1u8, 3, 4] {
+                if grid_hint == 4 && stride != 1 {
+                    continue;
+                }
+                let spv = emit_conv_fp16(key, grid_hint, pad32);
+                validate_spirv(
+                    &spv,
+                    &format!("fp16 {} g{grid_hint} p32={pad32}", key.name()),
+                );
             }
         }
     }
