@@ -7539,6 +7539,7 @@ fn main() -> ExitCode {
     }
     app.pending_open = None;
     app.playback = None;
+    app.interp.release();
     app.gpu = None; // drain the GPU before the window goes away
     // The sound fades out instead of being cut when the process ends.
     rpv::audio::wait_for_stopped_outputs();

@@ -255,6 +255,7 @@ messages! {
     SeekSeconds => ["{} s", "{} s", "{} 秒", "{} 秒"],
     // Tracks and information.
     Track => ["Faixa {}", "Track {}", "轨道 {}", "トラック {}"],
+    NoTracks => ["Sem faixas de áudio ou legenda", "No audio or subtitle tracks", "没有音轨或字幕轨道", "音声・字幕トラックがありません"],
     TagForced => ["Forçada", "Forced", "强制", "強制"],
     TagSdh => ["SDH", "SDH", "SDH", "SDH"],
     TagDialogue => ["Só falas", "Dialogue only", "仅对白", "台詞のみ"],

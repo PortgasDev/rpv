@@ -541,9 +541,9 @@ fn swatches(
             dot(p, cx, cy, side + 16.0 * s, white(1.0));
             dot(p, cx, cy, side + 10.0 * s, rgba(8, 8, 12, 0.92));
         } else if rows.hovered(state, rect) {
-            dot(p, cx, cy, side + 6.0 * s, white(0.5));
+            dot(p, cx, cy, side + 6.0 * s, white(0.68));
         }
-        dot(p, cx, cy, side, white(0.38));
+        dot(p, cx, cy, side, white(0.56));
         dot(
             p,
             cx,

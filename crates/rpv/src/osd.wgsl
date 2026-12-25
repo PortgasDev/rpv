@@ -53,7 +53,10 @@ fn rounded(local: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
 // Kind 2: rounded rectangle filled with a two-stop gradient (premultiplied, like CSS), times a
 // second alpha ramp across the gradient. Word 4 holds the second color; word 5 the radius in
 // 1/16 px and the direction (bit 16: horizontal); word 7 the two mask alphas.
-fn shape(q: u32, local: vec2<f32>) -> vec4<f32> {
+fn ign_dither(pos: vec2<f32>) -> f32 {
+    return (fract(52.9829189 * fract(dot(pos, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+}
+fn shape(q: u32, local: vec2<f32>, screen_pos: vec2<f32>) -> vec4<f32> {
     let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
     let a = unpack(words[q+6u]); let b = unpack(words[q+4u]);
     let horizontal = (words[q+5u] & 65536u) != 0u;
@@ -61,7 +64,8 @@ fn shape(q: u32, local: vec2<f32>) -> vec4<f32> {
     let across = clamp(select(local.x/size.x,local.y/size.y,horizontal),0.0,1.0);
     let premultiplied = mix(vec4(a.rgb*a.a,a.a),vec4(b.rgb*b.a,b.a),along);
     let ramp = mix(f32((words[q+7u] >> 8u) & 255u),f32((words[q+7u] >> 16u) & 255u),across)/255.0;
-    let alpha = premultiplied.a*ramp*rounded(local,size,f32(words[q+5u] & 65535u)/16.0);
+    let base_alpha = premultiplied.a*ramp*rounded(local,size,f32(words[q+5u] & 65535u)/16.0);
+    let alpha = select(base_alpha, clamp(base_alpha + ign_dither(screen_pos), 0.0, 1.0), base_alpha > 0.0 && base_alpha < 1.0 && !LINEAR);
     if premultiplied.a <= 0.0 { return vec4(0.0); }
     return vec4(overlay_rgb(premultiplied.rgb/premultiplied.a)*alpha,alpha);
 }
@@ -75,7 +79,7 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     // corner radius in the second byte of word 7).
     let kind = words[q+7u] & 255u;
     if kind == 1u { return vec4(overlay_rgb(ink)*opacity,opacity); }
-    if kind == 2u { return shape(q,input.local); }
+    if kind == 2u { return shape(q,input.local,input.position.xy); }
     if kind == 4u {
         let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
         let c = unpack(texel_rgba(q,vec2<i32>(input.local)));

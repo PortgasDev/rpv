@@ -210,6 +210,13 @@ fn split_synth(width: u32, bytes: u32) -> bool {
     width.is_multiple_of(2) && (width * bytes).is_multiple_of(4)
 }
 
+fn pipeline_required(width: u32, index: usize, diff_only: bool) -> bool {
+    if diff_only {
+        return index == 9; // pair_diff only
+    }
+    synth_pipeline_required(width, index)
+}
+
 fn synth_pipeline_required(width: u32, index: usize) -> bool {
     // The engine can receive both one- and two-byte samples at the same width.
     match index {
@@ -1028,7 +1035,8 @@ impl Motion {
         )?;
         let stats_readback =
             Buffer::new(ctx, stats_bytes, vk::BufferUsageFlags::TRANSFER_DST, None)?;
-        let resources = Self::create_pipelines(ctx, width)?;
+        let diff_only = of.is_none() && !estimate;
+        let resources = Self::create_pipelines(ctx, width, diff_only)?;
         let mut m = Self {
             ctx: ctx.clone(),
             of,
@@ -1103,7 +1111,11 @@ impl Motion {
         Ok(m)
     }
 
-    fn create_pipelines(ctx: &Arc<DeviceContext>, width: u32) -> Result<Arc<MotionPipelines>> {
+    fn create_pipelines(
+        ctx: &Arc<DeviceContext>,
+        width: u32,
+        diff_only: bool,
+    ) -> Result<Arc<MotionPipelines>> {
         let linear_sampler = unsafe {
             ctx.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -1412,7 +1424,7 @@ impl Motion {
                     ),
                 ])
                 .enumerate()
-                .filter(|&(index, _)| synth_pipeline_required(width, index))
+                .filter(|&(index, _)| pipeline_required(width, index, diff_only))
                 .collect();
             // These take the longest on a cold driver. Keep their dispatch slots unchanged.
             jobs.sort_by_key(|&(index, _)| !matches!(index, SYNTH_LUMA | SYNTH_CHROMA));
@@ -4893,6 +4905,9 @@ mod tests {
             assert_eq!(synth_pipeline_required(width, SYNTH_LUMA), nv12 || p010);
             assert_eq!(synth_pipeline_required(width, SYNTH_CHROMA), nv12 || p010);
             assert!(synth_pipeline_required(width, 9)); // pair_diff, also needed by new_diff_only
+            assert!(super::pipeline_required(width, 9, true));
+            assert!(!super::pipeline_required(width, 0, true));
+            assert!(!super::pipeline_required(width, 14, true));
         }
     }
 

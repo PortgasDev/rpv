@@ -157,6 +157,19 @@ impl Rows {
         // Anything drawn after the last row stays as it is.
         p.items.extend(items[item..].iter().cloned());
         p.hits.extend(hits[hit..].iter().copied());
+        if max > 0.0 {
+            let content_h = (end - self.top).max(room + 1.0);
+            let bar_w = (3.0 * p.density()).max(2.0);
+            let thumb_h = (room * (room / content_h)).clamp(p.f(36.0, 24.0), room);
+            let frac = (scroll / max).clamp(0.0, 1.0);
+            let thumb_y = self.top + frac * (room - thumb_h);
+            let thumb_x = (right - bar_w).round();
+            p.shape(Shape::solid(
+                p.rect(thumb_x, thumb_y, thumb_x + bar_w, thumb_y + thumb_h),
+                bar_w / 2.0,
+                white(0.28),
+            ));
+        }
     }
 }
 
@@ -562,11 +575,11 @@ pub(super) fn settings(
         let (a, b, gap) = (600.0 * u, 690.0 * u, 100.0 * u);
         let columns = vec![
             (left, a, vec![0]),
-            (left + a + gap, b, vec![1]),
+            (left + a + gap, b, vec![1, 3]),
             (
                 left + a + b + 2.0 * gap,
                 width - a - b - 2.0 * gap,
-                vec![2, 3, 4],
+                vec![2, 4],
             ),
         ];
         (columns, (230.0 * u).max(start), true)

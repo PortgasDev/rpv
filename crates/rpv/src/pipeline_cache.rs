@@ -198,7 +198,6 @@ pub fn save_bytes(path: &Path, key: CacheKey, payload: &[u8]) -> std::io::Result
     let write_res = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(&encoded)?;
-        f.sync_all()?;
         Ok(())
     })();
     if let Err(e) = write_res {

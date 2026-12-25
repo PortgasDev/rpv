@@ -2068,6 +2068,12 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
         columns.push((Msg::Subtitles.text(p.lang), &data.subtitles, false));
     }
     if columns.is_empty() {
+        let style = p.style(34.0, 400.0, white(DIM)).italic();
+        let text = Msg::NoTracks.text(p.lang);
+        let tw = measure(&style, text, 0.0);
+        let x = ((p.width - tw) / 2.0).max(p.v(EDGE));
+        let y = (p.height / 2.0).max(p.header + p.v(SHEET_UNDER_TITLE));
+        p.text(style, text, x, y, 0.0);
         return;
     }
     if p.class == Class::Tall || p.compact {

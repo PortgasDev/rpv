@@ -320,7 +320,7 @@ pub(super) fn container(path: &Path) -> Option<&'static str> {
         Kind::Dsf => "DSF",
         Kind::Dff => "DSDIFF",
         Kind::Flac => "FLAC",
-        Kind::Mpa => "MPEG áudio",
+        Kind::Mpa => "MPEG Audio",
         Kind::Wav => "WAV",
         Kind::Aiff => "AIFF",
         Kind::Raw => return None,

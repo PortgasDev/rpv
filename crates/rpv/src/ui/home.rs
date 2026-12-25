@@ -428,7 +428,17 @@ fn home_settings_button(p: &mut Page, state: &UiState) {
     let inset = (outer + pad) as f32;
     let close_x = (p.width - inset - side).floor();
     let center = inset + side / 2.0;
-    let x = close_x - 3.0 * step - p.f(14.0, 8.0);
+    let x = close_x - 3.0 * step - p.f(18.0, 10.0);
+    let div_x = (x + side + p.f(10.0, 6.0)).round();
+    let div_h = (side * 0.85).round();
+    let div_w = p.density().max(1.0);
+    p.fill(
+        div_x,
+        center - div_h / 2.0,
+        div_x + div_w,
+        center + div_h / 2.0,
+        white(0.18),
+    );
     let hit_rect = super::draw::Rect {
         x: x.round() as i32 - pad,
         y: (center - side / 2.0).round() as i32 - pad,
