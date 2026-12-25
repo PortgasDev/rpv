@@ -2297,7 +2297,7 @@ fn clock_locked_state(s: &State, simulated: bool) -> f64 {
 impl AudioControl {
     /// Freeze all readers of this simulated clock, including the decoder. No audio
     /// lock is held during GPU readback or disk I/O.
-    pub(crate) fn proof_dump(&self, dump: impl FnOnce()) -> Duration {
+    pub fn proof_dump(&self, dump: impl FnOnce()) -> Duration {
         if !self.simulated {
             dump();
             return Duration::ZERO;

@@ -4289,56 +4289,59 @@ impl App {
                                     .find(|f| f.identity() == id)
                             };
                             if let (Some(fa), Some(fb)) = (find_f(a_id), find_f(b_id)) {
-                                let dump_start = Instant::now();
-                                let (ayuv, aw, ah) = gpu::frame_to_yuv420_bytes(fa);
-                                let (byuv, bw, bh) = gpu::frame_to_yuv420_bytes(fb);
-                                if let Some(d) = self.interp.debug_mut() {
-                                    d.save_yuv420_bytes(
-                                        &format!("{a_ns}-a"),
-                                        &ayuv,
-                                        a_ns,
-                                        b_ns,
-                                        -1,
-                                        [0.0, 0.0],
-                                        aw,
-                                        ah,
-                                    );
-                                    d.save_yuv420_bytes(
-                                        &format!("{a_ns}-b"),
-                                        &byuv,
-                                        a_ns,
-                                        b_ns,
-                                        4097,
-                                        [0.0, 0.0],
-                                        bw,
-                                        bh,
-                                    );
-                                }
-                                for &alpha in &rpv::interp_debug::DUMP_ALPHAS {
-                                    if let Ok((yuv, w, h)) =
-                                        gpu.camera_rife_dump_pair(fa, fb, alpha)
-                                        && let Some(d) = self.interp.debug_mut()
-                                    {
-                                        let q12 = (alpha * 4096.0).round() as i64;
-                                        let name = format!("{a_ns}-{q12}");
+                                let mut do_dump = || {
+                                    let (ayuv, aw, ah) = gpu::frame_to_yuv420_bytes(fa);
+                                    let (byuv, bw, bh) = gpu::frame_to_yuv420_bytes(fb);
+                                    if let Some(d) = self.interp.debug_mut() {
                                         d.save_yuv420_bytes(
-                                            &name,
-                                            &yuv,
+                                            &format!("{a_ns}-a"),
+                                            &ayuv,
                                             a_ns,
                                             b_ns,
-                                            q12,
-                                            [r.h_cam[2], r.h_cam[5]],
-                                            w,
-                                            h,
+                                            -1,
+                                            [0.0, 0.0],
+                                            aw,
+                                            ah,
+                                        );
+                                        d.save_yuv420_bytes(
+                                            &format!("{a_ns}-b"),
+                                            &byuv,
+                                            a_ns,
+                                            b_ns,
+                                            4097,
+                                            [0.0, 0.0],
+                                            bw,
+                                            bh,
                                         );
                                     }
-                                }
+                                    for &alpha in &rpv::interp_debug::DUMP_ALPHAS {
+                                        if let Ok((yuv, w, h)) =
+                                            gpu.camera_rife_dump_pair(fa, fb, alpha)
+                                            && let Some(d) = self.interp.debug_mut()
+                                        {
+                                            let q12 = (alpha * 4096.0).round() as i64;
+                                            let name = format!("{a_ns}-{q12}");
+                                            d.save_yuv420_bytes(
+                                                &name,
+                                                &yuv,
+                                                a_ns,
+                                                b_ns,
+                                                q12,
+                                                [r.h_cam[2], r.h_cam[5]],
+                                                w,
+                                                h,
+                                            );
+                                        }
+                                    }
+                                };
                                 if std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some() {
-                                    let paused = dump_start.elapsed();
+                                    let paused = media.audio.proof_dump(do_dump);
                                     if let Some(start) = &mut self.started {
                                         *start += paused;
                                     }
                                     gpu.proof_dump(paused);
+                                } else {
+                                    do_dump();
                                 }
                             }
                         }
