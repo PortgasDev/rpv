@@ -1,10 +1,66 @@
-struct Params { width: u32, height: u32, cw: u32, ch: u32, depth: u32, full: u32, matrix: u32, packed: u32, crop_x: u32, crop_y: u32, top: u32, rotation: u32, out_w: u32, out_h: u32, shift_x: f32, shift_y: f32 }
+struct Params { width: u32, height: u32, cw: u32, ch: u32, depth: u32, full: u32, matrix: u32, packed: u32, crop_x: u32, crop_y: u32, top: u32, rotation: u32, out_w: u32, out_h: u32, shift_x: f32, shift_y: f32, transfer: u32, primaries: u32, peak_nits: f32, _pad: u32 }
 var<immediate> p: Params;
 @group(0) @binding(0) var y_plane: texture_2d<f32>;
 @group(0) @binding(1) var u_plane: texture_2d<f32>;
 @group(0) @binding(2) var v_plane: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read_write> pixels: array<u32>;
 @group(0) @binding(4) var<storage, read_write> scaled_pixels: array<u32>;
+fn pq_eotf(v: vec3<f32>) -> vec3<f32> {
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let x = pow(clamp(v, vec3(0.0), vec3(1.0)), vec3(1.0 / m2));
+    let num = max(x - c1, vec3(0.0));
+    let den = max(c2 - c3 * x, vec3(1e-6));
+    return pow(num / den, vec3(1.0 / m1)) * 10000.0;
+}
+fn hlg_eotf(e: vec3<f32>, peak: f32) -> vec3<f32> {
+    let a = 0.17883277;
+    let b = 0.28466892;
+    let c = 0.55991073;
+    let s = clamp(e, vec3(0.0), vec3(1.0));
+    let lo = (s * s) / 3.0;
+    let hi = (exp((s - c) / a) + b) / 12.0;
+    let scene = select(hi, lo, s <= vec3(0.5));
+    let ys = max(dot(scene, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
+    let gamma = 1.2 + 0.42 * log2(max(peak, 203.0) / 1000.0) / log2(10.0);
+    return scene * pow(ys, max(gamma - 1.0, 0.0)) * max(peak, 203.0);
+}
+fn hdr_to_sdr(rgb_encoded: vec3<f32>) -> vec3<f32> {
+    let peak = max(p.peak_nits, 203.0);
+    var lin = select(
+        hlg_eotf(rgb_encoded, peak),
+        pq_eotf(rgb_encoded),
+        p.transfer == 16u,
+    );
+    if p.primaries == 9u {
+        // BT.2020 -> BT.709
+        lin = mat3x3(
+            vec3(1.6604910, -0.1245505, -0.0181508),
+            vec3(-0.5876411, 1.1328999, -0.1005789),
+            vec3(-0.0728499, -0.0083494, 1.1187297),
+        ) * lin;
+    } else if p.primaries == 12u {
+        // Display-P3 -> BT.709
+        lin = mat3x3(
+            vec3(1.2249402, -0.0420569, -0.0196376),
+            vec3(-0.2249402, 1.0420569, -0.0786361),
+            vec3(0.0, 0.0, 1.0982737),
+        ) * lin;
+    }
+    lin = max(lin, vec3(0.0)) / 203.0;
+    let luma = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+    let wp = max(peak / 203.0, 1.0);
+    let mapped = luma * (1.0 + luma / (wp * wp)) / (1.0 + luma);
+    let sdr_lin = clamp(lin * (mapped / luma), vec3(0.0), vec3(1.0));
+    return select(
+        1.055 * pow(sdr_lin, vec3(1.0 / 2.4)) - 0.055,
+        12.92 * sdr_lin,
+        sdr_lin <= vec3(0.0031308),
+    );
+}
 fn chroma(pos: vec2<u32>) -> vec2<f32> {
     let at = min(pos * vec2(p.cw,p.ch) / vec2(p.width,p.height),vec2(p.cw-1u,p.ch-1u)) + vec2(p.crop_x/2u,p.crop_y/2u);
     let scale = select(65535.0,255.0,p.depth==8u);
@@ -57,7 +113,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             rgb = vec3(y + 2.0*(1.0-kr)*v, y - 2.0*kb*(1.0-kb)/kg*u - 2.0*kr*(1.0-kr)/kg*v, y + 2.0*(1.0-kb)*u);
         }
     }
-    rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+    if p.transfer == 16u || p.transfer == 18u {
+        rgb = hdr_to_sdr(rgb);
+    } else {
+        rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+    }
     let c = vec3<u32>(round(rgb * 255.0));
     pixels[at] = c.b | (c.g << 8u) | (c.r << 16u) | 0xff000000u;
 }

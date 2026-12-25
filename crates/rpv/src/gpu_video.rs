@@ -81,7 +81,7 @@ fn needs_composition(new_frame: bool, dirty: bool, visible: bool, cached: Option
     new_frame || dirty || cached != Some(visible)
 }
 /// The `scaled` pipeline's push constants after the conversion's twelve words.
-const PARAMS: usize = 16;
+const PARAMS: usize = 20;
 
 impl Gpu {
     fn create_composition(&self) -> Res<Composition> {
@@ -906,6 +906,21 @@ impl Gpu {
             gbr
         };
         let _ = gbr_param;
+        let peak_nits = resolved
+            .metadata
+            .light
+            .and_then(|l| l.value.max_cll)
+            .filter(|&v| v > 0)
+            .map(f32::from)
+            .or_else(|| {
+                resolved
+                    .metadata
+                    .mastering
+                    .and_then(|m| m.value.max_luminance)
+                    .filter(|&v| v > 0)
+                    .map(|v| v as f32 / 10_000.0)
+            })
+            .unwrap_or(1000.0);
         let params = [
             width,
             height,
@@ -922,6 +937,10 @@ impl Gpu {
             0,
             0,
             0,
+            0,
+            u32::from(color.transfer),
+            u32::from(color.primaries),
+            peak_nits.to_bits(),
             0,
         ];
         if cr_synth.is_none() && (upload || (compose && self.lock_shift.is_some())) {
@@ -1233,7 +1252,7 @@ impl Gpu {
                     let (source, size, filter) = match (self.lock_shift, cached.shifted.as_ref()) {
                         (Some(shift), Some(moved)) => {
                             let mut words = params;
-                            words[12..].copy_from_slice(&[
+                            words[12..16].copy_from_slice(&[
                                 w as u32,
                                 h as u32,
                                 (-shift[0]).to_bits(),

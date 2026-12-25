@@ -351,8 +351,11 @@ pub enum Effective {
 /// setting and content is unchanged.
 pub fn effective_mode(s: &Scope) -> Effective {
     use crate::interp::Mode;
-    if s.setting != Mode::All || s.content != Content::Anime {
+    if s.setting != Mode::All {
         return Effective::Classic(s.setting);
+    }
+    if s.content != Content::Anime {
+        return Effective::Classic(Mode::Camera);
     }
     if !s.hdr && s.paired == PairedPlan::Ready {
         Effective::Rife2x
@@ -380,6 +383,7 @@ pub enum FullOff {
 /// `refused` and `missing`: the paired plan's refusal for this file and why it was not built.
 pub fn full_off(
     setting: crate::interp::Mode,
+    content: Content,
     hdr: bool,
     applied: Effective,
     beside: Beside,
@@ -387,7 +391,10 @@ pub fn full_off(
     missing: Option<crate::stats::EngineReason>,
 ) -> Option<FullOff> {
     use crate::interp::Mode;
-    if setting != Mode::All || applied != Effective::Classic(Mode::Camera) {
+    if setting != Mode::All
+        || content != Content::Anime
+        || applied != Effective::Classic(Mode::Camera)
+    {
         return None;
     }
     Some(if hdr {
@@ -1152,9 +1159,9 @@ mod tests {
             gpu(c, auto, Some(Content::Film), true, true, all),
             Effective::Classic(Mode::Camera)
         );
-        // No shelf + scan film: as before, classic "all", with its line.
+        // No shelf + scan film: camera mode (never legacy "all"), with its line.
         let c = rife2x_content(Content::Film, false);
-        assert_eq!(effective_mode(&scope(c)), Effective::Classic(Mode::All));
+        assert_eq!(effective_mode(&scope(c)), Effective::Classic(Mode::Camera));
         assert!(rife2x_outside(&scope(c), true).unwrap().contains("film"));
         assert_eq!(
             restoration(Content::Film, false),
@@ -1516,7 +1523,7 @@ mod tests {
         };
         let camera = Effective::Classic(Mode::Camera);
         let off = |s: &Scope, applied, beside, refused, missing| {
-            full_off(s.setting, s.hdr, applied, beside, refused, missing)
+            full_off(s.setting, s.content, s.hdr, applied, beside, refused, missing)
         };
         // Not "all", or "all" as it is: nothing to explain.
         let other = Scope {
@@ -2108,7 +2115,7 @@ mod effective_tests {
     }
 
     #[test]
-    fn all_on_film_or_unknown_content_stays_all() {
+    fn all_on_film_or_unknown_content_falls_back_to_camera() {
         for content in [Content::Film, Content::Unknown] {
             for paired in [PairedPlan::Ready, PairedPlan::Missing] {
                 let s = Scope {
@@ -2116,7 +2123,11 @@ mod effective_tests {
                     paired,
                     ..anime()
                 };
-                assert_eq!(effective_mode(&s), Effective::Classic(Mode::All), "{s:?}");
+                assert_eq!(
+                    effective_mode(&s),
+                    Effective::Classic(Mode::Camera),
+                    "{s:?}"
+                );
             }
         }
     }

@@ -56,10 +56,8 @@ pub unsafe fn probe_coop_matrix_int8(
         .push(&mut f13)
         .push(&mut f_coop);
     unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
-    if f12.shader_int8 == 0
-        || f12.vulkan_memory_model == 0
+    if f12.vulkan_memory_model == 0
         || f12.vulkan_memory_model_device_scope == 0
-        || f13.shader_integer_dot_product == 0
         || f_coop.cooperative_matrix == 0
     {
         return denied;
@@ -105,6 +103,7 @@ pub unsafe fn probe_coop_matrix_int8(
     {
         return denied;
     }
+    let has_int8_caps = f12.shader_int8 != 0 && f13.shader_integer_dot_product != 0;
     let has_shape = |k_size: u32| {
         mat_props.iter().any(|p| {
             p.m_size == 16
@@ -118,12 +117,14 @@ pub unsafe fn probe_coop_matrix_int8(
                 && p.saturating_accumulation == vk::FALSE
         })
     };
-    let k_tile = if has_shape(32) {
+    let k_tile = if !has_int8_caps {
+        0
+    } else if has_shape(32) {
         32
     } else if has_shape(16) {
         16
     } else {
-        return denied;
+        0
     };
 
     let has_fp16 = f12.shader_float16 != 0
@@ -138,6 +139,10 @@ pub unsafe fn probe_coop_matrix_int8(
                 && p.scope == vk::ScopeKHR::SUBGROUP
                 && p.saturating_accumulation == vk::FALSE
         });
+
+    if k_tile == 0 && !has_fp16 {
+        return denied;
+    }
 
     CoopMatrixSupport {
         k_tile,

@@ -69,7 +69,7 @@ unsafe impl DeviceOwner for Owner {
         self.coop_subgroup
     }
     fn coop_matrix_fp16(&self) -> bool {
-        self.coop && self.ctx.coop_matrix_fp16()
+        self.ctx.coop_matrix_fp16()
     }
     fn storage16_enabled(&self) -> bool {
         self.storage16
@@ -728,6 +728,11 @@ impl NeuralState {
     pub(super) fn note_no_room(&mut self, net: Net, source: [u32; 2], canvas: [u32; 2]) {
         if !self.no_room.contains(&(net, source, canvas)) {
             self.no_room.push((net, source, canvas));
+            // Retry periodically in case external GPU memory pressure clears.
+            if self.no_room_clear_at.is_none() {
+                self.no_room_clear_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            }
         }
     }
     pub(super) fn is_no_room(&self, net: Net, source: [u32; 2], canvas: [u32; 2]) -> bool {
@@ -776,7 +781,6 @@ impl NeuralState {
             job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = job.thread.join();
         }
-        self.prepared.take();
     }
     fn cache_prepared_shaders(&mut self, shaders: Arc<PreparedShaders>) {
         lru_insert(&mut self.shader_cache, 8, shaders, |a, b| {
@@ -2329,12 +2333,15 @@ impl Gpu {
         }
         let (mode, rife2x) = self.paired_mode_of(setting, hdr, frame);
         let beside_state = self.rife2x_beside_ro();
+        let anime_shelf = self.quality_anime_shelf;
+        let quality_content = self.quality_content;
         let n = &mut self.quality_neural;
         if rife2x {
             n.mode_off = None;
             n.interp = mode;
             return (mode, true);
         }
+        let content = neural::rife2x_content(n.content.update(quality_content), anime_shelf);
         // Every classic answer, early returns included, goes through what the network beside it
         // can take, and says why it is not the setting.
         let beside = neural::interp_beside(n.decided, &n.interp_yielded, mode);
@@ -2342,6 +2349,7 @@ impl Gpu {
         n.mode_off = if beside == mode {
             neural::full_off(
                 setting,
+                content,
                 hdr,
                 neural::Effective::Classic(mode),
                 beside_state,

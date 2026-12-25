@@ -2957,10 +2957,10 @@ impl Pipeline {
     pub fn sliced_holds(&self, id: u64) -> bool {
         self.sliced.as_ref().is_some_and(|s| s.hold_id == Some(id))
     }
-    /// The next picture recorded is made whole by the 2x network: no output is held (an open or a
-    /// seek).
+    /// The next picture recorded is made whole by the network (1x or 2x): no output is held (an
+    /// open or a seek).
     pub fn sliced_makes_whole(&self) -> bool {
-        self.plan.neural_2x() && self.sliced.as_ref().is_some_and(|s| s.hold_id.is_none())
+        self.sliced.as_ref().is_some_and(|s| s.hold_id.is_none())
     }
     /// Forgets the held output (a seek, a resize, a change of the key).
     pub fn sliced_reset(&mut self) {

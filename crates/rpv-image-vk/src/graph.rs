@@ -7,11 +7,10 @@ pub const BUDGET: u64 = 256 * 1024 * 1024;
 /// A device that cannot allocate it fails the pipeline build, and the player then takes the 1x
 /// network (`build_settled` in the player).
 pub const NEURAL_2X_BUDGET: u64 = 400 * 1024 * 1024;
-/// The ceiling of a plan with these settings. Only the 2x network on a source above 800 lines
-/// (the 1080-line rule of the player's network choice) gets the larger ceiling: 480 and 720
-/// lines keep 256 MiB, so a large canvas still refuses them and they take the 1x network.
+/// The ceiling of a plan with these settings. The 2x network gets `NEURAL_2X_BUDGET` on sources
+/// above 800 lines or on large canvases (> 1440 lines, e.g. 720p 2x on 4K displays).
 pub fn budget_for(settings: &Settings) -> u64 {
-    if settings.neural && settings.edge && settings.source.visible[1] > 800 {
+    if settings.neural && settings.edge && (settings.source.visible[1] > 800 || settings.canvas[1] > 1440) {
         NEURAL_2X_BUDGET
     } else {
         BUDGET
@@ -1205,22 +1204,17 @@ pub(crate) mod tests {
         assert_eq!(p_1440.bindings(21), (0, 0));
         assert_eq!(p_1440.bindings(2), (0, 1));
         assert_eq!(p_1440.bindings(4), (1, 2));
-        // 720 and 480 lines keep 256 MiB: on 4K (8- or 10-bit output) the 2x plan is refused
-        // as before and the 1x network takes it.
+        // 720 and 480 lines on 4K (> 1440 canvas height) get NEURAL_2X_BUDGET instead of false
+        // NoRoom.
         for (src, depth) in [([1280, 720], 8), ([1280, 720], 10), ([854, 480], 10)] {
             let mut s = settings(src, [3840, 2160]);
             s.canvas = [3840, 2160];
             s.target.bit_depth = depth;
             s.neural = true;
             s.edge = true;
-            assert_eq!(budget_for(&s), BUDGET, "{src:?}");
-            assert!(
-                matches!(
-                    Plan::new(s, 1_382_400),
-                    Err(Error::Invalid("production image budget"))
-                ),
-                "{src:?} {depth}"
-            );
+            assert_eq!(budget_for(&s), NEURAL_2X_BUDGET, "{src:?}");
+            let p = Plan::new(s, 1_382_400).unwrap();
+            assert!(p.nominal_bytes() <= NEURAL_2X_BUDGET, "{src:?} {depth}");
         }
         // Every plan without the 2x network keeps the old ceiling: 4K with the 1x network still
         // does not fit, and a classic plan reports 256 MiB.

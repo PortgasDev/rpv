@@ -448,22 +448,27 @@ impl Gpu {
             && api_version >= vk::API_VERSION_1_3
             && q12.shader_int8 != 0
             && q13.shader_integer_dot_product != 0;
-        let quality_coop_support = if safe_mode == 0 && quality_int8 {
+        let quality_coop_support = if safe_mode == 0 {
             unsafe { rpv_nn::probe_coop_matrix_int8(&entry, &instance, pdev) }
         } else {
             rpv_nn::CoopMatrixSupport::default()
         };
-        let quality_coop_k_tile = quality_coop_support.k_tile;
+        let quality_coop_k_tile = if quality_int8 {
+            quality_coop_support.k_tile
+        } else {
+            0
+        };
         let quality_coop = quality_coop_k_tile > 0;
-        let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
         let quality_coop_fp16 = quality_coop_support.fp16;
+        let any_coop = quality_coop || quality_coop_fp16;
+        let quality_coop_subgroup = any_coop && quality_coop_support.need_subgroup_size_control;
         let quality_storage16 = has_storage16;
         let has_memory_budget = has(ext::memory_budget::NAME);
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
         if quality_fma {
             dev_exts.push(khr::shader_fma::NAME.as_ptr());
         }
-        if quality_coop {
+        if any_coop {
             dev_exts.push(khr::cooperative_matrix::NAME.as_ptr());
         }
         if has_memory_budget {
@@ -533,8 +538,8 @@ impl Gpu {
             .timeline_semaphore(video_requirements.is_some())
             .shader_int8(quality_int8)
             .shader_float16(quality_coop_fp16)
-            .vulkan_memory_model(quality_coop)
-            .vulkan_memory_model_device_scope(quality_coop);
+            .vulkan_memory_model(any_coop)
+            .vulkan_memory_model_device_scope(any_coop);
         let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
         let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default()
             .unified_image_layouts(true)
@@ -564,7 +569,7 @@ impl Gpu {
         if quality_fma {
             dinfo = dinfo.push(&mut f_fma);
         }
-        if quality_coop {
+        if any_coop {
             dinfo = dinfo.push(&mut f_coop);
         }
         if has_id2 {
@@ -2101,6 +2106,14 @@ impl Drop for Gpu {
                 std::mem::forget(self.quality_neural.plans.take());
                 // RIFE, its passes, the dump copies and the frames it leases.
                 std::mem::forget(self.quality_neural.paired.take());
+                std::mem::forget(self.quality_neural.shared_rife.take());
+                std::mem::forget(self.quality_neural.prepared.take());
+                std::mem::forget(self.quality_neural.slices.take());
+                std::mem::forget(self.profile.take());
+                std::mem::forget(std::mem::replace(
+                    &mut self.quality_neural.camera_rife,
+                    Default::default(),
+                ));
                 std::mem::forget(self.quality_neural.nn_bank.take());
                 std::mem::forget(std::mem::take(&mut self.quality_neural.shader_cache));
                 std::mem::forget(self.decode_context.take());
@@ -2114,6 +2127,7 @@ impl Drop for Gpu {
             self.destroy_video();
             self.quality.take();
             self.pending_2x.take();
+            self.quality_neural.prepared.take();
             self.quality_neural.plans.take();
             self.quality_neural.destroy_slices(&self.device, self.pool);
             self.quality_neural.shader_cache.clear();
