@@ -20,6 +20,9 @@ const KIND_SHAPE: u32 = 2;
 const KIND_GLYPH: u32 = 3;
 const KIND_PICTURE: u32 = 4;
 
+/// `Shape::flags` bit: smooth cubic gradient falloff (used for HUD vignettes).
+pub const SHAPE_SMOOTH_CURVE: u32 = 1 << 17;
+
 type ScaledPictureCache =
     std::sync::Arc<std::sync::Mutex<Option<(u32, u32, std::sync::Arc<[u32]>)>>>;
 
@@ -152,6 +155,8 @@ pub struct Shape {
     pub color_b: u32,
     pub gradient_dir: GradientDir,
     pub mask: [u8; 2],
+    /// Optional `osd.wgsl` shape flags (`word 5` bits 17..20; `0` = default linear).
+    pub flags: u32,
 }
 
 impl Shape {
@@ -163,6 +168,7 @@ impl Shape {
             color_b: color,
             gradient_dir: GradientDir::Vertical,
             mask: [255, 255],
+            flags: 0,
         }
     }
     pub fn circle(center_x: i32, center_y: i32, diameter: u32, color: u32) -> Self {
@@ -187,7 +193,7 @@ impl Shape {
             self.rect.w,
             self.rect.h,
             self.color_b,
-            radius | (horizontal << 16),
+            radius | (horizontal << 16) | self.flags,
             self.color_a,
             KIND_SHAPE | (u32::from(self.mask[0]) << 8) | (u32::from(self.mask[1]) << 16),
         ]
@@ -577,11 +583,12 @@ impl Canvas {
     ) -> Result<i32, String> {
         let mut pen = 0.0;
         for (face, run) in fonts.runs(style, text)? {
-            pen += self.run(fonts, face, style, run, x as f32 + pen, baseline)?;
+            pen += self.run(fonts, face, style, run, x as f32 + pen, baseline, 0)?;
         }
         Ok(pen.abs().ceil() as i32)
     }
     /// Sets `text` in one rasterizer with its pen at `x`; returns the exact advance.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         fonts: &mut Fonts,
@@ -590,6 +597,7 @@ impl Canvas {
         text: &str,
         x: f32,
         baseline: i32,
+        shadow: u8,
     ) -> Result<f32, String> {
         let (face, layout) = match fonts.faces[face].1.layout(text, style.size) {
             Ok(layout) => (face, layout),
@@ -643,13 +651,15 @@ impl Canvas {
                     sx,
                     sy,
                     style.color,
-                    KIND_GLYPH,
+                    KIND_GLYPH | (u32::from(shadow) << 8),
                 ],
             });
         }
         Ok(layout.advance)
     }
-    /// Like [`Canvas::text`], with `tracking` pixels after each character (CSS `letter-spacing`).
+    /// Like [`Canvas::text`], with `tracking` pixels after each character (CSS `letter-spacing`)
+    /// and an optional 1 px dark drop shadow (`0` = none).
+    #[allow(clippy::too_many_arguments)]
     pub fn tracked_text(
         &mut self,
         fonts: &mut Fonts,
@@ -659,12 +669,25 @@ impl Canvas {
         baseline: i32,
         tracking: f32,
     ) -> Result<f32, String> {
+        self.tracked_text_with_shadow(fonts, style, text, x, baseline, tracking, 0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn tracked_text_with_shadow(
+        &mut self,
+        fonts: &mut Fonts,
+        style: &TextStyle,
+        text: &str,
+        x: f32,
+        baseline: i32,
+        tracking: f32,
+        shadow: u8,
+    ) -> Result<f32, String> {
         let runs = fonts.runs(style, text)?;
         if tracking == 0.0 {
             // The pen starts on a whole pixel, as a single `text` call puts it.
             let mut pen = x.round();
             for (face, run) in runs {
-                pen += self.run(fonts, face, style, run, pen, baseline)?;
+                pen += self.run(fonts, face, style, run, pen, baseline, shadow)?;
             }
             return Ok(pen - x.round());
         }
@@ -684,7 +707,7 @@ impl Canvas {
                 let own = font.layout(&run[i..end], style.size)?.advance;
                 let at = font.layout(&run[..end], style.size)?.advance - own;
                 let here = start + at + tracking * n as f32;
-                self.run(fonts, face, style, &run[i..end], here, baseline)?;
+                self.run(fonts, face, style, &run[i..end], here, baseline, shadow)?;
                 pen = here + own + tracking;
             }
         }
@@ -699,6 +722,19 @@ impl Canvas {
         size: u32,
         stroke: f32,
         color: u32,
+    ) -> Result<(), String> {
+        self.icon_with_shadow(path, x, y, size, stroke, color, 0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_with_shadow(
+        &mut self,
+        path: &str,
+        x: i32,
+        y: i32,
+        size: u32,
+        stroke: f32,
+        color: u32,
+        shadow: u8,
     ) -> Result<(), String> {
         let mask = rpv_assrender::icon::rasterize(path, stroke, size);
         if mask.is_empty() {
@@ -724,7 +760,14 @@ impl Canvas {
         self.items.push(Item::Glyph {
             source: Source::Icons,
             words: [
-                x as u32, y as u32, mask.w, mask.h, sx, sy, color, KIND_GLYPH,
+                x as u32,
+                y as u32,
+                mask.w,
+                mask.h,
+                sx,
+                sy,
+                color,
+                KIND_GLYPH | (u32::from(shadow) << 8),
             ],
         });
         self.shelf = (sx + mask.w, sy, row.max(mask.h));
@@ -850,8 +893,11 @@ pub fn paint(
                 x,
                 baseline,
                 tracking,
+                shadow,
             } => {
-                canvas.tracked_text(fonts, style, text, *x, *baseline, *tracking)?;
+                canvas.tracked_text_with_shadow(
+                    fonts, style, text, *x, *baseline, *tracking, *shadow,
+                )?;
             }
             DrawItem::Icon {
                 path,
@@ -860,7 +906,8 @@ pub fn paint(
                 size,
                 stroke,
                 color,
-            } => canvas.icon(path, *x, *y, *size, *stroke, *color)?,
+                shadow,
+            } => canvas.icon_with_shadow(path, *x, *y, *size, *stroke, *color, *shadow)?,
             DrawItem::Picture {
                 picture,
                 rect,
@@ -953,6 +1000,7 @@ pub fn vignette(
                 color_b: black(along[i + 1].1),
                 gradient_dir,
                 mask: [byte(across[j].1), byte(across[j + 1].1)],
+                flags: 0,
             });
         }
     }
@@ -1058,6 +1106,7 @@ mod tests {
             color_b: white(0.0),
             gradient_dir: GradientDir::Horizontal,
             mask: [255, 64],
+            flags: 0,
         };
         let w = shape.words();
         assert_eq!(w[0] as i32, -4);

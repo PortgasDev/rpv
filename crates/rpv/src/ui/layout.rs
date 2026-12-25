@@ -53,6 +53,7 @@ pub enum DrawItem {
         x: f32,
         baseline: i32,
         tracking: f32,
+        shadow: u8,
     },
     Icon {
         path: &'static str,
@@ -61,6 +62,7 @@ pub enum DrawItem {
         size: u32,
         stroke: f32,
         color: u32,
+        shadow: u8,
     },
     Picture {
         picture: super::draw::Picture,
@@ -269,6 +271,8 @@ pub(super) struct Page {
     pub(super) header: f32,
     /// The language the interface speaks.
     pub(super) lang: UiLang,
+    /// Optional 1 px dark drop shadow alpha (`0..255`) for bare-video HUD glyphs/icons.
+    pub(super) hud_shadow: u8,
 }
 
 impl Page {
@@ -288,6 +292,7 @@ impl Page {
             bar: Vec::new(),
             header: 0.0,
             lang: UiLang::Pt,
+            hud_shadow: 0,
         }
     }
     pub(super) fn v(&self, design: f32) -> f32 {
@@ -361,6 +366,7 @@ impl Page {
             x,
             baseline: baseline.round() as i32,
             tracking,
+            shadow: self.hud_shadow,
         });
     }
     /// An icon drawn in a `size` design-pixel square with its left edge at `x` and centered on
@@ -419,6 +425,7 @@ impl Page {
             // At the floor a 3.2 stroke would be a pixel and a third: 1.6 at least.
             stroke: (stroke * side as f32 / 48.0).max(1.6 * self.density),
             color,
+            shadow: self.hud_shadow,
         });
         rect
     }
@@ -485,6 +492,7 @@ impl Page {
                     color_b: black(along[i + 1].1),
                     gradient_dir,
                     mask: [byte(across[j].1), byte(across[j + 1].1)],
+                    flags: super::draw::SHAPE_SMOOTH_CURVE,
                 });
             }
         }
@@ -584,6 +592,9 @@ pub fn layout(
         p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.18));
     }
     if shown {
+        if !panel {
+            p.hud_shadow = 115;
+        }
         corners(&mut p);
         // The stats overlay takes the top left corner and names the file itself.
         if state.panel != Panel::Info {
@@ -604,6 +615,7 @@ pub fn layout(
         let time_left = time(&mut p, data, &bar, measure);
         progress(&mut p, state, data, &bar, time_left, measure);
     }
+    p.hud_shadow = 0;
     // After the bar, whose top bounds the panel; neither covers the other.
     match state.panel {
         Panel::Tracks => tracks_panel(&mut p, state, data, measure),
@@ -830,6 +842,7 @@ pub(super) fn update_toast(
         color_b: SURFACE_BOT,
         gradient_dir: GradientDir::Vertical,
         mask: [255, 255],
+        flags: 0,
     });
 
     let mut cur_x = x + pad_x;
@@ -1034,6 +1047,7 @@ fn floor(p: &mut Page) {
         color_b: black(0.52),
         gradient_dir: GradientDir::Vertical,
         mask: [255, 255],
+        flags: 0,
     });
 }
 

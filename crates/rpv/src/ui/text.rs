@@ -323,6 +323,8 @@ messages! {
     Open => ["Abrir", "Open", "打开", "開く"],
     DragHere => ["Arraste um vídeo ou uma pasta para cá", "Drag a video or a folder here", "将视频或文件夹拖到这里", "動画かフォルダをここにドラッグ"],
     OpenFile => ["Abrir arquivo", "Open file", "打开文件", "ファイルを開く"],
+    FileFilterMedia => ["Mídia", "Media", "媒体文件", "メディア"],
+    FileFilterAll => ["Todos os arquivos", "All files", "所有文件", "すべてのファイル"],
     DropToWatch => ["Solte para assistir", "Drop to watch", "松开即可播放", "ドロップして再生"],
 }
 

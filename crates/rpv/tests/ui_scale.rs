@@ -60,6 +60,7 @@ fn inks_of(state: &UiState, data: &UiData, size: (u32, u32), fonts: &mut Fonts) 
                 x,
                 baseline,
                 tracking,
+                shadow: _,
             } => {
                 let advance = fonts.advance(&style, &text, tracking).unwrap();
                 // Letter spacing follows the last character too; it is not ink.

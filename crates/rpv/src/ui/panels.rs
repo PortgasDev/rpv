@@ -194,6 +194,7 @@ pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
             x,
             baseline,
             tracking,
+            shadow,
         } => {
             style.color = faded(style.color, alpha);
             DrawItem::Text {
@@ -202,6 +203,7 @@ pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
                 x,
                 baseline: baseline + dy,
                 tracking,
+                shadow,
             }
         }
         DrawItem::Icon {
@@ -211,6 +213,7 @@ pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
             size,
             stroke,
             color,
+            shadow,
         } => DrawItem::Icon {
             path,
             x,
@@ -218,6 +221,7 @@ pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
             size,
             stroke,
             color: faded(color, alpha),
+            shadow,
         },
         DrawItem::Picture {
             picture,

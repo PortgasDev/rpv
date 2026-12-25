@@ -986,8 +986,8 @@ fn black_frame() -> rpv::playback::Frame {
 }
 
 /// The file the system's picker chooses; `None` when it is closed without one.
-fn pick_file(title: &str) -> Option<std::path::PathBuf> {
-    rpv::file_picker::pick_file(title)
+fn pick_file(title: &str, media_label: &str, all_label: &str) -> Option<std::path::PathBuf> {
+    rpv::file_picker::pick_file(title, media_label, all_label)
 }
 
 /// Dynamic window title for an open media file.
@@ -2079,8 +2079,10 @@ impl App {
         }
         let (send, receive) = std::sync::mpsc::channel();
         let title = rpv::ui::Msg::OpenFile.text(self.ui_lang);
+        let media_label = rpv::ui::Msg::FileFilterMedia.text(self.ui_lang);
+        let all_label = rpv::ui::Msg::FileFilterAll.text(self.ui_lang);
         std::thread::spawn(move || {
-            let _ = send.send(pick_file(title));
+            let _ = send.send(pick_file(title, media_label, all_label));
         });
         let fullscreen = self
             .window

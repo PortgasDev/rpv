@@ -9,9 +9,10 @@ use std::path::PathBuf;
 
 /// Opens the system file picker with `title` and returns the chosen path, or `None` if cancelled
 /// or unavailable.
-pub fn pick_file(title: &str) -> Option<PathBuf> {
+pub fn pick_file(title: &str, media_label: &str, all_label: &str) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
+        let _ = (media_label, all_label);
         match portal_open_file(title) {
             PortalOutcome::Chosen(path) => return Some(path),
             PortalOutcome::Cancelled => return None,
@@ -21,11 +22,11 @@ pub fn pick_file(title: &str) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        pick_file_windows(title)
+        pick_file_windows(title, media_label, all_label)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = title;
+        let _ = (title, media_label, all_label);
         None
     }
 }
@@ -703,7 +704,7 @@ fn pick_file_unix_fallback(title: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn pick_file_windows(title: &str) -> Option<PathBuf> {
+fn pick_file_windows(title: &str, media_label: &str, all_label: &str) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
@@ -744,7 +745,7 @@ fn pick_file_windows(title: &str) -> Option<PathBuf> {
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
 
     let patterns = crate::controls::PLAYABLE.join(";*.");
-    let filter: Vec<u16> = format!("Media\0*.{patterns}\0All files\0*.*\0\0")
+    let filter: Vec<u16> = format!("{media_label}\0*.{patterns}\0{all_label}\0*.*\0\0")
         .encode_utf16()
         .collect();
     let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
