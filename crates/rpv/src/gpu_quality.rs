@@ -132,7 +132,7 @@ pub(super) struct NeuralState {
     content: ContentLatch,
     pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
     /// The 1x anime shaders compiled by the plan worker.
-    prepared: Option<Arc<PreparedShaders>>,
+    pub(super) prepared: Option<Arc<PreparedShaders>>,
     /// Persistent `rpv-nn` shader/pipeline bank shared across plans and files on this GPU.
     pub(super) nn_bank: Option<Arc<rpv_nn::PipelineBank>>,
     /// Small MRU/LRU cache (oldest at index 0) of compiled `PreparedShaders` keyed by `Settings`.
@@ -163,7 +163,7 @@ pub(super) struct NeuralState {
     job: Option<Job>,
     /// Command buffers and fences of the slices, which are submitted on their own after the
     /// refresh's presenting submit; made when the first slice is recorded.
-    slices: Option<SliceSlots>,
+    pub(super) slices: Option<SliceSlots>,
     /// "rife2x": RIFE with its passes and scheduler, the worker building them, and what was
     /// decided for this file and frame size.
     pub(super) paired: Option<Paired>,
@@ -552,7 +552,7 @@ enum SliceOwner {
     CameraRife,
 }
 /// Rotating command buffers and fences for the slice submits.
-struct SliceSlots {
+pub(super) struct SliceSlots {
     cmds: Vec<vk::CommandBuffer>,
     fences: Vec<vk::Fence>,
     next: usize,
