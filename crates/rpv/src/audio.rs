@@ -4,7 +4,11 @@ use rpv_core::AudioFrame;
 use rpv_resample::{Remix, Resampler};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -41,6 +45,8 @@ struct State {
     /// Output gain in steps of [`ramp_frames`]: it rises one step per frame of real sound after
     /// silence and falls one per frame on pause or stop, so the sound never jumps mid-wave.
     ramp: u32,
+    /// Smoothed effective output gain (includes volume and mute) slewed over ~5 ms.
+    gain: f32,
     /// The sound under way when a seek or reset flushed the queue, already faded to silence and
     /// scaled by the volume: the callback plays it before anything else, so a flush never cuts
     /// the wave mid-way.
@@ -320,22 +326,56 @@ fn finish_reconnected_stream(s: &mut State, now: Instant) {
     s.has_output = true;
 }
 
+fn pick_output_config(
+    device: &cpal::Device,
+) -> Result<(cpal::StreamConfig, cpal::SampleFormat), String> {
+    let supported_rank = |f: cpal::SampleFormat| match f {
+        cpal::SampleFormat::F32 => Some(5u8),
+        cpal::SampleFormat::I32 => Some(4),
+        cpal::SampleFormat::I24 => Some(3),
+        cpal::SampleFormat::I16 => Some(2),
+        cpal::SampleFormat::U16 => Some(1),
+        _ => None,
+    };
+    if let Ok(default) = device.default_output_config() {
+        let format = default.sample_format();
+        if supported_rank(format).is_some() {
+            return Ok((default.into(), format));
+        }
+    }
+    let ranges = device
+        .supported_output_configs()
+        .map_err(|e| e.to_string())?;
+    let mut best: Option<(u8, cpal::SupportedStreamConfigRange)> = None;
+    for range in ranges {
+        if let Some(rank) = supported_rank(range.sample_format())
+            && best.as_ref().is_none_or(|(r, _)| rank > *r)
+        {
+            best = Some((rank, range));
+        }
+    }
+    let (_, range) = best.ok_or_else(|| "no supported output format".to_string())?;
+    let format = range.sample_format();
+    let cfg = range.with_max_sample_rate();
+    Ok((cfg.into(), format))
+}
+
 fn reopen_stream(
     config: &mut cpal::StreamConfig,
     format: &mut cpal::SampleFormat,
     state: &Arc<Mutex<State>>,
-    wake: &Condvar,
+    wake: &Arc<Condvar>,
+    invalidated: &Arc<AtomicBool>,
 ) -> Option<cpal::Stream> {
     let mut failed = false;
     loop {
         let query = cpal::default_host()
             .default_output_device()
             .ok_or_else(|| "no default output".to_string())
-            .and_then(|d| d.default_output_config().map_err(|e| e.to_string()));
-        let attempt = query.and_then(|supported| {
-            let new_format = supported.sample_format();
-            let new_config: cpal::StreamConfig = supported.into();
-            let stream = build_stream(&new_config, new_format, state)?;
+            .and_then(|d| pick_output_config(&d));
+        let attempt = query.and_then(|(new_config, new_format)| {
+            invalidated.store(false, Ordering::Release);
+            let stream = build_stream(&new_config, new_format, state, wake, invalidated)?;
             {
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 prepare_reconnected_stream(
@@ -390,20 +430,25 @@ impl Output {
         let thread = std::thread::Builder::new()
             .name("rpv-audio".into())
             .spawn(move || {
+                let invalidated = Arc::new(AtomicBool::new(false));
                 let first = cpal::default_host()
                     .default_output_device()
                     .ok_or_else(|| "no default output".to_string())
-                    .and_then(|d| d.default_output_config().map_err(|e| e.to_string()))
-                    .and_then(|supported| {
-                        let format = supported.sample_format();
-                        let config: cpal::StreamConfig = supported.into();
+                    .and_then(|d| pick_output_config(&d))
+                    .and_then(|(config, format)| {
                         {
                             let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
                             s.rate = config.sample_rate;
                             s.channels = config.channels;
                             reserve_state_buffers(&mut s, config.sample_rate, config.channels);
                         }
-                        let stream = build_stream(&config, format, &thread_state)?;
+                        let stream = build_stream(
+                            &config,
+                            format,
+                            &thread_state,
+                            &thread_wake,
+                            &invalidated,
+                        )?;
                         Ok((stream, config, format))
                     });
                 let (mut stream, mut config, mut format) = match first {
@@ -481,6 +526,23 @@ impl Output {
                         }
                         (s.paused, s.fills)
                     };
+                    if invalidated.swap(false, Ordering::AcqRel) {
+                        drop(stream.take());
+                        mark_output_lost(&thread_state);
+                        if !is_paused {
+                            stream = reopen_stream(
+                                &mut config,
+                                &mut format,
+                                &thread_state,
+                                &thread_wake,
+                                &invalidated,
+                            );
+                            if stream.is_some() {
+                                (seen, played, silent) = (fills(), false, 0);
+                            }
+                        }
+                        continue;
+                    }
                     match pause_action(
                         stream.is_some(),
                         is_paused,
@@ -498,6 +560,7 @@ impl Output {
                                 &mut format,
                                 &thread_state,
                                 &thread_wake,
+                                &invalidated,
                             );
                             if stream.is_some() {
                                 (seen, played, silent) = (fills(), false, 0);
@@ -518,7 +581,13 @@ impl Output {
                     eprintln!("rpv: saída de áudio parada; reabrindo");
                     drop(stream.take());
                     mark_output_lost(&thread_state);
-                    stream = reopen_stream(&mut config, &mut format, &thread_state, &thread_wake);
+                    stream = reopen_stream(
+                        &mut config,
+                        &mut format,
+                        &thread_state,
+                        &thread_wake,
+                        &invalidated,
+                    );
                     if stream.is_some() {
                         eprintln!("rpv: saída de áudio reaberta");
                         (seen, played, silent) = (fills(), false, 0);
@@ -603,6 +672,8 @@ fn build_stream(
     config: &cpal::StreamConfig,
     format: cpal::SampleFormat,
     state: &Arc<Mutex<State>>,
+    wake: &Arc<Condvar>,
+    invalidated: &Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String> {
     let device = cpal::default_host()
         .default_output_device()
@@ -611,8 +682,20 @@ fn build_stream(
     let channels = config.channels;
     // A broken ALSA stream repeats its error in a tight loop until the watchdog replaces it.
     let mut reported = false;
+    let err_invalidated = invalidated.clone();
+    let err_wake = wake.clone();
     let error = move |e: cpal::Error| {
-        let underrun = matches!(e.kind(), cpal::ErrorKind::Xrun);
+        let kind = e.kind();
+        let underrun = matches!(kind, cpal::ErrorKind::Xrun);
+        if matches!(
+            kind,
+            cpal::ErrorKind::StreamInvalidated
+                | cpal::ErrorKind::DeviceNotAvailable
+                | cpal::ErrorKind::HostUnavailable
+        ) {
+            err_invalidated.store(true, Ordering::Release);
+            err_wake.notify_all();
+        }
         if underrun || !reported {
             reported |= !underrun;
             eprintln!("rpv: erro de áudio: {e}");
@@ -639,6 +722,8 @@ fn build_stream(
     }
     match format {
         cpal::SampleFormat::F32 => stream!(f32),
+        cpal::SampleFormat::I32 => stream!(i32),
+        cpal::SampleFormat::I24 => stream!(cpal::I24),
         cpal::SampleFormat::I16 => stream!(i16),
         cpal::SampleFormat::U16 => stream!(u16),
         other => return Err(format!("unsupported device format {other}")),
@@ -919,6 +1004,7 @@ impl Audio {
                 generation: 0,
                 fills: 0,
                 ramp: 0,
+                gain: 1.0,
                 tail: Vec::new(),
             })),
             wake: Arc::new(Condvar::new()),
@@ -1233,7 +1319,12 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
         return;
     }
     let steps = ramp_frames(rate);
+    let slew = 1.0 / steps as f32;
+    let target_gain = if s.muted { 0.0 } else { s.volume };
     s.ramp = s.ramp.min(steps);
+    if s.ramp == 0 {
+        s.gain = target_gain;
+    }
     if s.paused || s.stopping || (s.eof && s.samples.is_empty()) {
         fade_out(data, s, ch, steps);
         return;
@@ -1262,16 +1353,18 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         }
         if s.ramp == steps
+            && (s.gain - target_gain).abs() < 1e-6
             && let Some(&(start, count)) = s.blocks.front()
             && start == played
         {
+            s.gain = target_gain;
             let run_frames = count
                 .min(total_out_frames - out_frame)
                 .min(s.samples.len() / ch);
             if run_frames > 0 {
                 let run_samples = run_frames * ch;
                 let dst = &mut data[out_frame * ch..(out_frame + run_frames) * ch];
-                let eff_vol = if s.muted { 0.0 } else { s.volume };
+                let eff_vol = s.gain;
                 let (first, second) = s.samples.as_slices();
                 let first_take = first.len().min(run_samples);
                 for (out, &value) in dst[..first_take].iter_mut().zip(&first[..first_take]) {
@@ -1297,20 +1390,22 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
         }
         let frame = &mut data[out_frame * ch..(out_frame + 1) * ch];
         let ready = s.blocks.front().is_some_and(|&(start, _)| start == played);
-        // Sound after silence rises from zero; the gain is exactly 1 once the ramp is done.
+        // Sound after silence rises from zero; volume/mute changes slew over ~5 ms.
         s.ramp = if ready { (s.ramp + 1).min(steps) } else { 0 };
-        let gain = s.ramp as f32 / steps as f32;
+        let ramp_gain = s.ramp as f32 / steps as f32;
+        if s.gain < target_gain {
+            s.gain = (s.gain + slew).min(target_gain);
+        } else if s.gain > target_gain {
+            s.gain = (s.gain - slew).max(target_gain);
+        }
+        let gain = s.gain * ramp_gain;
         for out in frame {
             let value = if ready {
                 s.samples.pop_front().unwrap_or(0.0)
             } else {
                 0.0
             };
-            *out = T::from_sample(if s.muted {
-                0.0
-            } else {
-                value * s.volume * gain
-            });
+            *out = T::from_sample(value * gain);
         }
         if ready {
             let block = s.blocks.front_mut().unwrap();
@@ -1380,11 +1475,7 @@ fn fade_out<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 .and_then(|i| s.samples.get(i + c))
                 .copied()
                 .unwrap_or(0.0);
-            *out = T::from_sample(if s.muted {
-                0.0
-            } else {
-                value * s.volume * gain
-            });
+            *out = T::from_sample(value * s.gain * gain);
         }
     }
 }
@@ -2564,8 +2655,6 @@ impl AudioControl {
             s.at_anchor = clock - shift;
             s.anchor = Instant::now();
             s.paused = false;
-            // The sound comes back from silence, so it rises again.
-            s.ramp = 0;
         }
         self.wake.notify_all();
     }
@@ -2602,5 +2691,57 @@ impl AudioControl {
         s.anchor = Instant::now();
         s.initialized = true;
         s.ramp = 0;
+    }
+}
+
+#[cfg(test)]
+mod gain_slew_tests {
+    use super::*;
+
+    #[test]
+    fn mute_and_volume_changes_slew_smoothly_without_step_click() {
+        let mut audio = Audio::new(true);
+        let rate = 48_000u32;
+        let ch = 2usize;
+        let steps = ramp_frames(rate) as usize;
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.rate = rate;
+            s.channels = ch as u16;
+            s.initialized = true;
+            s.ramp = steps as u32;
+            s.gain = 1.0;
+            s.volume = 1.0;
+            s.muted = false;
+            push(&mut s, 0, &vec![1.0; (steps + 16) * ch], ch);
+            s.muted = true;
+        }
+        let mut out = vec![0.0f32; (steps + 16) * ch];
+        {
+            let mut s = audio.state.lock().unwrap();
+            fill(&mut out, &mut s, rate, ch as u16, 0.0);
+            assert_eq!(s.gain, 0.0);
+        }
+        let first_l = out[0];
+        assert!(first_l > 0.9 && first_l < 1.0, "expected gradual slew, got {first_l}");
+        let max_step = out
+            .chunks_exact(ch)
+            .map(|f| f[0])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[0] - w[1]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step <= (1.0 / steps as f32) + 1e-4, "max step {max_step}");
+        assert_eq!(out[(steps + 10) * ch], 0.0);
+
+        // Rapid resume keeps partial ramp instead of dropping abruptly to 0.
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.paused = true;
+            s.ramp = (steps / 2) as u32;
+        }
+        audio.resume_after(0.0);
+        let s = audio.state.lock().unwrap();
+        assert_eq!(s.ramp, (steps / 2) as u32);
     }
 }

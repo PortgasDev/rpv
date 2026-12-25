@@ -884,7 +884,6 @@ impl Decoder {
             // A single final packet can cross the byte/time watermark.
             let need_audio = full
                 && (present || output_stalled)
-                && !landing
                 && !self.demux_eof
                 && self.audio_decoder.is_some()
                 && (self.decoded_audio_end < time + 0.15
@@ -893,7 +892,7 @@ impl Decoder {
                 && !self.demux.has_stream_segments()
                 // Count *every* packet, including unselected streams. Hold
                 // this budget until video actually has room again.
-                && self.read_ahead.0 < 256
+                && self.read_ahead.0 < 4096
                 && self.read_ahead.1 < 16 * 1024 * 1024
                 && self.deferred_video.len() < 128
                 && self.deferred_bytes < 16 * 1024 * 1024
@@ -2675,7 +2674,7 @@ mod audio_ahead_tests {
             }
             fn read_packet(&mut self) -> Result<Option<Packet>> {
                 self.0 += 1;
-                assert!(self.0 <= 256);
+                assert!(self.0 <= 4096);
                 Ok(Some(Packet {
                     stream: 999,
                     pts: None,
@@ -2695,7 +2694,7 @@ mod audio_ahead_tests {
         for _ in 0..3 {
             media.pump_for(0.0, false, 1, None, true, false).unwrap();
         }
-        assert_eq!(media.read_ahead.0, 256);
+        assert_eq!(media.read_ahead.0, 4096);
     }
 
     struct NoPacketReads;
