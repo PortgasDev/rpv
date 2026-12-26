@@ -285,6 +285,9 @@ pub struct Playback {
     /// The `.srt` beside the video shows instead of any embedded track; on from the start
     /// when there is one.
     pub sidecar_shown: bool,
+    /// True while playback is momentarily paused to let slow disk/network I/O refill.
+    stalled: bool,
+    stall_since: Option<Instant>,
 }
 impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
@@ -420,6 +423,8 @@ impl Playback {
             sidecar: media.sidecar.take(),
             sidecar_paths: std::mem::take(&mut media.sidecar_paths),
             sidecar_index: 0,
+            stalled: false,
+            stall_since: None,
             direct: Some(media),
             worker: None,
         }
@@ -747,6 +752,7 @@ impl Playback {
                     if !self.eof {
                         worker.starve();
                     }
+                    self.update_stall_state();
                     return Ok(());
                 }
                 Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
@@ -757,7 +763,68 @@ impl Playback {
         if !hold_seek {
             self.select_current(time);
         }
+        self.update_stall_state();
         Ok(())
+    }
+    pub fn stalled(&self) -> bool {
+        self.stalled
+    }
+    fn clear_stall(&mut self) {
+        self.stall_since = None;
+        if self.stalled {
+            self.stalled = false;
+            self.audio.set_stalled(false);
+        }
+    }
+    fn update_stall_state(&mut self) {
+        if self.eof
+            || self.audio.paused()
+            || self.seeking.is_some()
+            || self.jump == Some(Jump::Landed)
+            || self.leading_audio
+            || self.fit_return_clock.is_some()
+        {
+            self.clear_stall();
+            return;
+        }
+        let live_audio =
+            self.audio_index.is_some() && !self.audio.simulated() && self.audio.had_audio();
+        let video_only = self.audio_index.is_none() && self.video_index != u32::MAX;
+        if self.stalled {
+            let refilled = if live_audio {
+                self.audio.queued_duration() >= 0.35
+                    && (self.video_index == u32::MAX || self.pending.len() >= 2)
+            } else if video_only {
+                self.pending.len() >= 2
+            } else {
+                true
+            };
+            if refilled {
+                self.clear_stall();
+            }
+            return;
+        }
+        if live_audio {
+            if self.audio.queued_duration() < 0.04
+                && (self.video_index == u32::MAX
+                    || (self.pending.is_empty() && self.current.is_some()))
+            {
+                self.stall_since = None;
+                self.stalled = true;
+                self.audio.set_stalled(true);
+                eprintln!("rpv: io stall — buffering");
+            }
+        } else if video_only && self.pending.is_empty() && self.current.is_some() {
+            let since = *self.stall_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(150) {
+                self.stall_since = None;
+                self.stalled = true;
+                self.audio.set_stalled(true);
+                eprintln!("rpv: io stall — buffering");
+            }
+        } else {
+            self.stall_since = None;
+        }
     }
     pub fn duration(&self) -> Option<Duration> {
         self.duration
@@ -776,6 +843,7 @@ impl Playback {
             .chain(self.direct.iter().flat_map(|d| d.pending.iter()))
     }
     fn command(&mut self, command: Command) -> Result<()> {
+        self.clear_stall();
         self.fit_return_clock = None;
         let was_paused = self.audio.paused();
         self.audio.hold_for_seek();
@@ -946,6 +1014,7 @@ impl Playback {
     }
     /// Sends `command` without waiting, as `seek_async`; `time` is where it lands.
     fn command_async(&mut self, command: Command, time: f64) -> Result<()> {
+        self.clear_stall();
         self.fit_return_clock = None;
         if self.worker.is_none() {
             return self.command(command);
@@ -1195,6 +1264,29 @@ impl Playback {
     /// The external subtitle beside or dropped onto the video exists.
     pub fn has_sidecar(&self) -> bool {
         self.sidecar.is_some()
+    }
+    /// All discovered external subtitle paths in preferred display order.
+    pub fn sidecar_paths(&self) -> &[std::path::PathBuf] {
+        &self.sidecar_paths
+    }
+    /// Index into [`Self::sidecar_paths`] when an external subtitle is currently shown.
+    pub fn active_sidecar_index(&self) -> Option<usize> {
+        self.sidecar_shown
+            .then_some(self.sidecar_index)
+            .filter(|&i| i < self.sidecar_paths.len())
+    }
+    /// Loads and displays the external subtitle at `index` in [`Self::sidecar_paths`].
+    pub fn select_sidecar(&mut self, index: usize) -> Result<()> {
+        if index >= self.sidecar_paths.len() {
+            return Err(Error::Invalid("external subtitle index out of range".into()));
+        }
+        if !self.activate_sidecar(index) {
+            return Err(Error::Invalid("external subtitle could not be loaded".into()));
+        }
+        if self.subtitle_index.is_some() {
+            self.change_subtitle(None)?;
+        }
+        Ok(())
     }
     /// Shows the external subtitle; the embedded track stops.
     pub fn show_sidecar(&mut self) -> Result<()> {
@@ -1968,5 +2060,100 @@ mod scan_over_tests {
         );
         assert_eq!(playback.pending.len(), queued_before_off);
         assert!((playback.audio.clock() - clock_before).abs() < 1e-6);
+    }
+
+    #[test]
+    fn io_stall_guard_pauses_on_starvation_and_resumes_after_refill_or_eof() {
+        let mut playback = open();
+        let mut audio = crate::audio::Audio::new(true);
+        audio.enable_test_buffer();
+        // Enqueue 20 ms of audio (below the 40 ms stall threshold) so `had_audio` is true.
+        audio.enqueue(
+            &rpv_core::AudioFrame {
+                pts: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0.25f32; 960 * 2],
+            },
+            0.0,
+        );
+        playback.audio = audio.control();
+        playback.audio_index = Some(1);
+        playback.eof = false;
+        playback.seeking = None;
+        playback.jump = None;
+        playback.leading_audio = false;
+        playback.pending.clear();
+        playback.current = Some(crate::playback::Frame::Cpu(rpv_core::VideoFrame::new(
+            rpv_core::VideoFrameParts {
+                pts: 0,
+                width: 16,
+                height: 16,
+                format: rpv_core::PixelFormat::Yuv420p,
+                color: rpv_core::ColorInfo {
+                    matrix: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    full_range: false,
+                },
+                planes: vec![],
+            },
+        )));
+
+        playback.update_stall_state();
+        assert!(playback.stalled());
+        assert!(playback.audio.stalled());
+
+        // Partial refill (150 ms audio + 1 video frame) must keep stalled (hysteresis).
+        audio.enqueue(
+            &rpv_core::AudioFrame {
+                pts: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0.25f32; 7_200 * 2],
+            },
+            0.02,
+        );
+        let mk_frame = |pts| {
+            crate::playback::Frame::Cpu(rpv_core::VideoFrame::new(rpv_core::VideoFrameParts {
+                pts,
+                width: 16,
+                height: 16,
+                format: rpv_core::PixelFormat::Yuv420p,
+                color: rpv_core::ColorInfo {
+                    matrix: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    full_range: false,
+                },
+                planes: vec![],
+            }))
+        };
+        playback.pending.push_back(mk_frame(1));
+        playback.update_stall_state();
+        assert!(playback.stalled());
+
+        // Full refill (>= 350 ms audio + >= 2 video frames) clears stall.
+        audio.enqueue(
+            &rpv_core::AudioFrame {
+                pts: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0.25f32; 12_000 * 2],
+            },
+            0.17,
+        );
+        playback.pending.push_back(mk_frame(2));
+        playback.update_stall_state();
+        assert!(!playback.stalled());
+        assert!(!playback.audio.stalled());
+
+        // Reaching EOF immediately clears a stall.
+        playback.stalled = true;
+        playback.audio.set_stalled(true);
+        playback.eof = true;
+        playback.update_stall_state();
+        assert!(!playback.stalled());
+        assert!(!playback.audio.stalled());
     }
 }

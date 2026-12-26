@@ -140,6 +140,8 @@ struct State {
     night_mix: f32,
     night: NightCompressor,
     paused: bool,
+    stalled: bool,
+    had_audio: bool,
     stopping: bool,
     volume: f32,
     muted: bool,
@@ -320,7 +322,7 @@ fn adapt_queued_samples(s: &mut State, new_rate: u32, new_channels: u16) {
 }
 
 fn advance_unbacked_clock(s: &mut State, now: Instant) {
-    if s.has_output || s.paused || !s.initialized {
+    if s.has_output || s.paused || s.stalled || !s.initialized {
         return;
     }
     let dt = now.saturating_duration_since(s.anchor).as_secs_f64();
@@ -1154,6 +1156,7 @@ fn push(s: &mut State, start: i64, samples: &[f32], channels: usize) {
     if count == 0 {
         return;
     }
+    s.had_audio = true;
     s.samples.extend(samples[..count * ch].iter().copied());
     if let Some(last) = s.blocks.back_mut()
         && last.0.saturating_add(last.1 as i64) == start
@@ -1211,6 +1214,8 @@ impl Audio {
                 night_mix: 0.0,
                 night: NightCompressor::default(),
                 paused: false,
+                stalled: false,
+                had_audio: false,
                 stopping: false,
                 volume: 1.0,
                 muted: false,
@@ -1427,6 +1432,34 @@ impl Audio {
             simulated: self.simulated,
         }
     }
+    pub fn simulated(&self) -> bool {
+        self.simulated
+    }
+    pub fn had_audio(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).had_audio
+    }
+    pub fn stalled(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stalled
+    }
+    pub fn set_stalled(&mut self, stalled: bool) {
+        let changed = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.stalled == stalled {
+                false
+            } else {
+                let now = Instant::now();
+                advance_unbacked_clock(&mut s, now);
+                let clock = clock_locked_state(&s, self.simulated);
+                s.at_anchor = clock;
+                s.anchor = now;
+                s.stalled = stalled;
+                true
+            }
+        };
+        if changed {
+            self.wake.notify_all();
+        }
+    }
     pub fn queued_duration(&self) -> f64 {
         self.control().queued_duration()
     }
@@ -1542,7 +1575,7 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
     if s.ramp == 0 {
         s.gain = target_gain;
     }
-    if s.paused || s.stopping || (s.eof && s.samples.is_empty()) {
+    if s.paused || s.stalled || s.stopping || (s.eof && s.samples.is_empty()) {
         fade_out(data, s, ch, steps);
         return;
     }
@@ -2642,7 +2675,7 @@ fn proof_dump_stops_only_its_own_clock_and_never_rewinds_it() {
 }
 
 fn clock_locked_state(s: &State, simulated: bool) -> f64 {
-    if s.paused {
+    if s.paused || s.stalled {
         s.at_anchor
     } else if simulated {
         let now = s.proof_pause.unwrap_or_else(Instant::now);
@@ -2904,6 +2937,34 @@ impl AudioControl {
         }
         self.wake.notify_all();
     }
+    pub fn simulated(&self) -> bool {
+        self.simulated
+    }
+    pub fn had_audio(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).had_audio
+    }
+    pub fn stalled(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stalled
+    }
+    pub fn set_stalled(&mut self, stalled: bool) {
+        let changed = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.stalled == stalled {
+                false
+            } else {
+                let now = Instant::now();
+                advance_unbacked_clock(&mut s, now);
+                let clock = clock_locked_state(&s, self.simulated);
+                s.at_anchor = clock;
+                s.anchor = now;
+                s.stalled = stalled;
+                true
+            }
+        };
+        if changed {
+            self.wake.notify_all();
+        }
+    }
     pub fn queued_duration(&self) -> f64 {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let denom = f64::from(s.rate.max(1)) * f64::from(s.channels.max(1));
@@ -2926,6 +2987,8 @@ impl AudioControl {
             s.at_anchor = clock;
             s.anchor = Instant::now();
             s.paused = true;
+            s.stalled = false;
+            s.had_audio = false;
             s.ramp = 0;
         }
         self.wake.notify_all();
@@ -2941,6 +3004,9 @@ impl AudioControl {
             s.at_anchor = clock;
             s.anchor = Instant::now();
             s.paused = paused;
+            if paused {
+                s.stalled = false;
+            }
         }
         self.wake.notify_all();
     }
@@ -2996,6 +3062,8 @@ impl AudioControl {
         s.queued_end = None;
         s.samples.clear();
         s.eof = false;
+        s.stalled = false;
+        s.had_audio = false;
         s.start = time;
         s.played = 0;
         s.at_anchor = time;
@@ -3208,5 +3276,50 @@ mod gain_slew_tests {
             .map(|w| (w[0] - w[1]).abs())
             .fold(0.0f32, f32::max);
         assert!(max_step < 0.02, "live toggle clicked: max_step={max_step}");
+    }
+
+    #[test]
+    fn stalled_fades_out_and_freezes_clock_without_affecting_paused() {
+        let mut audio = Audio::new(true);
+        audio.enable_test_buffer();
+        let ch = 2usize;
+        let rate = 48_000u32;
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: rate,
+                channels: ch as u16,
+                samples: vec![0.5f32; 4800 * ch],
+            },
+            1.0,
+        );
+        let mut ctrl = audio.control();
+        assert!(ctrl.had_audio());
+        let mut buf = vec![0.0f32; 960 * ch];
+        ctrl.test_fill(&mut buf);
+        let played_before = audio.state.lock().unwrap().played;
+        let clock_before = ctrl.clock();
+
+        ctrl.set_stalled(true);
+        assert!(ctrl.stalled());
+        assert!(!ctrl.paused());
+        let stalled_clock = ctrl.clock();
+        assert!(stalled_clock >= clock_before);
+
+        // Fade-out ramps to zero without advancing `played` or consuming queued audio.
+        let mut stall_buf = vec![1.0f32; 960 * ch];
+        ctrl.test_fill(&mut stall_buf);
+        assert_eq!(*stall_buf.last().unwrap(), 0.0);
+        assert_eq!(audio.state.lock().unwrap().played, played_before);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!((ctrl.clock() - stalled_clock).abs() < 1e-6);
+
+        // Resuming from stall plays cleanly from the exact queued sample.
+        ctrl.set_stalled(false);
+        assert!(!ctrl.stalled());
+        let mut resume_buf = vec![0.0f32; 960 * ch];
+        ctrl.test_fill(&mut resume_buf);
+        assert!(resume_buf[0] > 0.0);
+        assert!(audio.state.lock().unwrap().played > played_before);
     }
 }

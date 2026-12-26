@@ -12,7 +12,7 @@ use crate::drawing::parse_drawing;
 use crate::geometry::{Transform, stroke_font_outline, stroke_signed};
 use crate::layout::{EventLayout, GlyphLayout, LayoutEngine, LayoutFrame, Rect, Scales};
 use crate::raster::{Mask, be_blur, blur_sigma, gaussian_blur, rasterize, shift_quantized};
-use rpv_ass::{Color, Script};
+use rpv_ass::{Color, Script, YcbcrMatrix};
 use rpv_text::outline::{Outline, Point, Segment};
 use std::{
     collections::{HashMap, HashSet},
@@ -426,6 +426,111 @@ where
     out
 }
 
+/// Color-space correction matching libass/VSFilter `YCbCr Matrix` handling:
+/// `RGB_out = ycbcr_to_rgb(video_matrix, rgb_to_ycbcr(script_matrix, RGB_in))`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ColorTransform {
+    /// Linear 3×3 matrix applied to normalized `[R, G, B]` in `[0, 1]`.
+    m: [[f64; 3]; 3],
+    /// Constant offset added after `m * [R, G, B]`.
+    b: [f64; 3],
+}
+
+impl ColorTransform {
+    fn params(matrix: YcbcrMatrix) -> Option<(f64, f64, bool)> {
+        match matrix {
+            YcbcrMatrix::Tv601 => Some((0.299, 0.114, false)),
+            YcbcrMatrix::Pc601 => Some((0.299, 0.114, true)),
+            YcbcrMatrix::Tv709 => Some((0.2126, 0.0722, false)),
+            YcbcrMatrix::Pc709 => Some((0.2126, 0.0722, true)),
+            YcbcrMatrix::Tv240m => Some((0.212, 0.087, false)),
+            YcbcrMatrix::Pc240m => Some((0.212, 0.087, true)),
+            YcbcrMatrix::Tv2020 => Some((0.2627, 0.0593, false)),
+            YcbcrMatrix::Pc2020 => Some((0.2627, 0.0593, true)),
+            YcbcrMatrix::TvFcc => Some((0.30, 0.11, false)),
+            YcbcrMatrix::PcFcc => Some((0.30, 0.11, true)),
+            YcbcrMatrix::None | YcbcrMatrix::Unknown => None,
+        }
+    }
+
+    fn from_matrices(script: Option<YcbcrMatrix>, video: Option<YcbcrMatrix>) -> Option<Self> {
+        let (s, v) = (script?, video?);
+        if s == v {
+            return None;
+        }
+        let (kr1, kb1, full1) = Self::params(s)?;
+        let (kr2, kb2, full2) = Self::params(v)?;
+        let kg1 = 1.0 - kr1 - kb1;
+        let kg2 = 1.0 - kr2 - kb2;
+
+        let (y1_off, y1_scale, c1_scale) = if full1 {
+            (0.0, 255.0, 255.0)
+        } else {
+            (16.0, 219.0, 224.0)
+        };
+        let (y2_off, y2_scale, c2_scale) = if full2 {
+            (0.0, 255.0, 255.0)
+        } else {
+            (16.0, 219.0, 224.0)
+        };
+
+        let ys = y1_scale / y2_scale;
+        let cs = c1_scale / c2_scale;
+        let y_off = (y1_off - y2_off) / y2_scale;
+
+        let r_y = ys;
+        let r_cr = 2.0 * (1.0 - kr2) * cs;
+        let b_y = ys;
+        let b_cb = 2.0 * (1.0 - kb2) * cs;
+        let g_y = ys;
+        let g_cb = -2.0 * kb2 * (1.0 - kb2) / kg2 * cs;
+        let g_cr = -2.0 * kr2 * (1.0 - kr2) / kg2 * cs;
+
+        let cb_r = -0.5 * kr1 / (1.0 - kb1);
+        let cb_g = -0.5 * kg1 / (1.0 - kb1);
+        let cb_b = 0.5;
+        let cr_r = 0.5;
+        let cr_g = -0.5 * kg1 / (1.0 - kr1);
+        let cr_b = -0.5 * kb1 / (1.0 - kr1);
+
+        let m = [
+            [
+                r_y * kr1 + r_cr * cr_r,
+                r_y * kg1 + r_cr * cr_g,
+                r_y * kb1 + r_cr * cr_b,
+            ],
+            [
+                g_y * kr1 + g_cb * cb_r + g_cr * cr_r,
+                g_y * kg1 + g_cb * cb_g + g_cr * cr_g,
+                g_y * kb1 + g_cb * cb_b + g_cr * cr_b,
+            ],
+            [
+                b_y * kr1 + b_cb * cb_r,
+                b_y * kg1 + b_cb * cb_g,
+                b_y * kb1 + b_cb * cb_b,
+            ],
+        ];
+        let b = [y_off * r_y / ys, y_off * g_y / ys, y_off * b_y / ys];
+        Some(Self { m, b })
+    }
+
+    fn apply(&self, color: &Color) -> [u8; 3] {
+        let rgb = [
+            f64::from(color.red) / 255.0,
+            f64::from(color.green) / 255.0,
+            f64::from(color.blue) / 255.0,
+        ];
+        let ch = |row: usize| -> u8 {
+            let v = self.m[row][0] * rgb[0]
+                + self.m[row][1] * rgb[1]
+                + self.m[row][2] * rgb[2]
+                + self.b[row];
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        [ch(0), ch(1), ch(2)]
+    }
+}
+
 /// CPU subtitle renderer: layout plus rasterization.
 pub struct Renderer {
     engine: LayoutEngine,
@@ -435,11 +540,15 @@ pub struct Renderer {
     previous: Arc<Vec<Image>>,
     external_layout: bool,
     valid_until: Option<i64>,
+    script_matrix: Option<YcbcrMatrix>,
+    video_matrix: Option<YcbcrMatrix>,
+    color_transform: Option<ColorTransform>,
 }
 
 impl Renderer {
     /// Builds a renderer for one ASS script.
     pub fn new(script: &Script, fonts: FontSelector) -> Self {
+        let script_matrix = script.info.ycbcr_matrix;
         Renderer {
             engine: LayoutEngine::new(script, fonts),
             cache: LruMap::new(),
@@ -448,6 +557,23 @@ impl Renderer {
             previous: Arc::new(Vec::new()),
             external_layout: false,
             valid_until: None,
+            script_matrix,
+            video_matrix: None,
+            color_transform: None,
+        }
+    }
+
+    /// Sets the target video's YCbCr matrix for ASS `YCbCr Matrix` color correction.
+    pub fn set_video_matrix(&mut self, matrix: Option<YcbcrMatrix>) {
+        if self.video_matrix == matrix {
+            return;
+        }
+        self.video_matrix = matrix;
+        let next = ColorTransform::from_matrices(self.script_matrix, self.video_matrix);
+        if self.color_transform != next {
+            self.color_transform = next;
+            self.previous = Arc::new(Vec::new());
+            self.valid_until = None;
         }
     }
 
@@ -723,6 +849,7 @@ impl Renderer {
                 &mut frame_bytes,
                 frame_w,
                 frame_h,
+                self.color_transform.as_ref(),
             );
             if frame_bytes >= MAX_FRAME_MASK_BYTES || images.len() >= MAX_IMAGES {
                 break;
@@ -1686,12 +1813,13 @@ fn emit_run(
     frame_bytes: &mut usize,
     frame_w: u32,
     frame_h: u32,
+    transform: Option<&ColorTransform>,
 ) {
     let karaoke = glyph.karaoke;
     let started = karaoke.progress >= 0.5;
 
     if !masks.shadow.is_empty() {
-        let color = color_value(&glyph.colors[3]);
+        let color = color_value(&glyph.colors[3], transform);
         push_image(
             &masks.shadow,
             color,
@@ -1707,7 +1835,7 @@ fn emit_run(
         _ => true,
     };
     if outline_visible && !masks.outline.is_empty() {
-        let color = color_value(&glyph.colors[2]);
+        let color = color_value(&glyph.colors[2], transform);
         push_image(
             &masks.outline,
             color,
@@ -1738,7 +1866,7 @@ fn emit_run(
             if let Some(left) = masks.fill.crop(i32::MIN, i32::MIN, break_x, i32::MAX) {
                 push_image(
                     &left,
-                    color_value(left_color),
+                    color_value(left_color, transform),
                     clip,
                     images,
                     frame_bytes,
@@ -1749,7 +1877,7 @@ fn emit_run(
             if let Some(right) = masks.fill.crop(break_x, i32::MIN, i32::MAX, i32::MAX) {
                 push_image(
                     &right,
-                    color_value(right_color),
+                    color_value(right_color, transform),
                     clip,
                     images,
                     frame_bytes,
@@ -1766,7 +1894,7 @@ fn emit_run(
             };
             push_image(
                 &masks.fill,
-                color_value(color),
+                color_value(color, transform),
                 clip,
                 images,
                 frame_bytes,
@@ -1777,7 +1905,7 @@ fn emit_run(
         None => {
             push_image(
                 &masks.fill,
-                color_value(&glyph.colors[0]),
+                color_value(&glyph.colors[0], transform),
                 clip,
                 images,
                 frame_bytes,
@@ -1821,11 +1949,12 @@ fn push_image(
     });
 }
 
-fn color_value(color: &Color) -> u32 {
-    (u32::from(color.red) << 24)
-        | (u32::from(color.green) << 16)
-        | (u32::from(color.blue) << 8)
-        | u32::from(color.alpha)
+fn color_value(color: &Color, transform: Option<&ColorTransform>) -> u32 {
+    let [r, g, b] = match transform {
+        Some(t) => t.apply(color),
+        None => [color.red, color.green, color.blue],
+    };
+    (u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | u32::from(color.alpha)
 }
 
 fn rasterize_clip(
@@ -2232,5 +2361,80 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\an7\\pos(10,10)\\b1\\i1\\u
             // A 45-degree rotated wide box grows significantly taller than an unrotated line.
             assert!(box_img.h > 35, "rotated box too flat: {box_img:?}");
         }
+    }
+
+    #[test]
+    fn ycbcr_matrix_transforms_mismatched_colors_and_preserves_identity_and_alpha() {
+        let red = Color {
+            red: 255,
+            green: 0,
+            blue: 0,
+            alpha: 0x34,
+        };
+        let green = Color {
+            red: 0,
+            green: 255,
+            blue: 0,
+            alpha: 0x12,
+        };
+        assert!(
+            ColorTransform::from_matrices(Some(YcbcrMatrix::Tv709), Some(YcbcrMatrix::Tv709))
+                .is_none()
+        );
+        assert!(
+            ColorTransform::from_matrices(Some(YcbcrMatrix::None), Some(YcbcrMatrix::Tv709))
+                .is_none()
+        );
+        assert!(ColorTransform::from_matrices(None, Some(YcbcrMatrix::Tv709)).is_none());
+        assert!(
+            ColorTransform::from_matrices(Some(YcbcrMatrix::Tv601), Some(YcbcrMatrix::Unknown))
+                .is_none()
+        );
+        assert_eq!(color_value(&red, None), 0xFF00_0034);
+
+        let t601_709 =
+            ColorTransform::from_matrices(Some(YcbcrMatrix::Tv601), Some(YcbcrMatrix::Tv709))
+                .expect("TV.601 -> TV.709 transform");
+        let shifted_red = color_value(&red, Some(&t601_709));
+        let sr = (shifted_red >> 24) & 0xff;
+        let sg = (shifted_red >> 16) & 0xff;
+        let sb = (shifted_red >> 8) & 0xff;
+        let sa = shifted_red & 0xff;
+        assert_eq!(sr, 255);
+        assert!((20..=30).contains(&sg), "unexpected shifted red G={sg}");
+        assert!(sb <= 10, "unexpected shifted red B={sb}");
+        assert_eq!(sa, 0x34);
+
+        let shifted_green = color_value(&green, Some(&t601_709));
+        let gg = (shifted_green >> 16) & 0xff;
+        assert!(
+            gg < 255,
+            "TV.601 -> TV.709 green should shift down, got {gg}"
+        );
+        assert_eq!(shifted_green & 0xff, 0x12);
+
+        let tpc_tv =
+            ColorTransform::from_matrices(Some(YcbcrMatrix::Pc601), Some(YcbcrMatrix::Tv709))
+                .expect("PC.601 -> TV.709 transform");
+        let black = Color {
+            red: 0,
+            green: 0,
+            blue: 0,
+            alpha: 0,
+        };
+        assert_eq!(color_value(&black, Some(&tpc_tv)), 0x0000_0000);
+        let mid_gray = Color {
+            red: 128,
+            green: 128,
+            blue: 128,
+            alpha: 0x05,
+        };
+        let shifted_gray = color_value(&mid_gray, Some(&tpc_tv));
+        let gr = (shifted_gray >> 24) & 0xff;
+        assert!(
+            gr > 128 && gr < 145,
+            "PC -> TV mid-gray should brighten slightly, got {gr}"
+        );
+        assert_eq!(shifted_gray & 0xff, 0x05);
     }
 }

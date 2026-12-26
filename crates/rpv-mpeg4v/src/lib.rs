@@ -339,7 +339,7 @@ impl Decoder {
             return Ok(());
         }
         self.decoded_pictures += 1;
-        let mut picture = Picture::new(&seq, header.time, pts);
+        let mut picture = Picture::new(&seq, header.time, pts)?;
         if seq.data_partitioning && header.pict_type != 3 {
             picture.decode_partitioned(&header, &mut br, forward)?;
         } else {
@@ -454,7 +454,10 @@ impl Decoder {
             self.ref_a = None;
             self.ref_b = None;
         }
-        let seq = self.seq.clone().expect("H.263 sequence");
+        let seq = self
+            .seq
+            .clone()
+            .ok_or_else(|| Error::Invalid("H.263 sequence missing".into()))?;
         let forward = self.ref_b.as_deref().or(self.ref_a.as_deref());
         let time = self.time.picture_number as i64;
         self.time.picture_number += 1;
@@ -475,7 +478,7 @@ impl Decoder {
             alternate_scan: false,
             sprite: None,
         };
-        let mut picture = Picture::new(&seq, time, self.buffer_pts);
+        let mut picture = Picture::new(&seq, time, self.buffer_pts)?;
         picture.decode_h263(&vop, &mut br, forward, extended)?;
         if self.spark && br.position() > data.len() * 8 {
             return Err(Error::Invalid("truncated Spark picture".into()));
@@ -602,7 +605,9 @@ impl VideoDecoder for Decoder {
             let Some(index) = index else {
                 return Ok(None);
             };
-            let frame = self.queue.remove(index).expect("index in range");
+            let Some(frame) = self.queue.remove(index) else {
+                return Ok(None);
+            };
             if let Some(mut out) = Self::convert(&frame) {
                 if let Some(dts) = self.output_dts {
                     if frame.pts.is_none() {
@@ -1505,4 +1510,31 @@ fn parse_vop_header(
 
 pub fn codecs() -> [Codec; 1] {
     [Codec::Mpeg4Asp]
+}
+
+#[cfg(test)]
+mod gmc_regression_tests {
+    use super::*;
+
+    #[test]
+    fn gmc_sprite_vop_without_sprite_params_returns_error_instead_of_panicking() {
+        let mut seq = Seq::new();
+        seq.set_size(16, 16).unwrap();
+        seq.vol_sprite_usage = 2;
+        seq.num_sprite_warping_points = 1;
+        let mut pic = decode::Picture::new(&seq, 0, Some(0)).unwrap();
+        let reference = crate::Frame::new(&seq, 0, Some(0)).unwrap();
+        let err = pic.motion(
+            &reference,
+            0,
+            0,
+            &[[0, 0]; 4],
+            false,
+            false,
+            false,
+            None,
+            true,
+        );
+        assert!(err.is_err());
+    }
 }

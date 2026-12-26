@@ -18,6 +18,41 @@ pub struct Scene {
     pub video: [u32; 2],
     /// Shape the container declares for the picture (see [`crate::display_shape`]).
     pub shape: Option<[u32; 2]>,
+    /// Target video YCbCr matrix for ASS `YCbCr Matrix` color conversion.
+    pub video_matrix: Option<rpv_ass::YcbcrMatrix>,
+}
+
+/// Maps resolved video color metadata to an ASS [`rpv_ass::YcbcrMatrix`] for subtitle color matching.
+pub fn video_ycbcr_matrix(
+    color: rpv_image::ColorSpec,
+    video: [u32; 2],
+) -> rpv_ass::YcbcrMatrix {
+    let full = matches!(color.range, rpv_image::Range::Full);
+    match (color.matrix, full) {
+        (1, false) => rpv_ass::YcbcrMatrix::Tv709,
+        (1, true) => rpv_ass::YcbcrMatrix::Pc709,
+        (4, false) => rpv_ass::YcbcrMatrix::TvFcc,
+        (4, true) => rpv_ass::YcbcrMatrix::PcFcc,
+        (5 | 6, false) => rpv_ass::YcbcrMatrix::Tv601,
+        (5 | 6, true) => rpv_ass::YcbcrMatrix::Pc601,
+        (7, false) => rpv_ass::YcbcrMatrix::Tv240m,
+        (7, true) => rpv_ass::YcbcrMatrix::Pc240m,
+        (9 | 10, false) => rpv_ass::YcbcrMatrix::Tv2020,
+        (9 | 10, true) => rpv_ass::YcbcrMatrix::Pc2020,
+        (_, full) => {
+            if video[1] >= 720 || video[0] >= 1280 {
+                if full {
+                    rpv_ass::YcbcrMatrix::Pc709
+                } else {
+                    rpv_ass::YcbcrMatrix::Tv709
+                }
+            } else if full {
+                rpv_ass::YcbcrMatrix::Pc601
+            } else {
+                rpv_ass::YcbcrMatrix::Tv601
+            }
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
@@ -148,14 +183,20 @@ impl SubtitleWorker {
     pub fn new() -> Self {
         let (jobs, input) = mpsc::sync_channel::<Job>(1);
         let (output, ready) = mpsc::sync_channel(64);
-        let thread = thread::Builder::new()
+        let (jobs, thread) = match thread::Builder::new()
             .name("rpv-subtitles".into())
             .spawn(move || render(input, output))
-            .expect("subtitle worker");
+        {
+            Ok(thread) => (Some(jobs), Some(thread)),
+            Err(err) => {
+                eprintln!("rpv: subtitle worker unavailable ({err}); continuing without rich subtitles");
+                (None, None)
+            }
+        };
         Self {
-            jobs: Some(jobs),
+            jobs,
             ready,
-            thread: Some(thread),
+            thread,
             scene: None,
             current: None,
             frames: BTreeMap::new(),
@@ -184,6 +225,7 @@ impl SubtitleWorker {
                 old.generation == scene.generation
                     && old.header == scene.header
                     && old.forced == scene.forced
+                    && old.video_matrix == scene.video_matrix
                     && Arc::ptr_eq(&old.attachments, &scene.attachments)
                     && active(old, time) == active(scene, time)
             });
@@ -254,7 +296,13 @@ impl SubtitleWorker {
                     && time.saturating_add(220) < r.until
             });
         if !skip_wake {
-            if let Err(mpsc::TrySendError::Disconnected(_)) = self.jobs.as_ref()?.try_send(Job {
+            let Some(jobs) = self.jobs.as_ref() else {
+                // Worker failed to spawn; return empty frame so preroll never stalls.
+                self.current = None;
+                self.frames.clear();
+                return Some(Frame::default());
+            };
+            if let Err(mpsc::TrySendError::Disconnected(_)) = jobs.try_send(Job {
                 scene: Arc::clone(scene),
                 time,
                 step: step.clamp(1, 50),
@@ -430,6 +478,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             frame_size = None;
         }
         let r = renderer.as_mut().unwrap();
+        r.set_video_matrix(s.video_matrix);
         let [_, _, w, h] = video_rect(s);
         let size = [w.max(1) as u32, h.max(1) as u32];
         if frame_size != Some(size) {
@@ -720,6 +769,7 @@ mod boundary_tests {
             screen: [1152, 864],
             video: [384, 288],
             shape: None,
+            video_matrix: None,
         });
         let mask: Arc<Vec<u8>> = Arc::new(vec![255; 180 * 120]);
         let (jobs, _blocked_input) = mpsc::sync_channel(1);
@@ -823,6 +873,7 @@ mod boundary_tests {
             screen: [100, 100],
             video: [100, 100],
             shape: None,
+            video_matrix: None,
             cues: vec![crate::subtitle::Cue {
                 start: 1.0,
                 end: 1.1004,
@@ -935,6 +986,7 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
         });
         let f_initial = poll(&mut worker, &scene1, 18_400);
         assert!(
@@ -978,6 +1030,7 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
         });
         let f_yellow = poll(&mut worker, &scene2, 18_400);
         assert!(
@@ -1012,6 +1065,7 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
         });
         let f_start = poll(&mut worker, &scene3, 236_775);
         assert!(
@@ -1044,6 +1098,7 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
         });
         let f_replaced = poll(&mut worker, &scene4, 237_500);
         assert!(
@@ -1110,6 +1165,7 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
         });
         let start_cursor = |s: &Scene, time: i64, step: i64| -> i64 {
             let mut bounds = Vec::with_capacity(s.cues.len() * 2);
@@ -1317,6 +1373,7 @@ mod packing_tests {
                 screen: [640, 360],
                 video: [640, 360],
                 shape: None,
+                video_matrix: None,
             })
         };
         let scene1 = make_scene(1, 1, "First episode line");
@@ -1343,5 +1400,32 @@ mod packing_tests {
             thread::yield_now();
         };
         assert!(cleared.images.is_empty());
+    }
+
+    #[test]
+    fn unavailable_worker_returns_empty_frame_without_stalling_preroll() {
+        let (_output, ready) = mpsc::sync_channel(1);
+        let mut worker = SubtitleWorker {
+            jobs: None,
+            ready,
+            thread: None,
+            scene: None,
+            current: None,
+            frames: BTreeMap::new(),
+        };
+        let scene = Arc::new(Scene {
+            id: 1,
+            generation: 1,
+            header: String::new(),
+            forced: None,
+            attachments: Arc::default(),
+            cues: vec![],
+            screen: [1920, 1080],
+            video: [1920, 1080],
+            shape: None,
+            video_matrix: Some(rpv_ass::YcbcrMatrix::Tv709),
+        });
+        let frame = worker.request(scene, 0, 16);
+        assert!(frame.is_some_and(|f| f.images.is_empty()));
     }
 }

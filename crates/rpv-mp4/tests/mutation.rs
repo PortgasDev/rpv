@@ -23,15 +23,30 @@ fn truncation_and_seek_are_bounded() {
     assert!(demux.read_packet().unwrap().is_some());
 }
 #[test]
+fn mutation_smoke() {
+    let seconds = std::env::var("RPV_FUZZ_SECS")
+        .or_else(|_| std::env::var("RPV_FUZZ_SECONDS"))
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    run_campaign(seconds);
+}
+
+#[test]
 #[ignore = "600-second deterministic mutation campaign"]
 fn mutation_campaign() {
-    const SEED: u64 = 0x5250564d50343031;
-    let seconds = std::env::var("RPV_FUZZ_SECONDS")
+    let seconds = std::env::var("RPV_FUZZ_SECS")
+        .or_else(|_| std::env::var("RPV_FUZZ_SECONDS"))
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(600);
+    run_campaign(seconds);
+}
+
+fn run_campaign(seconds: u64) {
+    const SEED: u64 = 0x5250564d50343031;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data");
-    let corpus: Vec<_> = [
+    let mut corpus: Vec<Vec<u8>> = [
         "h264.mp4",
         "hevc.mp4",
         "av1.mp4",
@@ -54,6 +69,7 @@ fn mutation_campaign() {
     .iter()
     .map(|p| std::fs::read(root.join(p)).unwrap())
     .collect();
+    corpus.push(Vec::new());
     let mut state = SEED;
     fn next(state: &mut u64) -> u64 {
         *state ^= *state << 13;
@@ -64,14 +80,31 @@ fn mutation_campaign() {
     let started = Instant::now();
     let mut count = 0;
     while started.elapsed() < Duration::from_secs(seconds) {
-        let mut data = corpus[(next(&mut state) % corpus.len() as u64) as usize].clone();
-        for _ in 0..1 + next(&mut state) % 16 {
-            let at = (next(&mut state) % data.len() as u64) as usize;
-            data[at] ^= next(&mut state) as u8;
-        }
-        if next(&mut state).is_multiple_of(4) {
-            let len = next(&mut state) % data.len() as u64;
-            data.truncate(len as usize);
+        let mut data = match next(&mut state) % 10 {
+            0 => {
+                let len = (next(&mut state) % 4096) as usize;
+                (0..len).map(|_| next(&mut state) as u8).collect()
+            }
+            _ => corpus[(next(&mut state) % corpus.len() as u64) as usize].clone(),
+        };
+        if !data.is_empty() {
+            for _ in 0..1 + next(&mut state) % 16 {
+                let at = (next(&mut state) % data.len() as u64) as usize;
+                data[at] ^= next(&mut state) as u8;
+            }
+            match next(&mut state) % 8 {
+                0 | 1 => {
+                    let len = next(&mut state) % (data.len() as u64 + 1);
+                    data.truncate(len as usize);
+                }
+                2 => {
+                    let extra = 1 + (next(&mut state) % 256) as usize;
+                    for _ in 0..extra {
+                        data.push(next(&mut state) as u8);
+                    }
+                }
+                _ => {}
+            }
         }
         let result = std::panic::catch_unwind(|| {
             if let Ok(mut demux) = Mp4Demuxer::from_bytes(data) {

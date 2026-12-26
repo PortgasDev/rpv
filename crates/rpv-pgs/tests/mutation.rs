@@ -291,6 +291,13 @@ fn exercise(corpus: &[Vec<u8>], mutated: &[u8], start: usize, steps: usize, stat
             data.len()
         );
     }
+    let _ = rpv_pgs::decode_sup(mutated);
+    let mut sup = Vec::with_capacity(mutated.len() + 10);
+    sup.extend_from_slice(b"PG");
+    sup.extend_from_slice(&(next(state) as u32).to_be_bytes());
+    sup.extend_from_slice(&(next(state) as u32).to_be_bytes());
+    sup.extend_from_slice(mutated);
+    let _ = rpv_pgs::decode_sup(&sup);
 }
 
 struct Watchdog {

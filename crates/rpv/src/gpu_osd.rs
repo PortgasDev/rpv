@@ -339,6 +339,13 @@ impl Gpu {
             )
         })
     }
+    fn degrade_osd_oom(&mut self) {
+        if let Some(osd) = self.osd.as_mut() {
+            osd.count = 0;
+        }
+        self.osd_degraded_frames = self.osd_degraded_frames.saturating_add(1);
+        self.osd_changed = true;
+    }
     /// Points the OSD at the overlay format, reusing a kept pipeline. The previous one
     /// is kept too, never destroyed, so no frame in flight has to be waited for.
     pub(super) fn ensure_osd_format(&mut self) -> Res<()> {
@@ -354,9 +361,16 @@ impl Gpu {
             Some(i) => osd.spare.swap_remove(i).1,
             None => {
                 let layout = osd.layout;
-                self.with_temp_pipeline_cache(|cache| {
+                match self.with_temp_pipeline_cache(|cache| {
                     pipeline(&self.device, cache, layout, linear, wanted)
-                })?
+                }) {
+                    Ok(p) => p,
+                    Err(e) if super::is_vk_oom(&*e) => {
+                        self.degrade_osd_oom();
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
         let osd = self.osd.as_mut().unwrap();
@@ -372,7 +386,14 @@ impl Gpu {
             return Ok(());
         };
         if self.osd.is_none() {
-            self.osd = Some(self.create_osd()?);
+            match self.create_osd() {
+                Ok(osd) => self.osd = Some(osd),
+                Err(e) if super::is_vk_oom(&*e) => {
+                    self.degrade_osd_oom();
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
         }
         // Checked every frame: an HDR round trip can bring the SDR swapchain back in another
         // format while the overlay itself is unchanged.
@@ -396,9 +417,16 @@ impl Gpu {
                     self.osd.as_mut().unwrap().spare.swap_remove(idx).1
                 } else {
                     let layout = self.osd.as_ref().unwrap().layout;
-                    self.with_temp_pipeline_cache(|cache| {
+                    match self.with_temp_pipeline_cache(|cache| {
                         pipeline(&self.device, cache, layout, false, format)
-                    })?
+                    }) {
+                        Ok(p) => p,
+                        Err(e) if super::is_vk_oom(&*e) => {
+                            self.degrade_osd_oom();
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    }
                 };
                 let osd = self.osd.as_mut().unwrap();
                 if let Some((old_format, old_pipe)) = osd.interface.replace((format, next)) {
@@ -442,6 +470,10 @@ impl Gpu {
                                 self.device.free_memory(b.memory, None);
                             }
                         }
+                        if super::is_vk_oom(&*e) {
+                            self.degrade_osd_oom();
+                            return Ok(());
+                        }
                         return Err(e);
                     }
                 };
@@ -463,6 +495,10 @@ impl Gpu {
                                 self.device.destroy_buffer(b.handle, None);
                                 self.device.free_memory(b.memory, None);
                             }
+                        }
+                        if super::is_vk_oom_result(e) {
+                            self.degrade_osd_oom();
+                            return Ok(());
                         }
                         return Err(e.into());
                     }
@@ -502,15 +538,19 @@ impl Gpu {
         let started = std::time::Instant::now();
         unsafe {
             if osd.mapped[f].is_null() {
-                osd.mapped[f] = self
-                    .device
-                    .map_memory(
-                        osd.buffers[f].memory,
-                        0,
-                        osd.buffers[f].size,
-                        vk::MemoryMapFlags::empty(),
-                    )?
-                    .cast::<u32>();
+                match self.device.map_memory(
+                    osd.buffers[f].memory,
+                    0,
+                    osd.buffers[f].size,
+                    vk::MemoryMapFlags::empty(),
+                ) {
+                    Ok(p) => osd.mapped[f] = p.cast::<u32>(),
+                    Err(e) if super::is_vk_oom_result(e) => {
+                        self.degrade_osd_oom();
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             std::ptr::copy_nonoverlapping(words.as_ptr(), osd.mapped[f], words.len());
         }
@@ -591,7 +631,7 @@ impl Gpu {
         kinds: u32,
         primaries: u32,
     ) {
-        let Some(osd) = self.osd.as_ref() else {
+        let Some(osd) = self.osd.as_ref().filter(|o| o.count > 0) else {
             return;
         };
         let e = self.sc.extent;
@@ -648,9 +688,13 @@ impl Gpu {
         view: vk::ImageView,
     ) -> Res<bool> {
         let Some((osd, pipeline)) = self.osd.as_ref().and_then(|o| {
-            o.interface
-                .filter(|(format, _)| *format == self.sc.format)
-                .map(|(_, p)| (o, p))
+            (o.count > 0)
+                .then(|| {
+                    o.interface
+                        .filter(|(format, _)| *format == self.sc.format)
+                        .map(|(_, p)| (o, p))
+                })
+                .flatten()
         }) else {
             return Ok(false);
         };
@@ -1148,5 +1192,17 @@ mod tests {
             osd_buffer_capacity(OSD_INITIAL_BYTES, OSD_MAX_BYTES + 4),
             None
         );
+    }
+
+    #[test]
+    fn osd_oom_error_is_classified_as_recoverable_while_device_lost_is_fatal() {
+        let oom: Box<dyn std::error::Error + 'static> =
+            Box::new(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        let host_oom: Box<dyn std::error::Error + 'static> =
+            Box::new(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        let lost: Box<dyn std::error::Error + 'static> = Box::new(vk::Result::ERROR_DEVICE_LOST);
+        assert!(super::super::is_vk_oom(&*oom));
+        assert!(super::super::is_vk_oom(&*host_oom));
+        assert!(!super::super::is_vk_oom(&*lost));
     }
 }

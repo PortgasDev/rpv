@@ -171,6 +171,7 @@ pub struct Gpu {
     pipeline_cache_path: Option<std::path::PathBuf>,
     pub uploaded_bytes: u64,
     osd: Option<osd::OsdGpu>,
+    osd_degraded_frames: u64,
     subtitles: Option<subtitle::Subtitles>,
     subtitle_frame: rpv::rich_subtitle::Frame,
     subtitle_dirty: bool,
@@ -826,6 +827,7 @@ impl Gpu {
             pipeline_cache_path,
             uploaded_bytes: 0,
             osd: None,
+            osd_degraded_frames: 0,
             subtitles: None,
             subtitle_frame: Default::default(),
             subtitle_dirty: false,
@@ -1310,7 +1312,34 @@ impl Gpu {
             self.sc.release();
             self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
         }
-        let handle = created?;
+        let handle = match created {
+            Ok(h) => h,
+            Err(e) if is_vk_oom_result(e) && self.shed_optional_vram() => unsafe {
+                // `old_swapchain` was already retired above; retry once with a null handle.
+                self.swapchain_fn.create_swapchain(
+                    &vk::SwapchainCreateInfoKHR::default()
+                        .flags(flags)
+                        .surface(self.surface)
+                        .min_image_count(count)
+                        .image_format(format.format)
+                        .image_color_space(format.color_space)
+                        .image_extent(extent)
+                        .image_array_layers(1)
+                        .image_usage(
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                                | vk::ImageUsageFlags::TRANSFER_DST,
+                        )
+                        .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .pre_transform(caps.current_transform)
+                        .composite_alpha(pick_composite_alpha(caps.supported_composite_alpha))
+                        .present_mode(vk::PresentModeKHR::FIFO)
+                        .clipped(true)
+                        .old_swapchain(vk::SwapchainKHR::null()),
+                    None,
+                )?
+            },
+            Err(e) => return Err(e.into()),
+        };
         if old_swapchain == vk::SwapchainKHR::null() {
             self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
         }
@@ -2235,6 +2264,74 @@ impl Gpu {
     }
 }
 
+pub(super) fn is_vk_oom_result(err: vk::Result) -> bool {
+    matches!(
+        err,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+    )
+}
+
+pub(super) fn is_vk_oom(err: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(r) = err.downcast_ref::<vk::Result>() {
+        return is_vk_oom_result(*r);
+    }
+    if let Some(e) = err.downcast_ref::<rpv_image_vk::Error>() {
+        return matches!(e, rpv_image_vk::Error::Vulkan(r) if is_vk_oom_result(*r));
+    }
+    err.source().is_some_and(is_vk_oom)
+}
+
+#[cfg(test)]
+pub(super) fn retry_with_shed<T, E>(
+    shed: impl FnOnce() -> bool,
+    is_oom: impl Fn(&E) -> bool,
+    mut op: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    match op() {
+        Ok(v) => Ok(v),
+        Err(e) if is_oom(&e) && shed() => op(),
+        Err(e) => Err(e),
+    }
+}
+
+impl Gpu {
+    #[allow(dead_code)]
+    pub fn osd_degraded_frames(&self) -> u64 {
+        self.osd_degraded_frames
+    }
+
+    pub(super) fn retry_after_shed<T>(&mut self, mut op: impl FnMut(&Self) -> Res<T>) -> Res<T> {
+        match op(self) {
+            Ok(v) => Ok(v),
+            Err(e) if is_vk_oom(&*e) && self.shed_optional_vram() => op(self),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Releases optional VRAM caches (RIFE, restoration networks, quality graph) after draining
+    /// GPU work so critical swapchain/video allocations can retry once on OOM.
+    pub(super) fn shed_optional_vram(&mut self) -> bool {
+        let _ = self.wait_all_fences();
+        let _ = self.wait_idle();
+        let mut freed = false;
+        freed |= self.pending_2x.take().is_some();
+        freed |= self.quality_neural.paired.is_some();
+        freed |= self.quality_neural.shared_rife.is_some();
+        freed |= self.camera_rife_ready();
+        self.camera_rife_reset();
+        freed |= self.quality_neural.slices.is_some();
+        self.quality_neural.destroy_slices(&self.device, self.pool);
+        freed |= self.quality_neural.plans.take().is_some();
+        freed |= self.quality_neural.prepared.take().is_some();
+        freed |= self.quality_neural.nn_bank.take().is_some();
+        freed |= self.quality.take().is_some();
+        if freed {
+            self.overlay_dirty = true;
+        }
+        freed
+    }
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // The plan worker uses the device and the queue: it ends first.
@@ -2710,5 +2807,55 @@ mod tests {
             ),
             Some(42_000)
         );
+    }
+
+    #[test]
+    fn oom_classifier_and_retry_with_shed_distinguish_oom_from_device_lost() {
+        let dev_oom: Box<dyn std::error::Error + 'static> =
+            Box::new(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        let host_oom: Box<dyn std::error::Error + 'static> =
+            Box::new(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        let lost: Box<dyn std::error::Error + 'static> = Box::new(vk::Result::ERROR_DEVICE_LOST);
+        let img_oom: Box<dyn std::error::Error + 'static> =
+            Box::new(rpv_image_vk::Error::Vulkan(
+                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            ));
+        assert!(is_vk_oom(&*dev_oom));
+        assert!(is_vk_oom(&*host_oom));
+        assert!(is_vk_oom(&*img_oom));
+        assert!(!is_vk_oom(&*lost));
+
+        let mut calls = 0u32;
+        let mut shed_calls = 0u32;
+        let recovered = retry_with_shed(
+            || {
+                shed_calls += 1;
+                true
+            },
+            |err| is_vk_oom_result(*err),
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                } else {
+                    Ok(42)
+                }
+            },
+        );
+        assert_eq!(recovered, Ok(42));
+        assert_eq!(calls, 2);
+        assert_eq!(shed_calls, 1);
+
+        let mut lost_shed = 0u32;
+        let fatal = retry_with_shed(
+            || {
+                lost_shed += 1;
+                true
+            },
+            |err| is_vk_oom_result(*err),
+            || Err::<u32, _>(vk::Result::ERROR_DEVICE_LOST),
+        );
+        assert_eq!(fatal, Err(vk::Result::ERROR_DEVICE_LOST));
+        assert_eq!(lost_shed, 0);
     }
 }

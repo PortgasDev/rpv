@@ -72,7 +72,7 @@ fn denied_priority_keeps_subtitles_rendering_with_warning() {
         header: "[Script Info]\nPlayResX: 384\nPlayResY: 288\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Outline, Shadow, Alignment\nStyle: Default,Arial,20,&H00FFFFFF,0,0,7\n[Events]\n".into(),
         forced: None,
         attachments: Arc::default(), cues: vec![rpv::subtitle::ass_packet(&packet, rpv_core::Rational {num:1, den:1000}).unwrap()],
-        screen: [768,576], video: [384,288], shape: None,
+        screen: [768,576], video: [384,288], shape: None, video_matrix: None,
     });
     let mut worker = SubtitleWorker::new();
     let deadline = Instant::now() + Duration::from_secs(10);

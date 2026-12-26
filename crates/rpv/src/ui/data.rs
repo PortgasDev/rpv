@@ -872,17 +872,46 @@ pub fn audio_codec_detail(stream: &rpv_core::StreamInfo, lang: UiLang) -> String
 /// Each entry reads as its language, with the region only where the file has that language in
 /// two regions ("Português (Brasil)" beside "Português (Portugal)"); what the title says beyond
 /// that ("Forçada", "SDH", "Original theatrical 4.0") is the detail, codec words left out.
+/// Builds a concise label `(name, detail)` for an external subtitle sidecar file.
+pub fn sidecar_label(path: &std::path::Path, video_stem: &str, lang: UiLang) -> (String, Option<String>) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()));
+    let fstem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let suffix = if video_stem.is_empty() {
+        ""
+    } else {
+        let lower_file = fstem.to_ascii_lowercase();
+        let lower_stem = video_stem.to_ascii_lowercase();
+        if lower_file.starts_with(&format!("{lower_stem}.")) {
+            &fstem[video_stem.len() + 1..]
+        } else {
+            ""
+        }
+    };
+    if !suffix.is_empty() {
+        (suffix.to_owned(), ext)
+    } else {
+        (Msg::ExternalFile.text(lang).to_owned(), ext)
+    }
+}
+
 /// Languages in `prefs` come first in that order, the rest alphabetically. Subtitles start with
-/// the file beside the video when there is one (`sidecar`: `Some(shown)`) and end with
+/// discovered external sidecar files (`sidecars`: `(name, detail, active)`) and end with
 /// "Sem legenda", active when no subtitle shows.
 pub fn track_items(
     streams: &[rpv_core::StreamInfo],
     kind: rpv_core::StreamKind,
     active: Option<u32>,
     prefs: &[String],
-    sidecar: Option<bool>,
+    sidecars: &[(String, Option<String>, bool)],
     lang: UiLang,
 ) -> Vec<TrackItem> {
+    let any_sidecar_active = subtitle_sidecar_active(kind, sidecars);
     use super::text::language_entry;
     use super::track_names::{Region, detail, fold, read};
     let subtitle = kind == rpv_core::StreamKind::Subtitle;
@@ -944,7 +973,7 @@ pub fn track_items(
                 id: Some(s.index),
                 name,
                 detail,
-                active: active == Some(s.index) && sidecar != Some(true),
+                active: active == Some(s.index) && !any_sidecar_active,
                 external: false,
             };
             (rank, item)
@@ -983,14 +1012,14 @@ pub fn track_items(
     items.sort_by_cached_key(|(rank, item)| (rank.unwrap_or(usize::MAX), fold(&item.name)));
     let mut items: Vec<TrackItem> = items.into_iter().map(|(_, item)| item).collect();
     if subtitle {
-        if let Some(shown) = sidecar {
+        for (idx, (name, detail, shown)) in sidecars.iter().enumerate().rev() {
             items.insert(
                 0,
                 TrackItem {
-                    id: None,
-                    name: Msg::ExternalFile.text(lang).to_owned(),
-                    detail: Some(".srt".to_owned()),
-                    active: shown,
+                    id: Some(idx as u32),
+                    name: name.clone(),
+                    detail: detail.clone(),
+                    active: *shown,
                     external: true,
                 },
             );
@@ -999,11 +1028,18 @@ pub fn track_items(
             id: None,
             name: Msg::NoSubtitles.text(lang).to_owned(),
             detail: None,
-            active: active.is_none() && sidecar != Some(true),
+            active: active.is_none() && !any_sidecar_active,
             external: false,
         });
     }
     items
+}
+
+fn subtitle_sidecar_active(
+    kind: rpv_core::StreamKind,
+    sidecars: &[(String, Option<String>, bool)],
+) -> bool {
+    kind == rpv_core::StreamKind::Subtitle && sidecars.iter().any(|s| s.2)
 }
 
 /// What the information panel says about the open file, the picture and the screen. Each
@@ -1834,7 +1870,7 @@ mod tests {
                 StreamKind::Audio,
                 Some(1),
                 &["por".into()],
-                None,
+                &[],
                 UiLang::Pt
             ),
             fixture.audio
@@ -1845,12 +1881,12 @@ mod tests {
                 StreamKind::Subtitle,
                 Some(3),
                 &["por".into()],
-                None,
+                &[],
                 UiLang::Pt
             ),
             fixture.subtitles
         );
-        let off = track_items(&streams, StreamKind::Subtitle, None, &[], None, UiLang::Pt);
+        let off = track_items(&streams, StreamKind::Subtitle, None, &[], &[], UiLang::Pt);
         assert_eq!(
             off.iter()
                 .filter(|t| t.active)
@@ -1866,7 +1902,7 @@ mod tests {
             None,
             None,
         )];
-        let items = track_items(&bare, StreamKind::Audio, None, &[], None, UiLang::Pt);
+        let items = track_items(&bare, StreamKind::Audio, None, &[], &[], UiLang::Pt);
         assert_eq!(items[0].name, "Faixa 1");
         assert_eq!(items[0].detail.as_deref(), Some("Opus 2.0"));
         assert!(!items[0].active);
@@ -2138,11 +2174,11 @@ mod tests {
         );
         und_forced_title.forced = true;
         let und_items = track_items(
-            &[und_unnamed, und_titled, und_forced_title],
+            &[und_unnamed, und_titled.clone(), und_forced_title],
             rpv_core::StreamKind::Subtitle,
             None,
             &[],
-            None,
+            &[],
             UiLang::Pt,
         );
         let find = |id| und_items.iter().find(|it| it.id == Some(id)).unwrap();
@@ -2152,6 +2188,45 @@ mod tests {
         assert_eq!(find(11).detail.as_deref(), Some("Forçada"));
         assert_eq!(find(12).name, "Forced");
         assert_eq!(find(12).detail, None);
+
+        // Multiple external sidecars preserve distinct indices, suffixes, and extensions.
+        let sidecars = [
+            ("en".into(), Some(".ass".into()), false),
+            ("pt-BR".into(), Some(".sup".into()), true),
+            ("Arquivo externo".into(), Some(".srt".into()), false),
+        ];
+        let with_ext = track_items(
+            &[und_titled],
+            rpv_core::StreamKind::Subtitle,
+            Some(11),
+            &[],
+            &sidecars,
+            UiLang::Pt,
+        );
+        assert_eq!(with_ext.len(), 5);
+        assert!(with_ext[0].external && with_ext[0].id == Some(0) && !with_ext[0].active);
+        assert_eq!(with_ext[0].detail.as_deref(), Some(".ass"));
+        assert!(with_ext[1].external && with_ext[1].id == Some(1) && with_ext[1].active);
+        assert_eq!(with_ext[1].name, "pt-BR");
+        assert_eq!(with_ext[1].detail.as_deref(), Some(".sup"));
+        assert!(with_ext[2].external && with_ext[2].id == Some(2) && !with_ext[2].active);
+        assert_eq!(with_ext[2].detail.as_deref(), Some(".srt"));
+        assert!(!with_ext[3].active && !with_ext[4].active);
+        let (lbl_name, lbl_ext) = sidecar_label(
+            std::path::Path::new("/tmp/movie.pt-BR.sup"),
+            "movie",
+            UiLang::Pt,
+        );
+        assert_eq!((lbl_name.as_str(), lbl_ext.as_deref()), ("pt-BR", Some(".sup")));
+        let (exact_name, exact_ext) = sidecar_label(
+            std::path::Path::new("/tmp/movie.sup"),
+            "movie",
+            UiLang::Pt,
+        );
+        assert_eq!(
+            (exact_name.as_str(), exact_ext.as_deref()),
+            ("Arquivo externo", Some(".sup"))
+        );
 
         assert_eq!(missed_text(1204, UiLang::Pt), "1.204 quadros perdidos");
         assert_eq!(color_text(9, 16).as_deref(), Some("BT.2020 PQ"));

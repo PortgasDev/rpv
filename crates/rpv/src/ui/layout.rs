@@ -80,7 +80,7 @@ pub enum Action {
     /// Show this subtitle stream, or none (tracks panel).
     Subtitle(Option<u32>),
     /// Show the subtitle file beside the video (tracks panel).
-    Sidecar,
+    Sidecar(usize),
     /// Toggle Night Mode dynamic range compressor (tracks panel).
     ToggleNightMode,
     /// Anywhere outside an open panel and the controls: close the panel.
@@ -1330,7 +1330,7 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
 /// What choosing `item` of the tracks panel does.
 pub(super) fn pick(item: &TrackItem, audio: bool) -> Option<Action> {
     if item.external {
-        Some(Action::Sidecar)
+        Some(Action::Sidecar(item.id.unwrap_or(0) as usize))
     } else if audio {
         item.id.map(Action::Audio)
     } else {
@@ -4629,7 +4629,7 @@ mod tests {
                     rpv_core::StreamKind::Audio,
                     Some(1),
                     &["por".into()],
-                    None,
+                    &[],
                     lang,
                 ),
                 audio_fallback_detail: Some(crate::ui::data::audio_codec_detail(&streams[1], lang)),
@@ -4648,7 +4648,7 @@ mod tests {
                     rpv_core::StreamKind::Audio,
                     Some(1),
                     &[],
-                    None,
+                    &[],
                     lang,
                 )
             };

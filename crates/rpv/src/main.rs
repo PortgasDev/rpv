@@ -357,6 +357,7 @@ type SubtitleRevision = (
     // The look drawn with, when it is not the plain path, and where plain text sits.
     Option<rpv::sub_style::SubStyle>,
     rpv::settings::SubPosition,
+    Option<rpv_ass::YcbcrMatrix>,
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1277,8 +1278,8 @@ struct TrackCacheKey {
     lang: rpv::ui::UiLang,
     audio_index: Option<u32>,
     shown_subtitle: Option<u32>,
-    has_sidecar: bool,
-    external_shown: bool,
+    video_stem: String,
+    sidecars: Vec<(std::path::PathBuf, bool)>,
 }
 
 #[derive(Default)]
@@ -1306,22 +1307,29 @@ impl TrackCache {
                 .and_then(|i| streams.iter().find(|s| s.index == i))
                 .map(|s| (&s.language, &s.title))
         };
-        let external = (
-            None,
-            Some(rpv::ui::Msg::ExternalFile.text(key.lang).to_owned()),
-        );
-        let subtitle = if key.external_shown {
-            Some((&external.0, &external.1))
-        } else {
-            track(key.shown_subtitle)
-        };
+        let sidecar_items: Vec<(String, Option<String>, bool)> = key
+            .sidecars
+            .iter()
+            .map(|(path, active)| {
+                let (name, detail) = rpv::ui::data::sidecar_label(path, &key.video_stem, key.lang);
+                (name, detail, *active)
+            })
+            .collect();
+        let active_sidecar = sidecar_items
+            .iter()
+            .find(|(_, _, active)| *active)
+            .map(|(name, _, _)| (None, Some(name.clone())));
+        let subtitle = active_sidecar
+            .as_ref()
+            .map(|(l, t)| (l, t))
+            .or_else(|| track(key.shown_subtitle));
         self.tracks_text = rpv::ui::data::tracks_text(track(key.audio_index), subtitle, key.lang);
         self.audio = rpv::ui::data::track_items(
             streams,
             rpv_core::StreamKind::Audio,
             key.audio_index,
             &prefs[0],
-            None,
+            &[],
             key.lang,
         );
         self.subtitles = rpv::ui::data::track_items(
@@ -1329,7 +1337,7 @@ impl TrackCache {
             rpv_core::StreamKind::Subtitle,
             key.shown_subtitle,
             &prefs[1],
-            key.has_sidecar.then_some(key.external_shown),
+            &sidecar_items,
             key.lang,
         );
         self.key = Some(key);
@@ -2241,8 +2249,8 @@ impl App {
                     self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
                 }
             }
-            Action::Sidecar => {
-                if let Err(e) = self.show_sidecar() {
+            Action::Sidecar(index) => {
+                if let Err(e) = self.select_sidecar(index) {
                     eprintln!("rpv: legenda externa: {e}");
                     self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
                 }
@@ -2567,13 +2575,13 @@ impl App {
         self.log_tracks();
         Ok(())
     }
-    /// Shows the subtitle file beside the video.
-    fn show_sidecar(&mut self) -> rpv_core::Result<()> {
+    /// Shows the external subtitle file at `index` beside the video.
+    fn select_sidecar(&mut self, index: usize) -> rpv_core::Result<()> {
         let Some(p) = &mut self.playback else {
             return Ok(());
         };
         p.subtitles_visible = true;
-        p.show_sidecar()?;
+        p.select_sidecar(index)?;
         self.log_tracks();
         Ok(())
     }
@@ -4694,6 +4702,7 @@ impl App {
         let media_step = if let Some(media) = self.playback.as_mut() {
             let fit_return = self.fit_return_generation == Some(media.command_generation());
             let held = self.paused
+                || media.stalled()
                 || (self.preroll && !media.leading_audio())
                 || (self.seek_resume_pending && fit_return)
                 || (media.seeking().is_some() && !media.preparing_fit_return());
@@ -4825,6 +4834,7 @@ impl App {
                 return self.fail(el, error);
             }
             let held = self.paused
+                || media.stalled()
                 || (self.preroll && !media.leading_audio())
                 || (self.seek_resume_pending && fit_return)
                 || (media.seeking().is_some() && !media.preparing_fit_return());
@@ -5436,6 +5446,14 @@ impl App {
                 let placement = rpv::overlay::Placement::of(&self.settings);
                 self.text_renderer.placement = placement;
                 let subtitle_images = if rich && self.opts.text_test.is_none() {
+                    let video_matrix = media.current.as_ref().map(|f| {
+                        let meta = f.metadata();
+                        let depth = meta.decoded.color.value.bit_depth.max(8);
+                        rpv::rich_subtitle::video_ycbcr_matrix(
+                            meta.resolve_for(depth, video_size[1]).metadata.color.value,
+                            video_size,
+                        )
+                    });
                     let revision = (
                         media.subtitle_revision(),
                         [screen.width, screen.height],
@@ -5443,6 +5461,7 @@ impl App {
                         video_shape,
                         forced_look,
                         self.settings.sub_position,
+                        video_matrix,
                     );
                     if self.subtitle_revision.as_ref() != Some(&revision) {
                         let source_key = (
@@ -5518,6 +5537,7 @@ impl App {
                                 screen: revision.1,
                                 video: revision.2,
                                 shape: revision.3,
+                                video_matrix: revision.6,
                             }));
                         self.subtitle_revision = Some(revision);
                     }
@@ -6683,7 +6703,21 @@ fn ui_frame(
     use rpv::ui::Action;
     let duration = media.duration().map(|d| d.as_secs_f64());
     let streams = media.demux.streams();
-    let external_shown = media.subtitles_visible && media.sidecar_shown;
+    let active_sidecar = media
+        .subtitles_visible
+        .then(|| media.active_sidecar_index())
+        .flatten();
+    let video_stem = std::path::Path::new(&file.file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let sidecars = media
+        .sidecar_paths()
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| (path.clone(), active_sidecar == Some(idx)))
+        .collect();
     let shown_subtitle = (media.subtitles_visible && !media.sidecar_shown)
         .then_some(media.subtitle_index)
         .flatten();
@@ -6694,8 +6728,8 @@ fn ui_frame(
             lang,
             audio_index: media.audio_index,
             shown_subtitle,
-            has_sidecar: media.has_sidecar(),
-            external_shown,
+            video_stem,
+            sidecars,
         },
     );
     let audio_fallback_detail = match (state.notice_at(now), media.audio_index) {
@@ -6726,7 +6760,7 @@ fn ui_frame(
             hit.action,
             Action::Audio(_)
                 | Action::Subtitle(_)
-                | Action::Sidecar
+                | Action::Sidecar(_)
                 | Action::Setting(..)
                 | Action::Section(_)
                 | Action::Looks
@@ -9840,8 +9874,8 @@ mod subtitle_clock_tests {
             lang: rpv::ui::UiLang::Pt,
             audio_index: Some(1),
             shown_subtitle: Some(2),
-            has_sidecar: false,
-            external_shown: false,
+            video_stem: String::new(),
+            sidecars: Vec::new(),
         };
         for _ in 0..165 {
             cache.ensure(&streams, &prefs, key.clone());

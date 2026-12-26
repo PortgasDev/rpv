@@ -680,7 +680,7 @@ impl Gpu {
         }) {
             self.wait_all_fences()?;
             self.destroy_video();
-            let mut video = self.create_video(width, height)?;
+            let mut video = self.retry_after_shed(|g| g.create_video(width, height))?;
             video.shape = shape;
             video.rotation = rotation;
             self.video = Some(video);
@@ -695,7 +695,7 @@ impl Gpu {
             if let Some(old) = self.video.as_mut().unwrap().composition.take() {
                 self.destroy_composition(old);
             }
-            let composition = self.create_composition()?;
+            let composition = self.retry_after_shed(Self::create_composition)?;
             self.video.as_mut().unwrap().composition = Some(composition);
         }
         Ok(())
@@ -859,14 +859,29 @@ impl Gpu {
             self.wait_all_fences()?;
             let v = self.video.as_ref().unwrap();
             let extent = v.composition.as_ref().unwrap().extent;
-            let shifted = self.create_shifted(v, extent)?;
+            let shifted = match self.create_shifted(v, extent) {
+                Ok(s) => Some(s),
+                Err(e) if is_vk_oom(&*e) => {
+                    if self.shed_optional_vram() {
+                        let v = self.video.as_ref().unwrap();
+                        match self.create_shifted(v, extent) {
+                            Ok(s) => Some(s),
+                            Err(e2) if is_vk_oom(&*e2) => None,
+                            Err(e2) => return Err(e2),
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             self.video
                 .as_mut()
                 .unwrap()
                 .composition
                 .as_mut()
                 .unwrap()
-                .shifted = Some(shifted);
+                .shifted = shifted;
         }
         let c = self.video.as_ref().unwrap().composition.as_ref().unwrap();
         let compose = needs_composition(upload, self.overlay_dirty, overlay.is_some(), c.visible)
@@ -903,7 +918,7 @@ impl Gpu {
                 if let Some(old) = self.video.as_mut().unwrap().upload.take() {
                     self.destroy_planes(old);
                 }
-                let p = self.create_planes(u, *total)?;
+                let p = self.retry_after_shed(|g| g.create_planes(u, *total))?;
                 let v = self.video.as_mut().unwrap();
                 v.upload = Some(p);
                 v.bound_views = [None; FRAMES_IN_FLIGHT];

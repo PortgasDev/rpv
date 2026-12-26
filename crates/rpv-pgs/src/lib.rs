@@ -126,6 +126,26 @@ impl Decoder {
         Self::default()
     }
 
+    fn feed_segment(&mut self, kind: u8, body: &[u8], pts: i64) -> Option<DisplaySet> {
+        match kind {
+            PALETTE_SEGMENT => {
+                self.parse_palette(body);
+                None
+            }
+            OBJECT_SEGMENT => {
+                self.parse_object(body);
+                None
+            }
+            PRESENTATION_SEGMENT => {
+                self.parse_presentation(body);
+                None
+            }
+            WINDOW_SEGMENT => None,
+            DISPLAY_SEGMENT => self.display(pts),
+            _ => None,
+        }
+    }
+
     /// Decodes one Matroska PGS packet. `pts` is in the stream time base and is
     /// attached to the display set produced by an END segment.
     #[must_use]
@@ -143,16 +163,10 @@ impl Decoder {
                 break;
             }
             let body = &packet[start..start + length.min(available)];
-            match kind {
-                PALETTE_SEGMENT => self.parse_palette(body),
-                OBJECT_SEGMENT => self.parse_object(body),
-                PRESENTATION_SEGMENT => self.parse_presentation(body),
-                WINDOW_SEGMENT => {}
-                // FFmpeg keeps the first display set and reports later
-                // duplicates as an error.
-                DISPLAY_SEGMENT if out.is_none() => out = self.display(pts),
-                DISPLAY_SEGMENT => {}
-                _ => {}
+            // FFmpeg keeps the first display set and reports later duplicates as an error.
+            let produced = self.feed_segment(kind, body, pts);
+            if out.is_none() {
+                out = produced;
             }
             if length > available {
                 // Only END reaches here; its declared body is irrelevant.
@@ -523,6 +537,43 @@ fn yuv_to_rgba(y: u8, cb: u8, cr: u8, alpha: u8, bt709: bool) -> u32 {
 
 fn clamp(value: i32) -> u32 {
     value.clamp(0, 255) as u32
+}
+
+/// Decodes a raw Blu-ray HDMV `.sup` PGS file into display sets (PTS in 90 kHz ticks)
+/// and the subtitle canvas size. Truncated or malformed trailing records stop cleanly.
+#[must_use]
+pub fn decode_sup(data: &[u8]) -> (Vec<DisplaySet>, [u32; 2]) {
+    let mut decoder = Decoder::new();
+    let mut sets = Vec::new();
+    let mut canvas = [0u32; 2];
+    let mut at = 0usize;
+    while let Some(header) = data.get(at..at.saturating_add(13)) {
+        if &header[..2] != b"PG" {
+            break;
+        }
+        let pts = u32::from_be_bytes([header[2], header[3], header[4], header[5]]);
+        let kind = header[10];
+        let length = usize::from(u16::from_be_bytes([header[11], header[12]]));
+        let body_start = at + 13;
+        let Some(body_end) = body_start.checked_add(length) else {
+            break;
+        };
+        let Some(body) = data.get(body_start..body_end) else {
+            break;
+        };
+        if let Some(ds) = decoder.feed_segment(kind, body, i64::from(pts)) {
+            sets.push(ds);
+        }
+        let (w, h) = decoder.dimensions();
+        if w > 0 && h > 0 {
+            canvas = [w, h];
+        }
+        at = body_end;
+    }
+    if canvas[0] == 0 || canvas[1] == 0 {
+        canvas = [1920, 1080];
+    }
+    (sets, canvas)
 }
 
 #[cfg(test)]

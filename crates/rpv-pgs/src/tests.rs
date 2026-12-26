@@ -493,3 +493,45 @@ fn arbitrary_bytes_never_panic() {
         let _ = decoder.decode(&packet, 0);
     }
 }
+
+#[test]
+fn decode_sup_decodes_display_and_clear_sets_and_tolerates_truncation() {
+    fn sup_rec(pts: u32, kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(13 + body.len());
+        out.extend_from_slice(b"PG");
+        out.extend_from_slice(&pts.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.push(kind);
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+    let mut sup = Vec::new();
+    for seg in [
+        presentation(1920, 1080, 0, 0, &[reference(1, 5, 6)]),
+        palette(0, &[(1, 235, 128, 128, 255)]),
+        object_start(1, 2, 1, 1, &[1, 1]),
+        end(),
+    ] {
+        let kind = seg[0];
+        sup.extend(sup_rec(90_000, kind, &seg[3..]));
+    }
+    for seg in [presentation(1920, 1080, 1, 0, &[]), end()] {
+        let kind = seg[0];
+        sup.extend(sup_rec(270_000, kind, &seg[3..]));
+    }
+    // Trailing truncated record must stop cleanly without losing prior sets.
+    sup.extend_from_slice(b"PG\x00\x00");
+    let (sets, canvas) = decode_sup(&sup);
+    assert_eq!(canvas, [1920, 1080]);
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0].pts, 90_000);
+    assert_eq!(sets[0].rects.len(), 1);
+    assert_eq!((sets[0].rects[0].x, sets[0].rects[0].y), (5, 6));
+    assert_eq!(sets[1].pts, 270_000);
+    assert!(sets[1].rects.is_empty());
+
+    // Corrupt magic and short inputs never panic.
+    assert!(decode_sup(&[]).0.is_empty());
+    assert!(decode_sup(b"NOT_PG_HEADER_BYTES").0.is_empty());
+}
