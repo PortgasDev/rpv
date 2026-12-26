@@ -983,3 +983,36 @@ fn pes_timestamp_goes_to_the_first_frame_starting_in_it() {
     assert!(pts[2].is_some());
     assert_eq!(pts[3], Some(270_000));
 }
+
+#[test]
+fn growing_file_resumes_and_flushes_on_finalize_eof() {
+    use std::io::Write;
+    let full = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/ts-h264-aac.ts"),
+    )
+    .unwrap();
+    assert!(full.len() >= 188 * 40);
+    let cut = (full.len() / 2 / 188) * 188 + 50;
+    let path = std::env::temp_dir().join(format!("rpv-ts-grow-{}.ts", std::process::id()));
+    std::fs::write(&path, &full[..cut]).unwrap();
+    let mut demux = TsDemuxer::open(&path).unwrap();
+    let mut count = 0;
+    while demux.read_packet().unwrap().is_some() {
+        count += 1;
+    }
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&full[cut..]).unwrap();
+    }
+    assert!(demux.refresh_growing().unwrap());
+    let mut more = 0;
+    while demux.read_packet().unwrap().is_some() {
+        more += 1;
+    }
+    demux.finalize_eof().unwrap();
+    while demux.read_packet().unwrap().is_some() {
+        more += 1;
+    }
+    assert!(count > 0 && more > 0);
+    let _ = std::fs::remove_file(&path);
+}

@@ -6,7 +6,11 @@ use rpv_core::{
     container::{Input, MAX_ELEMENT, invalid},
     *,
 };
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 
 /// Sample index memory budget: 256 MiB and 16 million samples total across all tracks.
 const MAX_SAMPLE_MEMORY: usize = 256 << 20;
@@ -157,6 +161,30 @@ struct EditSegment {
     duration: i64,
     /// Start in raw media ticks, or `-1` for an empty edit.
     media_time: i64,
+    /// Fixed-point 16.16 playback rate (`0x10000` = 1.0x, `0` = dwell/freeze).
+    media_rate: i32,
+}
+fn scale_by_inv_rate(delta: i64, media_rate: i32) -> i64 {
+    if media_rate == 0x10000 || media_rate <= 0 {
+        return delta;
+    }
+    let num = i128::from(delta) * 65536;
+    let den = i128::from(media_rate);
+    let half = den / 2;
+    let scaled = if num >= 0 {
+        (num + half) / den
+    } else {
+        (num - half) / den
+    };
+    scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+fn scale_dur_by_inv_rate(duration: u32, media_rate: i32) -> u32 {
+    if media_rate == 0x10000 || media_rate <= 0 {
+        return duration;
+    }
+    let num = u128::from(duration) * 65536;
+    let den = u128::from(media_rate as u32);
+    ((num + den / 2) / den).min(u128::from(u32::MAX)) as u32
 }
 #[derive(Clone, Copy)]
 struct Sample {
@@ -183,7 +211,7 @@ struct Track {
     /// Container-declared priming, in media samples.
     trim_start: u64,
     edit_end: Option<i64>,
-    /// True only when an edit uses a non-unit playback rate (`media_rate != 0x10000`).
+    /// True only when an edit uses a negative playback rate (`media_rate < 0`).
     unsupported_edits: bool,
     /// A non-negative edit list exists; it overrides `iTunSMPB`, as in FFmpeg.
     uses_edit_list: bool,
@@ -259,19 +287,21 @@ pub struct Mp4Demuxer {
     has_mvex: bool,
     /// Sorted, non-overlapping `mdat` payload ranges for O(log M) containment checks.
     media: Vec<(u64, u64)>,
+    /// Open-ended or still-growing `mdat` payload `(data_start, declared_end)`.
+    open_mdat: Option<(u64, Option<u64>)>,
     budget: SampleBudget,
     /// `trex` defaults of every track, kept for dropped tracks so their fragments can be stepped over.
     trex: BTreeMap<u32, Defaults>,
     /// The iTunes `covr` picture, which the player shows for an audio-only file.
     attachments: Vec<Attachment>,
-    /// Chapters parsed from `moov/udta/chpl` (Nero Digital chapters).
+    /// Chapters parsed from `tref`/`chap` chapter track or `moov/udta/chpl`.
     chapters: Vec<Chapter>,
     /// FFmpeg's `start_time` when above zero, e.g. after an initial empty edit.
     start: Option<Duration>,
     /// Fragment random-access index from `mfra`/`tfra` and `sidx` boxes.
     frag_index: Vec<FragEntry>,
 }
-fn header(input: &mut Input, at: u64) -> Result<([u8; 4], u64, u64)> {
+fn header_declared(input: &mut Input, at: u64) -> Result<([u8; 4], u64, u64, bool)> {
     let avail = (input.len - at).min(16) as usize;
     if avail < 8 {
         return Err(invalid("truncated atom"));
@@ -279,10 +309,10 @@ fn header(input: &mut Input, at: u64) -> Result<([u8; 4], u64, u64)> {
     let mut bytes = [0u8; 16];
     input.read_into(at, &mut bytes[..avail])?;
     let short = be(&bytes[..avail], 0, 4)?;
-    let (size, prefix) = match short {
-        0 => (input.len - at, 8),
-        1 => (be(&bytes[..avail], 8, 8)?, 16),
-        v => (v, 8),
+    let (size, prefix, extends_to_eof) = match short {
+        0 => (input.len - at, 8, true),
+        1 => (be(&bytes[..avail], 8, 8)?, 16, false),
+        v => (v, 8, false),
     };
     if size < prefix {
         return Err(invalid("undersize atom"));
@@ -291,10 +321,14 @@ fn header(input: &mut Input, at: u64) -> Result<([u8; 4], u64, u64)> {
         .checked_add(size)
         .ok_or_else(|| invalid("atom offset overflow"))?;
     let kind: [u8; 4] = bytes[4..8].try_into().unwrap();
-    Ok((kind, at + prefix, end))
+    Ok((kind, at + prefix, end, extends_to_eof))
+}
+fn header(input: &mut Input, at: u64) -> Result<([u8; 4], u64, u64)> {
+    let (kind, start, end, _) = header_declared(input, at)?;
+    Ok((kind, start, end))
 }
 impl Mp4Demuxer {
-    /// The player must delegate rate-adjusted edits (`media_rate != 1.0`).
+    /// The player must delegate negative-rate edits (`media_rate < 0`).
     pub fn has_unsupported_edits(&self) -> bool {
         self.tracks.iter().any(|track| track.unsupported_edits)
     }
@@ -328,16 +362,21 @@ impl Mp4Demuxer {
     fn parse(mut input: Input) -> Result<Self> {
         let mut scan = 0;
         let mut media = Vec::new();
+        let mut open_mdat = None;
         let mut movie = None;
         let mut scanned = 0;
         while scan < input.len {
-            let (kind, start, end) = header(&mut input, scan)?;
+            let (kind, start, end, extends_to_eof) = header_declared(&mut input, scan)?;
             scanned += 1;
             if scanned > 1_000_000 {
                 return Err(invalid("too many atoms"));
             }
             if &kind == b"mdat" {
-                media.push((start, end));
+                let clamped = end.min(input.len);
+                media.push((start, clamped));
+                if input.is_file() && (extends_to_eof || end > input.len) {
+                    open_mdat = Some((start, if extends_to_eof { None } else { Some(end) }));
+                }
             }
             scan = end.min(input.len);
             if &kind == b"moov" {
@@ -361,25 +400,44 @@ impl Mp4Demuxer {
             if v == 1 { 24 } else { 16 },
             if v == 1 { 8 } else { 4 },
         )?;
+        let trak_atoms: Vec<Atom<'_>> = atoms(&movie, 0)?
+            .into_iter()
+            .filter(|a| &a.kind == b"trak")
+            .collect();
+        if trak_atoms.len() > 256 {
+            return Err(invalid("too many tracks"));
+        }
+        // Collect `tref`/`chap` track IDs first so chapter tracks are never exposed as subtitles.
+        let mut chap_ids = HashSet::new();
+        for a in &trak_atoms {
+            for id in parse_chap_refs(a.data) {
+                chap_ids.insert(id);
+            }
+        }
         let mut tracks = Vec::new();
+        let mut tref_chapters = Vec::new();
         let mut budget = SampleBudget::new();
-        let mut original_index = 0;
-        for a in atoms(&movie, 0)? {
-            if &a.kind == b"trak" {
-                if original_index >= 256 {
-                    return Err(invalid("too many tracks"));
+        for (original_index, a) in trak_atoms.iter().enumerate() {
+            let tid = trak_id(a.data);
+            if let Some(id) = tid
+                && chap_ids.contains(&id)
+            {
+                if tref_chapters.is_empty()
+                    && let Some(parsed) = parse_chapter_track(a.data, &mut input)
+                {
+                    tref_chapters = parsed;
                 }
-                // A track that cannot be read is dropped; the others still play.
-                let saved_budget = budget;
-                match parse_track(a.data, original_index, scale, &mut budget) {
-                    Ok(t) if !tracks.iter().any(|x: &Track| x.id == t.id) => {
-                        tracks.push(t);
-                    }
-                    _ => {
-                        budget = saved_budget;
-                    }
+                continue;
+            }
+            // A track that cannot be read is dropped; the others still play.
+            let saved_budget = budget;
+            match parse_track(a.data, original_index as u32, scale, &mut budget) {
+                Ok(t) if !tracks.iter().any(|x: &Track| x.id == t.id) => {
+                    tracks.push(t);
                 }
-                original_index += 1;
+                _ => {
+                    budget = saved_budget;
+                }
             }
         }
         if tracks.is_empty() {
@@ -426,7 +484,11 @@ impl Mp4Demuxer {
             // The movie timeline starts at zero, so its duration is where the file ends.
             duration = Some(end.saturating_sub(start));
         }
-        let chapters = parse_chpl(&movie);
+        let chapters = if !tref_chapters.is_empty() {
+            tref_chapters
+        } else {
+            parse_chpl(&movie)
+        };
         let attachments = covr_picture(&movie).into_iter().collect();
 
         // For fragmented MP4s, probe trailing `mfro`/`mfra` and any leading `sidx` boxes
@@ -447,6 +509,7 @@ impl Mp4Demuxer {
             moov_end,
             has_mvex,
             media,
+            open_mdat,
             budget,
             trex,
             attachments,
@@ -461,14 +524,31 @@ impl Mp4Demuxer {
             return false;
         }
         let at = self.scan;
-        let Ok((kind, start, end)) = header(&mut self.input, at) else {
-            self.scan = self.input.len;
+        let Ok((kind, start, end, extends_to_eof)) = header_declared(&mut self.input, at) else {
+            if !self.input.is_file() {
+                self.scan = self.input.len;
+            }
             return false;
         };
+        if self.input.is_file() && end > self.input.len {
+            if &kind == b"mdat" {
+                let clamped = end.min(self.input.len);
+                self.open_mdat = Some((start, if extends_to_eof { None } else { Some(end) }));
+                self.scan = clamped;
+                self.scanned += 1;
+                self.insert_media_range(start, clamped);
+                return true;
+            }
+            // Leave `self.scan` at the incomplete box (e.g. growing fMP4 `moof`).
+            return false;
+        }
+        if self.input.is_file() && &kind == b"mdat" && extends_to_eof {
+            self.open_mdat = Some((start, None));
+        }
         self.scan = end.min(self.input.len);
         self.scanned += 1;
         if &kind == b"mdat" {
-            self.insert_media_range(start, end);
+            self.insert_media_range(start, end.min(self.input.len));
         } else if &kind == b"sidx"
             && let Ok(data) = self.input.read(start, end - start)
         {
@@ -660,17 +740,28 @@ impl Demuxer for Mp4Demuxer {
                 return Ok(None);
             };
             let sample_idx = self.tracks[slot].cursor;
+            let Some(end) = s.offset.checked_add(s.size as u64) else {
+                self.tracks[slot].set_cursor(sample_idx + 1);
+                continue;
+            };
+            if end > self.input.len {
+                if self.input.is_file() && self.open_mdat.is_none() {
+                    while self.open_mdat.is_none() && self.scan < self.input.len {
+                        if !self.scan_next() {
+                            break;
+                        }
+                    }
+                }
+                if self.input.is_file() && self.open_mdat.is_some() {
+                    // Wait for the growing mdat payload before advancing the cursor.
+                    return Ok(None);
+                }
+                self.tracks[slot].set_cursor(sample_idx + 1);
+                continue;
+            }
             self.tracks[slot].set_cursor(sample_idx + 1);
             let key = self.tracks[slot].is_key(sample_idx);
             let stream = self.tracks[slot].info.index;
-
-            let Some(end) = s
-                .offset
-                .checked_add(s.size as u64)
-                .filter(|&e| e <= self.input.len)
-            else {
-                continue;
-            };
             if s.size as u64 > MAX_ELEMENT {
                 continue;
             }
@@ -701,6 +792,31 @@ impl Demuxer for Mp4Demuxer {
                 data,
             }));
         }
+    }
+    fn refresh_growing(&mut self) -> Result<bool> {
+        if !self.input.refresh_len()? {
+            return Ok(false);
+        }
+        if let Some((start, declared_end)) = self.open_mdat {
+            let new_end = declared_end.map_or(self.input.len, |d| d.min(self.input.len));
+            if let Some(entry) = self.media.iter_mut().find(|(a, _)| *a == start) {
+                if new_end > entry.1 {
+                    entry.1 = new_end;
+                }
+            } else {
+                self.insert_media_range(start, new_end);
+            }
+            match declared_end {
+                None => self.scan = self.input.len,
+                Some(d) => {
+                    self.scan = d.min(self.input.len);
+                    if self.input.len >= d {
+                        self.open_mdat = None;
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
     /// `O(log N)` binary-search seek across per-track sample tables (with direct `sidx`/`mfra`
     /// fragment jump for fragmented MP4s).
@@ -952,12 +1068,16 @@ fn parse_track(
         let stride = if v == 1 { 20 } else { 12 };
         let rows = table_slice(elst, stride)?;
         let mut media_segments = 0usize;
+        let mut has_non_unit_rate = false;
         let mut timeline_pos = 0i64;
         for row in rows.chunks_exact(stride) {
             let raw_dur = be(row, 0, n)?;
             let media_time = signed(row, n, n)?;
-            if be(row, n * 2, 4)? != 0x10000 {
+            let media_rate = be(row, n * 2, 4)? as u32 as i32;
+            if media_rate < 0 {
                 unsupported_edits = true;
+            } else if media_rate != 0x10000 {
+                has_non_unit_rate = true;
             }
             let dur_ticks = if media_time == -1 {
                 (raw_dur as u128 * scale as u128 / movie_scale as u128).min(i64::MAX as u128) as i64
@@ -970,10 +1090,11 @@ fn parse_track(
                 timeline_start: timeline_pos,
                 duration: dur_ticks,
                 media_time,
+                media_rate,
             });
             timeline_pos = sum(timeline_pos, dur_ticks)?;
         }
-        multi_edit = media_segments > 1 && !unsupported_edits;
+        multi_edit = !unsupported_edits && (media_segments > 1 || has_non_unit_rate);
         // Single-segment (or resilient rate-adjusted) edit computation matches FFmpeg directly.
         if !multi_edit {
             for &seg in &edits {
@@ -1064,13 +1185,42 @@ fn apply_multi_edits(track: &mut Track, budget: &mut SampleBudget) -> Result<()>
         if seg.media_time < 0 {
             continue;
         }
+        if seg.media_rate == 0 {
+            // Dwell edit: hold the sample covering `seg.media_time` for `seg.duration`.
+            let Some(hold_idx) = raw_samples.iter().position(|s| {
+                let end = s.pts.saturating_add(i64::from(s.duration));
+                s.pts >= seg.media_time || (s.duration > 0 && end > seg.media_time)
+            }) else {
+                prev_end_idx = None;
+                continue;
+            };
+            let mut s = raw_samples[hold_idx];
+            s.pts = seg.timeline_start;
+            s.dts = seg.timeline_start;
+            s.duration = seg.duration.clamp(0, i64::from(u32::MAX)) as u32;
+            let key = is_raw_key(hold_idx);
+            budget.try_reserve(1)?;
+            let out_idx = out_samples.len();
+            if out_all_keys {
+                if !key {
+                    out_all_keys = false;
+                    out_keys = (0..out_idx).collect();
+                }
+            } else if key {
+                out_keys.push(out_idx);
+            }
+            out_samples.push(s);
+            prev_end_idx = None;
+            continue;
+        }
         let seg_start = seg.media_time;
         let seg_end = if seg.duration > 0 {
-            seg.media_time.saturating_add(seg.duration)
+            let raw_dur = (seg.duration as u128 * seg.media_rate as u128 + 32768) / 65536;
+            seg.media_time
+                .saturating_add(raw_dur.min(i64::MAX as u128) as i64)
         } else {
             i64::MAX
         };
-        let seg_shift = seg.timeline_start.saturating_sub(seg.media_time);
 
         // Locate the first raw sample overlapping `[seg_start, seg_end)`.
         let Some(first_media) = raw_samples.iter().position(|s| {
@@ -1111,8 +1261,17 @@ fn apply_multi_edits(track: &mut Track, budget: &mut SampleBudget) -> Result<()>
         budget.try_reserve(emit_indices.len())?;
         for i in emit_indices {
             let mut s = raw_samples[i];
-            s.pts = sum(s.pts, seg_shift)?;
-            s.dts = sum(s.dts, seg_shift)?;
+            let dts_delta = s.dts.saturating_sub(seg.media_time);
+            let pts_delta = s.pts.saturating_sub(seg.media_time);
+            s.dts = sum(
+                seg.timeline_start,
+                scale_by_inv_rate(dts_delta, seg.media_rate),
+            )?;
+            s.pts = sum(
+                seg.timeline_start,
+                scale_by_inv_rate(pts_delta, seg.media_rate),
+            )?;
+            s.duration = scale_dur_by_inv_rate(s.duration, seg.media_rate);
             let key = is_raw_key(i);
             let out_idx = out_samples.len();
             if out_all_keys {
@@ -1157,6 +1316,163 @@ fn ilst_items(movie: &[u8]) -> Vec<Atom<'_>> {
         }
     }
     out
+}
+
+fn trak_id(data: &[u8]) -> Option<u32> {
+    let tkhd = child(data, b"tkhd").ok()?;
+    let version = be(tkhd, 0, 1).ok()?;
+    if version > 1 {
+        return None;
+    }
+    u32at(tkhd, if version == 1 { 20 } else { 12 }).ok()
+}
+
+fn parse_chap_refs(data: &[u8]) -> Vec<u32> {
+    let Ok(Some(tref)) = optional(data, b"tref") else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for a in atoms(tref, 0).unwrap_or_default() {
+        if &a.kind == b"chap" {
+            for &chunk in a.data.as_chunks::<4>().0 {
+                ids.push(u32::from_be_bytes(chunk));
+            }
+        }
+    }
+    ids
+}
+
+fn decode_chapter_text(raw: &[u8]) -> String {
+    let text = if let Some(rest) = raw.strip_prefix(&[0xfe, 0xff]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = raw.strip_prefix(&[0xff, 0xfe]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    };
+    text.trim_matches(|c: char| c == '\0' || c == '\r' || c == '\n' || c.is_whitespace())
+        .to_string()
+}
+
+/// Parses a QuickTime/MP4 `tref`/`chap` text chapter track directly from `input`.
+fn parse_chapter_track(data: &[u8], input: &mut Input) -> Option<Vec<Chapter>> {
+    const MAX_CHAPTER_SAMPLES: usize = 4096;
+    const MAX_CHAPTER_BYTES: u64 = 65_536;
+    let mdia = child(data, b"mdia").ok()?;
+    let mdhd = child(mdia, b"mdhd").ok()?;
+    let version = be(mdhd, 0, 1).ok()?;
+    if version > 1 {
+        return None;
+    }
+    let scale = u32at(mdhd, if version == 1 { 20 } else { 12 }).ok()?;
+    if scale == 0 {
+        return None;
+    }
+    let stbl = child(child(mdia, b"minf").ok()?, b"stbl").ok()?;
+    let stsd = child(stbl, b"stsd").ok()?;
+    let entries = atoms(stsd.get(8..)?, 0).ok()?;
+    let first = entries.first()?;
+    if !matches!(&first.kind, b"text" | b"tx3g") {
+        return None;
+    }
+    let mut track = Track {
+        video_metadata: None,
+        dolby_vision_profile: None,
+        display_shape: None,
+        rotation: 0,
+        id: 0,
+        info: StreamInfo {
+            index: 0,
+            kind: StreamKind::Subtitle,
+            codec: Codec::MovText,
+            time_base: Rational {
+                num: 1,
+                den: scale as i64,
+            },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata: Vec::new(),
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+        },
+        shift: 0,
+        trim_start: 0,
+        edit_end: None,
+        unsupported_edits: false,
+        uses_edit_list: false,
+        edits: Vec::new(),
+        multi_edit: false,
+        samples: Vec::new(),
+        cursor: 0,
+        next_micros: None,
+        all_keys: true,
+        key_indices: Vec::new(),
+        next_dts: 0,
+        defaults: Defaults::default(),
+        moov_samples: 0,
+        moov_all_keys: true,
+        moov_keys: 0,
+        moov_next_dts: 0,
+    };
+    let mut budget = SampleBudget::new();
+    parse_samples(stbl, &mut track, &mut budget).ok()?;
+    let mut chapters = Vec::new();
+    for s in track.samples.iter().take(MAX_CHAPTER_SAMPLES) {
+        if u64::from(s.size) > MAX_CHAPTER_BYTES {
+            continue;
+        }
+        let Some(end) = s.offset.checked_add(u64::from(s.size)) else {
+            continue;
+        };
+        if end > input.len {
+            continue;
+        }
+        let Ok(raw) = input.read(s.offset, u64::from(s.size)) else {
+            continue;
+        };
+        if raw.len() < 2 {
+            continue;
+        }
+        let text_len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+        let Some(text_end) = 2usize.checked_add(text_len) else {
+            continue;
+        };
+        let Some(payload) = raw.get(2..text_end) else {
+            continue;
+        };
+        let name = decode_chapter_text(payload);
+        if name.is_empty() {
+            continue;
+        }
+        let pts = s.pts.max(0) as u64;
+        let start = Duration::new(
+            pts / u64::from(scale),
+            ((pts % u64::from(scale)) * 1_000_000_000 / u64::from(scale)) as u32,
+        );
+        chapters.push(Chapter {
+            start,
+            end: None,
+            name,
+        });
+    }
+    chapters.sort_by_key(|c| c.start);
+    (!chapters.is_empty()).then_some(chapters)
 }
 
 /// Parses Nero Digital chapters from `moov/udta/chpl`.
@@ -2279,30 +2595,63 @@ fn parse_fragment(
                     let key = sample_flags & 0x10000 == 0;
                     if track.multi_edit {
                         let raw_pts = sum(dts, cts)?;
-                        let seg_shift = track.edits.iter().find_map(|e| {
+                        let matched = track.edits.iter().find_map(|e| {
                             if e.media_time < 0 {
                                 return None;
                             }
+                            if e.media_rate == 0 {
+                                return (raw_pts <= e.media_time
+                                    && e.media_time < raw_pts.saturating_add(i64::from(duration)))
+                                .then_some(*e);
+                            }
                             let end = if e.duration > 0 {
-                                e.media_time.saturating_add(e.duration)
+                                let raw_dur =
+                                    (e.duration as u128 * e.media_rate as u128 + 32768) / 65536;
+                                e.media_time
+                                    .saturating_add(raw_dur.min(i64::MAX as u128) as i64)
                             } else {
                                 i64::MAX
                             };
-                            (raw_pts >= e.media_time && raw_pts < end)
-                                .then(|| e.timeline_start.saturating_sub(e.media_time))
+                            (raw_pts >= e.media_time && raw_pts < end).then_some(*e)
                         });
-                        if let Some(shift) = seg_shift {
-                            let shifted = sum(dts, shift)?;
-                            track.push_sample(
-                                Sample {
-                                    offset: next,
-                                    size,
-                                    pts: sum(shifted, cts)?,
-                                    dts: shifted,
-                                    duration,
-                                },
-                                key,
-                            );
+                        if let Some(seg) = matched {
+                            if seg.media_rate == 0 {
+                                track.push_sample(
+                                    Sample {
+                                        offset: next,
+                                        size,
+                                        pts: seg.timeline_start,
+                                        dts: seg.timeline_start,
+                                        duration: seg.duration.clamp(0, i64::from(u32::MAX)) as u32,
+                                    },
+                                    key,
+                                );
+                            } else {
+                                let shifted_dts = sum(
+                                    seg.timeline_start,
+                                    scale_by_inv_rate(
+                                        dts.saturating_sub(seg.media_time),
+                                        seg.media_rate,
+                                    ),
+                                )?;
+                                let shifted_pts = sum(
+                                    seg.timeline_start,
+                                    scale_by_inv_rate(
+                                        raw_pts.saturating_sub(seg.media_time),
+                                        seg.media_rate,
+                                    ),
+                                )?;
+                                track.push_sample(
+                                    Sample {
+                                        offset: next,
+                                        size,
+                                        pts: shifted_pts,
+                                        dts: shifted_dts,
+                                        duration: scale_dur_by_inv_rate(duration, seg.media_rate),
+                                    },
+                                    key,
+                                );
+                            }
                         } else {
                             budget.release(1);
                         }
@@ -3342,5 +3691,320 @@ mod tests {
                 (2000, false, 5)
             ]
         );
+    }
+
+    #[test]
+    fn opens_f4v_and_3g2_ftyp_brands() {
+        for brand in [b"f4v ", b"3g2a"] {
+            let mut ftyp_body = Vec::new();
+            ftyp_body.extend_from_slice(brand);
+            ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+            ftyp_body.extend_from_slice(brand);
+            let ftyp = atom(b"ftyp", &ftyp_body);
+            let payload = vec![0xaa; 8];
+            let stbl = atom(
+                b"stbl",
+                &[
+                    stsd_one(&video_entry(b"vp09", 64, 64, &[])),
+                    stts_uniform(2, 1000),
+                    stsc_one_chunk(2),
+                    stsz_fixed(4, 2),
+                    stco_one((ftyp.len() + 8) as u32),
+                ]
+                .concat(),
+            );
+            let trak = atom(
+                b"trak",
+                &[
+                    tkhd_v0(1, 2000, identity_matrix(), 64, 64),
+                    atom(
+                        b"mdia",
+                        &[mdhd_v0(1000, 2000), hdlr(b"vide"), atom(b"minf", &stbl)].concat(),
+                    ),
+                ]
+                .concat(),
+            );
+            let mut bytes = ftyp;
+            bytes.extend_from_slice(&build_mp4(&[mvhd_v0(1000, 2000), trak], &payload));
+            let demux = Mp4Demuxer::from_bytes(bytes).unwrap();
+            assert_eq!(demux.streams().len(), 1);
+        }
+    }
+
+    #[test]
+    fn edit_list_supports_2x_half_mixed_and_dwell_rates() {
+        let make = |entries: &[(u32, i32, u32)]| {
+            let payload: Vec<u8> = (0u8..4).flat_map(|i| [i; 4]).collect();
+            let mut elst_body = Vec::new();
+            elst_body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for &(dur, media_t, rate) in entries {
+                elst_body.extend_from_slice(&dur.to_be_bytes());
+                elst_body.extend_from_slice(&media_t.to_be_bytes());
+                elst_body.extend_from_slice(&rate.to_be_bytes());
+            }
+            let edts = atom(b"edts", &full_atom(b"elst", 0, 0, &elst_body));
+            let stbl = atom(
+                b"stbl",
+                &[
+                    stsd_one(&video_entry(b"vp09", 64, 64, &[])),
+                    stts_uniform(4, 1000),
+                    stsc_one_chunk(4),
+                    stsz_fixed(4, 4),
+                    stco_one(8),
+                ]
+                .concat(),
+            );
+            let trak = atom(
+                b"trak",
+                &[
+                    tkhd_v0(1, 4000, identity_matrix(), 64, 64),
+                    edts,
+                    atom(
+                        b"mdia",
+                        &[mdhd_v0(1000, 4000), hdlr(b"vide"), atom(b"minf", &stbl)].concat(),
+                    ),
+                ]
+                .concat(),
+            );
+            let mut d =
+                Mp4Demuxer::from_bytes(build_mp4(&[mvhd_v0(1000, 4000), trak], &payload)).unwrap();
+            assert!(!d.has_unsupported_edits());
+            let mut out = Vec::new();
+            while let Some(p) = d.read_packet().unwrap() {
+                out.push((p.pts.unwrap(), p.duration.unwrap(), p.data[0]));
+            }
+            out
+        };
+        // 2x speed halves timestamps and durations.
+        assert_eq!(
+            make(&[(2000, 0, 0x0002_0000)]),
+            [(0, 500, 0), (500, 500, 1), (1000, 500, 2), (1500, 500, 3)]
+        );
+        // 0.5x speed doubles timestamps and durations.
+        assert_eq!(
+            make(&[(4000, 0, 0x0000_8000)]),
+            [(0, 2000, 0), (2000, 2000, 1)]
+        );
+        // Mixed 2x then 1x.
+        assert_eq!(
+            make(&[(1000, 0, 0x0002_0000), (1000, 2000, 0x0001_0000)]),
+            [(0, 500, 0), (500, 500, 1), (1000, 1000, 2)]
+        );
+        // Dwell (rate=0) holds sample at media_time=1000 for 2500 ticks.
+        assert_eq!(make(&[(2500, 1000, 0)]), [(0, 2500, 1)]);
+    }
+
+    #[test]
+    fn tref_chap_parses_utf16be_hides_tx3g_track_and_beats_chpl() {
+        let mut ch1 = Vec::new();
+        let utf16 = b"\xfe\xff\x00I\x00n\x00t\x00r\x00o";
+        ch1.extend_from_slice(&(utf16.len() as u16).to_be_bytes());
+        ch1.extend_from_slice(utf16);
+        let mut ch2 = Vec::new();
+        let utf8 = b"Main\0\r\n";
+        ch2.extend_from_slice(&(utf8.len() as u16).to_be_bytes());
+        ch2.extend_from_slice(utf8);
+
+        let video_data = [0x11u8; 4];
+        let chap_offset = (8 + video_data.len()) as u32;
+        let payload = [video_data.as_slice(), ch1.as_slice(), ch2.as_slice()].concat();
+
+        let video_stbl = atom(
+            b"stbl",
+            &[
+                stsd_one(&video_entry(b"vp09", 64, 64, &[])),
+                stts_uniform(1, 5000),
+                stsc_one_chunk(1),
+                stsz_fixed(4, 1),
+                stco_one(8),
+            ]
+            .concat(),
+        );
+        let tref = atom(b"tref", &atom(b"chap", &2u32.to_be_bytes()));
+        let video_trak = atom(
+            b"trak",
+            &[
+                tkhd_v0(1, 5000, identity_matrix(), 64, 64),
+                tref,
+                atom(
+                    b"mdia",
+                    &[mdhd_v0(1000, 5000), hdlr(b"vide"), atom(b"minf", &video_stbl)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+
+        let mut stsz_body = vec![0u8; 4];
+        stsz_body.extend_from_slice(&2u32.to_be_bytes());
+        stsz_body.extend_from_slice(&(ch1.len() as u32).to_be_bytes());
+        stsz_body.extend_from_slice(&(ch2.len() as u32).to_be_bytes());
+        let chap_stbl = atom(
+            b"stbl",
+            &[
+                stsd_one(&atom(b"tx3g", &[0u8; 8])),
+                stts_uniform(2, 2000),
+                stsc_one_chunk(2),
+                full_atom(b"stsz", 0, 0, &stsz_body),
+                stco_one(chap_offset),
+            ]
+            .concat(),
+        );
+        let chap_trak = atom(
+            b"trak",
+            &[
+                tkhd_v0(2, 4000, identity_matrix(), 0, 0),
+                atom(
+                    b"mdia",
+                    &[mdhd_v0(1000, 4000), hdlr(b"text"), atom(b"minf", &chap_stbl)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+
+        let mut chpl_body = vec![0, 0, 0, 0, 1];
+        chpl_body.extend_from_slice(&0u64.to_be_bytes());
+        chpl_body.push(4);
+        chpl_body.extend_from_slice(b"Chpl");
+        let udta = atom(b"udta", &full_atom(b"chpl", 1, 0, &chpl_body));
+
+        let bytes = build_mp4(&[mvhd_v0(1000, 5000), video_trak, chap_trak, udta], &payload);
+        let demux = Mp4Demuxer::from_bytes(bytes).unwrap();
+        assert_eq!(demux.streams().len(), 1);
+        assert_eq!(
+            demux.chapters(),
+            &[
+                Chapter {
+                    start: Duration::ZERO,
+                    end: None,
+                    name: "Intro".into(),
+                },
+                Chapter {
+                    start: Duration::from_secs(2),
+                    end: None,
+                    name: "Main".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn growing_faststart_mdat_and_fmp4_resume_after_refresh() {
+        use std::io::Write;
+        // Faststart: moov before mdat, file stops after first sample.
+        let s0 = [1u8; 4];
+        let s1 = [2u8; 4];
+        let mut stbl = Vec::new();
+        stbl.extend_from_slice(&stsd_one(&video_entry(b"vp09", 64, 64, &[])));
+        stbl.extend_from_slice(&stts_uniform(2, 1000));
+        stbl.extend_from_slice(&stsc_one_chunk(2));
+        stbl.extend_from_slice(&stsz_fixed(4, 2));
+        // Compute moov size first with dummy offset 0.
+        let dummy_stbl = atom(b"stbl", &[stbl.as_slice(), &stco_one(0)].concat());
+        let dummy_trak = atom(
+            b"trak",
+            &[
+                tkhd_v0(1, 2000, identity_matrix(), 64, 64),
+                atom(
+                    b"mdia",
+                    &[mdhd_v0(1000, 2000), hdlr(b"vide"), atom(b"minf", &dummy_stbl)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let dummy_moov = atom(b"moov", &[mvhd_v0(1000, 2000), dummy_trak].concat());
+        let mdat_data_off = (dummy_moov.len() + 8) as u32;
+        let real_stbl = atom(b"stbl", &[stbl.as_slice(), &stco_one(mdat_data_off)].concat());
+        let real_trak = atom(
+            b"trak",
+            &[
+                tkhd_v0(1, 2000, identity_matrix(), 64, 64),
+                atom(
+                    b"mdia",
+                    &[mdhd_v0(1000, 2000), hdlr(b"vide"), atom(b"minf", &real_stbl)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let moov = atom(b"moov", &[mvhd_v0(1000, 2000), real_trak].concat());
+        let mut full = moov;
+        full.extend_from_slice(&atom(b"mdat", &[s0, s1].concat()));
+
+        let path =
+            std::env::temp_dir().join(format!("rpv-mp4-grow-{}.mp4", std::process::id()));
+        std::fs::write(&path, &full[..full.len() - 4]).unwrap();
+        let mut d = Mp4Demuxer::open(&path).unwrap();
+        assert_eq!(d.read_packet().unwrap().unwrap().data, s0);
+        assert!(d.read_packet().unwrap().is_none());
+        assert!(!d.refresh_growing().unwrap());
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&s1).unwrap();
+        }
+        assert!(d.refresh_growing().unwrap());
+        assert_eq!(d.read_packet().unwrap().unwrap().data, s1);
+        assert!(d.read_packet().unwrap().is_none());
+        let _ = std::fs::remove_file(&path);
+
+        // Fragmented MP4: append a second moof+mdat after EOF.
+        let trex = full_atom(b"trex", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mvex = atom(b"mvex", &trex);
+        let f_stbl = atom(
+            b"stbl",
+            &[
+                stsd_one(&video_entry(b"vp09", 64, 64, &[])),
+                stts_uniform(0, 1),
+                full_atom(b"stsc", 0, 0, &0u32.to_be_bytes()),
+                stsz_fixed(0, 0),
+                full_atom(b"stco", 0, 0, &0u32.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let f_trak = atom(
+            b"trak",
+            &[
+                tkhd_v0(1, 0, identity_matrix(), 64, 64),
+                atom(
+                    b"mdia",
+                    &[mdhd_v0(1000, 0), hdlr(b"vide"), atom(b"minf", &f_stbl)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let f_moov = atom(b"moov", &[mvhd_v0(1000, 0), f_trak, mvex].concat());
+        let make_frag = |dts: u32, byte: u8| {
+            let tfhd = full_atom(b"tfhd", 0, 0x020000, &1u32.to_be_bytes());
+            let tfdt = full_atom(b"tfdt", 0, 0, &dts.to_be_bytes());
+            let mut trun_body = Vec::new();
+            trun_body.extend_from_slice(&1u32.to_be_bytes());
+            trun_body.extend_from_slice(&0u32.to_be_bytes()); // data_offset placeholder
+            trun_body.extend_from_slice(&1000u32.to_be_bytes());
+            trun_body.extend_from_slice(&4u32.to_be_bytes());
+            let trun_len = 12 + trun_body.len();
+            let traf_len = 8 + tfhd.len() + tfdt.len() + trun_len;
+            let moof_len = 8 + traf_len;
+            let data_offset = (moof_len + 8) as u32;
+            trun_body[4..8].copy_from_slice(&data_offset.to_be_bytes());
+            let trun = full_atom(b"trun", 0, 0x000301, &trun_body);
+            let moof = atom(b"moof", &atom(b"traf", &[tfhd, tfdt, trun].concat()));
+            let mdat = atom(b"mdat", &[byte; 4]);
+            [moof, mdat].concat()
+        };
+        let frag1 = make_frag(0, 10);
+        let frag2 = make_frag(1000, 20);
+        let fpath =
+            std::env::temp_dir().join(format!("rpv-fmp4-grow-{}.mp4", std::process::id()));
+        std::fs::write(&fpath, [&f_moov[..], &frag1[..], &frag2[..5]].concat()).unwrap();
+        let mut fd = Mp4Demuxer::open(&fpath).unwrap();
+        assert_eq!(fd.read_packet().unwrap().unwrap().data, [10; 4]);
+        assert!(fd.read_packet().unwrap().is_none());
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&fpath).unwrap();
+            f.write_all(&frag2[5..]).unwrap();
+        }
+        assert!(fd.refresh_growing().unwrap());
+        let p2 = fd.read_packet().unwrap().unwrap();
+        assert_eq!(p2.data, [20; 4]);
+        assert_eq!(p2.pts, Some(1000));
+        let _ = std::fs::remove_file(&fpath);
     }
 }

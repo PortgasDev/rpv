@@ -512,7 +512,9 @@ fn compare(path: &Path) -> Result<(usize, usize, usize, f64), Box<dyn std::error
         {
             Some("avi" | "divx") => Box::new(rpv_avi::AviDemuxer::open(path)?),
             Some("mkv" | "mka" | "webm") => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
-            Some("mp4" | "m4v" | "m4a" | "mov") => Box::new(rpv_mp4::Mp4Demuxer::open(path)?),
+            Some("mp4" | "m4v" | "m4a" | "m4b" | "mov" | "3gp" | "3g2" | "f4v") => {
+                Box::new(rpv_mp4::Mp4Demuxer::open(path)?)
+            }
             Some("ogg" | "oga" | "ogv" | "opus" | "spx") => {
                 Box::new(rpv_ogg::OggDemuxer::open(path)?)
             }

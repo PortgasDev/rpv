@@ -378,7 +378,7 @@ pub const PLAYABLE: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "wmv",
     "asf", "flv", "ogv", "mka", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav",
     "ape", "wv", "tta", "dsf", "dff", "amr", "awb", "wma", "aif", "aiff", "ac3", "dts", "mp2",
-    "3gp", "eac3",
+    "3gp", "eac3", "f4v", "3g2",
 ];
 /// A media file by its extension alone (no `stat` syscall); hidden names are ignored
 /// (`._01.mkv` is the Mac's resource fork beside `01.mkv` on a drive it once wrote).
@@ -962,7 +962,7 @@ fn all_navigation_formats_are_in_the_picker() {
     for ext in PLAYABLE {
         assert!(installer.contains(&format!("Ext(\".{ext}\")")), "{ext}");
     }
-    for ext in ["3gp", "eac3", "mka", "aiff"] {
+    for ext in ["3gp", "3g2", "f4v", "eac3", "mka", "aiff"] {
         assert!(playable_name(Path::new(&format!("test.{ext}"))), "{ext}");
     }
 }

@@ -642,6 +642,20 @@ impl Demuxer for LinkedMkvDemuxer {
             self.segments[0].demux.keyframe_times()
         }
     }
+    fn refresh_growing(&mut self) -> Result<bool> {
+        if self.linked {
+            Ok(false)
+        } else {
+            self.segments[0].demux.refresh_growing()
+        }
+    }
+    fn finalize_eof(&mut self) -> Result<()> {
+        if self.linked {
+            Ok(())
+        } else {
+            self.segments[0].demux.finalize_eof()
+        }
+    }
     fn packet_stream_info(&self, selected: u32) -> Option<PacketStreamInfo<'_>> {
         if !self.linked {
             return None;

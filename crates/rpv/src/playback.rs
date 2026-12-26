@@ -453,6 +453,10 @@ pub(super) struct Decoder {
     pub(super) cancel_epoch: u64,
     demux_horizon: f64,
     demux_eof: bool,
+    demux_finalized: bool,
+    pub(super) file_grew: bool,
+    growing_since: Option<Instant>,
+    pub(super) waiting_for_growth: bool,
     sidecar: Option<crate::subtitle::SidecarTrack>,
     sidecar_paths: Vec<std::path::PathBuf>,
     pub audio: crate::audio::Audio,
@@ -597,6 +601,10 @@ impl Decoder {
             cancel_epoch: 0,
             demux_horizon: 0.0,
             demux_eof: false,
+            demux_finalized: false,
+            file_grew: false,
+            growing_since: None,
+            waiting_for_growth: false,
             sidecar,
             sidecar_paths,
             subtitle_index,
@@ -1087,7 +1095,29 @@ impl Decoder {
                     }
                 }
                 None => {
-                    self.demux_eof = true;
+                    if !self.demux_eof {
+                        if matches!(self.demux.refresh_growing(), Ok(true)) {
+                            self.file_grew = true;
+                            self.growing_since = None;
+                            self.waiting_for_growth = false;
+                            continue;
+                        }
+                        if self.file_grew {
+                            let since = *self.growing_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() < Duration::from_secs(3) {
+                                self.waiting_for_growth = true;
+                                return Ok(false);
+                            }
+                            self.waiting_for_growth = false;
+                            self.growing_since = None;
+                        }
+                        if !self.demux_finalized {
+                            self.demux_finalized = true;
+                            let _ = self.demux.finalize_eof();
+                            continue;
+                        }
+                        self.demux_eof = true;
+                    }
                     if !self.deferred_video.is_empty() {
                         continue;
                     }
@@ -1252,10 +1282,15 @@ impl Decoder {
         audio.enqueue_with_mask(&frame, mask, pts);
     }
     pub fn duration(&self) -> Option<Duration> {
-        self.demux.duration().or_else(|| {
-            (self.eof && self.decoded_end.max(self.decoded_audio_end) > 0.0)
-                .then(|| Duration::from_secs_f64(self.decoded_end.max(self.decoded_audio_end)))
-        })
+        let live = (self.decoded_end.max(self.decoded_audio_end) > 0.0)
+            .then(|| Duration::from_secs_f64(self.decoded_end.max(self.decoded_audio_end)));
+        if self.file_grew {
+            return match (self.demux.duration(), live) {
+                (Some(d), Some(l)) => Some(d.max(l)),
+                (d, l) => d.or(l),
+            };
+        }
+        self.demux.duration().or_else(|| self.eof.then_some(live).flatten())
     }
     fn queue_video(&mut self, mut frame: Frame) {
         if let Some(stats) = &mut self.seek_stats {
@@ -1420,6 +1455,9 @@ impl Decoder {
         self.subtitle_demux_deferred.clear();
         self.demux_horizon = 0.0;
         self.demux_eof = false;
+        self.demux_finalized = false;
+        self.growing_since = None;
+        self.waiting_for_growth = false;
         self.subtitle_lookback_end =
             if self.subtitle_source.is_some() && self.subtitle_index.is_some() {
                 self.demux.stream_byte_position()

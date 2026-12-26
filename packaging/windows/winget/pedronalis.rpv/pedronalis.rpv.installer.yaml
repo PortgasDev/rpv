@@ -52,6 +52,8 @@ FileExtensions:
   - mp2
   - 3gp
   - eac3
+  - f4v
+  - 3g2
 ProductCode: '{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1'
 AppsAndFeaturesEntries:
   - DisplayName: rpv

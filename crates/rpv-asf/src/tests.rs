@@ -229,3 +229,30 @@ fn stream_properties_embedded_in_extended_stream_properties_are_exposed() {
     }
     assert_eq!(packets, [(0, Some(100), 30), (1, Some(100), 20)]);
 }
+
+#[test]
+fn keyframe_times_matches_index_availability() {
+    let demux =
+        AsfDemuxer::from_bytes(include_bytes!("../tests/data/compressed-payload.asf").to_vec())
+            .unwrap();
+    assert_eq!(demux.keyframe_times(), None);
+
+    if let Some(wmv) = fixture("asf-wmv2-wma2.wmv") {
+        let mut demux = open(&wmv);
+        if demux.keyframe_times().is_none() {
+            demux
+                .seek(Duration::from_millis(500), SeekMode::Keyframe)
+                .unwrap();
+        }
+        let times = demux.keyframe_times().unwrap();
+        assert!(!times.is_empty());
+        assert!(times.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    let path = std::env::temp_dir().join(format!("rpv-asf-grow-{}.asf", std::process::id()));
+    let bytes = include_bytes!("../tests/data/compressed-payload.asf").to_vec();
+    std::fs::write(&path, &bytes).unwrap();
+    let mut file_demux = AsfDemuxer::open(&path).unwrap();
+    assert!(!file_demux.refresh_growing().unwrap());
+    let _ = std::fs::remove_file(&path);
+}

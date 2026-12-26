@@ -177,6 +177,7 @@ enum StartupPicture {
 }
 enum Output {
     Cues(CueSlot),
+    Duration(u64, Option<Duration>),
     End(u64, Option<Duration>),
     LeadingAudio(u64, Option<StartupPicture>),
     Tracks(u64, u64, Option<u32>, Option<u32>),
@@ -609,6 +610,9 @@ impl Playback {
     fn notice(&mut self, output: Output) -> Result<()> {
         match output {
             Output::Cues(slot) => self.cue_slot = Some(slot),
+            Output::Duration(generation, duration) if generation == self.generation => {
+                self.duration = duration;
+            }
             Output::LeadingAudio(generation, startup_picture) if generation == self.generation => {
                 self.leading_audio = true;
                 self.startup_picture = startup_picture;
@@ -1614,13 +1618,14 @@ fn decode(
     let mut backpressure = false;
     let mut leading_audio_generation = None;
     let mut cues_version = None;
+    let mut reported_duration = media.duration();
     let mut sub_gen = 0u64;
     let mut tracks = (media.audio_index, media.subtitle_index);
     let cue_slot: CueSlot = Arc::default();
     // The seek decoding toward its target, a slice per turn: (target, received, preview sent).
     let mut seeking: Option<(f64, std::time::Instant, bool)> = None;
     loop {
-        if seeking.is_none() && (ended || backpressure) {
+        if seeking.is_none() && !media.waiting_for_growth && (ended || backpressure) {
             // A wake since the last look at the queues is kept: this returns at once.
             rest.sleep(if media.audio.paused() {
                 PAUSED_REST
@@ -1628,10 +1633,18 @@ fn decode(
                 REST
             });
         }
-        let command = match commands.try_recv() {
-            Ok(c) => Some(c),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => return,
+        let command = if media.waiting_for_growth && seeking.is_none() {
+            match commands.recv_timeout(Duration::from_millis(100)) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match commands.try_recv() {
+                Ok(c) => Some(c),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
         };
         if let Some((next, command)) = command {
             if let Command::SelectSubtitleLive(index, time, next_sub_gen) = command {
@@ -1729,6 +1742,7 @@ fn decode(
                 eprintln!("{}", stats.line(received, std::time::Instant::now()));
             }
             cues_version = Some(media.cues_version);
+            reported_duration = media.duration();
             tracks = (media.audio_index, media.subtitle_index);
             if output.send(Output::Reply(generation, state)).is_err() {
                 return;
@@ -1739,6 +1753,18 @@ fn decode(
         if let Err(error) = media.fill_one(ended || backpressure) {
             let _ = output.send(Output::Error(error));
             return;
+        }
+        if media.file_grew {
+            let current_duration = media.duration();
+            if current_duration != reported_duration {
+                reported_duration = current_duration;
+                if output
+                    .send(Output::Duration(generation, current_duration))
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }
         if media.leading_audio && leading_audio_generation != Some(generation) {
             let startup_picture = media.startup_video_probe.take().and_then(|path| {

@@ -132,13 +132,38 @@ fn negative_composition_offsets_in_version_0_stay_negative() {
     assert_eq!(first(data), first(original) - offset - 1);
 }
 #[test]
-fn edit_list_with_a_playback_rate_keeps_the_track() {
+fn edit_list_with_a_playback_rate_scales_timestamps_and_keeps_the_track() {
     let original = fixture("h264.mp4");
     let mut data = original.clone();
     let at = data.windows(4).position(|w| w == b"elst").unwrap();
     assert_eq!(data[at + 4], 0);
     data[at + 20..at + 24].copy_from_slice(&0x0002_0000u32.to_be_bytes());
     let d = Mp4Demuxer::from_bytes(data).unwrap();
+    assert!(!d.has_unsupported_edits());
+    assert_eq!(d.streams().len(), 2);
+    let v = video(&d);
+    let base = Mp4Demuxer::from_bytes(original).unwrap();
+    let scaled_v: Vec<_> = packets(d).into_iter().filter(|p| p.0 == v).collect();
+    let orig_v: Vec<_> = packets(base).into_iter().filter(|p| p.0 == v).collect();
+    assert_eq!(scaled_v.len(), orig_v.len());
+    let first_orig_pts = orig_v[0].1.unwrap();
+    let first_scaled_pts = scaled_v[0].1.unwrap();
+    assert_eq!(first_scaled_pts, 0);
+    if orig_v.len() >= 2 {
+        let orig_step = orig_v[1].1.unwrap() - first_orig_pts;
+        let scaled_step = scaled_v[1].1.unwrap() - first_scaled_pts;
+        assert!((scaled_step * 2 - orig_step).abs() <= 1);
+    }
+}
+#[test]
+fn edit_list_with_negative_rate_marks_unsupported_and_keeps_the_track() {
+    let original = fixture("h264.mp4");
+    let mut data = original.clone();
+    let at = data.windows(4).position(|w| w == b"elst").unwrap();
+    assert_eq!(data[at + 4], 0);
+    data[at + 20..at + 24].copy_from_slice(&0xFFFF_0000u32.to_be_bytes());
+    let d = Mp4Demuxer::from_bytes(data).unwrap();
+    assert!(d.has_unsupported_edits());
     assert_eq!(d.streams().len(), 2);
     assert_eq!(
         packets(d),

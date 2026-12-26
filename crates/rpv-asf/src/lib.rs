@@ -106,6 +106,10 @@ impl Reader {
         self.input.len
     }
 
+    fn refresh_len(&mut self) -> Result<bool> {
+        self.input.refresh_len()
+    }
+
     fn position(&self) -> u64 {
         self.pos
     }
@@ -341,6 +345,7 @@ impl AsfDemuxer {
             attachments: Vec::new(),
         };
         this.read_header()?;
+        this.build_simple_index();
         this.reader.seek(this.data_offset);
         Ok(this)
     }
@@ -1420,6 +1425,28 @@ impl Demuxer for AsfDemuxer {
 
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+
+    fn keyframe_times(&self) -> Option<Vec<Duration>> {
+        if !(self.index_read || self.index_scanned) || self.index.is_empty() {
+            return None;
+        }
+        let mut times: Vec<Duration> = self
+            .index
+            .iter()
+            .filter(|e| e.time >= 0)
+            .map(|e| Duration::from_millis(e.time as u64))
+            .collect();
+        if times.is_empty() {
+            return None;
+        }
+        times.sort_unstable();
+        times.dedup();
+        Some(times)
+    }
+
+    fn refresh_growing(&mut self) -> Result<bool> {
+        self.reader.refresh_len()
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {

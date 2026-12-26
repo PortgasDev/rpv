@@ -73,6 +73,8 @@ pub struct FlvDemuxer {
     scanned_duration: bool,
     /// The file ended in the middle of a tag; nothing after it can be read.
     truncated: bool,
+    /// Set by `finalize_eof()` so a static truncated tail tag still emits its available bytes.
+    finalized: bool,
     /// The whole tag chain was scanned once to build the seek index.
     scanned_keyframes: bool,
     tag_scratch: Vec<u8>,
@@ -170,6 +172,7 @@ impl FlvDemuxer {
             keyframes: Vec::new(),
             scanned_duration: false,
             truncated: false,
+            finalized: false,
             scanned_keyframes: false,
             tag_scratch: Vec::new(),
             meta_width: 0,
@@ -300,8 +303,19 @@ impl FlvDemuxer {
             return Ok(());
         }
         if self.position >= self.input.len || self.input.len - self.position < TAG_HEADER {
-            self.position = self.input.len;
-            return Ok(());
+            if self.input.is_file()
+                && self.input.refresh_len()?
+                && self.input.len - self.position >= TAG_HEADER
+            {
+                // New bytes completed the header; continue parsing below.
+            } else {
+                // Leave `self.position` intact so a growing file resumes at this exact tag header.
+                if !self.input.is_file() {
+                    self.position = self.input.len;
+                }
+                self.truncated = true;
+                return Ok(());
+            }
         }
         let tag_start = self.position;
         let header = self
@@ -311,6 +325,18 @@ impl FlvDemuxer {
         let size = u24(&header[1..4]) as u64;
         let dts = u24(&header[4..7]) as i64 | ((header[7] as i64) << 24);
         let body_at = self.position + TAG_HEADER;
+        if body_at.saturating_add(size) > self.input.len
+            && self.input.is_file()
+            && !self.finalized
+            && size <= rpv_core::container::MAX_ELEMENT
+        {
+            let _ = self.input.refresh_len()?;
+            if body_at.saturating_add(size) > self.input.len {
+                self.position = tag_start;
+                self.truncated = true;
+                return Ok(());
+            }
+        }
         let available = size.min(self.input.len - body_at);
         self.position = body_at
             .saturating_add(size)
@@ -396,6 +422,8 @@ impl FlvDemuxer {
         }
         let valid = times.iter().zip(&positions).all(|(&time, &position)| {
             time.is_finite()
+                && time >= 0.0
+                && time * 1000.0 <= i64::MAX as f64
                 && position.is_finite()
                 && position >= tag_end as f64
                 && position < self.input.len as f64
@@ -403,11 +431,12 @@ impl FlvDemuxer {
         if !valid {
             return;
         }
+        // `onMetaData.keyframes.times` is in seconds (FLV spec / FFmpeg); Keyframe.time is ms.
         let mut entries: Vec<Keyframe> = times
             .iter()
             .zip(&positions)
             .map(|(&time, &position)| Keyframe {
-                time: time as i64,
+                time: (time * 1000.0).round() as i64,
                 position: position as u64,
             })
             .collect();
@@ -930,6 +959,39 @@ impl Demuxer for FlvDemuxer {
         self.duration
     }
 
+    fn keyframe_times(&self) -> Option<Vec<Duration>> {
+        if !self.scanned_keyframes || self.keyframes.is_empty() {
+            return None;
+        }
+        let mut times: Vec<Duration> = self
+            .keyframes
+            .iter()
+            .filter(|k| k.time >= 0)
+            .map(|k| Duration::from_millis(k.time as u64))
+            .collect();
+        if times.is_empty() {
+            return None;
+        }
+        times.sort_unstable();
+        times.dedup();
+        Some(times)
+    }
+
+    fn refresh_growing(&mut self) -> Result<bool> {
+        if !self.input.refresh_len()? {
+            return Ok(false);
+        }
+        self.truncated = false;
+        self.finalized = false;
+        Ok(true)
+    }
+
+    fn finalize_eof(&mut self) -> Result<()> {
+        self.finalized = true;
+        self.truncated = false;
+        Ok(())
+    }
+
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         loop {
             if let Some(packet) = self.queue.pop_front() {
@@ -967,6 +1029,7 @@ impl Demuxer for FlvDemuxer {
             .map_or(self.data_start, |entry| entry.position);
         self.queue.clear();
         self.truncated = false;
+        self.finalized = false;
         self.position = position;
         Ok(())
     }

@@ -85,6 +85,7 @@ struct Queued {
 struct Cluster {
     end: u64,
     time: i64,
+    unknown: bool,
 }
 #[derive(Clone, Copy, Debug)]
 struct Cue {
@@ -115,6 +116,8 @@ pub struct MkvDemuxer {
     ordered_chapters: Option<Vec<OrderedChapter>>,
     segment_start: u64,
     segment_end: u64,
+    segment_unknown: bool,
+    segment_declared_end: Option<u64>,
     first_cluster: u64,
     /// Cues filtered to the seek track, sorted by timestamp.
     cues: Vec<Cue>,
@@ -180,6 +183,15 @@ impl MkvDemuxer {
     }
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::parse_inner(Input::memory(bytes), false)
+    }
+    /// True when the segment tail is open-ended or exceeds the current file length.
+    fn may_grow_tail(&self) -> bool {
+        self.input.is_file()
+            && self.segment_end == self.input.len
+            && (self.segment_unknown
+                || self
+                    .segment_declared_end
+                    .is_some_and(|declared| declared > self.input.len))
     }
     /// Current byte offset where the next unread cluster or block starts.
     pub fn byte_position(&self) -> u64 {
@@ -474,15 +486,28 @@ impl MkvDemuxer {
         }
         let mut at = head.end;
         // A Segment declared larger than the file (download cut short) is read up to the end.
-        let segment = loop {
-            let (e, _) = header(&mut input, at, len)?;
+        let (segment, seg_truncated) = loop {
+            let (e, tr) = header(&mut input, at, len)?;
             if e.id == SEGMENT {
-                break e;
+                break (e, tr);
             }
             if e.unknown || e.end <= at {
                 return Err(invalid("missing Segment"));
             }
             at = e.end;
+        };
+        let segment_declared_end = if seg_truncated {
+            let hdr = input.read_slice(at, (len - at).min(16) as usize)?;
+            let mut cur = 0usize;
+            if vint(hdr, &mut cur, true).is_ok() {
+                vint(hdr, &mut cur, false)
+                    .ok()
+                    .and_then(|(sz, _)| segment.data.checked_add(sz))
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let mut this = Self {
             input,
@@ -496,6 +521,8 @@ impl MkvDemuxer {
             ordered_chapters: None,
             segment_start: segment.data,
             segment_end: segment.end,
+            segment_unknown: segment.unknown,
+            segment_declared_end,
             first_cluster: segment.end,
             cues: vec![],
             index: None,
@@ -1388,6 +1415,7 @@ impl MkvDemuxer {
                 Cluster {
                     end: ce.end,
                     time: cluster_time,
+                    unknown: ce.unknown,
                 },
                 block_at,
             ));
@@ -1419,6 +1447,7 @@ impl MkvDemuxer {
                             Cluster {
                                 end: ce.end,
                                 time: cluster_time,
+                                unknown: ce.unknown,
                             },
                             at,
                         ));
@@ -1695,6 +1724,26 @@ impl Demuxer for MkvDemuxer {
             .collect();
         (!times.is_empty()).then_some(times)
     }
+    fn refresh_growing(&mut self) -> Result<bool> {
+        if !self.input.refresh_len()? {
+            return Ok(false);
+        }
+        let old_end = self.segment_end;
+        let new_end = self
+            .segment_declared_end
+            .map_or(self.input.len, |declared| declared.min(self.input.len));
+        if new_end <= old_end {
+            return Ok(false);
+        }
+        self.segment_end = new_end;
+        if let Some(cluster) = self.cluster.as_mut()
+            && (cluster.unknown || cluster.end == old_end)
+        {
+            cluster.end = new_end;
+            self.top = new_end;
+        }
+        Ok(true)
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         self.tracks
             .iter()
@@ -1764,16 +1813,27 @@ impl Demuxer for MkvDemuxer {
                     return Ok(None);
                 }
                 match header(&mut self.input, self.top, self.segment_end) {
-                    Ok((e, _)) if e.id == CLUSTER => {
+                    Ok((e, truncated)) if e.id == CLUSTER => {
+                        if truncated && self.may_grow_tail() {
+                            // Keep `self.top` at the incomplete Cluster header so refresh_growing resumes here.
+                            return Ok(None);
+                        }
                         self.cluster = Some(Cluster {
                             end: e.end,
                             time: 0,
+                            unknown: e.unknown,
                         });
                         self.cursor = e.data;
                         self.top = e.end;
                     }
+                    Ok((_, truncated)) if truncated && self.may_grow_tail() => {
+                        return Ok(None);
+                    }
                     Ok((e, _)) if !e.unknown => self.top = e.end,
                     Ok((e, _)) => self.resync(e.data),
+                    Err(_) if self.may_grow_tail() && self.segment_end.saturating_sub(self.top) < 16 => {
+                        return Ok(None);
+                    }
                     Err(_) => self.resync(self.top + 1),
                 }
                 continue;
@@ -1790,6 +1850,9 @@ impl Demuxer for MkvDemuxer {
             }
             let (e, truncated) = match header(&mut self.input, at, cluster.end) {
                 Ok(h) => h,
+                Err(_) if self.may_grow_tail() && cluster.end == self.input.len && cluster.end.saturating_sub(at) < 16 => {
+                    return Ok(None);
+                }
                 Err(_) => {
                     self.resync(at + 1);
                     continue;
@@ -1800,6 +1863,10 @@ impl Demuxer for MkvDemuxer {
                 self.cluster = None;
                 self.top = at;
                 continue;
+            }
+            if truncated && self.may_grow_tail() && cluster.end == self.input.len {
+                // Preserve `self.cursor` at the partially written block until more bytes arrive.
+                return Ok(None);
             }
             if truncated || e.unknown {
                 self.resync(e.data);

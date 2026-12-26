@@ -242,6 +242,15 @@ pub trait Demuxer: Send {
     fn keyframe_times(&self) -> Option<Vec<std::time::Duration>> {
         None
     }
+    /// Re-checks the underlying file size for growing recordings; returns `Ok(true)` when new
+    /// bytes became available past the previous EOF boundary.
+    fn refresh_growing(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Flushes any streaming tail buffers (e.g. TS PES state) once EOF is confirmed final.
+    fn finalize_eof(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
