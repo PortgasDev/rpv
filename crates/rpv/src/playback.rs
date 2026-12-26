@@ -438,17 +438,25 @@ pub(super) struct Decoder {
     /// The pause state a seek in progress gives back at its end.
     seek_paused: Option<bool>,
     pub subtitle_index: Option<u32>,
+    pub secondary_subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
     discard_audio_before: Option<f64>,
     pub subtitle_cues: Vec<crate::subtitle::Cue>,
     cues_version: u64,
+    pub secondary_subtitle_cues: Vec<crate::subtitle::Cue>,
+    secondary_cues_version: u64,
     subtitle_decoder: Option<(u32, crate::subtitle_decode::SubtitleDecoder)>,
+    secondary_subtitle_decoder: Option<(u32, crate::subtitle_decode::SubtitleDecoder)>,
     subtitle_source: Option<std::path::PathBuf>,
     subtitle_lookback_demux: Option<rpv_mkv::MkvDemuxer>,
     subtitle_reader: Option<crate::subtitle_decode::SubtitleReader>,
+    secondary_subtitle_reader: Option<crate::subtitle_decode::SubtitleReader>,
     subtitle_lookback_end: Option<u64>,
+    secondary_subtitle_lookback_end: Option<u64>,
     subtitle_pending: VecDeque<(Packet, Option<Vec<u8>>)>,
+    secondary_subtitle_pending: VecDeque<(Packet, Option<Vec<u8>>)>,
     subtitle_demux_deferred: VecDeque<(Packet, Option<Vec<u8>>)>,
+    secondary_subtitle_demux_deferred: VecDeque<(Packet, Option<Vec<u8>>)>,
     pub(super) cancel: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(super) cancel_epoch: u64,
     demux_horizon: f64,
@@ -590,13 +598,20 @@ impl Decoder {
             discard_audio_before: None,
             subtitle_cues: vec![],
             cues_version: 0,
+            secondary_subtitle_cues: vec![],
+            secondary_cues_version: 0,
             subtitle_decoder: None,
+            secondary_subtitle_decoder: None,
             subtitle_source,
             subtitle_lookback_demux: None,
             subtitle_reader: None,
+            secondary_subtitle_reader: None,
             subtitle_lookback_end: None,
+            secondary_subtitle_lookback_end: None,
             subtitle_pending: VecDeque::new(),
+            secondary_subtitle_pending: VecDeque::new(),
             subtitle_demux_deferred: VecDeque::new(),
+            secondary_subtitle_demux_deferred: VecDeque::new(),
             cancel: None,
             cancel_epoch: 0,
             demux_horizon: 0.0,
@@ -608,6 +623,7 @@ impl Decoder {
             sidecar,
             sidecar_paths,
             subtitle_index,
+            secondary_subtitle_index: None,
             subtitles_visible: true,
             audio,
             audio_decoder,
@@ -931,6 +947,246 @@ impl Decoder {
         if self.subtitle_cues.len() != count {
             self.cues_version = self.cues_version.wrapping_add(1);
         }
+        let sec_count = self.secondary_subtitle_cues.len();
+        crate::subtitle::prune(&mut self.secondary_subtitle_cues, time);
+        if self.secondary_subtitle_cues.len() != sec_count {
+            self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        }
+    }
+    fn clear_secondary_subtitle_state(&mut self) {
+        if !self.secondary_subtitle_cues.is_empty() {
+            self.secondary_subtitle_cues.clear();
+            self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        }
+        self.secondary_subtitle_decoder = None;
+        self.secondary_subtitle_reader = None;
+        self.secondary_subtitle_pending.clear();
+        self.secondary_subtitle_demux_deferred.clear();
+        self.secondary_subtitle_lookback_end = None;
+    }
+    fn decode_secondary_subtitle_packet(
+        &mut self,
+        packet: &Packet,
+        addition: Option<&[u8]>,
+        time: f64,
+    ) {
+        let Some(stream) = self
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.index == packet.stream)
+        else {
+            return;
+        };
+        if self
+            .secondary_subtitle_decoder
+            .as_ref()
+            .is_none_or(|(index, _)| *index != stream.index)
+        {
+            self.secondary_subtitle_decoder = Some((
+                stream.index,
+                crate::subtitle_decode::SubtitleDecoder::new(stream),
+            ));
+        }
+        let webm = self.demux.is_webm_subtitle(stream.index);
+        let cue = self
+            .secondary_subtitle_decoder
+            .as_mut()
+            .unwrap()
+            .1
+            .decode_with_side(stream, packet, addition, webm);
+        if let Some(cue) = cue {
+            crate::subtitle::push_cue(&mut self.secondary_subtitle_cues, cue, time);
+            self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        }
+    }
+    fn recover_secondary_subtitles_before(
+        &mut self,
+        index: u32,
+        time: f64,
+        end_byte: u64,
+        cancel: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    ) -> Result<crate::subtitle_decode::SubtitleRecovery> {
+        let Some(path) = self.subtitle_source.as_deref() else {
+            return Err(Error::Invalid("missing subtitle lookback source".into()));
+        };
+        if self.subtitle_lookback_demux.is_none() {
+            self.subtitle_lookback_demux = Some(rpv_mkv::MkvDemuxer::open_subtitle_only(path)?);
+        }
+        let result = crate::subtitle_decode::SubtitleReader::recover_before_with_demux(
+            self.subtitle_lookback_demux.as_mut().unwrap(),
+            index,
+            time,
+            end_byte,
+            &mut self.secondary_subtitle_cues,
+            cancel,
+        );
+        if result.is_err() {
+            self.subtitle_lookback_demux = None;
+        }
+        result
+    }
+    /// Switches the secondary subtitle track live at `time` without seeking video/audio.
+    /// Returns `Ok(false)` when live recovery isn't supported for `index`.
+    pub(crate) fn switch_secondary_subtitle_live(
+        &mut self,
+        index: Option<u32>,
+        time: f64,
+    ) -> Result<bool> {
+        let target = index.filter(|&idx| Some(idx) != self.subtitle_index);
+        let end_byte = if target.is_some() {
+            if self.subtitle_source.is_none() {
+                return Ok(false);
+            }
+            let Some(pos) = self.demux.stream_byte_position() else {
+                return Ok(false);
+            };
+            Some(pos)
+        } else {
+            None
+        };
+        self.choose_secondary_subtitle(target)?;
+        self.secondary_subtitle_cues.clear();
+        self.secondary_subtitle_decoder = None;
+        self.secondary_subtitle_reader = None;
+        self.secondary_subtitle_pending.clear();
+        self.secondary_subtitle_demux_deferred.clear();
+        self.secondary_subtitle_lookback_end = None;
+        self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        if let (Some(idx), Some(end_byte)) = (target, end_byte) {
+            let cancel = self.cancel.as_ref().map(|c| (c.clone(), self.cancel_epoch));
+            if cancel
+                .as_ref()
+                .is_none_or(|(c, epoch)| c.load(std::sync::atomic::Ordering::Acquire) == *epoch)
+            {
+                match self.recover_secondary_subtitles_before(idx, time, end_byte, cancel) {
+                    Ok(rec) => {
+                        self.secondary_subtitle_decoder = Some((idx, rec.decoder));
+                        self.secondary_subtitle_pending.extend(rec.future);
+                    }
+                    Err(error) => eprintln!("rpv: secondary subtitle recovery: {error}"),
+                }
+            }
+        }
+        self.drain_pending_secondary_subtitles(time);
+        self.prune_subtitles(time);
+        Ok(true)
+    }
+    fn maybe_recover_secondary_subtitles(&mut self, time: f64) {
+        let Some(end_byte) = self.secondary_subtitle_lookback_end else {
+            return;
+        };
+        self.secondary_subtitle_lookback_end = None;
+        let Some(index) = self.secondary_subtitle_index else {
+            self.secondary_subtitle_demux_deferred.clear();
+            return;
+        };
+        if self.subtitle_source.is_none() {
+            self.secondary_subtitle_demux_deferred.clear();
+            return;
+        }
+        let cancel = self.cancel.as_ref().map(|c| (c.clone(), self.cancel_epoch));
+        if cancel
+            .as_ref()
+            .is_some_and(|(c, epoch)| c.load(std::sync::atomic::Ordering::Acquire) != *epoch)
+        {
+            self.secondary_subtitle_demux_deferred.clear();
+            return;
+        }
+        match self.recover_secondary_subtitles_before(index, time, end_byte, cancel) {
+            Ok(rec) => {
+                self.secondary_subtitle_decoder = Some((index, rec.decoder));
+                if rec.changed {
+                    self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+                }
+                self.secondary_subtitle_pending.extend(rec.future);
+                self.secondary_subtitle_pending
+                    .extend(self.secondary_subtitle_demux_deferred.drain(..));
+            }
+            Err(error) => {
+                eprintln!("rpv: secondary subtitle recovery: {error}");
+                self.secondary_subtitle_pending
+                    .extend(self.secondary_subtitle_demux_deferred.drain(..));
+            }
+        }
+    }
+    fn drain_pending_secondary_subtitles(&mut self, time: f64) {
+        if self.secondary_subtitle_pending.is_empty() {
+            return;
+        }
+        let Some(index) = self.secondary_subtitle_index else {
+            self.secondary_subtitle_pending.clear();
+            return;
+        };
+        let Some(tb) = self
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.index == index)
+            .map(|s| s.time_base)
+        else {
+            self.secondary_subtitle_pending.clear();
+            return;
+        };
+        let ahead = time + 0.2;
+        let mut remaining = VecDeque::new();
+        while let Some((packet, addition)) = self.secondary_subtitle_pending.pop_front() {
+            if packet.stream != index {
+                continue;
+            }
+            if packet.pts.is_some_and(|pts| seconds(pts, tb) > ahead) {
+                remaining.push_back((packet, addition));
+                continue;
+            }
+            self.decode_secondary_subtitle_packet(&packet, addition.as_deref(), time);
+        }
+        self.secondary_subtitle_pending = remaining;
+    }
+    fn poll_stalled_secondary_subtitle_fallback(
+        &mut self,
+        time: f64,
+        output_stalled: bool,
+        blocked: bool,
+    ) {
+        let (Some(path), Some(index)) = (&self.subtitle_source, self.secondary_subtitle_index)
+        else {
+            return;
+        };
+        let stalled = !self.demux_eof
+            && (self.eof || (output_stalled && blocked && time > self.demux_horizon + 1.5));
+        if self.secondary_subtitle_reader.is_none() && !stalled {
+            return;
+        }
+        if self
+            .secondary_subtitle_reader
+            .as_ref()
+            .is_none_or(|r| r.index() != index)
+        {
+            match crate::subtitle_decode::SubtitleReader::open_at(path, index, time) {
+                Ok(reader) => {
+                    self.secondary_subtitle_reader = Some(reader);
+                    self.secondary_subtitle_pending.clear();
+                    if !self.secondary_subtitle_cues.is_empty() {
+                        self.secondary_subtitle_cues.clear();
+                        self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("rpv: secondary subtitle recovery: {error}");
+                    return;
+                }
+            }
+        }
+        match self
+            .secondary_subtitle_reader
+            .as_mut()
+            .unwrap()
+            .read_until(time, &mut self.secondary_subtitle_cues)
+        {
+            Ok(true) => self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1),
+            Ok(false) => (),
+            Err(error) => eprintln!("rpv: secondary subtitle recovery: {error}"),
+        }
     }
     /// `pump` that also returns, false, at `until` once it has read a packet; true when done.
     /// A presenting pump is done once it holds a 0.25 s reserve past `time`; a `landing` one
@@ -956,9 +1212,13 @@ impl Decoder {
         // before landing (cancellably on quit or newer seek).
         if until.is_none() || self.current.is_some() {
             self.maybe_recover_subtitles(time);
+            self.maybe_recover_secondary_subtitles(time);
         }
         if self.subtitle_lookback_end.is_none() {
             self.drain_pending_subtitles(time);
+        }
+        if self.secondary_subtitle_lookback_end.is_none() {
+            self.drain_pending_secondary_subtitles(time);
         }
         loop {
             self.prune_subtitles(time);
@@ -1028,6 +1288,9 @@ impl Decoder {
                 self.maybe_recover_subtitles(time);
                 self.drain_pending_subtitles(time);
                 self.poll_stalled_subtitle_fallback(time, output_stalled, !read);
+                self.maybe_recover_secondary_subtitles(time);
+                self.drain_pending_secondary_subtitles(time);
+                self.poll_stalled_secondary_subtitle_fallback(time, output_stalled, !read);
                 self.prune_subtitles(time);
                 return Ok(true);
             }
@@ -1090,6 +1353,35 @@ impl Decoder {
                                 self.subtitle_pending.push_back((packet, addition));
                             } else {
                                 self.decode_subtitle_packet(&packet, addition.as_deref(), time);
+                            }
+                        }
+                    } else if Some(packet.stream) == self.secondary_subtitle_index {
+                        if self.secondary_subtitle_reader.is_some() {
+                            continue;
+                        }
+                        let addition = self.demux.packet_block_addition(1).map(|b| b.to_vec());
+                        if self.secondary_subtitle_lookback_end.is_some() {
+                            self.secondary_subtitle_demux_deferred
+                                .push_back((packet, addition));
+                        } else {
+                            let tb = self
+                                .demux
+                                .streams()
+                                .iter()
+                                .find(|s| s.index == packet.stream)
+                                .map(|s| s.time_base);
+                            let future = tb.is_some_and(|tb| {
+                                packet.pts.is_some_and(|pts| seconds(pts, tb) > time + 0.2)
+                            });
+                            if future {
+                                self.secondary_subtitle_pending
+                                    .push_back((packet, addition));
+                            } else {
+                                self.decode_secondary_subtitle_packet(
+                                    &packet,
+                                    addition.as_deref(),
+                                    time,
+                                );
                             }
                         }
                     }
@@ -1453,6 +1745,14 @@ impl Decoder {
         self.subtitle_reader = None;
         self.subtitle_pending.clear();
         self.subtitle_demux_deferred.clear();
+        if !self.secondary_subtitle_cues.is_empty() {
+            self.secondary_subtitle_cues.clear();
+            self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        }
+        self.secondary_subtitle_decoder = None;
+        self.secondary_subtitle_reader = None;
+        self.secondary_subtitle_pending.clear();
+        self.secondary_subtitle_demux_deferred.clear();
         self.demux_horizon = 0.0;
         self.demux_eof = false;
         self.demux_finalized = false;
@@ -1460,6 +1760,12 @@ impl Decoder {
         self.waiting_for_growth = false;
         self.subtitle_lookback_end =
             if self.subtitle_source.is_some() && self.subtitle_index.is_some() {
+                self.demux.stream_byte_position()
+            } else {
+                None
+            };
+        self.secondary_subtitle_lookback_end =
+            if self.subtitle_source.is_some() && self.secondary_subtitle_index.is_some() {
                 self.demux.stream_byte_position()
             } else {
                 None
@@ -1603,6 +1909,30 @@ impl Decoder {
             return Err(Error::Invalid("subtitle stream index".into()));
         }
         self.subtitle_index = index;
+        if index.is_some() && index == self.secondary_subtitle_index {
+            self.secondary_subtitle_index = None;
+            self.clear_secondary_subtitle_state();
+        }
+        Ok(())
+    }
+    /// Shows `index` as the secondary subtitle stream, or none, from the next seek on.
+    /// Rejects invalid stream indices; clears secondary if it matches the active primary.
+    pub(crate) fn choose_secondary_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        if let Some(index) = index
+            && !self
+                .demux
+                .streams()
+                .iter()
+                .any(|s| s.index == index && s.kind == StreamKind::Subtitle)
+        {
+            return Err(Error::Invalid("subtitle stream index".into()));
+        }
+        if index.is_some() && index == self.subtitle_index {
+            self.secondary_subtitle_index = None;
+            self.clear_secondary_subtitle_state();
+        } else {
+            self.secondary_subtitle_index = index;
+        }
         Ok(())
     }
 }

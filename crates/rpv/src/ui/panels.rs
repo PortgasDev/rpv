@@ -1359,33 +1359,58 @@ pub(super) fn tracks_one(
     } else {
         0.0
     };
-    let mut rows = Rows::new_scrolled(
-        p,
-        list_top,
-        list_bottom,
-        state.scroll.clamp(0.0, max_scroll),
-    );
+    let selectable_subs = if audio {
+        0
+    } else {
+        items
+            .iter()
+            .filter(|t| t.id.is_some() || t.external)
+            .count()
+    };
+    let show_secondary = !audio && selectable_subs >= 2;
+    let pill_size = p.f(34.0, 22.0);
+    let pill_gap = p.f(16.0, 10.0);
+    let pill_hit_w = super::layout::secondary_pill_metrics(density, pill_size).3;
+    let pill_reserve = if show_secondary {
+        pill_hit_w + pill_gap
+    } else {
+        0.0
+    };
+    let scroll_dy = state.scroll.clamp(0.0, max_scroll);
+    let mut rows = Rows::new_scrolled(p, list_top, list_bottom, scroll_dy);
     let mut y = list_top;
     for item in items {
         let height = entry(item);
         let action = super::layout::pick(item, audio);
-        let rect = p.rect(left - dot_x, y - gap / 2.0, right, y + height + gap / 2.0);
-        let (name_alpha, detail_alpha) = if item.active {
+        let has_pill = show_secondary && !item.active && (item.id.is_some() || item.external);
+        let rect_right = if has_pill { right - pill_hit_w } else { right };
+        let rect = p.rect(left - dot_x, y - gap / 2.0, rect_right, y + height + gap / 2.0);
+        let (name_alpha, detail_alpha) = if item.active || item.secondary {
             (1.0, DIM)
         } else if rows.hovered(state, rect) {
             (DIM, SOFT)
         } else {
             (FAINT, FAINT)
         };
-        if item.active {
+        if item.active || item.secondary {
             let at = y + name_style.size * 0.452 + 0.01 * name_style.size + mark / 2.0;
-            dot(p, left - dot_x + mark / 2.0, at, mark, white(1.0));
+            let dot_color = if item.active {
+                white(1.0)
+            } else {
+                rgba(245, 194, 96, 1.0)
+            };
+            dot(p, left - dot_x + mark / 2.0, at, mark, dot_color);
         }
+        let row_room = if show_secondary && !item.active && (item.id.is_some() || item.external) {
+            (right - left - pill_reserve).max(0.0)
+        } else {
+            right - left
+        };
         let style = TextStyle {
             color: white(name_alpha),
             ..name_style
         };
-        let name = fit(&item.name, &style, right - left, measure);
+        let name = fit(&item.name, &style, row_room, measure);
         let mut baseline = baseline_in(y, 1.02 * style.size, style.size);
         p.text(style, &name, left, baseline, 0.0);
         if let Some(detail) = &item.detail {
@@ -1393,13 +1418,32 @@ pub(super) fn tracks_one(
                 color: white(detail_alpha),
                 ..detail_style
             };
-            let detail = fit(detail, &style, right - left, measure);
+            let detail = fit(detail, &style, row_room, measure);
             let line_top = y + 1.02 * name_style.size + detail_gap;
             baseline = baseline_in(line_top, 1.3 * style.size, style.size);
             p.text(style, &detail, left, baseline, 0.0);
         }
         if let Some(action) = action {
             p.hits.push(HitRect { rect, action });
+        }
+        if show_secondary
+            && !item.active
+            && (item.id.is_some() || item.external)
+            && let Some((pill_hit, _)) = super::layout::draw_secondary_pill(
+                p,
+                item,
+                (
+                    right,
+                    y + name_style.size * 0.452 + 0.01 * name_style.size + mark / 2.0,
+                    pill_size,
+                    scroll_dy,
+                ),
+                state.hover,
+                Some((list_top, list_bottom)),
+                measure,
+            )
+        {
+            p.hits.push(pill_hit);
         }
         rows.end(p, y, baseline, y + height);
         y += height + gap;

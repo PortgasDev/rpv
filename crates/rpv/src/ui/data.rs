@@ -91,6 +91,8 @@ pub struct TrackItem {
     /// What tells tracks of one language apart: "Forçada", "Álamo AC3 2.0".
     pub detail: Option<String>,
     pub active: bool,
+    /// Currently shown as the simultaneous secondary subtitle (amber dot / "2" pill).
+    pub secondary: bool,
     /// The subtitle file beside the video ("Arquivo externo").
     pub external: bool,
 }
@@ -420,10 +422,12 @@ pub fn time_text(seconds: f64, like: Option<f64>) -> String {
 pub use super::text::language_name;
 use super::text::{Msg, UiLang};
 
-/// "Português · Português": the active audio and subtitle, by language, else by track title.
+/// "Português · Português" (or "Português · Português + English" with a secondary subtitle):
+/// the active audio and subtitle(s), by language, else by track title.
 pub fn tracks_text(
     audio: Option<(&Option<String>, &Option<String>)>,
     subtitle: Option<(&Option<String>, &Option<String>)>,
+    secondary_subtitle: Option<(&Option<String>, &Option<String>)>,
     lang: UiLang,
 ) -> String {
     let name = |(language, title): (&Option<String>, &Option<String>)| {
@@ -433,9 +437,15 @@ pub fn tracks_text(
             .or_else(|| title.clone())
     };
     let audio = audio.and_then(name);
-    let subtitle = match subtitle {
+    let primary = match subtitle {
         Some(track) => name(track).or_else(|| Some(Msg::Subtitles.text(lang).to_owned())),
         None => Some(Msg::NoSubtitles.text(lang).to_owned()),
+    };
+    let subtitle = match (primary, secondary_subtitle.map(name)) {
+        (Some(p), Some(Some(s))) => Some(format!("{p} + {s}")),
+        (Some(p), Some(None)) => Some(format!("{p} + {}", Msg::SecondarySubtitle.text(lang))),
+        (p, None) => p,
+        (None, Some(s)) => s,
     };
     [audio, subtitle]
         .into_iter()
@@ -477,6 +487,8 @@ pub enum Notice {
     AudioFallback,
     /// The subtitle now shown, or "Sem legenda" (`j`, `v`).
     Subtitle,
+    /// The secondary subtitle now shown, or "Sem legenda secundária" (`Alt+J`).
+    SecondarySubtitle,
     /// A jump of this many seconds (the arrows).
     Seek(i32),
     /// A changed setting could not be written to `rpv.conf`.
@@ -917,12 +929,15 @@ pub fn sidecar_label(
 /// Languages in `prefs` come first in that order, the rest alphabetically. Subtitles start with
 /// discovered external sidecar files (`sidecars`: `(name, detail, active)`) and end with
 /// "Sem legenda", active when no subtitle shows.
+#[allow(clippy::too_many_arguments)]
 pub fn track_items(
     streams: &[rpv_core::StreamInfo],
     kind: rpv_core::StreamKind,
     active: Option<u32>,
+    secondary_active: Option<u32>,
     prefs: &[String],
     sidecars: &[(String, Option<String>, bool)],
+    secondary_sidecar: Option<usize>,
     lang: UiLang,
 ) -> Vec<TrackItem> {
     let any_sidecar_active = subtitle_sidecar_active(kind, sidecars);
@@ -988,6 +1003,7 @@ pub fn track_items(
                 name,
                 detail,
                 active: active == Some(s.index) && !any_sidecar_active,
+                secondary: subtitle && secondary_active == Some(s.index) && secondary_sidecar.is_none(),
                 external: false,
             };
             (rank, item)
@@ -1034,6 +1050,7 @@ pub fn track_items(
                     name: name.clone(),
                     detail: detail.clone(),
                     active: *shown,
+                    secondary: secondary_sidecar == Some(idx),
                     external: true,
                 },
             );
@@ -1043,6 +1060,7 @@ pub fn track_items(
             name: Msg::NoSubtitles.text(lang).to_owned(),
             detail: None,
             active: active.is_none() && !any_sidecar_active,
+            secondary: false,
             external: false,
         });
     }
@@ -1696,19 +1714,19 @@ mod tests {
         let (por, jpn, none) = (Some("por".to_owned()), Some("jpn".to_owned()), None);
         let title = Some("Dekinai".to_owned());
         assert_eq!(
-            tracks_text(Some((&por, &none)), Some((&por, &title)), UiLang::Pt),
+            tracks_text(Some((&por, &none)), Some((&por, &title)), None, UiLang::Pt),
             "Português · Português"
         );
         assert_eq!(
-            tracks_text(Some((&jpn, &none)), None, UiLang::Pt),
+            tracks_text(Some((&jpn, &none)), None, None, UiLang::Pt),
             "Japonês · Sem legenda"
         );
         assert_eq!(
-            tracks_text(None, Some((&none, &title)), UiLang::Pt),
+            tracks_text(None, Some((&none, &title)), None, UiLang::Pt),
             "Dekinai"
         );
         assert_eq!(
-            tracks_text(None, Some((&none, &none)), UiLang::Pt),
+            tracks_text(None, Some((&none, &none)), None, UiLang::Pt),
             "Legenda"
         );
     }
@@ -1883,8 +1901,10 @@ mod tests {
                 &streams,
                 StreamKind::Audio,
                 Some(1),
+                None,
                 &["por".into()],
                 &[],
+                None,
                 UiLang::Pt
             ),
             fixture.audio
@@ -1894,13 +1914,15 @@ mod tests {
                 &streams,
                 StreamKind::Subtitle,
                 Some(3),
+                None,
                 &["por".into()],
                 &[],
+                None,
                 UiLang::Pt
             ),
             fixture.subtitles
         );
-        let off = track_items(&streams, StreamKind::Subtitle, None, &[], &[], UiLang::Pt);
+        let off = track_items(&streams, StreamKind::Subtitle, None, None, &[], &[], None, UiLang::Pt);
         assert_eq!(
             off.iter()
                 .filter(|t| t.active)
@@ -1916,7 +1938,7 @@ mod tests {
             None,
             None,
         )];
-        let items = track_items(&bare, StreamKind::Audio, None, &[], &[], UiLang::Pt);
+        let items = track_items(&bare, StreamKind::Audio, None, None, &[], &[], None, UiLang::Pt);
         assert_eq!(items[0].name, "Faixa 1");
         assert_eq!(items[0].detail.as_deref(), Some("Opus 2.0"));
         assert!(!items[0].active);
@@ -2191,8 +2213,10 @@ mod tests {
             &[und_unnamed, und_titled.clone(), und_forced_title],
             rpv_core::StreamKind::Subtitle,
             None,
+            None,
             &[],
             &[],
+            None,
             UiLang::Pt,
         );
         let find = |id| und_items.iter().find(|it| it.id == Some(id)).unwrap();
@@ -2213,8 +2237,10 @@ mod tests {
             &[und_titled],
             rpv_core::StreamKind::Subtitle,
             Some(11),
+            None,
             &[],
             &sidecars,
+            None,
             UiLang::Pt,
         );
         assert_eq!(with_ext.len(), 5);
@@ -2253,11 +2279,11 @@ mod tests {
     fn data_texts_follow_the_interface_language() {
         let (por, jpn, none) = (Some("por".to_owned()), Some("jpn".to_owned()), None);
         assert_eq!(
-            tracks_text(Some((&jpn, &none)), None, UiLang::En),
+            tracks_text(Some((&jpn, &none)), None, None, UiLang::En),
             "Japanese · No subtitles"
         );
         assert_eq!(
-            tracks_text(Some((&por, &none)), Some((&por, &none)), UiLang::Ja),
+            tracks_text(Some((&por, &none)), Some((&por, &none)), None, UiLang::Ja),
             "ポルトガル語 · ポルトガル語"
         );
         assert_eq!(Notice::seek_text(-60, UiLang::Zh), "\u{2212}1 分钟");
@@ -2457,6 +2483,57 @@ mod tests {
                 (out_hz - 82.5).abs() < 0.01,
                 "expected 82.5 Hz, got {out_hz}"
             );
+        }
+    }
+
+    #[test]
+    fn dual_tracks_text_and_track_items_mark_secondary_in_all_languages() {
+        let (por, eng, none) = (
+            Some("por".to_owned()),
+            Some("eng".to_owned()),
+            None::<String>,
+        );
+        assert_eq!(
+            tracks_text(
+                Some((&por, &none)),
+                Some((&por, &none)),
+                Some((&eng, &none)),
+                UiLang::Pt
+            ),
+            "Português · Português + Inglês"
+        );
+        assert_eq!(
+            tracks_text(
+                Some((&por, &none)),
+                Some((&por, &none)),
+                Some((&eng, &none)),
+                UiLang::En
+            ),
+            "Portuguese · Portuguese + English"
+        );
+        let streams = bokurano();
+        let items = track_items(
+            &streams,
+            rpv_core::StreamKind::Subtitle,
+            Some(3),
+            Some(4),
+            &["por".into()],
+            &[],
+            None,
+            UiLang::Pt,
+        );
+        assert!(items.iter().find(|t| t.id == Some(3)).unwrap().active);
+        assert!(!items.iter().find(|t| t.id == Some(3)).unwrap().secondary);
+        assert!(!items.iter().find(|t| t.id == Some(4)).unwrap().active);
+        assert!(items.iter().find(|t| t.id == Some(4)).unwrap().secondary);
+        assert!(!items.iter().find(|t| t.id.is_none()).unwrap().secondary);
+
+        let en_sec = Msg::HelpSubSecondary.text(UiLang::En);
+        let en_none = Msg::NoSecondarySubtitle.text(UiLang::En);
+        for lang in [UiLang::Pt, UiLang::Zh, UiLang::Ja] {
+            assert_ne!(Msg::HelpSubSecondary.text(lang), en_sec);
+            assert_ne!(Msg::NoSecondarySubtitle.text(lang), en_none);
+            assert_ne!(Msg::SecondarySubtitle.text(lang), Msg::SecondarySubtitle.text(UiLang::En));
         }
     }
 }

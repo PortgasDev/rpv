@@ -28,6 +28,7 @@ fn scene(id: u64) -> Arc<Scene> {
         video: [384, 288],
         shape: None,
         video_matrix: None,
+        secondary: None,
     })
 }
 #[test]
@@ -441,6 +442,7 @@ fn ruby_scene(text: &str, css: &str) -> Arc<Scene> {
         video: [1920, 1080],
         shape: None,
         video_matrix: None,
+        secondary: None,
     })
 }
 fn ruby_frame(

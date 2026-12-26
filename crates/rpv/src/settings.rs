@@ -154,6 +154,15 @@ pub enum SubPosition {
     Top,
 }
 
+impl SubPosition {
+    pub fn opposite(self) -> Self {
+        match self {
+            SubPosition::Bottom => SubPosition::Top,
+            SubPosition::Top => SubPosition::Bottom,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Preferred audio languages, first wins: `jpn,ja,por,pt`.

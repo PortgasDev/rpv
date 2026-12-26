@@ -131,6 +131,11 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         group: Group::AudioSubtitles,
+        keys: Keys::Fixed("Alt+J"),
+        label: Msg::HelpSubSecondary,
+    },
+    Shortcut {
+        group: Group::AudioSubtitles,
         keys: Keys::Fixed("Z / X / Shift+Z"),
         label: Msg::HelpSubDelay,
     },

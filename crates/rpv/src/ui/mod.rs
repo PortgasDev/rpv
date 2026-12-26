@@ -207,6 +207,7 @@ impl Screen {
             name: name.into(),
             detail: Some(detail.into()),
             active,
+            secondary: false,
             external: false,
         };
         let named = |code: &str| data::language_name(code, lang).unwrap_or_default();
@@ -240,7 +241,7 @@ impl Screen {
                     name: name.into(),
                 })
                 .collect(),
-            tracks: data::tracks_text(Some((&por, &None)), Some((&por, &None)), lang),
+            tracks: data::tracks_text(Some((&por, &None)), Some((&por, &None)), None, lang),
             volume: 65,
             muted: false,
             night_mode: false,
@@ -265,6 +266,7 @@ impl Screen {
                     name: Msg::NoSubtitles.text(lang).into(),
                     detail: None,
                     active: false,
+                    secondary: false,
                     external: false,
                 },
             ],

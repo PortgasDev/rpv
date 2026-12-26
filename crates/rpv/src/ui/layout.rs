@@ -81,6 +81,10 @@ pub enum Action {
     Subtitle(Option<u32>),
     /// Show the subtitle file beside the video (tracks panel).
     Sidecar(usize),
+    /// Toggle or set this embedded subtitle stream as the secondary subtitle (tracks panel).
+    SecondarySubtitle(Option<u32>),
+    /// Toggle or set this external subtitle file as the secondary subtitle (tracks panel).
+    SecondarySidecar(usize),
     /// Toggle Night Mode dynamic range compressor (tracks panel).
     ToggleNightMode,
     /// Anywhere outside an open panel and the controls: close the panel.
@@ -1340,6 +1344,102 @@ pub(super) fn pick(item: &TrackItem, audio: bool) -> Option<Action> {
     }
 }
 
+/// What clicking the `"2"` secondary pill (or right-clicking a subtitle row) does.
+pub(super) fn pick_secondary(item: &TrackItem) -> Option<Action> {
+    if item.external {
+        Some(Action::SecondarySidecar(item.id.unwrap_or(0) as usize))
+    } else if item.id.is_some() {
+        Some(Action::SecondarySubtitle(item.id))
+    } else {
+        None
+    }
+}
+
+pub(super) fn secondary_pill_metrics(density: f32, size: f32) -> (f32, f32, f32, f32, f32) {
+    let text_px = (size * 0.58).max(FLOOR_TEXT * density);
+    let h = size.max(text_px + 8.0 * density).max(22.0 * density);
+    let w = (h * 1.15).max(h + 4.0 * density);
+    let hit_w = w.max(FLOOR_TARGET * density);
+    let hit_h = h.max(FLOOR_TARGET * density);
+    (h, w, text_px, hit_w, hit_h)
+}
+
+pub(super) fn draw_secondary_pill(
+    p: &mut Page,
+    item: &TrackItem,
+    (right, center_y, size, scroll_dy): (f32, f32, f32, f32),
+    hover: Option<(f32, f32)>,
+    clip_y: Option<(f32, f32)>,
+    measure: &mut Measure,
+) -> Option<(HitRect, f32)> {
+    let action = pick_secondary(item)?;
+    let (h, w, text_px, hit_w, hit_h) = secondary_pill_metrics(p.density(), size);
+    let hit_rect = p.rect(
+        right - hit_w,
+        center_y - hit_h / 2.0,
+        right,
+        center_y + hit_h / 2.0,
+    );
+    let pill_cx = hit_rect.x as f32 + hit_rect.w as f32 / 2.0;
+    let pill_cy = hit_rect.y as f32 + hit_rect.h as f32 / 2.0;
+    let rect = p.rect(
+        pill_cx - w / 2.0,
+        pill_cy - h / 2.0,
+        pill_cx + w / 2.0,
+        pill_cy + h / 2.0,
+    );
+    let hovered = hover.is_some_and(|(hx, hy)| {
+        clip_y.is_none_or(|(top, bot)| hy >= top && hy <= bot)
+            && HitRect {
+                rect: hit_rect,
+                action,
+            }
+            .contains(hx, hy + scroll_dy)
+    });
+    let border = if item.secondary {
+        rgba(245, 194, 96, 0.95)
+    } else if hovered {
+        white(0.75)
+    } else {
+        white(0.28)
+    };
+    let fill = if item.secondary {
+        rgba(42, 34, 20, 0.96)
+    } else if hovered {
+        rgba(38, 40, 48, 0.94)
+    } else {
+        rgba(20, 21, 26, 0.92)
+    };
+    let radius = rect.h as f32 / 2.0;
+    p.shape(Shape::solid(rect, radius, border));
+    let inner = p.rect(
+        rect.x as f32 + 1.0,
+        rect.y as f32 + 1.0,
+        (rect.x + rect.w as i32) as f32 - 1.0,
+        (rect.y + rect.h as i32) as f32 - 1.0,
+    );
+    p.shape(Shape::solid(inner, (radius - 1.0).max(0.0), fill));
+    let text_color = if item.secondary {
+        rgba(245, 194, 96, 1.0)
+    } else if hovered {
+        white(1.0)
+    } else {
+        white(0.68)
+    };
+    let style = TextStyle::new(text_px, 500.0, text_color);
+    let tw = measure(&style, "2", 0.0);
+    let tx = rect.x as f32 + (rect.w as f32 - tw) / 2.0;
+    let ty = rect.y as f32 + (rect.h as f32 - style.size) / 2.0 + style.size * 0.80;
+    p.text(style, "2", tx, ty, 0.0);
+    Some((
+        HitRect {
+            rect: hit_rect,
+            action,
+        },
+        hit_w,
+    ))
+}
+
 /// `text` broken between words into at most `max` lines no wider than `room`; the last line
 /// takes the rest, cut with an ellipsis.
 pub(super) fn wrap_lines(
@@ -2179,6 +2279,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         Notice::Audio
         | Notice::AudioFallback
         | Notice::Subtitle
+        | Notice::SecondarySubtitle
         | Notice::Interp(_)
         | Notice::DolbyVisionProfile5 => {
             let (label, name, detail) = match notice {
@@ -2199,6 +2300,15 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     .text(p.lang),
                     None,
                 ),
+                Notice::SecondarySubtitle => {
+                    let active = data.subtitles.iter().find(|t| t.secondary);
+                    let name = active.map_or_else(
+                        || Msg::NoSecondarySubtitle.text(p.lang),
+                        |t| t.name.as_str(),
+                    );
+                    let detail = active.and_then(|t| t.detail.as_deref());
+                    (Msg::SecondarySubtitle.text(p.lang), name, detail)
+                }
                 _ => {
                     let (label, items, empty) = match notice {
                         Notice::Audio => (Msg::Audio, &data.audio, Msg::NoAudio),
@@ -2450,22 +2560,45 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
             top + p.v(baseline_in(0.0, 38.0, 38.0)),
             0.0,
         );
+        let selectable_subs = if audio {
+            0
+        } else {
+            items
+                .iter()
+                .filter(|t| t.id.is_some() || t.external)
+                .count()
+        };
+        let show_secondary = !audio && selectable_subs >= 2;
+        let pill_size = p.v(34.0);
+        let pill_gap = p.v(16.0);
+        let pill_hit_w = secondary_pill_metrics(p.density(), pill_size).3;
+        let pill_reserve = if show_secondary {
+            pill_hit_w + pill_gap
+        } else {
+            0.0
+        };
         let mut y = top + p.v(SHEET_HEAD);
         for (item, lines) in items.iter().zip(details) {
             let height = p.v(entry_height(lines.len()));
             let action = pick(item, audio);
+            let has_pill = show_secondary && !item.active && (item.id.is_some() || item.external);
+            let area_right = if has_pill {
+                left + column - pill_hit_w
+            } else {
+                left + column
+            };
             let area = HitRect {
                 rect: p.rect(
                     left - p.v(60.0),
                     y - p.v(ENTRY_GAP / 2.0),
-                    left + column,
+                    area_right,
                     y + height - p.v(ENTRY_GAP / 2.0),
                 ),
                 action: action.unwrap_or(Action::Inside),
             };
             let hovered = hover.is_some_and(|(x, y)| area.contains(x, y));
-            let (name_alpha, detail_alpha) = entry_alphas(item.active, hovered);
-            if item.active {
+            let (name_alpha, detail_alpha) = entry_alphas(item.active || item.secondary, hovered);
+            if item.active || item.secondary {
                 // `.it.act::before`: an 18 px dot 50 px left of the entry, 38 px down.
                 let dot = p.rect(
                     left - p.v(50.0),
@@ -2473,10 +2606,20 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
                     left - p.v(50.0) + p.v(18.0),
                     y + p.v(38.0) + p.v(18.0),
                 );
-                p.shape(Shape::solid(dot, dot.h as f32 / 2.0, white(1.0)));
+                let dot_color = if item.active {
+                    white(1.0)
+                } else {
+                    rgba(245, 194, 96, 1.0)
+                };
+                p.shape(Shape::solid(dot, dot.h as f32 / 2.0, dot_color));
             }
+            let row_room = if show_secondary && !item.active && (item.id.is_some() || item.external) {
+                (column - pill_reserve).max(0.0)
+            } else {
+                column
+            };
             let name_style = p.style(84.0, 350.0, white(name_alpha)).opsz(72.0);
-            let name = fit(&item.name, &name_style, column, measure);
+            let name = fit(&item.name, &name_style, row_room, measure);
             p.text(
                 name_style,
                 &name,
@@ -2497,6 +2640,20 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
             }
             if action.is_some() {
                 p.hits.push(area);
+            }
+            if show_secondary
+                && !item.active
+                && (item.id.is_some() || item.external)
+                && let Some((pill_hit, _)) = draw_secondary_pill(
+                    p,
+                    item,
+                    (left + column, y + p.v(47.0), pill_size, 0.0),
+                    hover,
+                    None,
+                    measure,
+                )
+            {
+                p.hits.push(pill_hit);
             }
             y += height;
         }
@@ -2624,21 +2781,44 @@ fn tracks_compact(
             let plain = p.style(HEAD, 400.0, white(DIM));
             p.text(plain, &format!(" · {count}"), x + width, baseline, 0.0);
         }
+        let selectable_subs = if audio {
+            0
+        } else {
+            items
+                .iter()
+                .filter(|t| t.id.is_some() || t.external)
+                .count()
+        };
+        let show_secondary = !audio && selectable_subs >= 2;
+        let pill_size = p.v(28.0);
+        let pill_gap = p.v(12.0);
+        let pill_hit_w = secondary_pill_metrics(p.density(), pill_size).3;
+        let pill_reserve = if show_secondary {
+            pill_hit_w + pill_gap
+        } else {
+            0.0
+        };
         let mut rows = super::panels::Rows::new_scrolled(p, list_top, bottom, dy);
         let mut y = list_top;
         for item in items.iter() {
             let action = pick(item, audio);
+            let has_pill = show_secondary && !item.active && (item.id.is_some() || item.external);
+            let area_right = if has_pill {
+                left + column - pill_hit_w
+            } else {
+                left + column
+            };
             let area = HitRect {
-                rect: p.rect(left - p.v(60.0), y, left + column, y + p.v(PITCH)),
+                rect: p.rect(left - p.v(60.0), y, area_right, y + p.v(PITCH)),
                 action: action.unwrap_or(Action::Inside),
             };
             // The mouse meets the row where scrolling moved it, only inside the visible viewport.
             let hovered = hover.is_some_and(|(hx, hy)| {
                 hy >= list_top && hy <= bottom && area.contains(hx, hy + dy)
             });
-            let (name_alpha, detail_alpha) = entry_alphas(item.active, hovered);
+            let (name_alpha, detail_alpha) = entry_alphas(item.active || item.secondary, hovered);
             let name_top = y + p.v((PITCH - NAME) / 2.0);
-            if item.active {
+            if item.active || item.secondary {
                 let size = p.v(10.0);
                 let mid = name_top + p.v(NAME * 0.55);
                 let dot = p.rect(
@@ -2647,17 +2827,29 @@ fn tracks_compact(
                     left - p.v(38.0) + size,
                     mid + size / 2.0,
                 );
-                p.shape(Shape::solid(dot, dot.h as f32 / 2.0, white(1.0)));
+                let dot_color = if item.active {
+                    white(1.0)
+                } else {
+                    rgba(245, 194, 96, 1.0)
+                };
+                p.shape(Shape::solid(dot, dot.h as f32 / 2.0, dot_color));
             }
+            let row_right = if show_secondary && !item.active && (item.id.is_some() || item.external)
+            {
+                left + column - pill_reserve
+            } else {
+                left + column
+            };
+            let row_room = (row_right - left).max(0.0);
             let name_style = p.style(NAME, 350.0, white(name_alpha)).opsz(NAME);
             let name_baseline = name_top + p.v(baseline_in(0.0, NAME * 1.02, NAME));
-            let name = fit(&item.name, &name_style, column, measure);
+            let name = fit(&item.name, &name_style, row_room, measure);
             let name_width = measure(&name_style, &name, 0.0);
             p.text(name_style, &name, left, name_baseline, 0.0);
             if let Some(detail) = &item.detail {
                 let style = p.style(DETAIL, 400.0, white(detail_alpha));
                 let x = left + name_width + p.v(18.0);
-                let room = left + column - x;
+                let room = row_right - x;
                 if room > p.v(60.0) {
                     let detail = fit(detail, &style, room, measure);
                     p.text(style, &detail, x, name_baseline, 0.0);
@@ -2665,6 +2857,20 @@ fn tracks_compact(
             }
             if action.is_some() {
                 p.hits.push(area);
+            }
+            if show_secondary
+                && !item.active
+                && (item.id.is_some() || item.external)
+                && let Some((pill_hit, _)) = draw_secondary_pill(
+                    p,
+                    item,
+                    (left + column, name_top + p.v(NAME * 0.55), pill_size, dy),
+                    hover,
+                    Some((list_top, bottom)),
+                    measure,
+                )
+            {
+                p.hits.push(pill_hit);
             }
             rows.end(p, y, name_baseline, y + p.v(PITCH));
             y += p.v(PITCH);
@@ -4068,6 +4274,7 @@ mod tests {
                 name: format!("Legenda {i}"),
                 detail: Some("SDH".into()),
                 active: i == 0,
+                secondary: false,
                 external: false,
             })
             .chain([TrackItem {
@@ -4075,6 +4282,7 @@ mod tests {
                 name: "Sem legenda".into(),
                 detail: None,
                 active: false,
+                secondary: false,
                 external: false,
             }])
             .collect();
@@ -4669,8 +4877,10 @@ mod tests {
                     &streams,
                     rpv_core::StreamKind::Audio,
                     Some(1),
+                    None,
                     &["por".into()],
                     &[],
+                    None,
                     lang,
                 ),
                 audio_fallback_detail: Some(crate::ui::data::audio_codec_detail(&streams[1], lang)),
@@ -4688,8 +4898,10 @@ mod tests {
                     std::slice::from_ref(stream),
                     rpv_core::StreamKind::Audio,
                     Some(1),
+                    None,
                     &[],
                     &[],
+                    None,
                     lang,
                 )
             };
@@ -5137,5 +5349,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn secondary_pill_hidden_on_primary_and_single_track_and_wins_hit_test() {
+        let mut data = with_tracks();
+        // With 2 selectable subtitles (id 3 active, id 4 inactive): only row 4 gets a "2" pill.
+        let state = tracks_state(None);
+        let (_, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let sec_hits: Vec<_> = hits
+            .iter()
+            .filter(|h| matches!(h.action, Action::SecondarySubtitle(_)))
+            .collect();
+        assert_eq!(sec_hits.len(), 1);
+        assert_eq!(sec_hits[0].action, Action::SecondarySubtitle(Some(4)));
+        let pill_rect = sec_hits[0].rect;
+        let cx = pill_rect.x as f32 + pill_rect.w as f32 / 2.0;
+        let cy = pill_rect.y as f32 + pill_rect.h as f32 / 2.0;
+        assert_eq!(
+            hit(&hits, cx, cy).map(|h| h.action),
+            Some(Action::SecondarySubtitle(Some(4))),
+            "\"2\" pill must take priority over row click"
+        );
+
+        // With <2 selectable subtitles, no "2" pill is shown.
+        data.subtitles.retain(|t| t.id != Some(4));
+        let (_, single_hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        assert!(
+            !single_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::SecondarySubtitle(_)))
+        );
+
+        // Notice::SecondarySubtitle localizes across all 4 languages.
+        let notice_state = UiState {
+            notice: Some((Notice::SecondarySubtitle, std::time::Instant::now())),
+            ..Default::default()
+        };
+        let mut labels = Vec::new();
+        for lang in [UiLang::Pt, UiLang::En, UiLang::Zh, UiLang::Ja] {
+            let mut d = with_tracks();
+            d.lang = lang;
+            d.subtitles[1].secondary = true;
+            let (items, _) = layout(&notice_state, &d, (1920, 1080), &mut fixed);
+            labels.push(texts(&items)[0].0.clone());
+        }
+        assert_eq!(
+            labels,
+            ["Legenda secundária", "Secondary subtitle", "副字幕", "副字幕"]
+        );
     }
 }

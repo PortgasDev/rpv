@@ -397,10 +397,12 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
 
 type SubtitleRevision = (
     (u64, u64, bool, Option<u32>, bool),
+    (u64, u64, bool, Option<u32>, Option<usize>),
     [u32; 2],
     [u32; 2],
     Option<[u32; 2]>,
     // The look drawn with, when it is not the plain path, and where plain text sits.
+    Option<rpv::sub_style::SubStyle>,
     Option<rpv::sub_style::SubStyle>,
     rpv::settings::SubPosition,
     Option<rpv_ass::YcbcrMatrix>,
@@ -518,6 +520,9 @@ struct App {
     subtitle_source_gen: u64,
     /// The dialogue style of the subtitle track, for a look forced over ASS.
     main_style: rpv::sub_style::MainStyle,
+    secondary_subtitle_source: Option<(u64, Option<u32>, Option<usize>, u64)>,
+    secondary_subtitle_source_gen: u64,
+    secondary_main_style: rpv::sub_style::MainStyle,
     subtitle_revision: Option<SubtitleRevision>,
     subtitle_attachments: std::sync::Arc<[(String, std::sync::Arc<[u8]>)]>,
     subtitle_ready: bool,
@@ -1330,6 +1335,8 @@ struct TrackCacheKey {
     lang: rpv::ui::UiLang,
     audio_index: Option<u32>,
     shown_subtitle: Option<u32>,
+    secondary_subtitle: Option<u32>,
+    secondary_sidecar: Option<usize>,
     video_stem: String,
     sidecars: Vec<(std::path::PathBuf, bool)>,
 }
@@ -1375,21 +1382,38 @@ impl TrackCache {
             .as_ref()
             .map(|(l, t)| (l, t))
             .or_else(|| track(key.shown_subtitle));
-        self.tracks_text = rpv::ui::data::tracks_text(track(key.audio_index), subtitle, key.lang);
+        let sec_sidecar = key
+            .secondary_sidecar
+            .and_then(|idx| sidecar_items.get(idx))
+            .map(|(name, _, _)| (None, Some(name.clone())));
+        let secondary_subtitle = sec_sidecar
+            .as_ref()
+            .map(|(l, t)| (l, t))
+            .or_else(|| track(key.secondary_subtitle));
+        self.tracks_text = rpv::ui::data::tracks_text(
+            track(key.audio_index),
+            subtitle,
+            secondary_subtitle,
+            key.lang,
+        );
         self.audio = rpv::ui::data::track_items(
             streams,
             rpv_core::StreamKind::Audio,
             key.audio_index,
+            None,
             &prefs[0],
             &[],
+            None,
             key.lang,
         );
         self.subtitles = rpv::ui::data::track_items(
             streams,
             rpv_core::StreamKind::Subtitle,
             key.shown_subtitle,
+            key.secondary_subtitle,
             &prefs[1],
             &sidecar_items,
+            key.secondary_sidecar,
             key.lang,
         );
         self.key = Some(key);
@@ -1497,6 +1521,7 @@ enum KeyAction {
     Seek(i32),
     CycleAudio,
     CycleSubtitle,
+    CycleSecondarySubtitle,
     ToggleSubtitles,
     /// In-between pictures on or off (`u`; `i` is the information panel, as in mpv).
     ToggleInterp,
@@ -1623,6 +1648,14 @@ fn key_action_with(
             "0" => Some(AudioDelayReset),
             "s" if mods.shift_key() => Some(Screenshot(true)),
             "r" if !mods.shift_key() => Some(ResetOverrides),
+            _ => None,
+        };
+    }
+    if mods.alt_key() && !mods.control_key() {
+        return match key {
+            Key::Character(c) if c.to_ascii_lowercase().as_str() == "j" => {
+                Some(CycleSecondarySubtitle)
+            }
             _ => None,
         };
     }
@@ -2365,6 +2398,24 @@ impl App {
                     self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
                 }
             }
+            Action::SecondarySubtitle(index) => {
+                if let Err(e) = self.toggle_secondary_subtitle(index) {
+                    eprintln!("rpv: legenda secundária: {e}");
+                    self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
+                } else {
+                    self.ui
+                        .notify(rpv::ui::Notice::SecondarySubtitle, Instant::now());
+                }
+            }
+            Action::SecondarySidecar(index) => {
+                if let Err(e) = self.toggle_secondary_sidecar(index) {
+                    eprintln!("rpv: legenda secundária: {e}");
+                    self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
+                } else {
+                    self.ui
+                        .notify(rpv::ui::Notice::SecondarySubtitle, Instant::now());
+                }
+            }
             Action::ClosePanel => self.ui.close(),
             Action::Minimize => {
                 if let Some(w) = &self.window {
@@ -2607,6 +2658,8 @@ impl App {
                             self.subtitle_scene = None;
                             self.subtitle_source = None;
                             self.main_style = Default::default();
+                            self.secondary_subtitle_source = None;
+                            self.secondary_main_style = Default::default();
                             self.subtitle_ready = false;
                             self.ui_file = None;
                             self.overlay_key = rpv::overlay::OverlayKey::Empty;
@@ -2672,8 +2725,12 @@ impl App {
         let Some(p) = &mut self.playback else {
             return Ok(());
         };
+        if index.is_none() && p.has_secondary_subtitle() {
+            p.clear_secondary_subtitle()?;
+        }
         let same = p.subtitle_index == index;
         if same && !p.sidecar_shown && (p.subtitles_visible || index.is_none()) {
+            self.log_tracks();
             return Ok(());
         }
         p.subtitles_visible = true;
@@ -2682,6 +2739,41 @@ impl App {
         p.sidecar_shown = false;
         if !same {
             p.select_subtitle(index)?;
+        }
+        self.log_tracks();
+        Ok(())
+    }
+    /// Toggles embedded subtitle `index` as the secondary subtitle.
+    fn toggle_secondary_subtitle(&mut self, index: Option<u32>) -> rpv_core::Result<()> {
+        let Some(p) = &mut self.playback else {
+            return Ok(());
+        };
+        let is_same = index.is_some()
+            && p.secondary_subtitle_index == index
+            && p.active_secondary_sidecar_index().is_none();
+        if index.is_none() || is_same {
+            p.clear_secondary_subtitle()?;
+        } else {
+            p.select_secondary_subtitle(index)?;
+            if p.has_secondary_subtitle() {
+                p.subtitles_visible = true;
+            }
+        }
+        self.log_tracks();
+        Ok(())
+    }
+    /// Toggles external sidecar `index` as the secondary subtitle.
+    fn toggle_secondary_sidecar(&mut self, index: usize) -> rpv_core::Result<()> {
+        let Some(p) = &mut self.playback else {
+            return Ok(());
+        };
+        if p.active_secondary_sidecar_index() == Some(index) {
+            p.clear_secondary_subtitle()?;
+        } else {
+            p.select_secondary_sidecar(index)?;
+            if p.has_secondary_subtitle() {
+                p.subtitles_visible = true;
+            }
         }
         self.log_tracks();
         Ok(())
@@ -2719,11 +2811,25 @@ impl App {
             } else {
                 name(p.subtitles_visible.then_some(p.subtitle_index).flatten())
             };
-            eprintln!(
-                "rpv: faixas áudio={} legenda={}",
-                name(p.audio_index),
-                subtitle
-            );
+            if p.has_secondary_subtitle() {
+                let secondary = if p.active_secondary_sidecar_index().is_some() {
+                    "arquivo externo".to_owned()
+                } else {
+                    name(p.secondary_subtitle_index)
+                };
+                eprintln!(
+                    "rpv: faixas áudio={} legenda={} secundaria={}",
+                    name(p.audio_index),
+                    subtitle,
+                    secondary
+                );
+            } else {
+                eprintln!(
+                    "rpv: faixas áudio={} legenda={}",
+                    name(p.audio_index),
+                    subtitle
+                );
+            }
         }
     }
     /// What a key does, and the quick notice it leaves on screen.
@@ -2805,6 +2911,19 @@ impl App {
                 }
                 self.log_tracks();
                 Some(Notice::Subtitle)
+            }
+            KeyAction::CycleSecondarySubtitle => {
+                if let Some(p) = &mut self.playback {
+                    if let Err(e) = p.cycle_secondary_subtitle() {
+                        eprintln!("rpv: legenda secundária: {e}");
+                        return self.ui.notify(Notice::NotApplied, Instant::now());
+                    }
+                    if p.has_secondary_subtitle() {
+                        p.subtitles_visible = true;
+                    }
+                }
+                self.log_tracks();
+                Some(Notice::SecondarySubtitle)
             }
             KeyAction::ToggleSubtitles => {
                 if let Some(p) = &mut self.playback {
@@ -3435,6 +3554,10 @@ impl App {
         self.subtitle_source = None;
         self.subtitle_source_gen = self.subtitle_source_gen.wrapping_add(1).max(1);
         self.main_style = Default::default();
+        self.secondary_subtitle_source = None;
+        self.secondary_subtitle_source_gen =
+            self.secondary_subtitle_source_gen.wrapping_add(1).max(1);
+        self.secondary_main_style = Default::default();
         self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
@@ -3651,6 +3774,10 @@ impl App {
         self.subtitle_source = None;
         self.subtitle_source_gen = self.subtitle_source_gen.wrapping_add(1).max(1);
         self.main_style = Default::default();
+        self.secondary_subtitle_source = None;
+        self.secondary_subtitle_source_gen =
+            self.secondary_subtitle_source_gen.wrapping_add(1).max(1);
+        self.secondary_main_style = Default::default();
         self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
@@ -5516,9 +5643,15 @@ impl App {
                 });
                 // Plain text in any look but "Default", and styled subtitles when the look is
                 // forced on them, go through the subtitle renderer.
+                let secondary_active = media.has_secondary_subtitle() && media.subtitles_visible;
+                let secondary_synthetic =
+                    self.opts.text_test.is_none() && media.secondary_plain_subtitles();
+                let secondary_rich = (media.secondary_rich_subtitles() || secondary_synthetic)
+                    && self.fit_screen.is_none();
                 let synthetic = self.opts.text_test.is_none() && media.plain_subtitles();
                 // The measuring screen covers the video: no subtitles under it.
-                let rich = (media.rich_subtitles() || synthetic) && self.fit_screen.is_none();
+                let rich = (media.rich_subtitles() || synthetic || secondary_rich)
+                    && self.fit_screen.is_none();
                 let need_look = synthetic
                     || (self.settings.sub_style_ass
                         && rich
@@ -5527,6 +5660,20 @@ impl App {
                             Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
                         ));
                 let forced_look = need_look.then(|| {
+                    rpv::sub_style::find(
+                        &self.sub_styles,
+                        self.settings.sub_size,
+                        &self.settings.sub_style,
+                    )
+                });
+                let need_sec_look = secondary_synthetic
+                    || (self.settings.sub_style_ass
+                        && secondary_rich
+                        && matches!(
+                            media.secondary_subtitle_codec(),
+                            Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
+                        ));
+                let secondary_forced_look = need_sec_look.then(|| {
                     rpv::sub_style::find(
                         &self.sub_styles,
                         self.settings.sub_size,
@@ -5854,10 +6001,12 @@ impl App {
                     });
                     let revision = (
                         media.subtitle_revision(),
+                        media.secondary_subtitle_revision(),
                         [screen.width, screen.height],
                         video_size,
                         video_shape,
                         forced_look,
+                        secondary_forced_look,
                         self.settings.sub_position,
                         video_matrix,
                     );
@@ -5881,11 +6030,13 @@ impl App {
                         } else {
                             self.subtitle_scene.as_ref().map_or(&[][..], |s| &s.cues)
                         };
-                        let (header, forced, cues) = if synthetic {
-                            let rect = rpv::display_shape::rect(revision.1, revision.2, revision.3);
+                        let (header, forced, cues) = if !media.rich_subtitles() && !synthetic {
+                            (String::new(), None, Vec::new())
+                        } else if synthetic {
+                            let rect = rpv::display_shape::rect(revision.2, revision.3, revision.4);
                             (
                                 rpv::sub_style::header(
-                                    revision.5,
+                                    revision.7,
                                     f64::from(rect[2].max(1)) / f64::from(rect[3].max(1)),
                                 ),
                                 Some("Default".to_owned()),
@@ -5909,7 +6060,7 @@ impl App {
                             } else {
                                 None
                             };
-                            if revision.4.is_some() {
+                            if revision.5.is_some() {
                                 let (base, cues) = rpv::sub_style::resolve_forced(
                                     &header,
                                     detected.as_deref(),
@@ -5922,8 +6073,104 @@ impl App {
                             }
                         };
                         let forced = forced
-                            .zip(revision.4.clone())
+                            .zip(revision.5.clone())
                             .map(|(style, look)| rpv::sub_style::Forced { style, look });
+                        let secondary = if secondary_rich {
+                            let sec_source_key = (
+                                revision.1.0,
+                                revision.1.3,
+                                revision.1.4,
+                                if revision.1.4.is_some() {
+                                    revision.1.1
+                                } else {
+                                    0
+                                },
+                            );
+                            let sec_source_changed =
+                                self.secondary_subtitle_source != Some(sec_source_key);
+                            if sec_source_changed {
+                                self.secondary_subtitle_source = Some(sec_source_key);
+                                self.secondary_subtitle_source_gen = self
+                                    .secondary_subtitle_source_gen
+                                    .wrapping_add(1)
+                                    .max(1);
+                            }
+                            let sec_previous = if sec_source_changed {
+                                &[][..]
+                            } else {
+                                self.subtitle_scene
+                                    .as_ref()
+                                    .and_then(|s| s.secondary.as_deref())
+                                    .map_or(&[][..], |s| &s.cues)
+                            };
+                            let sec_pos = revision.7.opposite();
+                            let (sec_header, sec_forced, sec_cues) = if secondary_synthetic {
+                                let rect =
+                                    rpv::display_shape::rect(revision.2, revision.3, revision.4);
+                                (
+                                    rpv::sub_style::header(
+                                        sec_pos,
+                                        f64::from(rect[2].max(1)) / f64::from(rect[3].max(1)),
+                                    ),
+                                    Some("Default".to_owned()),
+                                    rpv::sub_style::plain_as_ass(
+                                        media.secondary_subtitle_cues(),
+                                        sec_previous,
+                                    ),
+                                )
+                            } else {
+                                let sec_header = media.secondary_subtitle_header();
+                                let sec_style_track = media
+                                    .active_secondary_sidecar_index()
+                                    .map(|_| u32::MAX - 1)
+                                    .or(media.secondary_subtitle_index);
+                                let sec_detected = if matches!(
+                                    media.secondary_subtitle_codec(),
+                                    Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
+                                ) {
+                                    self.secondary_main_style.update(
+                                        sec_style_track,
+                                        &sec_header,
+                                        media.secondary_subtitle_cues(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                if revision.6.is_some() {
+                                    let (base, cues) = rpv::sub_style::resolve_forced(
+                                        &sec_header,
+                                        sec_detected.as_deref(),
+                                        media.secondary_subtitle_cues(),
+                                        sec_previous,
+                                    );
+                                    let cues = rpv::sub_style::reposition_cues(
+                                        &cues,
+                                        sec_pos,
+                                        sec_previous,
+                                    );
+                                    (sec_header, Some(base), cues)
+                                } else {
+                                    let cues = rpv::sub_style::reposition_cues(
+                                        media.secondary_subtitle_cues(),
+                                        sec_pos,
+                                        sec_previous,
+                                    );
+                                    (sec_header, None, cues)
+                                }
+                            };
+                            let sec_forced = sec_forced
+                                .zip(revision.6.clone())
+                                .map(|(style, look)| rpv::sub_style::Forced { style, look });
+                            Some(Box::new(rpv::rich_subtitle::SecondaryScene {
+                                generation: self.secondary_subtitle_source_gen,
+                                header: sec_header,
+                                forced: sec_forced,
+                                cues: sec_cues,
+                                position: sec_pos,
+                            }))
+                        } else {
+                            None
+                        };
                         self.subtitle_scene =
                             Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
                                 id,
@@ -5932,10 +6179,11 @@ impl App {
                                 forced,
                                 attachments: self.subtitle_attachments.clone(),
                                 cues,
-                                screen: revision.1,
-                                video: revision.2,
-                                shape: revision.3,
-                                video_matrix: revision.6,
+                                screen: revision.2,
+                                video: revision.3,
+                                shape: revision.4,
+                                video_matrix: revision.8,
+                                secondary,
                             }));
                         self.subtitle_revision = Some(revision);
                     }
@@ -5968,7 +6216,9 @@ impl App {
                         .min()
                         .filter(|_| {
                             visible
-                                && self.settings.sub_position == rpv::settings::SubPosition::Bottom
+                                && (self.settings.sub_position
+                                    == rpv::settings::SubPosition::Bottom
+                                    || secondary_active)
                         });
                     let ready = match bar_top {
                         Some(top) => ready.map(|frame| {
@@ -7142,6 +7392,13 @@ fn ui_frame(
     let shown_subtitle = (media.subtitles_visible && !media.sidecar_shown)
         .then_some(media.subtitle_index)
         .flatten();
+    let secondary_sidecar = media
+        .subtitles_visible
+        .then(|| media.active_secondary_sidecar_index())
+        .flatten();
+    let secondary_subtitle = (media.subtitles_visible && secondary_sidecar.is_none())
+        .then_some(media.secondary_subtitle_index)
+        .flatten();
     file.track_cache.ensure(
         streams,
         &file.prefs,
@@ -7149,6 +7406,8 @@ fn ui_frame(
             lang,
             audio_index: media.audio_index,
             shown_subtitle,
+            secondary_subtitle,
+            secondary_sidecar,
             video_stem,
             sidecars,
         },
@@ -7182,6 +7441,8 @@ fn ui_frame(
             Action::Audio(_)
                 | Action::Subtitle(_)
                 | Action::Sidecar(_)
+                | Action::SecondarySubtitle(_)
+                | Action::SecondarySidecar(_)
                 | Action::Setting(..)
                 | Action::RememberFolderContent
                 | Action::Section(_)
@@ -7908,6 +8169,48 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if self.ui.panel == rpv::ui::Panel::Tracks
+                    && let Some((x, y)) = self.ui.hover
+                    && let Some(hit) = rpv::ui::layout::hit(&self.hits, x, y)
+                {
+                    let res = match hit.action {
+                        rpv::ui::Action::Subtitle(Some(idx))
+                        | rpv::ui::Action::SecondarySubtitle(Some(idx)) => {
+                            Some(self.toggle_secondary_subtitle(Some(idx)))
+                        }
+                        rpv::ui::Action::Sidecar(idx) | rpv::ui::Action::SecondarySidecar(idx) => {
+                            Some(self.toggle_secondary_sidecar(idx))
+                        }
+                        rpv::ui::Action::Subtitle(None)
+                            if self
+                                .playback
+                                .as_ref()
+                                .is_some_and(|p| p.has_secondary_subtitle()) =>
+                        {
+                            Some(self.toggle_secondary_subtitle(None))
+                        }
+                        _ => None,
+                    };
+                    if let Some(res) = res {
+                        let now = Instant::now();
+                        match res {
+                            Ok(()) => {
+                                self.ui.notify(rpv::ui::Notice::SecondarySubtitle, now);
+                            }
+                            Err(e) => {
+                                eprintln!("rpv: legenda secundária: {e}");
+                                self.ui.notify(rpv::ui::Notice::NotApplied, now);
+                            }
+                        }
+                        self.woken = true;
+                    }
+                }
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
@@ -8959,6 +9262,9 @@ fn main() -> ExitCode {
         subtitle_source: None,
         subtitle_source_gen: 0,
         main_style: Default::default(),
+        secondary_subtitle_source: None,
+        secondary_subtitle_source_gen: 0,
+        secondary_main_style: Default::default(),
         subtitle_revision: None,
         subtitle_attachments: initial_attachments,
         subtitle_ready: false,
@@ -10384,6 +10690,8 @@ mod subtitle_clock_tests {
             lang: rpv::ui::UiLang::Pt,
             audio_index: Some(1),
             shown_subtitle: Some(2),
+            secondary_subtitle: None,
+            secondary_sidecar: None,
             video_stem: String::new(),
             sidecars: Vec::new(),
         };
@@ -10572,5 +10880,33 @@ mod subtitle_clock_tests {
                 .is_some()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alt_j_cycles_secondary_subtitle_without_hijacking_plain_keys_or_ctrl_alt() {
+        use winit::keyboard::{Key, ModifiersState};
+        let panel = rpv::ui::Panel::None;
+        let alt = ModifiersState::ALT;
+        let ctrl_alt = ModifiersState::ALT | ModifiersState::CONTROL;
+        assert_eq!(
+            key_action_with(Key::Character("j"), alt, panel, false),
+            Some(KeyAction::CycleSecondarySubtitle)
+        );
+        assert_eq!(
+            key_action_with(Key::Character("J"), alt, panel, false),
+            Some(KeyAction::CycleSecondarySubtitle)
+        );
+        assert_eq!(
+            key_action_with(Key::Character("j"), ModifiersState::empty(), panel, false),
+            Some(KeyAction::CycleSubtitle)
+        );
+        assert_eq!(
+            key_action_with(Key::Character("s"), alt, panel, false),
+            None
+        );
+        assert_eq!(
+            key_action_with(Key::Character("j"), ctrl_alt, panel, false),
+            None
+        );
     }
 }
