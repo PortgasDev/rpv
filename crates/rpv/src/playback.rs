@@ -1984,6 +1984,7 @@ mod resume_eof_tests {
             seconds: 0.5,
             audio_idx: 1,
             sub_idx: 3,
+            up_next: false,
         })
         .unwrap();
         assert_eq!(p.audio_index, Some(1));
@@ -2352,6 +2353,7 @@ mod native_audio_tests {
             seconds: 0.0,
             audio_idx: 99,
             sub_idx: -1,
+            up_next: false,
         });
         assert_eq!(media.audio_index, Some(100));
         assert!(media.choose_audio(99).is_err());
@@ -2489,6 +2491,7 @@ mod native_audio_tests {
                     seconds: 0.0,
                     audio_idx: index as i32,
                     sub_idx: -1,
+                    up_next: false,
                 })
                 .unwrap();
             media.advance(3.0).unwrap();
@@ -2533,6 +2536,7 @@ mod native_audio_tests {
                     seconds: 0.0,
                     audio_idx: index as i32,
                     sub_idx: -1,
+                    up_next: false,
                 })
                 .unwrap();
             assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");

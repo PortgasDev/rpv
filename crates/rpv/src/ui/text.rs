@@ -378,6 +378,10 @@ messages! {
     HelpSettings => ["Configurações", "Settings", "设置", "設定"],
     HelpThisModal => ["Atalhos de teclado", "Keyboard shortcuts", "快捷键说明", "ショートカット一覧"],
     HelpEscape => ["Fechar painel / A/B", "Close panel / A/B", "关闭面板 / A/B", "パネル / A/B を閉じる"],
+    HelpKeyPlayPause => ["Espaço / P", "Space / P", "空格 / P", "Space / P"],
+    HelpKeyVolume => ["9 / 0 / Roda", "9 / 0 / Wheel", "9 / 0 / 滚轮", "9 / 0 / ホイール"],
+    HelpKeyAbHold => ["B (segurar)", "B (hold)", "B（按住）", "B（長押し）"],
+    HelpKeyFullscreen => ["F / Duplo clique", "F / Dbl-click", "F / 双击", "F / ダブルクリック"],
 }
 
 impl Msg {

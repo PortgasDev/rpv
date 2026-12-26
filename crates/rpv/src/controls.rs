@@ -131,6 +131,7 @@ mod tests {
                 seconds,
                 audio_idx: -1,
                 sub_idx: -1,
+                up_next: false,
             };
             save_position(&store, &position, None).unwrap();
         }
@@ -140,6 +141,7 @@ mod tests {
             seconds: 9.0,
             audio_idx: -1,
             sub_idx: -1,
+            up_next: false,
         };
         save_position(&store, &a, None).unwrap();
         let names: Vec<_> = recent(&store, 3)
@@ -168,6 +170,7 @@ mod tests {
             seconds: 40.0,
             audio_idx: 2,
             sub_idx: 3,
+            up_next: false,
         };
         save_position(&store, &a, Some(100.0)).unwrap();
         let b = Position {
@@ -175,6 +178,7 @@ mod tests {
             seconds: 60.0,
             audio_idx: 4,
             sub_idx: -1,
+            up_next: false,
         };
         save_position(&store, &b, Some(100.0)).unwrap();
         assert_eq!(
@@ -224,6 +228,7 @@ mod tests {
             seconds: 5.0,
             audio_idx: 2,
             sub_idx: 1,
+            up_next: false,
         };
         assert!(save_playback_position(&store, &p_short, Some(100.0)).unwrap().is_none());
         assert!(load_position(&store, &ep1).unwrap().is_none());
@@ -234,9 +239,10 @@ mod tests {
             ..p_short.clone()
         };
         assert!(save_playback_position(&store, &p_mid, Some(100.0)).unwrap().is_none());
-        assert!(load_position(&store, &ep1).unwrap().is_some());
+        let mid_pos = load_position(&store, &ep1).unwrap().unwrap();
+        assert!(!mid_pos.up_next);
 
-        // >= 95% removes Ep 1 and promotes Ep 2 at 0.0 keeping tracks.
+        // >= 95% removes Ep 1 and promotes Ep 2 at 0.0 keeping tracks with up_next=true.
         let p_done = Position {
             seconds: 96.0,
             ..p_short
@@ -247,8 +253,9 @@ mod tests {
         let next_pos = load_position(&store, &ep2).unwrap().unwrap();
         assert_eq!(next_pos.seconds, 0.0);
         assert_eq!((next_pos.audio_idx, next_pos.sub_idx), (2, 1));
+        assert!(next_pos.up_next);
 
-        // Prune removes missing entries while keeping existing ones.
+        // Saving another entry preserves Ep 2's up_next flag.
         save_position(
             &store,
             &Position {
@@ -256,14 +263,26 @@ mod tests {
                 seconds: 20.0,
                 audio_idx: -1,
                 sub_idx: -1,
+                up_next: false,
             },
             Some(100.0),
         )
         .unwrap();
+        assert!(load_position(&store, &ep2).unwrap().unwrap().up_next);
+
+        // Prune removes missing entries while keeping existing ones.
         let removed = prune_missing_positions(&store).unwrap();
         assert_eq!(removed, 1);
         assert!(load_position(&store, &gone).unwrap().is_none());
-        assert!(load_position(&store, &ep2).unwrap().is_some());
+        assert!(load_position(&store, &ep2).unwrap().unwrap().up_next);
+
+        // Legacy 4-column TSV at 0.0 parses with up_next=false.
+        let legacy = dir.join("legacy.tsv");
+        std::fs::write(&legacy, format!("{}\t0.000000\t-1\t-1\n", ep2.display())).unwrap();
+        let leg_pos = load_position(&legacy, &ep2).unwrap().unwrap();
+        assert_eq!(leg_pos.seconds, 0.0);
+        assert!(!leg_pos.up_next);
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -446,6 +465,8 @@ pub struct Position {
     pub seconds: f64,
     pub audio_idx: i32,
     pub sub_idx: i32,
+    /// `true` only for an episode automatically promoted when the previous one hit `>= 95%`.
+    pub up_next: bool,
 }
 fn read_positions(store: &Path) -> Result<Vec<Position>> {
     let bytes = match fs::read(store) {
@@ -459,7 +480,7 @@ fn read_positions(store: &Path) -> Result<Vec<Position>> {
         .lines()
         .filter_map(|line| {
             let fields: Vec<_> = line.split('\t').collect();
-            if fields.len() != 4 {
+            if fields.len() != 4 && fields.len() != 5 {
                 return None;
             }
             let seconds: f64 = fields[1].parse().ok()?;
@@ -471,6 +492,7 @@ fn read_positions(store: &Path) -> Result<Vec<Position>> {
                 seconds,
                 audio_idx: fields[2].parse().ok()?,
                 sub_idx: fields[3].parse().ok()?,
+                up_next: fields.get(4).is_some_and(|v| *v == "1"),
             })
         })
         .collect())
@@ -510,14 +532,25 @@ fn write_positions_atomic(store: &Path, all: &[Position]) -> Result<()> {
             .create_new(true)
             .open(&temp)?;
         for p in all {
-            writeln!(
-                file,
-                "{}\t{:.6}\t{}\t{}",
-                p.path.display(),
-                p.seconds,
-                p.audio_idx,
-                p.sub_idx
-            )?;
+            if p.up_next {
+                writeln!(
+                    file,
+                    "{}\t{:.6}\t{}\t{}\t1",
+                    p.path.display(),
+                    p.seconds,
+                    p.audio_idx,
+                    p.sub_idx
+                )?;
+            } else {
+                writeln!(
+                    file,
+                    "{}\t{:.6}\t{}\t{}",
+                    p.path.display(),
+                    p.seconds,
+                    p.audio_idx,
+                    p.sub_idx
+                )?;
+            }
         }
         file.sync_all()?;
         drop(file);
@@ -590,6 +623,7 @@ pub fn save_playback_position(
             seconds: 0.0,
             audio_idx: position.audio_idx,
             sub_idx: position.sub_idx,
+            up_next: true,
         };
         if save_position(store, &next, None).is_ok() {
             return Ok(Some(next_path));
@@ -681,10 +715,17 @@ pub fn save_window_geometry(g: WindowGeometry) {
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let temp = parent.join(format!(".window-geometry-{}.tmp", std::process::id()));
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = parent.join(format!(
+        ".window-geometry-{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let content = format!("{}\n", g.clamped().format());
     if fs::write(&temp, content).is_ok() {
-        let _ = crate::settings::atomic_rename(&temp, &path);
+        if crate::settings::atomic_rename(&temp, &path).is_err() {
+            let _ = fs::remove_file(&temp);
+        }
     } else {
         let _ = fs::remove_file(&temp);
     }
@@ -718,44 +759,7 @@ pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -
     if !duration.is_some_and(|d| d > 0.0 && position.seconds >= 0.95 * d) {
         all.push(position.clone());
     }
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let temp = parent.join(format!(
-        ".positions-{}-{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        for p in all {
-            writeln!(
-                file,
-                "{}\t{:.6}\t{}\t{}",
-                p.path.display(),
-                p.seconds,
-                p.audio_idx,
-                p.sub_idx
-            )?;
-        }
-        file.sync_all()?;
-        drop(file);
-        crate::settings::atomic_rename(&temp, store)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-        return result;
-    }
-    #[cfg(unix)]
-    if let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all()) {
-        eprintln!(
-            "rpv: {}: salvo sem confirmar a pasta no disco: {e}",
-            store.display()
-        );
-    }
-    Ok(())
+    write_positions_atomic(store, &all)
 }
 /// Size of the last frame kept of each recent file, for the start screen's cards.
 pub const PICTURE: (u32, u32) = (384, 216);

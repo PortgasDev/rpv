@@ -4915,16 +4915,25 @@ mod tests {
 
         for size in [(2560, 1440), (1280, 720), (800, 600)] {
             let (mut hs, hd, _) = crate::ui::Screen::Ajuda.fixture(size).unwrap();
-            let (items, _) = layout(&hs, &hd, size, &mut fixed);
+            let (items, hits) = layout(&hs, &hd, size, &mut fixed);
+            let shown_texts: Vec<String> = texts(&items).into_iter().map(|(s, ..)| s).collect();
             assert!(
-                texts(&items)
-                    .iter()
-                    .any(|(s, ..)| s == Msg::HelpTitle.text(hd.lang)),
+                shown_texts.iter().any(|s| s == Msg::HelpTitle.text(hd.lang)),
                 "help title missing at {size:?}"
             );
+            if hd.lang == UiLang::Pt {
+                for sc in super::super::shortcuts::SHORTCUTS {
+                    let k = sc.keys_text(UiLang::Pt);
+                    for forbidden in ["Space", "Wheel", "hold", "Dbl-click"] {
+                        assert!(
+                            !k.contains(forbidden),
+                            "unlocalized keycap '{k}' contains '{forbidden}'"
+                        );
+                    }
+                }
+            }
             if size == (800, 600) {
                 // Single-column compact layout scrolls to reveal later shortcut groups.
-                let (_, hits) = layout(&hs, &hd, size, &mut fixed);
                 let max = hits
                     .iter()
                     .find_map(|h| match h.action {
@@ -4932,21 +4941,39 @@ mod tests {
                         _ => None,
                     })
                     .expect("expected scroll area at (800, 600)");
-                let mut found = false;
+                let mut seen = std::collections::BTreeSet::new();
                 for frac in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
                     hs.scroll = max * frac;
                     let (scrolled, _) = layout(&hs, &hd, size, &mut fixed);
-                    if texts(&scrolled).iter().any(|(s, ..)| s == "Ctrl+Shift+S") {
-                        found = true;
-                        break;
+                    for (s, ..) in texts(&scrolled) {
+                        seen.insert(s);
                     }
                 }
-                assert!(found, "help shortcuts missing across scroll range [0, {max}] at {size:?}");
+                for sc in super::super::shortcuts::SHORTCUTS {
+                    let label = sc.label.text(hd.lang);
+                    assert!(
+                        seen.contains(label),
+                        "help shortcut '{label}' missing across scroll range [0, {max}] at {size:?}"
+                    );
+                }
             } else {
+                let scroll_hit = hits.iter().find(|h| matches!(h.action, Action::Scroll(..)));
                 assert!(
-                    texts(&items).iter().any(|(s, ..)| s == "Ctrl+Shift+S"),
-                    "help shortcuts missing at {size:?}"
+                    scroll_hit.is_none(),
+                    "help modal should fit without scrolling at {size:?}: {scroll_hit:?}"
                 );
+                for sc in super::super::shortcuts::SHORTCUTS {
+                    let label = sc.label.text(hd.lang);
+                    assert!(
+                        shown_texts.iter().any(|s| s == label),
+                        "help shortcut '{label}' missing at {size:?}"
+                    );
+                    let keys = sc.keys_text(hd.lang);
+                    assert!(
+                        shown_texts.iter().any(|s| s == keys),
+                        "help keycap '{keys}' missing at {size:?}"
+                    );
+                }
             }
         }
     }

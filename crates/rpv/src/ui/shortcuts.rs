@@ -33,156 +33,177 @@ impl Group {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keys {
+    Fixed(&'static str),
+    Localized(Msg),
+}
+
+impl Keys {
+    pub fn text(self, lang: UiLang) -> &'static str {
+        match self {
+            Keys::Fixed(s) => s,
+            Keys::Localized(msg) => msg.text(lang),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shortcut {
     pub group: Group,
-    pub keys: &'static str,
+    pub keys: Keys,
     pub label: Msg,
+}
+
+impl Shortcut {
+    pub fn keys_text(&self, lang: UiLang) -> &'static str {
+        self.keys.text(lang)
+    }
 }
 
 pub const SHORTCUTS: &[Shortcut] = &[
     // Playback
     Shortcut {
         group: Group::Playback,
-        keys: "Space / P",
+        keys: Keys::Localized(Msg::HelpKeyPlayPause),
         label: Msg::HelpPlayPause,
     },
     Shortcut {
         group: Group::Playback,
-        keys: "[ / ] / Backspace",
+        keys: Keys::Fixed("[ / ] / Backspace"),
         label: Msg::HelpSpeed,
     },
     Shortcut {
         group: Group::Playback,
-        keys: "L",
+        keys: Keys::Fixed("L"),
         label: Msg::HelpLoop,
     },
     Shortcut {
         group: Group::Playback,
-        keys: "Ctrl+R",
+        keys: Keys::Fixed("Ctrl+R"),
         label: Msg::HelpResetOverrides,
     },
     // Navigation
     Shortcut {
         group: Group::Navigation,
-        keys: "← / →",
+        keys: Keys::Fixed("← / →"),
         label: Msg::HelpSeekShort,
     },
     Shortcut {
         group: Group::Navigation,
-        keys: "↑ / ↓",
+        keys: Keys::Fixed("↑ / ↓"),
         label: Msg::HelpSeekLong,
     },
     Shortcut {
         group: Group::Navigation,
-        keys: ", / .",
+        keys: Keys::Fixed(", / ."),
         label: Msg::HelpFrameStep,
     },
     Shortcut {
         group: Group::Navigation,
-        keys: "PgUp / PgDn",
+        keys: Keys::Fixed("PgUp / PgDn"),
         label: Msg::HelpChapter,
     },
     Shortcut {
         group: Group::Navigation,
-        keys: "< / >",
+        keys: Keys::Fixed("< / >"),
         label: Msg::HelpPrevNext,
     },
     // Audio & subtitles
     Shortcut {
         group: Group::AudioSubtitles,
-        keys: "9 / 0 / Wheel",
+        keys: Keys::Localized(Msg::HelpKeyVolume),
         label: Msg::HelpVolume,
     },
     Shortcut {
         group: Group::AudioSubtitles,
-        keys: "M",
+        keys: Keys::Fixed("M"),
         label: Msg::HelpMute,
     },
     Shortcut {
         group: Group::AudioSubtitles,
-        keys: "#",
+        keys: Keys::Fixed("#"),
         label: Msg::HelpAudioCycle,
     },
     Shortcut {
         group: Group::AudioSubtitles,
-        keys: "J / V",
+        keys: Keys::Fixed("J / V"),
         label: Msg::HelpSubCycle,
     },
     Shortcut {
         group: Group::AudioSubtitles,
-        keys: "Z / X / Shift+Z",
+        keys: Keys::Fixed("Z / X / Shift+Z"),
         label: Msg::HelpSubDelay,
     },
     Shortcut {
         group: Group::AudioSubtitles,
-        keys: "Ctrl+- / = / 0",
+        keys: Keys::Fixed("Ctrl+- / = / 0"),
         label: Msg::HelpAudioDelay,
     },
     // Image, A/B & capture
     Shortcut {
         group: Group::ImageCapture,
-        keys: "B (hold)",
+        keys: Keys::Localized(Msg::HelpKeyAbHold),
         label: Msg::HelpAbHold,
     },
     Shortcut {
         group: Group::ImageCapture,
-        keys: "Shift+B",
+        keys: Keys::Fixed("Shift+B"),
         label: Msg::HelpAbCurtain,
     },
     Shortcut {
         group: Group::ImageCapture,
-        keys: "Shift+S",
+        keys: Keys::Fixed("Shift+S"),
         label: Msg::HelpScreenshotClean,
     },
     Shortcut {
         group: Group::ImageCapture,
-        keys: "Ctrl+Shift+S",
+        keys: Keys::Fixed("Ctrl+Shift+S"),
         label: Msg::HelpScreenshotSubs,
     },
     Shortcut {
         group: Group::ImageCapture,
-        keys: "A",
+        keys: Keys::Fixed("A"),
         label: Msg::HelpAspect,
     },
     // Window & panels
     Shortcut {
         group: Group::WindowPanels,
-        keys: "F / Dbl-click",
+        keys: Keys::Localized(Msg::HelpKeyFullscreen),
         label: Msg::HelpFullscreen,
     },
     Shortcut {
         group: Group::WindowPanels,
-        keys: "O",
+        keys: Keys::Fixed("O"),
         label: Msg::HelpHudPin,
     },
     Shortcut {
         group: Group::WindowPanels,
-        keys: "T",
+        keys: Keys::Fixed("T"),
         label: Msg::HelpOnTop,
     },
     Shortcut {
         group: Group::WindowPanels,
-        keys: "Tab",
+        keys: Keys::Fixed("Tab"),
         label: Msg::HelpTracks,
     },
     Shortcut {
         group: Group::WindowPanels,
-        keys: "I",
+        keys: Keys::Fixed("I"),
         label: Msg::HelpStats,
     },
     Shortcut {
         group: Group::WindowPanels,
-        keys: "S",
+        keys: Keys::Fixed("S"),
         label: Msg::HelpSettings,
     },
     Shortcut {
         group: Group::WindowPanels,
-        keys: "? / F1",
+        keys: Keys::Fixed("? / F1"),
         label: Msg::HelpThisModal,
     },
     Shortcut {
         group: Group::WindowPanels,
-        keys: "Esc",
+        keys: Keys::Fixed("Esc"),
         label: Msg::HelpEscape,
     },
 ];

@@ -1367,7 +1367,7 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
     };
     let panel_x = ((w - panel_w) / 2.0).round();
     let pad_x = p.f(44.0, 20.0);
-    let pad_y = p.f(36.0, 18.0);
+    let pad_y = p.f(34.0, 14.0);
     let title_style = p
         .style_min(52.0, FLOOR_PRIMARY, 360.0, white(1.0))
         .opsz(72.0);
@@ -1381,15 +1381,15 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
     } else {
         ((inner_w - col_gap) / 2.0).max(160.0 * d)
     };
-    let row_h = p.f(46.0, 28.0);
-    let head_h = p.f(44.0, 26.0);
-    let group_gap = p.f(26.0, 14.0);
+    let row_h = p.f(44.0, 23.0);
+    let head_h = p.f(42.0, 22.0);
+    let group_gap = p.f(24.0, 10.0);
     let col_groups: Vec<Vec<Group>> = if one {
         vec![Group::ALL.to_vec()]
     } else {
         vec![
-            vec![Group::Playback, Group::Navigation, Group::AudioSubtitles],
-            vec![Group::ImageCapture, Group::WindowPanels],
+            vec![Group::Playback, Group::Navigation, Group::ImageCapture],
+            vec![Group::AudioSubtitles, Group::WindowPanels],
         ]
     };
     let col_height = |groups: &[Group]| -> f32 {
@@ -1408,7 +1408,7 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
         .map(|gs| col_height(gs))
         .fold(0.0f32, f32::max);
     let title_h = title_style.size * 1.15;
-    let title_gap = p.f(26.0, 14.0);
+    let title_gap = p.f(24.0, 10.0);
     let desired_h = pad_y * 2.0 + title_h + title_gap + content_h;
     let max_h = (bottom_max - top_min).max(140.0 * d);
     let panel_h = desired_h.min(max_h);
@@ -1441,7 +1441,7 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
     let list_bottom = panel_y + panel_h - pad_y;
     let mut rows = Rows::new_scrolled(p, list_top, list_bottom, state.scroll);
     let key_pad_x = p.f(12.0, 6.0);
-    let key_h = p.f(32.0, 22.0);
+    let key_h = p.f(30.0, 20.0);
     let key_r = p.f(7.0, 4.0);
     for (ci, groups) in col_groups.iter().enumerate() {
         let cx = panel_x + pad_x + ci as f32 * (col_w + col_gap);
@@ -1457,7 +1457,8 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
             y += head_h;
             for sc in SHORTCUTS.iter().filter(|s| s.group == group) {
                 let rbase = baseline_in(y, row_h, label_style.size);
-                let kw = measure(&key_style, sc.keys, 0.0);
+                let keys = sc.keys_text(p.lang);
+                let kw = measure(&key_style, keys, 0.0);
                 let cap_w = (kw + 2.0 * key_pad_x).min(col_w * 0.48);
                 let cap_top = y + (row_h - key_h) / 2.0;
                 let cap_outer = p.rect(cx, cap_top, cx + cap_w, cap_top + key_h);
@@ -1470,7 +1471,7 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
                 p.shape(Shape::solid(cap_outer, key_r, white(0.18)));
                 p.shape(Shape::solid(cap_inner, (key_r - 1.0).max(0.0), rgba(24, 26, 34, 0.88)));
                 let kbase = baseline_in(cap_top, key_h, key_style.size);
-                let ktext = fit(sc.keys, &key_style, (cap_w - 2.0 * key_pad_x).max(0.0), measure);
+                let ktext = fit(keys, &key_style, (cap_w - 2.0 * key_pad_x).max(0.0), measure);
                 p.text(key_style, &ktext, cx + key_pad_x, kbase, 0.0);
 
                 let lx = cx + cap_w + p.f(18.0, 10.0);

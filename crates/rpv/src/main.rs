@@ -709,6 +709,7 @@ fn checkpoint_on_pause_and_every_thirty_seconds() {
         seconds: 30.0,
         audio_idx: 1,
         sub_idx: -3,
+        up_next: false,
     };
     writer.submit(store.clone(), pos.clone(), Some(100.0), now);
     writer.flush();
@@ -870,42 +871,97 @@ fn clamp_wait_until(
 /// The start screen: the files left unfinished, newest first. Their episode totals and
 /// lengths are read in the background, and show once known.
 struct Home {
-    positions: Vec<rpv::controls::Position>,
-    recents: std::sync::Arc<std::sync::Mutex<Vec<rpv::ui::Recent>>>,
+    entries: std::sync::Arc<std::sync::Mutex<Vec<(rpv::controls::Position, rpv::ui::Recent)>>>,
+    pruned: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Home {
     fn new(positions: Vec<rpv::controls::Position>) -> Self {
+        Self::new_with_store(positions, rpv::controls::state_path())
+    }
+    fn new_with_store(
+        positions: Vec<rpv::controls::Position>,
+        store: std::path::PathBuf,
+    ) -> Self {
         let picture = |w, h, rgb: Vec<u8>| rpv::ui::draw::Picture::from_rgb(w, h, &rgb);
-        let recents: Vec<rpv::ui::Recent> = positions
-            .iter()
-            .map(|p| rpv::ui::Recent {
-                episode: rpv::ui::episode::of_path(&p.path),
-                total: None,
-                position: p.seconds,
-                duration: None,
-                // Cached cards live on local NVMe (~248 KiB each), so frame 1 shows them at once.
-                picture: rpv::controls::load_picture(&p.path)
-                    .and_then(|(w, h, rgb)| picture(w, h, rgb)),
-                up_next: p.seconds == 0.0,
+        let entries: Vec<(rpv::controls::Position, rpv::ui::Recent)> = positions
+            .into_iter()
+            .map(|p| {
+                let recent = rpv::ui::Recent {
+                    episode: rpv::ui::episode::of_path(&p.path),
+                    total: None,
+                    position: p.seconds,
+                    duration: None,
+                    // Cached cards live on local NVMe (~248 KiB each), so frame 1 shows them at once.
+                    picture: rpv::controls::load_picture(&p.path)
+                        .and_then(|(w, h, rgb)| picture(w, h, rgb)),
+                    up_next: p.up_next,
+                };
+                (p, recent)
             })
             .collect();
-        let recents = std::sync::Arc::new(std::sync::Mutex::new(recents));
-        let (shared, paths) = (
-            recents.clone(),
-            positions.iter().map(|p| p.path.clone()).collect::<Vec<_>>(),
-        );
-        let seconds: Vec<f64> = positions.iter().map(|p| p.seconds).collect();
+        let entries = std::sync::Arc::new(std::sync::Mutex::new(entries));
+        let pruned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shared = entries.clone();
+        let pruned_flag = pruned.clone();
         // A file on a sleeping external disk can take seconds to read.
         std::thread::spawn(move || {
-            let _ = rpv::controls::prune_missing_positions(&rpv::controls::state_path());
             let picture = |w, h, rgb: Vec<u8>| rpv::ui::draw::Picture::from_rgb(w, h, &rgb);
-            for (i, path) in paths.iter().enumerate() {
+            let removed = rpv::controls::prune_missing_positions(&store).unwrap_or(0);
+            let surviving: Vec<rpv::controls::Position> = if removed > 0 {
+                rpv::controls::recent(&store, 3).unwrap_or_default()
+            } else {
+                let existing = shared
+                    .lock()
+                    .map_or_else(|_| Vec::new(), |es| es.iter().map(|(p, _)| p.clone()).collect());
+                existing
+                    .into_iter()
+                    .filter(|p| p.path.is_file())
+                    .take(3)
+                    .collect()
+            };
+            if let Ok(mut es) = shared.lock() {
+                let mut cached_pics: Vec<(std::path::PathBuf, Option<rpv::ui::draw::Picture>)> = es
+                    .iter()
+                    .map(|(p, r)| (p.path.clone(), r.picture.clone()))
+                    .collect();
+                *es = surviving
+                    .iter()
+                    .map(|p| {
+                        let pic = cached_pics
+                            .iter_mut()
+                            .find(|(cp, _)| cp == &p.path)
+                            .and_then(|(_, pic)| pic.take())
+                            .or_else(|| {
+                                rpv::controls::load_picture(&p.path)
+                                    .and_then(|(w, h, rgb)| picture(w, h, rgb))
+                            });
+                        (
+                            p.clone(),
+                            rpv::ui::Recent {
+                                episode: rpv::ui::episode::of_path(&p.path),
+                                total: None,
+                                position: p.seconds,
+                                duration: None,
+                                picture: pic,
+                                up_next: p.up_next,
+                            },
+                        )
+                    })
+                    .collect();
+            }
+            pruned_flag.store(true, std::sync::atomic::Ordering::Release);
+            let paths: Vec<std::path::PathBuf> =
+                surviving.iter().map(|p| p.path.clone()).collect();
+            let seconds: Vec<f64> = surviving.iter().map(|p| p.seconds).collect();
+            for path in &paths {
                 let total = series_total(path, &rpv::ui::episode::of_path(path));
                 let duration = rpv::playback::duration_of(path);
-                if let Ok(mut recents) = shared.lock() {
-                    recents[i].total = total;
-                    recents[i].duration = duration;
+                if let Ok(mut es) = shared.lock()
+                    && let Some((_, rec)) = es.iter_mut().find(|(p, _)| p.path == *path)
+                {
+                    rec.total = total;
+                    rec.duration = duration;
                 }
             }
             // Files watched before the player kept their frame: decode it where they were
@@ -928,14 +984,16 @@ impl Home {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
             }
-            for (i, path) in paths.iter().enumerate().skip(1) {
-                let (missing, duration) = shared
-                    .lock()
-                    .map_or((false, None), |r| (r[i].picture.is_none(), r[i].duration));
-                let at = if seconds[i] == 0.0 {
+            for (path, secs) in paths.iter().zip(seconds.iter()).skip(1) {
+                let (missing, duration) = shared.lock().map_or((false, None), |es| {
+                    es.iter()
+                        .find(|(p, _)| p.path == *path)
+                        .map_or((false, None), |(_, r)| (r.picture.is_none(), r.duration))
+                });
+                let at = if *secs == 0.0 {
                     duration.map_or(0.0, |d| (d * 0.1).min(30.0))
                 } else {
-                    seconds[i]
+                    *secs
                 };
                 let Some(rgb) = missing
                     .then(|| rpv::playback::picture_at(path, at))
@@ -947,16 +1005,33 @@ impl Home {
                     eprintln!("rpv: quadro para a tela inicial: {e}");
                 }
                 let (w, h) = rpv::controls::PICTURE;
-                if let Ok(mut recents) = shared.lock() {
-                    recents[i].picture = picture(w, h, rgb);
+                if let Ok(mut es) = shared.lock()
+                    && let Some((_, rec)) = es.iter_mut().find(|(p, _)| p.path == *path)
+                {
+                    rec.picture = picture(w, h, rgb);
                 }
             }
         });
-        Self { positions, recents }
+        Self { entries, pruned }
+    }
+    fn position_at(&self, i: usize) -> Option<rpv::controls::Position> {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|es| es.get(i).map(|(p, _)| p.clone()))
+    }
+    fn first_position(&self) -> Option<rpv::controls::Position> {
+        self.position_at(0)
+    }
+    fn is_pruning(&self) -> bool {
+        !self.pruned.load(std::sync::atomic::Ordering::Acquire)
     }
     fn view(&self) -> rpv::ui::HomeView {
         rpv::ui::HomeView {
-            recents: self.recents.lock().map_or(Vec::new(), |r| r.clone()),
+            recents: self
+                .entries
+                .lock()
+                .map_or(Vec::new(), |es| es.iter().map(|(_, r)| r.clone()).collect()),
         }
     }
 }
@@ -1636,6 +1711,7 @@ impl App {
             seconds: p.presentation_position().max(0.0),
             audio_idx: p.audio_index.map_or(-1, |i| i as i32),
             sub_idx: p.saved_subtitle(),
+            up_next: false,
         })
     }
     /// The open file, and how to open it again just as it is now.
@@ -2105,7 +2181,7 @@ impl App {
         let Some(home) = &self.home else {
             return;
         };
-        let Some(position) = home.positions.get(i).cloned() else {
+        let Some(position) = home.position_at(i) else {
             return;
         };
         if i == 0
@@ -2664,6 +2740,9 @@ impl App {
         rpv::controls::save_window_geometry(geom);
     }
     fn take_screenshot(&mut self, with_subtitles: bool) {
+        if self.screenshot_rx.is_some() {
+            return;
+        }
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -2695,6 +2774,8 @@ impl App {
         let name = format!("{stem}-{}-{:03}{suffix}.png", stamp.0, stamp.1);
         let (tx, rx) = std::sync::mpsc::channel();
         self.screenshot_rx = Some(rx);
+        static SHOT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let shot_seq = SHOT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = std::thread::Builder::new()
             .name("rpv-screenshot".into())
             .spawn(move || {
@@ -2704,9 +2785,9 @@ impl App {
                     let png = rpv_still::encode_png_rgba(w, h, &rgba)
                         .map_err(|e| e.to_string())?;
                     let target = dir.join(&name);
-                    let tmp = dir.join(format!(".{name}.tmp"));
+                    let tmp = dir.join(format!(".{name}-{shot_seq}.tmp"));
                     std::fs::write(&tmp, &png).map_err(|e| e.to_string())?;
-                    if let Err(e) = std::fs::rename(&tmp, &target) {
+                    if let Err(e) = rpv::settings::atomic_rename(&tmp, &target) {
                         let _ = std::fs::remove_file(&tmp);
                         return Err(e.to_string());
                     }
@@ -6861,7 +6942,7 @@ impl ApplicationHandler for App {
                     let newest = self
                         .home
                         .as_ref()
-                        .and_then(|h| h.positions.first().cloned());
+                        .and_then(Home::first_position);
                     let start = match (newest, self.opts.ui_test.and_then(|ui| ui.fixture((1, 1))))
                     {
                         // The start screen's picture: the newest file, still, where it was left.
@@ -6891,7 +6972,7 @@ impl ApplicationHandler for App {
                     let start = match self
                         .home
                         .as_ref()
-                        .and_then(|h| h.positions.first().cloned())
+                        .and_then(Home::first_position)
                     {
                         Some(position) => Start::At {
                             position,
@@ -7564,6 +7645,7 @@ impl ApplicationHandler for App {
                 .as_ref()
                 .is_some_and(|g| g.still && !g.holds_presented_picture());
         let pending_work = loading_media
+            || self.home.as_ref().is_some_and(Home::is_pruning)
             || self.osd_anim.is_animating()
             || self.session.seek_drag.pending_s.is_some()
             || self.screenshot_rx.is_some()
@@ -7945,8 +8027,8 @@ fn main() -> ExitCode {
             Vec::new()
         }))
     });
-    if let Some(newest) = home.as_ref().and_then(|h| h.positions.first()) {
-        opts.file = Some(newest.path.clone());
+    if let Some(newest) = home.as_ref().and_then(Home::first_position) {
+        opts.file = Some(newest.path);
     }
     let settings_path = rpv::settings::path();
     let settings = run_settings(
@@ -7984,7 +8066,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let playback = if opts.automated() {
+    let mut playback = if opts.automated() {
         match opts
             .file
             .as_deref()
@@ -8012,6 +8094,9 @@ fn main() -> ExitCode {
         .map_or_else(std::sync::Arc::default, |p| p.demux.shared_attachments());
     let initial_volume =
         ((settings.volume as f32) / 100.0).clamp(0.0, rpv::audio::MAX_VOLUME);
+    if let Some(p) = &mut playback {
+        p.audio.set_volume(initial_volume);
+    }
     let initial_session = rpv::session::PlaybackSession {
         audio_only: playback.as_ref().is_some_and(|p| p.is_audio_only()),
         cover_picture: playback.as_ref().and_then(|p| p.cover_picture()),
@@ -8157,7 +8242,7 @@ fn main() -> ExitCode {
         && app.playback.is_none()
         && let Some(path) = app.opts.file.clone()
     {
-        let start = match app.home.as_ref().and_then(|h| h.positions.first().cloned()) {
+        let start = match app.home.as_ref().and_then(Home::first_position) {
             Some(position) => Start::At {
                 position,
                 paused: true,
@@ -9463,5 +9548,56 @@ mod subtitle_clock_tests {
             clamp_wait_until(t0 + ms(20), t0, Some(deadline), false),
             t0 + ms(20)
         );
+    }
+
+    #[test]
+    fn home_prunes_missing_entries_and_honors_explicit_up_next() {
+        let dir = std::env::temp_dir().join(format!("rpv-home-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("posicoes.tsv");
+        let live = dir.join("live.mkv");
+        let dead = dir.join("dead.mkv");
+        std::fs::write(&live, b"x").unwrap();
+        // Save live at 0.0 manually (up_next=false) and dead at 20.0 (will be pruned).
+        rpv::controls::save_position(
+            &store,
+            &rpv::controls::Position {
+                path: live.clone(),
+                seconds: 0.0,
+                audio_idx: -1,
+                sub_idx: -1,
+                up_next: false,
+            },
+            None,
+        )
+        .unwrap();
+        rpv::controls::save_position(
+            &store,
+            &rpv::controls::Position {
+                path: dead.clone(),
+                seconds: 20.0,
+                audio_idx: -1,
+                sub_idx: -1,
+                up_next: true,
+            },
+            None,
+        )
+        .unwrap();
+        let unchecked = rpv::controls::recent_unchecked(&store, 3).unwrap();
+        assert_eq!(unchecked.len(), 2);
+        let home = Home::new_with_store(unchecked, store.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while home.is_pruning() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!home.is_pruning(), "pruning thread timed out");
+        let recents = home.view().recents;
+        assert_eq!(recents.len(), 1);
+        assert!(!recents[0].up_next);
+        assert_eq!(home.position_at(0).map(|p| p.path), Some(live.clone()));
+        assert!(rpv::controls::load_position(&store, &dead).unwrap().is_none());
+        assert!(rpv::controls::load_position(&store, &live).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

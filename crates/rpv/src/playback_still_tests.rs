@@ -476,6 +476,7 @@ fn audio_only_seek_pause_tracks_subtitles_restore_and_end_in_the_media_worker() 
             seconds: 5.5,
             audio_idx: audio.unwrap() as i32,
             sub_idx: -1,
+            up_next: false,
         })
         .unwrap();
     assert!((media.audio.clock() - 5.5).abs() < 1e-6);

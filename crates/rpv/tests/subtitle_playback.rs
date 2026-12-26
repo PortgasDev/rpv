@@ -30,6 +30,7 @@ fn every_subtitle_track_survives_seeking_past_its_original_packet() {
                 seconds: 13.0,
                 audio_idx: -1,
                 sub_idx: index as i32,
+                up_next: false,
             })
             .unwrap();
 
@@ -93,6 +94,7 @@ fn seeking_past_a_clear_does_not_resurrect_a_pgs_image() {
             seconds: 1.0,
             audio_idx: -1,
             sub_idx: index as i32,
+            up_next: false,
         })
         .unwrap();
     assert!(
@@ -129,6 +131,7 @@ fn pgs_palette_only_update_after_seek_keeps_its_prior_objects() {
             seconds: 13.0,
             audio_idx: -1,
             sub_idx: index as i32,
+            up_next: false,
         })
         .unwrap();
     media.advance(21.0).unwrap();
@@ -157,6 +160,7 @@ fn switching_every_track_while_buffered_rebuilds_active_cues_and_changes_generat
             seconds: 13.0,
             audio_idx: -1,
             sub_idx: 1,
+            up_next: false,
         })
         .unwrap();
     media.start_buffering().unwrap();
@@ -209,6 +213,7 @@ fn seek_preserves_a_future_cue_stored_before_the_video_seek_cluster() {
             seconds: 13.0,
             audio_idx: -1,
             sub_idx: 1,
+            up_next: false,
         })
         .unwrap();
     media.advance(14.5).unwrap();

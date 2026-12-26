@@ -1825,6 +1825,7 @@ mod scan_over_tests {
             seconds: 1.5,
             audio_idx: playback.audio_index.map_or(-1, |i| i as i32),
             sub_idx: -1,
+            up_next: false,
         };
         playback.restore_async(&saved, true).unwrap();
         assert!(playback.seeking().is_some());

@@ -1189,7 +1189,6 @@ fn baseline_settings(s: &Settings, restored_fp16: bool) -> Settings {
         edge: false,
         neural: false,
         chroma_guided: false,
-        measure_peak: false,
         linear_fp16: restored_fp16,
         ..s.clone()
     }
@@ -6727,6 +6726,13 @@ impl Gpu {
             // Subtitle/OSD animations on the same video picture must not starve the
             // unified neural/RIFE slice scheduler across consecutive refreshes.
             self.quality_neural.new_picture = redraw && (!same_picture || replace || refresh_due);
+            let ab_peak_timing: Option<(f64, bool)> = key.settings.measure_peak.then(|| {
+                let delta = source_ns
+                    .zip(self.quality.as_ref().and_then(|q| q.last_source_ns))
+                    .map(|(now, last)| (i128::from(now) - i128::from(last)) as f64 / 1e9);
+                let reset = reset_peak || delta.is_none_or(|dt| !(0.0..=86400.0).contains(&dt));
+                (if reset { 0.0 } else { delta.unwrap() }, reset)
+            });
             let mut adopt = None;
             let mut save_slot = None;
             if redraw {
@@ -6832,10 +6838,19 @@ impl Gpu {
                             })),
                         };
                         if let Some(input) = input {
-                            let res = unsafe {
-                                b.pipeline
-                                    .prepare_frame(input, key.picture, None, 0.0, false)
-                            };
+                            let res = (|| -> ImageResult<()> {
+                                if b.pipeline.settings().measure_peak {
+                                    let (dt, reset) = ab_peak_timing.unwrap_or((0.0, true));
+                                    let first = b.picture_id.is_none();
+                                    unsafe {
+                                        b.pipeline.set_timing(dt, reset || first)?;
+                                    }
+                                }
+                                unsafe {
+                                    b.pipeline
+                                        .prepare_frame(input, key.picture, None, 0.0, false)
+                                }
+                            })();
                             if let Err(e) = res {
                                 eprintln!("rpv: ab baseline prepare: {e}");
                                 self.ab_mode = AbMode::Off;
@@ -9631,5 +9646,69 @@ mod progressive_open_tests {
         let mut fp32 = base.clone();
         fp32.linear_fp16 = false;
         assert!(!quality_can_hold_frame(&base, &fp32));
+    }
+
+    #[test]
+    fn baseline_settings_preserves_measure_peak_and_fp16_while_disabling_restoration() {
+        let mut s = Settings {
+            source: rpv_image_vk::graph::Source {
+                extent: [1920, 1080],
+                crop: [0, 0],
+                visible: [1920, 1080],
+                subsampling: [1, 1],
+                depth: 10,
+                packing: rpv_image_vk::graph::Packing::Planar,
+            },
+            output: [2560, 1440],
+            canvas: [2560, 1440],
+            origin: [0, 0],
+            color: rpv_image::ColorSpec {
+                matrix: 9,
+                primaries: 9,
+                transfer: 16,
+                range: rpv_image::Range::Limited,
+                chroma_location: Some(rpv_image::ChromaLocation::Left),
+                bit_depth: 10,
+            },
+            target: rpv_image::Target::sdr(100.0),
+            source_peak_nits: 1000.0,
+            filter: rpv_image::Filter::CatmullRom,
+            tone: rpv_image::ToneMap::Bt2390,
+            tone_domain: rpv_image::ToneDomain::Ipt,
+            antiring: 0.0,
+            dither: true,
+            deband: rpv_image::noise::Deband {
+                enabled: true,
+                ..Default::default()
+            },
+            deblock: true,
+            clean: true,
+            dering: true,
+            denoise: true,
+            guard: true,
+            edge: true,
+            neural: true,
+            chroma_guided: true,
+            measure_peak: true,
+            linear_fp16: true,
+        };
+        let b = baseline_settings(&s, true);
+        assert!(b.measure_peak);
+        assert!(b.linear_fp16);
+        assert!(!b.deband.enabled);
+        assert!(
+            !b.deblock
+                && !b.clean
+                && !b.dering
+                && !b.denoise
+                && !b.guard
+                && !b.edge
+                && !b.neural
+                && !b.chroma_guided
+        );
+        s.measure_peak = false;
+        let b_off = baseline_settings(&s, false);
+        assert!(!b_off.measure_peak);
+        assert!(!b_off.linear_fp16);
     }
 }
