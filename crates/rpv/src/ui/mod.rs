@@ -243,6 +243,7 @@ impl Screen {
             tracks: data::tracks_text(Some((&por, &None)), Some((&por, &None)), lang),
             volume: 65,
             muted: false,
+            night_mode: false,
             paused,
             clock,
             fullscreen: true,
@@ -342,6 +343,7 @@ impl Screen {
                     sub_style_ass: false,
                     auto_update: true,
                     keep_open: true,
+                    night_mode: false,
                     volume: 65,
                 };
                 SettingsView {

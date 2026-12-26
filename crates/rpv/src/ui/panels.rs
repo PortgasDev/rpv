@@ -11,7 +11,8 @@ use super::data::{
 };
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
-    Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, HitRect, Measure, Page,
+    Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TEXT, HitRect,
+    Measure, Page,
     SOFT, baseline_in, choice_names, fit, wrap_parts,
 };
 use super::text::Msg;
@@ -1211,6 +1212,7 @@ pub(super) fn tracks_one(
     p: &mut Page,
     state: &UiState,
     columns: &[(&str, &[TrackItem], bool)],
+    night_mode: bool,
     measure: &mut Measure,
 ) {
     let edge = p.v(EDGE);
@@ -1240,8 +1242,10 @@ pub(super) fn tracks_one(
                 0.0
             }
     };
-    let list: f32 =
-        items.iter().map(entry).sum::<f32>() + gap * items.len().saturating_sub(1) as f32;
+    let night_h = if audio { p.f(68.0, 36.0) } else { 0.0 };
+    let list: f32 = items.iter().map(entry).sum::<f32>()
+        + gap * items.len().saturating_sub(1) as f32
+        + if audio { gap + night_h } else { 0.0 };
     let height = head.size + below_tabs + list;
     let (header, bar) = (p.header, p.bar_top());
     let top = (header + (bar - header - height) / 2.0).max(header + p.f(40.0, 16.0));
@@ -1345,6 +1349,35 @@ pub(super) fn tracks_one(
         }
         rows.end(p, y, baseline, y + height);
         y += height + gap;
+    }
+    if audio {
+        let rect = p.rect(left - dot_x, y - gap / 2.0, right, y + night_h + gap / 2.0);
+        let hov = rows.hovered(state, rect);
+        let alpha = if night_mode {
+            1.0
+        } else if hov {
+            DIM
+        } else {
+            FAINT
+        };
+        let size = (mark * 0.85).max(8.0 * density);
+        let mid = y + night_h * 0.5;
+        let cx = left - dot_x + size / 2.0;
+        if night_mode {
+            dot(p, cx, mid, size, rgba(245, 194, 96, 1.0));
+        } else {
+            dot(p, cx, mid, size, white(if hov { SOFT } else { FAINT }));
+            dot(p, cx, mid, (size - 3.0).max(2.0), rgba(14, 14, 16, 0.92));
+        }
+        let night_style = p.style_min(38.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
+        let label = fit(Msg::NightMode.text(p.lang), &night_style, right - left, measure);
+        let baseline = baseline_in(y, night_h, night_style.size);
+        p.text(night_style, &label, left, baseline, 0.0);
+        p.hits.push(HitRect {
+            rect,
+            action: Action::ToggleNightMode,
+        });
+        rows.end(p, y, baseline, y + night_h);
     }
     rows.show(p, state.scroll, left - dot_x, right);
 }

@@ -31,6 +31,7 @@ pub enum Key {
     AutoplayNext,
     KeepOpen,
     Volume,
+    NightMode,
     Resume,
     ClickPause,
     Pacing,
@@ -44,7 +45,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 28] = [
+    pub const ALL: [Key; 29] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -63,6 +64,7 @@ impl Key {
         Key::AutoplayNext,
         Key::KeepOpen,
         Key::Volume,
+        Key::NightMode,
         Key::Resume,
         Key::ClickPause,
         Key::Pacing,
@@ -96,6 +98,7 @@ impl Key {
             Key::AutoplayNext => "autoplay-next",
             Key::KeepOpen => "keep-open",
             Key::Volume => "volume",
+            Key::NightMode => "night-mode",
             Key::Resume => "resume",
             Key::ClickPause => "click-pause",
             Key::Pacing => "pacing",
@@ -178,6 +181,8 @@ pub struct Settings {
     pub keep_open: bool,
     /// Software volume percent (`0..=150`, default `100`).
     pub volume: u8,
+    /// Dynamic range compression for late-night listening.
+    pub night_mode: bool,
     /// Open a file where it was left.
     pub resume: bool,
     /// Pause/resume when left-clicking empty video background.
@@ -224,6 +229,7 @@ impl Default for Settings {
             autoplay_next: true,
             keep_open: true,
             volume: 100,
+            night_mode: false,
             resume: true,
             click_pause: true,
             still_lock: false,
@@ -353,6 +359,7 @@ impl Settings {
                         s.volume = v.min(150) as u8;
                     }
                 }
+                Key::NightMode => s.night_mode = flag(value).unwrap_or(s.night_mode),
                 Key::Resume => s.resume = flag(value).unwrap_or(s.resume),
                 Key::ClickPause => s.click_pause = flag(value).unwrap_or(s.click_pause),
                 Key::StillLock => s.still_lock = flag(value).unwrap_or(s.still_lock),
@@ -441,6 +448,7 @@ impl Settings {
             Key::AutoplayNext => flag_text(self.autoplay_next).into(),
             Key::KeepOpen => flag_text(self.keep_open).into(),
             Key::Volume => self.volume.to_string(),
+            Key::NightMode => flag_text(self.night_mode).into(),
             Key::Resume => flag_text(self.resume).into(),
             Key::ClickPause => flag_text(self.click_pause).into(),
             Key::StillLock => flag_text(self.still_lock).into(),
@@ -503,6 +511,7 @@ impl Settings {
             Key::SubPosition => self.sub_position as usize,
             Key::AutoplayNext => off(self.autoplay_next),
             Key::KeepOpen => off(self.keep_open),
+            Key::NightMode => off(self.night_mode),
             Key::Resume => off(self.resume),
             Key::ClickPause => off(self.click_pause),
             Key::StillLock => off(self.still_lock),
@@ -563,6 +572,7 @@ impl Settings {
             Key::SubPosition => self.sub_position = [SubPosition::Bottom, SubPosition::Top][index],
             Key::AutoplayNext => self.autoplay_next = on,
             Key::KeepOpen => self.keep_open = on,
+            Key::NightMode => self.night_mode = on,
             Key::Resume => self.resume = on,
             Key::ClickPause => self.click_pause = on,
             Key::StillLock => self.still_lock = on,
@@ -1584,5 +1594,16 @@ mod tests {
         assert!(dir.join(".rpv-settings.lock").exists());
         assert!(!Settings::parse(&fs::read_to_string(&path).unwrap()).resume);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn night_mode_defaults_off_and_round_trips() {
+        let defaults = Settings::default();
+        assert!(!defaults.night_mode);
+        let parsed = Settings::parse("night-mode=yes\n");
+        assert!(parsed.night_mode);
+        assert_eq!(parsed.value(Key::NightMode), "yes");
+        let off = Settings::parse(&format!("night-mode={}", defaults.value(Key::NightMode)));
+        assert!(!off.night_mode);
     }
 }

@@ -296,8 +296,11 @@ fn linear(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
     let mut segment = Segment {
         generation: 0,
         in_rate,
+        speed: 1.0,
         input_frames: 0,
         kind: Kind::Linear { output_frames: 0 },
+        wsola: None,
+        resamp_buf: Vec::new(),
     };
     let mut output = Vec::new();
     for chunk in input.chunks(1_024) {

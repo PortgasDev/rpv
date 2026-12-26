@@ -363,7 +363,13 @@ impl PlaybackSession {
     }
 
     /// Builds clickable amber status pills for active temporary overrides.
-    pub fn status_chips(&self, ab_active: bool, on_top: bool, lang: UiLang) -> Vec<StatusChip> {
+    pub fn status_chips(
+        &self,
+        ab_active: bool,
+        on_top: bool,
+        night_mode: bool,
+        lang: UiLang,
+    ) -> Vec<StatusChip> {
         let mut chips = Vec::new();
         if (self.speed - 1.0).abs() > 0.005 {
             chips.push(StatusChip {
@@ -389,6 +395,12 @@ impl PlaybackSession {
             chips.push(StatusChip {
                 label: Msg::ChipLoop.text(lang).into(),
                 action: ChipAction::ToggleLoop,
+            });
+        }
+        if night_mode {
+            chips.push(StatusChip {
+                label: Msg::ChipNight.text(lang).into(),
+                action: ChipAction::ToggleNightMode,
             });
         }
         if on_top {
@@ -487,12 +499,13 @@ mod tests {
             aspect_override: AspectOverride::R4x3,
             ..PlaybackSession::default()
         };
-        let chips = s.status_chips(true, true, UiLang::En);
-        assert_eq!(chips.len(), 7);
+        let chips = s.status_chips(true, true, true, UiLang::En);
+        assert_eq!(chips.len(), 8);
         assert_eq!(chips[0].action, ChipAction::ResetSpeed);
-        assert_eq!(chips[6].action, ChipAction::ExitAb);
+        assert_eq!(chips[4].action, ChipAction::ToggleNightMode);
+        assert_eq!(chips[7].action, ChipAction::ExitAb);
 
         s.reset_overrides();
-        assert!(s.status_chips(false, false, UiLang::En).is_empty());
+        assert!(s.status_chips(false, false, false, UiLang::En).is_empty());
     }
 }

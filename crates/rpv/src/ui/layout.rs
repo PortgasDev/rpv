@@ -81,6 +81,8 @@ pub enum Action {
     Subtitle(Option<u32>),
     /// Show the subtitle file beside the video (tracks panel).
     Sidecar,
+    /// Toggle Night Mode dynamic range compressor (tracks panel).
+    ToggleNightMode,
     /// Anywhere outside an open panel and the controls: close the panel.
     ClosePanel,
     /// Top-right window minimize button.
@@ -2100,6 +2102,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen => {}
         Notice::Screenshot
         | Notice::Loop(_)
+        | Notice::NightMode(_)
         | Notice::OnTop(_)
         | Notice::Aspect(_)
         | Notice::Ab(_)
@@ -2115,6 +2118,15 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                         Msg::LoopOn
                     } else {
                         Msg::LoopOff
+                    }
+                    .text(p.lang),
+                    None,
+                ),
+                Notice::NightMode(on) => (
+                    if on {
+                        Msg::NightModeOn
+                    } else {
+                        Msg::NightModeOff
                     }
                     .text(p.lang),
                     None,
@@ -2386,7 +2398,7 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
         return;
     }
     if p.class == Class::Tall || p.compact {
-        return super::panels::tracks_one(p, state, &columns, measure);
+        return super::panels::tracks_one(p, state, &columns, data.night_mode, measure);
     }
     let span = columns.len() as f32 * SHEET_COLUMN + (columns.len() - 1) as f32 * SHEET_GAP;
     // A screen narrower than 16:9 narrows the columns and their gap, keeping the dots of the
@@ -2408,9 +2420,15 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
                 .collect()
         })
         .collect();
-    let natural = details
+    const NIGHT_ROW: f32 = 76.0;
+    let natural = columns
         .iter()
-        .map(|lines| SHEET_HEAD + lines.iter().map(|l| entry_height(l.len())).sum::<f32>())
+        .zip(&details)
+        .map(|(&(_, _, is_audio), lines)| {
+            SHEET_HEAD
+                + lines.iter().map(|l| entry_height(l.len())).sum::<f32>()
+                + if is_audio { NIGHT_ROW } else { 0.0 }
+        })
         .fold(0.0, f32::max);
     // `top: 50%; transform: translateY(-54%)`, which Chrome lands on a whole pixel, kept
     // under the episode's title.
@@ -2418,7 +2436,7 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
         .v((720.0 - 0.54 * natural).round())
         .max(p.header + p.v(SHEET_UNDER_TITLE));
     if natural > SHEET_ROOM || top + p.v(natural) > p.v(720.0 + 0.46 * SHEET_ROOM) {
-        return tracks_compact(p, state, &columns, (left, column, gap), measure);
+        return tracks_compact(p, state, &columns, data.night_mode, (left, column, gap), measure);
     }
     let sheet = p.rect(
         left - p.v(60.0),
@@ -2492,6 +2510,43 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
             }
             y += height;
         }
+        if audio {
+            let row_h = p.v(NIGHT_ROW);
+            let area = HitRect {
+                rect: p.rect(left - p.v(60.0), y, left + column, y + row_h),
+                action: Action::ToggleNightMode,
+            };
+            let hovered = hover.is_some_and(|(x, hy)| area.contains(x, hy));
+            let alpha = if data.night_mode {
+                1.0
+            } else if hovered {
+                DIM
+            } else {
+                FAINT
+            };
+            let size = p.v(14.0).max(8.0);
+            let mid = y + row_h * 0.5;
+            let dot_left = left - p.v(48.0);
+            let outer = p.rect(dot_left, mid - size / 2.0, dot_left + size, mid + size / 2.0);
+            if data.night_mode {
+                p.shape(Shape::solid(outer, outer.h as f32 / 2.0, rgba(245, 194, 96, 1.0)));
+            } else {
+                let ring_col = white(if hovered { SOFT } else { FAINT });
+                p.shape(Shape::solid(outer, outer.h as f32 / 2.0, ring_col));
+                let inner = p.rect(
+                    dot_left + 1.5,
+                    mid - size / 2.0 + 1.5,
+                    (dot_left + size - 1.5).max(dot_left + 1.5),
+                    (mid + size / 2.0 - 1.5).max(mid - size / 2.0 + 1.5),
+                );
+                p.shape(Shape::solid(inner, (inner.h as f32 / 2.0).max(0.0), rgba(14, 14, 16, 0.92)));
+            }
+            let night_style = p.style_min(38.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
+            let label = fit(Msg::NightMode.text(p.lang), &night_style, column, measure);
+            let baseline = y + (row_h - night_style.size) * 0.5 + night_style.size * 0.82;
+            p.text(night_style, &label, left, baseline, 0.0);
+            p.hits.push(area);
+        }
         left += column + gap;
     }
 }
@@ -2515,6 +2570,7 @@ fn tracks_compact(
     p: &mut Page,
     state: &UiState,
     columns: &[(&str, &[TrackItem], bool)],
+    night_mode: bool,
     (mut left, column, gap): (f32, f32, f32),
     measure: &mut Measure,
 ) {
@@ -2538,7 +2594,8 @@ fn tracks_compact(
     let fade = p.f(48.0, 28.0);
     let room = bottom - list_top;
     for &(head, items, audio) in columns {
-        let total_h = p.v(PITCH) * items.len() as f32;
+        let extra = usize::from(audio);
+        let total_h = p.v(PITCH) * (items.len() + extra) as f32;
         let scrolls = total_h > room + 0.5;
         let max_scroll = if scrolls {
             (total_h - room + fade).ceil()
@@ -2608,6 +2665,45 @@ fn tracks_compact(
             }
             rows.end(p, y, name_baseline, y + p.v(PITCH));
             y += p.v(PITCH);
+        }
+        if audio {
+            let area = HitRect {
+                rect: p.rect(left - p.v(60.0), y, left + column, y + p.v(PITCH)),
+                action: Action::ToggleNightMode,
+            };
+            let hovered = hover.is_some_and(|(hx, hy)| {
+                hy >= list_top && hy <= bottom && area.contains(hx, hy + dy)
+            });
+            let alpha = if night_mode {
+                1.0
+            } else if hovered {
+                DIM
+            } else {
+                FAINT
+            };
+            let name_top = y + p.v((PITCH - NAME) / 2.0);
+            let size = p.v(10.0).max(7.0);
+            let mid = name_top + p.v(NAME * 0.55);
+            let dot_left = left - p.v(38.0);
+            let outer = p.rect(dot_left, mid - size / 2.0, dot_left + size, mid + size / 2.0);
+            if night_mode {
+                p.shape(Shape::solid(outer, outer.h as f32 / 2.0, rgba(245, 194, 96, 1.0)));
+            } else {
+                p.shape(Shape::solid(outer, outer.h as f32 / 2.0, white(if hovered { SOFT } else { FAINT })));
+                let inner = p.rect(
+                    dot_left + 1.5,
+                    mid - size / 2.0 + 1.5,
+                    (dot_left + size - 1.5).max(dot_left + 1.5),
+                    (mid + size / 2.0 - 1.5).max(mid - size / 2.0 + 1.5),
+                );
+                p.shape(Shape::solid(inner, (inner.h as f32 / 2.0).max(0.0), rgba(14, 14, 16, 0.92)));
+            }
+            let night_style = p.style_min(34.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
+            let name_baseline = name_top + p.v(baseline_in(0.0, NAME * 1.02, NAME));
+            let label = fit(Msg::NightMode.text(p.lang), &night_style, column, measure);
+            p.text(night_style, &label, left, name_baseline, 0.0);
+            p.hits.push(area);
+            rows.end(p, y, name_baseline, y + p.v(PITCH));
         }
         rows.show(p, state.scroll, left - p.v(60.0), left + column);
         left += column + gap;
@@ -2968,7 +3064,8 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ClickPause
         | Key::StillLock
         | Key::SubStyleAss
-        | Key::KeepOpen => &[OnMasc, OffMasc],
+        | Key::KeepOpen
+        | Key::NightMode => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
         Key::CadenceDedup => &[Auto, OffMasc],
@@ -3875,6 +3972,27 @@ mod tests {
         {
             let entry = hits.iter().find(|h| h.action == action).unwrap().rect;
             assert!(dot.y > entry.y && dot.y + 18 < entry.y + entry.h as i32);
+        }
+    }
+
+    #[test]
+    fn night_mode_toggle_fits_and_is_clickable_across_window_sizes() {
+        let mut data = with_tracks();
+        data.night_mode = true;
+        for (w, h) in [(2560, 1440), (1280, 720), (800, 600)] {
+            let mut st = tracks_state(None);
+            st.section = 0;
+            let (items, hits) = layout(&st, &data, (w, h), &mut fixed);
+            let target = hits
+                .iter()
+                .find(|hr| hr.action == Action::ToggleNightMode)
+                .unwrap_or_else(|| panic!("missing NightMode toggle at {w}x{h}"));
+            assert!(target.rect.x >= 0 && target.rect.x + target.rect.w as i32 <= w as i32);
+            assert!(target.rect.y >= 0 && target.rect.y + target.rect.h as i32 <= h as i32);
+            assert!(
+                texts(&items).iter().any(|(s, ..)| s == Msg::NightMode.text(UiLang::Pt)),
+                "missing NightMode label at {w}x{h}"
+            );
         }
     }
 

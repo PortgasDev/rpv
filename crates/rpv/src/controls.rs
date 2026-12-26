@@ -392,6 +392,10 @@ fn playable_name(path: &Path) -> bool {
 fn playable(path: &Path) -> bool {
     playable_name(path) && path.is_file()
 }
+/// Returns true if `path` has a supported local media extension and exists as a file.
+pub fn is_playable_path(path: &Path) -> bool {
+    playable(path)
+}
 fn by_name(paths: &mut [PathBuf]) {
     paths.sort_by(|a, b| {
         natural_cmp(
@@ -428,6 +432,10 @@ pub fn siblings(path: &Path) -> Result<Vec<PathBuf>> {
             .ok_or_else(|| Error::Invalid("no parent".into()))?,
     )
 }
+/// Lists playable media files directly inside `dir` in natural episode order.
+pub fn playable_in_dir(dir: &Path) -> Result<Vec<PathBuf>> {
+    playable_in(dir)
+}
 /// What files dropped on the player play: the first playable file, or the first episode of
 /// the first folder, looking one level into its subfolders ("Season 1") when it has none.
 pub fn dropped(paths: &[PathBuf]) -> Option<PathBuf> {
@@ -449,15 +457,22 @@ pub fn dropped(paths: &[PathBuf]) -> Option<PathBuf> {
             .find_map(|f| playable_in(f).ok()?.into_iter().next())
     })
 }
-/// Like [`dropped`], but also accepts an external subtitle file (`.ass`/`.ssa`/`.srt`/`.vtt`/`.idx`)
-/// so dragging a subtitle onto an active video loads it without closing playback.
+/// Like [`dropped`], but also accepts a local playlist (`.m3u`/`.m3u8`) or an external
+/// subtitle file (`.ass`/`.ssa`/`.srt`/`.vtt`/`.idx`) so dragging onto an active video works.
 pub fn dropped_any(paths: &[PathBuf]) -> Option<PathBuf> {
-    dropped(paths).or_else(|| {
-        paths
-            .iter()
-            .find(|p| p.is_file() && crate::subtitle::is_subtitle_path(p))
-            .cloned()
-    })
+    dropped(paths)
+        .or_else(|| {
+            paths
+                .iter()
+                .find(|p| p.is_file() && crate::playlist::is_playlist_path(p))
+                .cloned()
+        })
+        .or_else(|| {
+            paths
+                .iter()
+                .find(|p| p.is_file() && crate::subtitle::is_subtitle_path(p))
+                .cloned()
+        })
 }
 #[derive(Clone, Debug)]
 pub struct Position {

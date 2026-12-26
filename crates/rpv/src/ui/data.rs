@@ -170,6 +170,7 @@ pub struct UiData {
     /// 0 to 150 (100 is unity gain; 101..=150 uses soft-limited boost).
     pub volume: u8,
     pub muted: bool,
+    pub night_mode: bool,
     pub paused: bool,
     pub clock: ClockTime,
     pub fullscreen: bool,
@@ -229,6 +230,7 @@ pub enum ChipAction {
     ResetSubDelay,
     ResetAudioDelay,
     ToggleLoop,
+    ToggleNightMode,
     ToggleOnTop,
     ResetAspect,
     ExitAb,
@@ -487,6 +489,8 @@ pub enum Notice {
     Screenshot,
     /// Single-file EOF loop toggled (`L`).
     Loop(bool),
+    /// Night Mode audio compressor toggled.
+    NightMode(bool),
     /// Always-on-top window flag toggled (`T`).
     OnTop(bool),
     /// Display aspect override cycled (`A`).
