@@ -106,5 +106,28 @@ class Mpeg2Recipe(unittest.TestCase):
         self.assertLess(abs(centroid - EXPECTED), 0.15)
 
 
+class OnlyMode2x(unittest.TestCase):
+    def test_only_2x_writes_only_lq2x_and_matches_lq2x_alias(self):
+        import tempfile
+        from unittest import mock
+
+        y = np.full((H, W), 128, np.uint8)
+        u = np.full((H // 2, W // 2), 96, np.uint8)
+        v = np.full((H // 2, W // 2), 144, np.uint8)
+        frame = np.concatenate([y.ravel(), u.ravel(), v.ravel()])
+        clip = np.stack([frame] * 12)
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            with mock.patch.object(degrade, "read_clip", return_value=clip), \
+                 mock.patch.object(degrade, "encode_decode", return_value=(clip[:, : W // 2 * H // 2 * 3 // 2], W // 2, H // 2)), \
+                 mock.patch.object(degrade, "check_alignment", return_value=(True, 40.0)):
+                r_alias = degrade.process_clip("c", "fake.mkv", 0.0, 12, W, H, "24/1", tmp1, 7, only="2x")
+                r_lq2x = degrade.process_clip("c", "fake.mkv", 0.0, 12, W, H, "24/1", tmp2, 7, only="lq2x")
+            self.assertIn("2x", r_alias["recipes"])
+            self.assertNotIn("1x", r_alias["recipes"])
+            self.assertEqual(r_alias["recipes"], r_lq2x["recipes"])
+            self.assertFalse((Path(tmp1) / "hr").exists())
+            self.assertFalse((Path(tmp1) / "lq1x").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -43,6 +43,42 @@ class PrepAnimeV3Tests(unittest.TestCase):
             (root / "manifest.json").write_text(json.dumps(bad))
             self.assertEqual(prep_anime_v3.verify_manifest(root), 1)
 
+    def test_bsd3_teacher_batch_and_ref_hr(self):
+        torch.manual_seed(0)
+        tiny = teacher.SRVGG(nf=8, nc=2, up=4).eval()
+        rng = np.random.default_rng(7)
+        t1 = rng.integers(16, 235, (32, 48, 3), dtype=np.uint8)
+        t2 = rng.integers(16, 235, (32, 48, 3), dtype=np.uint8)
+        hr1 = rng.integers(16, 235, (64, 96, 3), dtype=np.uint8)
+        hr2 = rng.integers(16, 235, (64, 96, 3), dtype=np.uint8)
+        outs = prep_anime_v3.run_bsd3_teacher_2x_batch(tiny, [t1, t2], device="cpu", retarget_k=0.85, ref_hrs=[hr1, hr2])
+        self.assertEqual(len(outs), 2)
+        for out in outs:
+            self.assertEqual((out.dtype, out.shape), (np.uint8, (64, 96, 3)))
+        single = prep_anime_v3.run_bsd3_teacher_2x(tiny, t1, device="cpu", retarget_k=0.85, ref_hr=hr1)
+        np.testing.assert_array_equal(single, outs[0])
+
+    def test_filter_held_out_series_and_real_sd_bsd3_provenance(self):
+        raw = {
+            "Texhnolyze": ["/a/ep1.mkv"],
+            "OkSeries": ["/b/ep1.mkv", "/b/Bokurano_leak.mkv"],
+        }
+        filtered = prep_anime_v3.filter_held_out_series(raw)
+        self.assertEqual(filtered, {"OkSeries": ["/b/ep1.mkv"]})
+
+        import provenance  # noqa: E402
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            man = prep_anime_v3.make_manifest(root, [], [])
+            man["real_sd_bsd3"] = {
+                "folder": f"train/{prep_anime_v3.REAL_SD_DIRNAME}",
+                "tiles": 2,
+                "source_classes": {"sd": 1, "720": 1},
+                "teacher_sha256": "abc123",
+            }
+            man_path = prep_anime_v3.write_manifest(root, man)
+            self.assertEqual(provenance.audit_manifest(man_path), [])
+
 
 if __name__ == "__main__":
     unittest.main()

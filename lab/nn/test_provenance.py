@@ -140,6 +140,23 @@ class ExportParityAndSidecar(unittest.TestCase):
                 self.assertEqual(out_vals.size, 3 * 128 * 128)
                 self.assertTrue(np.isfinite(out_vals).all())
 
+    def test_calibration_tiles_falls_back_to_train_clips(self):
+        rng = np.random.default_rng(5)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lq_dir = root / "lq1x"
+            lq_dir.mkdir(parents=True)
+            names = []
+            for i in range(4):
+                name = f"f_{i:04d}.png"
+                names.append(name)
+                Image.fromarray(rng.integers(0, 255, (32, 32, 3), dtype=np.uint8)).save(lq_dir / name)
+            man_path = root / "manifest.json"
+            man_path.write_text(json.dumps({"train_clips": [{"clip": "train_0", "tiles": names}], "val_clips": []}))
+            tiles = export.calibration_tiles(1, count=4, manifest=man_path, dataset=root)
+            self.assertEqual(len(tiles), 4)
+            self.assertEqual(tuple(tiles[0].shape), (3, 32, 32))
+
 
 if __name__ == "__main__":
     unittest.main()

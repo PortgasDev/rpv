@@ -226,7 +226,7 @@ def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_fra
     hr and lq1x are neither encoded nor written.
     only="1x" encodes and writes only hr and lq1x (skips 2x).
     temporal_pairs=True also emits consecutive (i + 1, x, y) tiles for each kept pick."""
-    if only == "lq2x":
+    if only in ("lq2x", "2x"):
         kinds = ("2x",)
         out_kinds = ("lq2x",)
     elif only == "1x":

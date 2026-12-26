@@ -144,7 +144,11 @@ def calibration_tiles(scale, count=32, manifest=None, dataset=None):
     import cv2
     man_path = Path(manifest) if manifest is not None else MANIFEST
     ds_path = Path(dataset) if dataset is not None else DATASET
-    names = sorted(t for c in json.loads(man_path.read_text())["clips"] for t in c["tiles"])
+    manifest_data = json.loads(man_path.read_text())
+    clips = manifest_data.get("clips")
+    if clips is None:
+        clips = manifest_data.get("train_clips", [])
+    names = sorted(t for c in clips for t in c["tiles"])
     folder = ds_path / ("lq1x" if scale == 1 else "lq2x")
     tiles = []
     for name in random.Random(7).sample(names, count):

@@ -4,6 +4,7 @@
   phase9-lab.py train <A|B|...|R2Sp|R2Sf|R1JB|R2K|R2Kf>  (see MODELS) chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py teacher [--verify]              lab/nn/teacher.py (the redraw target) in the same chunks, same checks
+  phase9-lab.py teacher-v3 [--weights W] [--root R]  lab/nn/prep_anime_v3.py --stage teacher in the same chunks
   phase9-lab.py status
 
 The trainer touches the GPU only while both real displays are dark, Pedro's player is not running, no timing
@@ -216,6 +217,9 @@ class RealEnv:
 
     def start_teacher(self, arguments, lock, log):
         return Trainer([str(LAB / 'teacher.py'), *arguments], lock, log, LAB)
+
+    def start_teacher_v3(self, arguments, lock, log):
+        return Trainer([str(LAB / 'prep_anime_v3.py'), '--stage', 'teacher', *arguments], lock, log, LAB)
 
 
 def resolve_pretrain_path(text, lab_dir=None, main_dir=None):
@@ -534,6 +538,27 @@ def teacher(verify=False, env=None, chunk_seconds=CHUNK_SECONDS):
     return keep_running('teacher', step)
 
 
+def teacher_v3(weights=None, root=None, env=None, chunk_seconds=CHUNK_SECONDS):
+    """lab/nn/prep_anime_v3.py --stage teacher in guarded chunks; done only when it exits 0 by itself."""
+    env = env or RealEnv()
+    weights_path = weights or '/media/SSD/IA/rpv-nn/teacher/realesr-animevideov3.pth'
+    arguments = ['--weights', str(weights_path)]
+    if root is not None:
+        arguments += ['--root', str(root)]
+    label = 'teacher-v3'
+    OUT.mkdir(parents=True, exist_ok=True)
+    log = OUT / 'teacher-v3.log'
+
+    def step():
+        state, code = guarded(env, lambda lock: env.start_teacher_v3(arguments, lock, log), chunk_seconds)
+        if state != 'exit':
+            return state, f'{label}: {code}'
+        if code != 0:
+            raise TrainerFailed(f'{label} exited with {code}')
+        return 'done', f'{label}: exit 0'
+    return keep_running('teacher-v3', step)
+
+
 def performance(log_text):
     """it/s values the trainer printed; the first window includes start-up and is dropped."""
     values = [float(v) for v in re.findall(r'performance:\s*([0-9.]+)\s*it/s', log_text)]
@@ -611,6 +636,8 @@ def status(env=None):
         print(f'{model}: {good}/{total}', last.read_text() if last.exists() else '')
     if (OUT / 'teacher-last.json').exists():
         print('teacher:', (OUT / 'teacher-last.json').read_text())
+    if (OUT / 'teacher-v3-last.json').exists():
+        print('teacher-v3:', (OUT / 'teacher-v3-last.json').read_text())
     try:
         reason = unavailable(env) or 'GPU free for the lab'
     except GpuFault as fault:
@@ -619,19 +646,39 @@ def status(env=None):
     return 0
 
 
+def parse_teacher_v3_args(args):
+    weights, root = None, None
+    i = 0
+    while i < len(args):
+        if args[i] == '--weights' and i + 1 < len(args):
+            weights = args[i + 1]
+            i += 2
+        elif args[i] == '--root' and i + 1 < len(args):
+            root = args[i + 1]
+            i += 2
+        else:
+            raise SystemExit(__doc__)
+    return weights, root
+
+
 def main(argv):
-    if not argv or argv[0] not in ('train', 'measure', 'status', 'teacher'):
+    if not argv or argv[0] not in ('train', 'measure', 'status', 'teacher', 'teacher-v3'):
         raise SystemExit(__doc__)
     if argv[0] == 'status':
         return status()
     if argv[0] == 'teacher' and argv[1:] not in ([], ['--verify']):
         raise SystemExit(__doc__)
-    if argv[0] != 'teacher' and (len(argv) < 2 or argv[1] not in MODELS):
+    weights, root = (None, None)
+    if argv[0] == 'teacher-v3':
+        weights, root = parse_teacher_v3_args(argv[1:])
+    elif argv[0] != 'teacher' and (len(argv) < 2 or argv[1] not in MODELS):
         raise SystemExit('model must be one of ' + ' '.join(MODELS))
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda number, _frame: CANCELLED.append(number))
     if argv[0] == 'teacher':
         return teacher(verify=argv[1:] == ['--verify'])
+    if argv[0] == 'teacher-v3':
+        return teacher_v3(weights=weights, root=root)
     if argv[0] == 'train':
         return train(argv[1])
     iterations = int(argv[argv.index('--iterations') + 1]) if '--iterations' in argv else 500

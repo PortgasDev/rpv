@@ -961,5 +961,89 @@ class WorktreePretrainResolution(unittest.TestCase):
             self.assertTrue(target.is_file(), f'{name} -> {target}')
 
 
+class TeacherV3AndQueueTests(unittest.TestCase):
+    def test_teacher_v3_args_and_execution_states(self):
+        self.assertEqual(
+            lab.parse_teacher_v3_args(['--weights', '/w.pth', '--root', '/r']),
+            ('/w.pth', '/r'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = FakeEnv(root / 'exp')
+            env.teacher_ticks = 2
+            env.teacher_code = 0
+            env.start_teacher_v3 = lambda args, lock, log: FakeTeacher(env, env.experiment)
+            watch = type('_W', (), {'check': lambda self: None})()
+            with mock.patch.object(lab, 'OUT', root / 'out'), \
+                 mock.patch.object(lab.offscreen, 'KernelWatch', lambda: watch):
+                rc = lab.teacher_v3(weights='/w.pth', root=str(root / 'ds'), env=env, chunk_seconds=100)
+                self.assertEqual(rc, 0)
+                last = json.loads((root / 'out/teacher-v3-last.json').read_text())
+                self.assertEqual(last['state'], 'done')
+
+    def test_v10_queue_latch_pause_yield_and_gate_fail_continues_to_vote(self):
+        qspec = importlib.util.spec_from_file_location('v10q', Path(__file__).with_name('phase9-v10-queue.py'))
+        q = importlib.util.module_from_spec(qspec)
+        qspec.loader.exec_module(q)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            state_p, pause_p, log_p, latch_p = t / 'state.json', t / 'PAUSE', t / 'q.log', t / 'XID'
+
+            # Latch -> fault (exit 3)
+            latch_p.write_text('xid')
+            rc = q.run_queue(state_p, pause_p, (latch_p,), lambda *_a: 0, log_p, lambda: None)
+            self.assertEqual(rc, 3)
+            self.assertEqual(json.loads(state_p.read_text())['state'], 'fault')
+            latch_p.unlink()
+
+            # Pause -> paused (exit 0)
+            pause_p.write_text('pause')
+            rc = q.run_queue(state_p, pause_p, (latch_p,), lambda *_a: 0, log_p, lambda: None)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(state_p.read_text())['state'], 'paused')
+            pause_p.unlink()
+
+            # Yield (75) on film_prep -> waiting_guard (exit 0), does not advance completed
+            calls = []
+            def yield_exec(cmd, _cwd):
+                calls.append(cmd)
+                return 75
+            rc = q.run_queue(state_p, pause_p, (latch_p,), yield_exec, log_p, lambda: None)
+            self.assertEqual(rc, 0)
+            st = json.loads(state_p.read_text())
+            self.assertEqual(st['state'], 'waiting_guard')
+            self.assertEqual(st['completed'], [])
+
+            # Numeric gate fail (exit 1) in finalize_film1x must still build vote_film pack
+            film_out = t / 'film1x'
+            vote_film = t / 'vote_film'
+            seen = []
+            def fake_finalize(cmd, _cwd):
+                joined = ' '.join(cmd)
+                seen.append(joined)
+                if 'export.py' in joined:
+                    (film_out / 'rpv-restore1x-film-v1.rpvnn').write_bytes(b'm')
+                    return 0
+                if 'gates.py' in joined and '--baseline' not in joined:
+                    (film_out / 'gates-baseline-anime-v1.json').write_text(json.dumps({'gates': {'texture': True}}))
+                    return 0
+                if 'gates.py' in joined and '--baseline' in joined:
+                    (film_out / 'gates-film-v1.json').write_text(json.dumps({'gates': {'texture': False}}))
+                    return 1
+                if 'vote_film.py' in joined:
+                    vote_film.mkdir(parents=True, exist_ok=True)
+                    (vote_film / 'index.html').write_text('<html></html>')
+                    (vote_film / 'key.json').write_text('{}')
+                    return 0
+                return 0
+            with mock.patch.object(q, 'FILM_OUT', film_out), mock.patch.object(q, 'VOTE_FILM_DIR', vote_film):
+                outcome, _detail, summary = q._step_finalize_film1x(fake_finalize)
+            self.assertEqual(outcome, 'done')
+            self.assertFalse(summary['candidate_gates']['pass'])
+            self.assertTrue((vote_film / 'index.html').is_file())
+            self.assertTrue(any('vote_film.py' in s for s in seen))
+
+
 if __name__ == '__main__':
     unittest.main()

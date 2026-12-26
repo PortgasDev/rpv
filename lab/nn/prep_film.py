@@ -7,11 +7,12 @@
 The library is strictly read-only. Never place held-out films inside TRAIN_FILMS.
 """
 import argparse
-import hashlib
 import json
 import multiprocessing as mp
+import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -22,10 +23,13 @@ import degrade  # noqa: E402
 OUT = Path("/media/SSD/IA/rpv-nn/film")
 TRAIN_DIR = OUT / "train"
 VAL_DIR = OUT / "val"
+RECORDS_DIR = OUT / "records"
 MANIFEST = OUT / "manifest.json"
 FFPROBE = shutil.which("ffprobe") or "/usr/bin/ffprobe"
 CLIP_SECONDS = 3
 DEFAULT_CLIPS = 6
+EXIT_STOPPED = 75
+STOP: list[int] = []
 
 # Held-out films must never enter the training split (case-insensitive substring match).
 HELD_OUT_TOKENS = (
@@ -145,54 +149,140 @@ def dry_run() -> int:
     return 0
 
 
-def build(workers: int) -> int:
-    assert_split_clean()
-    OUT.mkdir(parents=True, exist_ok=True)
-    jobs = []
-    for split, entries, out_root in (("train", TRAIN_FILMS, TRAIN_DIR), ("val", VAL_FILMS, VAL_DIR)):
-        for label, path, kind, clips in entries:
-            if not Path(path).is_file():
-                raise SystemExit(f"missing source: {path}")
-            info = stream_info(path)
-            if info["transfer"] in ("smpte2084", "arib-std-b67"):
-                raise SystemExit(f"HDR source not allowed in SDR film dataset: {path}")
-            num, den = (int(v) for v in info["fps"].split("/"))
-            fps_val = num / max(den, 1)
-            frames = max(12, int(round(fps_val * CLIP_SECONDS)))
-            rng = random.Random(degrade.clip_seed("film", split, label))
-            span = max(60.0, info["duration"] - 240.0)
-            for idx in range(clips):
-                start = 120.0 + span * ((idx + 0.5) / max(clips, 1)) + rng.uniform(-15.0, 15.0)
-                start = max(60.0, min(start, info["duration"] - CLIP_SECONDS - 10.0))
-                clip_id = f"{split}_{_slug(label)}_{idx:02d}"
-                jobs.append({
-                    "split": split,
-                    "label": label,
-                    "kind": kind,
-                    "clip_id": clip_id,
-                    "src": path,
-                    "start": round(start, 3),
-                    "frames": frames,
-                    "w": info["width"],
-                    "h": info["height"],
-                    "fps": info["fps"],
-                    "bit_depth": info["bit_depth"],
-                    "out_root": str(out_root),
-                    "seed": degrade.clip_seed(clip_id, path, round(start, 3)),
-                })
+def _write_json_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".part")
+    with open(part, "w") as file:
+        json.dump(data, file, indent=1)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(part, path)
 
-    ctx = mp.get_context("spawn")
-    with ctx.Pool(max(1, workers)) as pool:
-        records = list(pool.map(_run_job, jobs))
+
+def _record_complete(record: dict | None, out_root: Path) -> bool:
+    if not isinstance(record, dict) or "clip" not in record:
+        return False
+    tiles = record.get("tiles", [])
+    if not tiles:
+        return bool(record.get("rejected"))
+    for name in tiles:
+        hr = out_root / "hr" / name
+        lq = out_root / "lq1x" / name
+        if not (hr.is_file() and hr.stat().st_size > 0 and lq.is_file() and lq.stat().st_size > 0):
+            return False
+    return True
+
+
+def _load_valid_record(record_path: Path, out_root: Path) -> dict | None:
+    if not record_path.is_file():
+        return None
+    try:
+        record = json.loads(record_path.read_text())
+    except (OSError, ValueError):
+        return None
+    return record if _record_complete(record, out_root) else None
+
+
+def _worker_init() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def build(workers: int, out_dir: Path | None = None, jobs_override: list[dict] | None = None) -> int:
+    assert_split_clean()
+    base = OUT if out_dir is None else Path(out_dir)
+    records_dir = base / "records"
+    manifest_path = base / "manifest.json"
+    base.mkdir(parents=True, exist_ok=True)
+    records_dir.mkdir(parents=True, exist_ok=True)
+
+    if jobs_override is not None:
+        jobs = list(jobs_override)
+    else:
+        jobs = []
+        for split, entries, out_root in (("train", TRAIN_FILMS, base / "train"), ("val", VAL_FILMS, base / "val")):
+            for label, path, kind, clips in entries:
+                if not Path(path).is_file():
+                    raise SystemExit(f"missing source: {path}")
+                info = stream_info(path)
+                if info["transfer"] in ("smpte2084", "arib-std-b67"):
+                    raise SystemExit(f"HDR source not allowed in SDR film dataset: {path}")
+                num, den = (int(v) for v in info["fps"].split("/"))
+                fps_val = num / max(den, 1)
+                frames = max(12, int(round(fps_val * CLIP_SECONDS)))
+                rng = random.Random(degrade.clip_seed("film", split, label))
+                span = max(60.0, info["duration"] - 240.0)
+                for idx in range(clips):
+                    start = 120.0 + span * ((idx + 0.5) / max(clips, 1)) + rng.uniform(-15.0, 15.0)
+                    start = max(60.0, min(start, info["duration"] - CLIP_SECONDS - 10.0))
+                    clip_id = f"{split}_{_slug(label)}_{idx:02d}"
+                    jobs.append({
+                        "split": split,
+                        "label": label,
+                        "kind": kind,
+                        "clip_id": clip_id,
+                        "src": path,
+                        "start": round(start, 3),
+                        "frames": frames,
+                        "w": info["width"],
+                        "h": info["height"],
+                        "fps": info["fps"],
+                        "bit_depth": info["bit_depth"],
+                        "out_root": str(out_root),
+                        "seed": degrade.clip_seed(clip_id, path, round(start, 3)),
+                    })
+
+    records_by_id: dict[str, dict] = {}
+    pending: list[dict] = []
+    for job in jobs:
+        rec_path = records_dir / f"{job['clip_id']}.json"
+        cached = _load_valid_record(rec_path, Path(job["out_root"]))
+        if cached is not None:
+            records_by_id[job["clip_id"]] = cached
+        else:
+            pending.append(job)
+
+    if pending:
+        print(f"prep_film: {len(records_by_id)}/{len(jobs)} clips cached, {len(pending)} to process", flush=True)
+        ctx = mp.get_context("spawn")
+        pool = ctx.Pool(max(1, workers), initializer=_worker_init)
+        try:
+            for rec in pool.imap_unordered(_run_job, pending):
+                cid = rec["clip"]
+                _write_json_atomic(records_dir / f"{cid}.json", rec)
+                records_by_id[cid] = rec
+                print(
+                    f"prep_film: {len(records_by_id)}/{len(jobs)} {cid} "
+                    f"({len(rec.get('tiles', []))} tiles"
+                    + (f", rejected={rec['rejected']}" if rec.get("rejected") else "")
+                    + ")",
+                    flush=True,
+                )
+                if STOP:
+                    print(f"prep_film: stopped by signal {STOP[0]} after {len(records_by_id)}/{len(jobs)} clips", flush=True)
+                    pool.terminate()
+                    pool.join()
+                    return EXIT_STOPPED
+            pool.close()
+            pool.join()
+        except KeyboardInterrupt:
+            pool.terminate()
+            pool.join()
+            return EXIT_STOPPED
+        if STOP:
+            return EXIT_STOPPED
+    else:
+        print(f"prep_film: all {len(jobs)} clips already cached", flush=True)
+
+    ordered = [records_by_id[j["clip_id"]] for j in jobs]
     manifest = {
         "schema": 1,
         "held_out_tokens": list(HELD_OUT_TOKENS),
-        "train_clips": [r for r in records if r["clip"].startswith("train_")],
-        "val_clips": [r for r in records if r["clip"].startswith("val_")],
+        "train_clips": [r for r in ordered if r["clip"].startswith("train_")],
+        "val_clips": [r for r in ordered if r["clip"].startswith("val_")],
     }
-    MANIFEST.write_text(json.dumps(manifest, indent=1))
-    kept = sum(1 for r in records if r.get("tiles"))
-    print(f"wrote {MANIFEST}: {kept}/{len(records)} clips accepted")
+    _write_json_atomic(manifest_path, manifest)
+    kept = sum(1 for r in ordered if r.get("tiles"))
+    print(f"wrote {manifest_path}: {kept}/{len(ordered)} clips accepted", flush=True)
     return 0 if kept > 0 else 1
 
 
@@ -228,6 +318,8 @@ def main(argv: list[str]) -> int:
         return dry_run()
     if args.verify_manifest:
         return verify_manifest()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda n, _frame: STOP.append(n))
     return build(args.workers)
 
 
