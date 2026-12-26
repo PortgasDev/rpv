@@ -289,19 +289,36 @@ mod linux {
         );
 
         let mut active: Option<ActiveHold> = None;
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
+        let mut current_level = KeepAwakeLevel::None;
+        while let Ok(first) = rx.recv() {
+            let mut next = match first {
                 Cmd::Stop => break,
-                Cmd::Set(level) => {
-                    if let Some(prev) = active.take() {
-                        release_hold(&mut stream, &mut serial, prev);
+                Cmd::Set(level) => level,
+            };
+            let mut stop_after = false;
+            while let Ok(more) = rx.try_recv() {
+                match more {
+                    Cmd::Stop => {
+                        stop_after = true;
+                        break;
                     }
-                    if level != KeepAwakeLevel::None {
-                        active = acquire_portal(&mut stream, &mut serial, level)
-                            .or_else(|| acquire_screensaver(&mut stream, &mut serial));
-                    }
+                    Cmd::Set(level) => next = level,
                 }
             }
+            if stop_after {
+                break;
+            }
+            if next == current_level {
+                continue;
+            }
+            if let Some(prev) = active.take() {
+                release_hold(&mut stream, &mut serial, prev);
+            }
+            if next != KeepAwakeLevel::None {
+                active = acquire_portal(&mut stream, &mut serial, next)
+                    .or_else(|| acquire_screensaver(&mut stream, &mut serial));
+            }
+            current_level = next;
         }
         if let Some(prev) = active.take() {
             release_hold(&mut stream, &mut serial, prev);

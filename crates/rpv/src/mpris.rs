@@ -500,7 +500,11 @@ fn handle_call(
                 );
                 return;
             };
-            if iface == IFACE_PLAYER && sig == "d" && let Some(val) = d.f64() {
+            if iface == IFACE_PLAYER
+                && sig == "d"
+                && let Some(val) = d.f64()
+                && val.is_finite()
+            {
                 match prop {
                     "Volume" => on_command(MediaCommand::SetVolume(val.clamp(0.0, 1.5))),
                     "Rate" => on_command(MediaCommand::SetRate(val.clamp(0.25, 4.0))),
@@ -550,9 +554,16 @@ fn handle_call(
         }
         (Some(IFACE_PLAYER), Some("SetPosition")) => {
             let mut d = Decoder::new(&msg.body, msg.le);
-            let _ = d.string();
-            if let Some(pos_us) = d.i64() {
-                on_command(MediaCommand::SetPositionUs(pos_us.max(0)));
+            if let (Some(track_id), Some(pos_us)) = (d.string(), d.i64()) {
+                let current_track = shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot
+                    .track_id
+                    .clone();
+                if track_id == current_track {
+                    on_command(MediaCommand::SetPositionUs(pos_us.max(0)));
+                }
             }
             reply_empty(stream, serial);
         }
@@ -747,13 +758,44 @@ mod tests {
                     e.i64(5_000_000);
                     e.buf
                 }),
-                (14, "Quit", None, vec![]),
+                (14, "SetPosition", Some("ox"), {
+                    let mut e = Encoder::new();
+                    e.object_path("/org/mpris/MediaPlayer2/Track/Other");
+                    e.i64(9_000_000);
+                    e.buf
+                }),
+                (15, "SetPosition", Some("ox"), {
+                    let mut e = Encoder::new();
+                    e.object_path("/org/mpris/MediaPlayer2/Track/Current");
+                    e.i64(12_000_000);
+                    e.buf
+                }),
+                (16, "Set", Some("ssv"), {
+                    let mut e = Encoder::new();
+                    e.string(IFACE_PLAYER);
+                    e.string("Volume");
+                    e.variant("d", |v| v.f64(f64::NAN));
+                    e.buf
+                }),
+                (17, "Set", Some("ssv"), {
+                    let mut e = Encoder::new();
+                    e.string(IFACE_PLAYER);
+                    e.string("Rate");
+                    e.variant("d", |v| v.f64(f64::INFINITY));
+                    e.buf
+                }),
+                (18, "Quit", None, vec![]),
             ] {
+                let iface = match member {
+                    "Quit" => IFACE_ROOT,
+                    "Set" => IFACE_PROPS,
+                    _ => IFACE_PLAYER,
+                };
                 s.write_all(&dbus::build_method_call(
                     serial,
                     PRIMARY_NAME,
                     OBJECT_PATH,
-                    if member == "Quit" { IFACE_ROOT } else { IFACE_PLAYER },
+                    iface,
                     member,
                     sig,
                     &payload,
@@ -772,11 +814,12 @@ mod tests {
         server.update(&MediaSnapshot {
             status: PlaybackStatus::Playing,
             title: "Episode 1".into(),
+            track_id: "/org/mpris/MediaPlayer2/Track/Current".into(),
             duration_us: 120_000_000,
             ..Default::default()
         });
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let got: Vec<_> = (0..4)
+        let got: Vec<_> = (0..5)
             .map(|_| cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap())
             .collect();
         assert_eq!(
@@ -785,6 +828,7 @@ mod tests {
                 MediaCommand::Pause,
                 MediaCommand::Play,
                 MediaCommand::SeekRelativeUs(5_000_000),
+                MediaCommand::SetPositionUs(12_000_000),
                 MediaCommand::Quit,
             ]
         );

@@ -347,10 +347,11 @@ impl IpcServer {
         };
 
         const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+        const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
         const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
         const PIPE_WAIT: u32 = 0x0000_0000;
-        const PIPE_UNLIMITED_INSTANCES: u32 = 255;
         const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+        const ERROR_ACCESS_DENIED: u32 = 5;
         const ERROR_PIPE_CONNECTED: u32 = 535;
 
         unsafe extern "system" {
@@ -369,6 +370,7 @@ impl IpcServer {
                 overlapped: *mut core::ffi::c_void,
             ) -> i32;
             fn DisconnectNamedPipe(pipe: *mut core::ffi::c_void) -> i32;
+            fn FlushFileBuffers(file: *mut core::ffi::c_void) -> i32;
             fn ReadFile(
                 file: *mut core::ffi::c_void,
                 buf: *mut u8,
@@ -386,6 +388,10 @@ impl IpcServer {
             fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
             fn GetLastError() -> u32;
         }
+
+        struct SendHandle(*mut core::ffi::c_void);
+        // SAFETY: The single named-pipe handle is moved exclusively into the IPC worker thread.
+        unsafe impl Send for SendHandle {}
 
         struct PipeReader(*mut core::ffi::c_void);
         impl Read for PipeReader {
@@ -413,28 +419,38 @@ impl IpcServer {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                65_536,
+                65_536,
+                500,
+                core::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ACCESS_DENIED {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another rpv instance is already listening",
+                ));
+            }
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        let pipe = SendHandle(handle);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
 
         let thread = std::thread::Builder::new()
             .name("rpv-ipc".into())
             .spawn(move || {
+                let pipe = pipe;
+                let handle = pipe.0;
                 while !stop_bg.load(Ordering::Acquire) {
-                    let handle = unsafe {
-                        CreateNamedPipeW(
-                            wide.as_ptr(),
-                            PIPE_ACCESS_DUPLEX,
-                            PIPE_TYPE_BYTE | PIPE_WAIT,
-                            PIPE_UNLIMITED_INSTANCES,
-                            65_536,
-                            65_536,
-                            500,
-                            core::ptr::null_mut(),
-                        )
-                    };
-                    if handle == INVALID_HANDLE_VALUE {
-                        break;
-                    }
                     let connected = unsafe { ConnectNamedPipe(handle, core::ptr::null_mut()) };
                     let err = if connected == 0 {
                         unsafe { GetLastError() }
@@ -442,10 +458,7 @@ impl IpcServer {
                         0
                     };
                     if stop_bg.load(Ordering::Acquire) {
-                        unsafe {
-                            DisconnectNamedPipe(handle);
-                            CloseHandle(handle);
-                        }
+                        let _ = unsafe { DisconnectNamedPipe(handle) };
                         break;
                     }
                     if connected != 0 || err == ERROR_PIPE_CONNECTED {
@@ -460,14 +473,17 @@ impl IpcServer {
                                     &mut written,
                                     core::ptr::null_mut(),
                                 );
+                                FlushFileBuffers(handle);
                             }
                             on_command(cmd);
                         }
                     }
                     unsafe {
                         DisconnectNamedPipe(handle);
-                        CloseHandle(handle);
                     }
+                }
+                unsafe {
+                    CloseHandle(handle);
                 }
             })?;
 

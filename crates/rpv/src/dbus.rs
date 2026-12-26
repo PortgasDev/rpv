@@ -498,8 +498,8 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Message> {
         b'B' => false,
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "dbus endian")),
     };
-    let u32_at = |slice: &[u8]| -> u32 {
-        let b: [u8; 4] = slice.try_into().unwrap();
+    let u32_at = |off: usize| -> u32 {
+        let b = [head[off], head[off + 1], head[off + 2], head[off + 3]];
         if le {
             u32::from_le_bytes(b)
         } else {
@@ -507,9 +507,9 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Message> {
         }
     };
     let msg_type = head[1];
-    let body_len = u32_at(&head[4..8]) as usize;
-    let serial = u32_at(&head[8..12]);
-    let fields_len = u32_at(&head[12..16]) as usize;
+    let body_len = u32_at(4) as usize;
+    let serial = u32_at(8);
+    let fields_len = u32_at(12) as usize;
     if fields_len > 64 * 1024 || body_len > 4 * 1024 * 1024 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "dbus size"));
     }

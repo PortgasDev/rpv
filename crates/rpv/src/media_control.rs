@@ -32,6 +32,7 @@ pub struct MediaSnapshot {
     pub can_go_next: bool,
     pub can_go_previous: bool,
     pub can_seek: bool,
+    pub is_audio: bool,
 }
 
 impl Default for MediaSnapshot {
@@ -48,6 +49,7 @@ impl Default for MediaSnapshot {
             can_go_next: false,
             can_go_previous: false,
             can_seek: false,
+            is_audio: false,
         }
     }
 }

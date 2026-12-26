@@ -2075,6 +2075,10 @@ impl App {
             (has, has)
         };
         let can_seek = self.playback.as_ref().and_then(|p| p.duration()).is_some();
+        let is_audio = self
+            .playback
+            .as_ref()
+            .is_some_and(rpv::playback::Playback::is_audio_only);
         let snapshot = rpv::media_control::MediaSnapshot {
             status,
             title,
@@ -2087,6 +2091,7 @@ impl App {
             can_go_next,
             can_go_previous,
             can_seek,
+            is_audio,
         };
         let should_send = match &self.last_media_snapshot {
             None => true,
@@ -2100,7 +2105,8 @@ impl App {
                     || (prev.rate - snapshot.rate).abs() > 1e-4
                     || prev.can_go_next != snapshot.can_go_next
                     || prev.can_go_previous != snapshot.can_go_previous
-                    || prev.can_seek != snapshot.can_seek;
+                    || prev.can_seek != snapshot.can_seek
+                    || prev.is_audio != snapshot.is_audio;
                 let pos_jumped = (prev.position_us - snapshot.position_us).abs() >= 500_000;
                 let tick_due = status == rpv::media_control::PlaybackStatus::Playing
                     && now.duration_since(self.last_media_sync) >= Duration::from_millis(250);
