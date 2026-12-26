@@ -245,9 +245,10 @@ pub fn with_neural_upscale(neural_and_edge: &str) -> String {
     let entry = "if dispatch.mode==14u {edge_convert(at);return;}";
     assert_eq!(neural_and_edge.matches(preload).count(), 1);
     assert_eq!(neural_and_edge.matches(entry).count(), 1);
+    let tiled = precomputed_scale_tile(neural_and_edge);
     format!(
         "{}\n{}",
-        neural_and_edge
+        tiled
             .replace(
                 preload,
                 &format!("{preload}\n if dispatch.mode==21u {{neural_convert_scale_h_preload(gid.xy,local);}}"),
@@ -2157,6 +2158,27 @@ mod precise_tests {
                 !convert_enc.iter().any(|n| n == forbidden),
                 "convert-encode kept {forbidden}: {convert_enc:?}"
             );
+        }
+        let upscale = with_neural_upscale(&with_neural(&edge));
+        let pass21_src = specialized(&upscale, 21, 1).replace("FORMAT", "rgba32float");
+        let preload21 = pass21_src
+            .split("fn neural_convert_scale_h_preload(")
+            .nth(1)
+            .expect("mode 21 preload")
+            .split("fn neural_convert_scale_h(")
+            .next()
+            .expect("mode 21 preload body");
+        assert!(preload21.contains("scale_group_range"));
+        assert!(!preload21.contains("tile_bounds"));
+        assert_eq!(wg_names(&pass21_src), ["scale_tile"]);
+        for mode in [14, 19] {
+            let names = wg_names(&specialized(&upscale, mode, 1).replace("FORMAT", "rgba32float"));
+            for forbidden in ["scale_tile", "tile_bounds"] {
+                assert!(
+                    !names.iter().any(|n| n == forbidden),
+                    "mode {mode} kept {forbidden}: {names:?}"
+                );
+            }
         }
     }
 }

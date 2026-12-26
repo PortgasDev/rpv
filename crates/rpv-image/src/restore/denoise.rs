@@ -25,7 +25,7 @@ pub fn denoise(input: &[f64], width: u32, height: u32, depth: u8) -> Result<Vec<
     {
         return Err(Error::Limit("restore denoise plane"));
     }
-    if !matches!(depth, 8 | 10) {
+    if !matches!(depth, 8 | 10 | 12) {
         return Err(Error::Invalid("restore denoise parameters"));
     }
     let max = f64::from((1_u32 << depth) - 1);

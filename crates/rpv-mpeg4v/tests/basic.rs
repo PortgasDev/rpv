@@ -59,7 +59,20 @@ fn generated_mpeg4_matches_pinned_oracle() {
     ];
     let actual: Vec<_> = frames
         .iter()
-        .map(|f| support::md5(&support::frame_bytes(f)))
+        .map(|f| {
+            let meta = f.metadata();
+            assert_eq!(
+                meta.cleanup_codec,
+                Some(rpv_core::video_metadata::CleanupCodec::Mpeg4)
+            );
+            assert!(meta.quantizer.is_some());
+            let bqp = f.block_qp().expect("MPEG-4 block QP map");
+            assert_eq!(bqp.cols, f.width.div_ceil(16));
+            assert_eq!(bqp.rows, f.height.div_ceil(16));
+            assert_eq!(bqp.codec, rpv_core::video_metadata::CleanupCodec::Mpeg4);
+            assert_eq!(bqp.step_q2.len(), (bqp.cols * bqp.rows) as usize);
+            support::md5(&support::frame_bytes(f))
+        })
         .collect();
     assert_eq!(actual, expected);
 }

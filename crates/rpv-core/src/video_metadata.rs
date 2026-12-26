@@ -38,6 +38,60 @@ impl BlockQpMap {
             step_q2,
         })
     }
+    /// Builds a 16x16 map from explicit 8-bit luma quantizer steps (`<= 0` or non-finite -> 0).
+    pub fn from_steps(codec: CleanupCodec, cols: u32, rows: u32, steps: &[f64]) -> Option<Self> {
+        let count = (cols as usize).checked_mul(rows as usize)?;
+        if count == 0 || steps.len() != count {
+            return None;
+        }
+        let step_q2 = steps
+            .iter()
+            .map(|&s| {
+                if !s.is_finite() || s <= 0.0 {
+                    0
+                } else {
+                    (s * 4.0).round().clamp(0.0, 255.0) as u8
+                }
+            })
+            .collect();
+        Some(Self {
+            cols,
+            rows,
+            codec,
+            step_q2,
+        })
+    }
+    /// Builds a 16x16 map from AV1/VP9 q-indices (`0` is treated as lossless `step_q2 = 0`).
+    pub fn from_indexed(
+        codec: CleanupCodec,
+        cols: u32,
+        rows: u32,
+        q_indices: &[u8],
+        depth: u8,
+    ) -> Option<Self> {
+        if !matches!(codec, CleanupCodec::Av1 | CleanupCodec::Vp9) {
+            return None;
+        }
+        let count = (cols as usize).checked_mul(rows as usize)?;
+        if count == 0 || q_indices.len() != count {
+            return None;
+        }
+        let mut step_q2 = Vec::with_capacity(count);
+        for &q in q_indices {
+            if q == 0 {
+                step_q2.push(0);
+            } else {
+                let step = rpv_image::restore::level::Quantizer::indexed(codec, q, depth)?.step;
+                step_q2.push((step * 4.0).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        Some(Self {
+            cols,
+            rows,
+            codec,
+            step_q2,
+        })
+    }
     /// Crops the map to `[off_x, off_y, width, height]` in luma pixels (16-px block grid).
     pub fn crop_luma(
         &self,
@@ -298,6 +352,24 @@ mod tests {
                 map.step_q2[6]
             ]
         );
+    }
+    #[test]
+    fn block_qp_map_from_steps_and_indexed_handle_lossless_and_depths() {
+        let m = BlockQpMap::from_steps(CleanupCodec::Mpeg2, 2, 2, &[0.0, 4.0, 100.0, f64::NAN])
+            .unwrap();
+        assert_eq!(m.step_q2, vec![0, 16, 255, 0]);
+        assert!(BlockQpMap::from_steps(CleanupCodec::Mpeg2, 2, 2, &[4.0]).is_none());
+        assert!(BlockQpMap::from_indexed(CleanupCodec::H264, 1, 1, &[10], 8).is_none());
+        for depth in [8, 10, 12] {
+            for codec in [CleanupCodec::Av1, CleanupCodec::Vp9] {
+                let map = BlockQpMap::from_indexed(codec, 3, 1, &[0, 64, 200], depth).unwrap();
+                assert_eq!(map.step_q2[0], 0, "lossless q_index=0 must stay 0");
+                assert!(map.step_q2[1] > 0 && map.step_q2[2] >= map.step_q2[1]);
+                let cropped = map.crop_luma(16, 0, 20, 10).unwrap();
+                assert_eq!((cropped.cols, cropped.rows), (2, 1));
+                assert_eq!(cropped.step_q2, vec![map.step_q2[1], map.step_q2[2]]);
+            }
+        }
     }
 }
 

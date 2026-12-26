@@ -658,6 +658,16 @@ impl Video {
             Codec::Hevc => Some(CleanupCodec::Hevc),
             Codec::Vp9 => Some(CleanupCodec::Vp9),
             Codec::Av1 => Some(CleanupCodec::Av1),
+            Codec::Mpeg2 | Codec::Mpeg1 => Some(CleanupCodec::Mpeg2),
+            Codec::Mpeg4Asp => Some(CleanupCodec::Mpeg4),
+            Codec::Other(ref name)
+                if matches!(
+                    name.as_str(),
+                    "h263" | "flv1" | "msmpeg4v1" | "msmpeg4v2" | "msmpeg4v3" | "mpeg4"
+                ) =>
+            {
+                Some(CleanupCodec::Mpeg4)
+            }
             _ => None,
         }
     }

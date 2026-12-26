@@ -607,6 +607,8 @@ impl<'a> MsPicture<'a> {
                 if !self.reconstruct(&mb, reference) {
                     return false;
                 }
+                let idx = self.picture.frame_mut().mb_index(self.mb_x, self.mb_y);
+                self.picture.frame_mut().qscale[idx] = self.header.qscale.clamp(1, 31) as u8;
                 self.decoded += 1;
                 self.mb_x += 1;
             }

@@ -3,11 +3,11 @@ use crate::{Error, Result};
 mod chroma;
 pub use chroma::{chroma_guided, chroma_guided_at};
 pub mod deblock;
-pub use deblock::{deblock, deblock_chroma, deblock_luma};
+pub use deblock::{deblock, deblock_chroma, deblock_chroma_sub, deblock_luma};
 mod denoise;
 pub use denoise::denoise;
 mod dering;
-pub use dering::{dering, dering_chroma};
+pub use dering::{dering, dering_chroma, dering_chroma_sub};
 mod guard;
 pub use guard::guard;
 pub mod clean_qp;
@@ -36,7 +36,7 @@ pub fn clean(
     {
         return Err(Error::Limit("restore clean plane"));
     }
-    if !matches!(depth, 8 | 10)
+    if !matches!(depth, 8 | 10 | 12)
         || !step.is_finite()
         || !(0.0..=65536.0).contains(&step)
         || !strength.is_finite()
@@ -173,7 +173,7 @@ pub fn deband(
     {
         return Err(Error::Limit("restore plane"));
     }
-    if !matches!(depth, 8 | 10)
+    if !matches!(depth, 8 | 10 | 12)
         || params.iterations > 8
         || !params.threshold.is_finite()
         || !(0.0..=1000.0).contains(&params.threshold)
@@ -357,7 +357,7 @@ fn validate_deband_guarded(
     {
         return Err(Error::Limit("restore plane"));
     }
-    if !matches!(depth, 8 | 10)
+    if !matches!(depth, 8 | 10 | 12)
         || params.iterations > 8
         || !params.threshold.is_finite()
         || !(0.0..=1000.0).contains(&params.threshold)
@@ -522,29 +522,48 @@ fn deband_guarded_chroma_impl(
     let y_c = if let Some((y, lw, lh)) = luma {
         if lw == 0
             || lh == 0
-            || lw.div_ceil(2) != cw
-            || lh.div_ceil(2) != ch
             || (lw as usize)
                 .checked_mul(lh as usize)
                 .is_none_or(|n| n != y.len())
         {
             return Err(Error::Limit("restore chroma deband luma guide"));
         }
+        let fx = if lw == cw {
+            1
+        } else if lw.div_ceil(2) == cw {
+            2
+        } else {
+            return Err(Error::Limit("restore chroma deband luma guide"));
+        };
+        let fy = if lh == ch {
+            1
+        } else if lh.div_ceil(2) == ch && fx == 2 {
+            2
+        } else {
+            return Err(Error::Limit("restore chroma deband luma guide"));
+        };
         if y.iter().any(|v| !v.is_finite() || !(0.0..=max).contains(v)) {
             return Err(Error::Invalid("restore code"));
         }
         let mut red = vec![0.0_f64; chroma.len()];
         for cy in 0..ch {
-            let ly0 = 2 * cy;
-            let ly1 = (ly0 + 1).min(lh - 1);
+            let ly0 = fy * cy;
+            let ly1 = (ly0 + fy - 1).min(lh - 1);
             for cx in 0..cw {
-                let lx0 = 2 * cx;
-                let lx1 = (lx0 + 1).min(lw - 1);
-                red[(cy * cw + cx) as usize] = 0.25
-                    * (y[(ly0 * lw + lx0) as usize]
-                        + y[(ly0 * lw + lx1) as usize]
-                        + y[(ly1 * lw + lx0) as usize]
-                        + y[(ly1 * lw + lx1) as usize]);
+                let lx0 = fx * cx;
+                let lx1 = (lx0 + fx - 1).min(lw - 1);
+                red[(cy * cw + cx) as usize] = match (fx, fy) {
+                    (1, 1) => y[(ly0 * lw + lx0) as usize],
+                    (2, 1) => {
+                        0.5 * (y[(ly0 * lw + lx0) as usize] + y[(ly0 * lw + lx1) as usize])
+                    }
+                    _ => {
+                        0.25 * (y[(ly0 * lw + lx0) as usize]
+                            + y[(ly0 * lw + lx1) as usize]
+                            + y[(ly1 * lw + lx0) as usize]
+                            + y[(ly1 * lw + lx1) as usize])
+                    }
+                };
             }
         }
         Some(red)
@@ -638,7 +657,7 @@ pub fn detail_mask(luma: &[f64], width: u32, height: u32, depth: u8) -> Result<V
     {
         return Err(Error::Limit("restore detail plane"));
     }
-    if !matches!(depth, 8 | 10) {
+    if !matches!(depth, 8 | 10 | 12) {
         return Err(Error::Invalid("restore detail depth"));
     }
     let max = f64::from((1_u32 << depth) - 1);
@@ -933,6 +952,78 @@ mod deband_guarded_tests {
                 chroma[(cy * cw + 16) as usize],
                 "chroma bled across luma edge on right at cy={cy}"
             );
+        }
+    }
+
+    #[test]
+    fn twelve_bit_and_subsampled_chroma_oracles_run_and_stay_in_range() {
+        let (w, h) = (32_u32, 32_u32);
+        let max12 = 4095.0;
+        let luma: Vec<f64> = (0..(w * h))
+            .map(|i| {
+                let x = i % w;
+                let y = i / w;
+                if x < 16 {
+                    3800.0 + f64::from((x + y) % 16) * 8.0
+                } else {
+                    4050.0 - f64::from((x + y) % 8) * 4.0
+                }
+            })
+            .collect();
+        let cleaned = clean(&luma, w, h, 12, 8.0, 0.75).unwrap();
+        assert!(cleaned.iter().all(|v| (0.0..=max12).contains(v)));
+
+        let steps = vec![8.0; 4];
+        let strengths = vec![0.75; 4];
+        let cqp = clean_qp::clean_qp_rect(&luma, w, h, 12, &steps, [2, 2], [16, 16], &strengths)
+            .unwrap();
+        assert_eq!(cqp, cleaned);
+
+        let dl = deblock_luma(&luma, w, h, 12, &[0.5; 8]).unwrap();
+        assert!(dl.iter().all(|v| (0.0..=max12).contains(v)));
+
+        let dr = dering(&luma, w, h, 12, false).unwrap();
+        assert!(dr.iter().all(|v| (0.0..=max12).contains(v)));
+
+        let dn = denoise(&luma, w, h, 12).unwrap();
+        assert!(dn.iter().all(|v| (0.0..=max12).contains(v)));
+
+        let gd = guard(&luma, &dn, w, h, 12, &[1.0; 8]).unwrap();
+        assert!(gd.iter().all(|v| v.is_finite() && (0.0..=max12).contains(v)));
+
+        let dm = detail_mask(&luma, w, h, 12).unwrap();
+        assert_eq!(dm.len(), luma.len());
+
+        for sub in [[1_u8, 0_u8], [0_u8, 0_u8]] {
+            let cw = w.div_ceil(1 << sub[0]);
+            let ch = h.div_ceil(1 << sub[1]);
+            let chroma: Vec<f64> = (0..(cw * ch))
+                .map(|i| 2000.0 + f64::from((i % cw) / 8) * 32.0)
+                .collect();
+            let bx = 16 >> sub[0];
+            let by = 16 >> sub[1];
+            let cq =
+                clean_qp::clean_qp_rect(&chroma, cw, ch, 12, &steps, [2, 2], [bx, by], &strengths)
+                    .unwrap();
+            assert!(cq.iter().all(|v| (0.0..=max12).contains(v)));
+            let dbc = deblock_chroma_sub(&chroma, cw, ch, 12, sub).unwrap();
+            assert!(dbc.iter().all(|v| (0.0..=max12).contains(v)));
+            let drc = dering_chroma_sub(&chroma, &luma, w, h, 12, false, sub).unwrap();
+            assert!(drc.iter().all(|v| (0.0..=max12).contains(v)));
+            let db = deband_guarded_chroma_guided(
+                &chroma,
+                cw,
+                ch,
+                &luma,
+                w,
+                h,
+                12,
+                3,
+                Deband::default(),
+                &[0.0; 8],
+            )
+            .unwrap();
+            assert!(db.iter().all(|v| (0.0..=max12).contains(v)));
         }
     }
 }

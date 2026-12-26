@@ -1639,6 +1639,158 @@ fn neural_2x_fused_scale_h_matches_reference_and_cuts_vram() {
         }
     }
 
+    // Also cover span > 48 (fallback path on strong horizontal downscale), non-multiple-of-16
+    // output width (partial tail workgroups), and non-zero horizontal subpixel record_shift.
+    for (out_extent, shift_x) in [
+        ([93_u32, 72], 0.0_f32),
+        ([141, 96], 0.0),
+        ([16, 48], 0.0),
+        ([93, 72], 0.37),
+    ] {
+        let mut s = neural_settings(extent, 8);
+        s.edge = true;
+        s.filter = rpv_image::Filter::Lanczos3;
+        s.antiring = 1.0;
+        s.dither = false;
+        s.output = out_extent;
+        s.canvas = out_extent;
+        let plan = Plan::new(s.clone(), bytes.len() as u64).unwrap();
+        assert!(
+            plan.fuse_2x_scale_h(),
+            "expected Pass 21 for {out_extent:?} shift={shift_x}"
+        );
+
+        let mut st = stage(&ctx, &m, s.clone(), &bytes, p);
+        let got = if shift_x != 0.0 {
+            let output = Buffer::new(ctx.clone(), u64::from(out_extent[0] * out_extent[1]) * 4);
+            submit(&ctx, |cb| unsafe {
+                let moved = st.pipeline.record_shift(cb, [shift_x, 0.0]).unwrap();
+                assert!(moved, "horizontal shift must move mode 21 scaler");
+                st.pipeline.record_video(cb).unwrap();
+                st.pipeline.record_encode(cb).unwrap();
+                ctx.device.cmd_copy_image_to_buffer(
+                    cb,
+                    st.pipeline.encoded().0,
+                    vk::ImageLayout::GENERAL,
+                    output.handle,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: out_extent[0],
+                            height: out_extent[1],
+                            depth: 1,
+                        })],
+                );
+                ctx.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&[
+                        vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                            .dst_access_mask(vk::AccessFlags2::HOST_READ),
+                    ]),
+                );
+            });
+            st.pipeline.neural_committed();
+            output.bytes()
+        } else {
+            picture(&ctx, &mut st.pipeline, out_extent)
+        };
+        assert_eq!(st.runs.get(), 1);
+        let (buf, len) = st.net_output;
+        let net_bytes = rpv_nn::download(&*ctx, queue(&ctx), ctx.family, buf, len).unwrap();
+        let floats: Vec<f32> = net_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+
+        let t = rpv_image::color::Transform::new(s.color, s.target).unwrap();
+        let gamut = t.gamut_matrix();
+        let to_source = rpv_image::color::inverse(gamut);
+        let domain = plan.scale_domain();
+        let mut src_rgb = Vec::with_capacity((seen[0] * seen[1]) as usize);
+        for k in 0..(seen[0] * seen[1]) as usize {
+            let max = 255.0_f64;
+            let code = [
+                f64::from(floats[k * 4]) * max,
+                f64::from(floats[k * 4 + 1]) * max,
+                f64::from(floats[k * 4 + 2]) * max,
+            ];
+            let lin = t.decode_rgb(t.ycbcr_to_rgb(code));
+            let in_dom = if domain == rpv_image::filter::Domain::Linear {
+                lin
+            } else {
+                rpv_image::color::apply(to_source, lin).map(|c| domain.forward(c))
+            };
+            src_rgb.push(in_dom);
+        }
+
+        let fx = if out_extent[0] < seen[0] {
+            rpv_image::Filter::Lanczos3
+        } else {
+            s.filter.separable()
+        };
+        let eff_shift_x = f64::from(-shift_x * seen[0] as f32 / extent[0] as f32 + 0.0);
+        let wx = rpv_image::filter::weights(fx, seen[0], out_extent[0], eff_shift_x).unwrap();
+        let mut horiz = vec![[0.0_f64; 3]; (out_extent[0] * seen[1]) as usize];
+        for y in 0..seen[1] as usize {
+            let row = &src_rgb[y * seen[0] as usize..(y + 1) * seen[0] as usize];
+            for x in 0..out_extent[0] as usize {
+                for ch in 0..3 {
+                    let col_vals: Vec<f64> = row.iter().map(|p| p[ch]).collect();
+                    horiz[y * out_extent[0] as usize + x][ch] =
+                        wx.sample(x, &col_vals, f64::from(s.antiring)).unwrap();
+                }
+            }
+        }
+        let vertical = if out_extent[1] != seen[1] {
+            let fy = if out_extent[1] < seen[1] {
+                rpv_image::Filter::Lanczos3
+            } else {
+                s.filter.separable()
+            };
+            let wy = rpv_image::filter::weights(fy, seen[1], out_extent[1], 0.0).unwrap();
+            let mut out = vec![[0.0_f64; 3]; (out_extent[0] * out_extent[1]) as usize];
+            for y in 0..out_extent[1] as usize {
+                for x in 0..out_extent[0] as usize {
+                    for ch in 0..3 {
+                        let col_vals: Vec<f64> = (0..seen[1] as usize)
+                            .map(|r| horiz[r * out_extent[0] as usize + x][ch])
+                            .collect();
+                        out[y * out_extent[0] as usize + x][ch] =
+                            wy.sample(y, &col_vals, f64::from(s.antiring)).unwrap();
+                    }
+                }
+            }
+            out
+        } else {
+            horiz
+        };
+        for (px, (g, lin)) in got.as_chunks::<4>().0.iter().zip(&vertical).enumerate() {
+            let back = if domain == rpv_image::filter::Domain::Linear {
+                *lin
+            } else {
+                rpv_image::color::apply(gamut, lin.map(|c| domain.inverse(c)))
+            };
+            let enc = t.encode_rgb(back.map(|c| c.clamp(0.0, s.target.peak_nits)));
+            for ch in 0..3 {
+                let want = (enc[ch].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+                assert!(
+                    g[ch].abs_diff(want) <= 1,
+                    "{out_extent:?} shift={shift_x} px={px} ch={ch}: got={} want={want}",
+                    g[ch]
+                );
+            }
+        }
+    }
+
     // Verify 1080p 2x -> 1440p VRAM saving: 3840x2160 RGBA32F eliminated (`-126.56 MiB`).
     let mut hd = neural_settings([1920, 1080], 8);
     hd.edge = true;

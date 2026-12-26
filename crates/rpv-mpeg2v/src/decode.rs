@@ -1373,6 +1373,10 @@ pub(crate) fn decode_slice(
             slice.skipped(mb_x, mb_y)?;
             skip -= 1;
         }
+        let q_idx = (mb_y - slice.frame.row_offset_mb) * seq.mb_width + mb_x;
+        if let Some(slot) = slice.frame.mb_qscale.get_mut(q_idx) {
+            *slot = slice.qscale.clamp(1, 112) as u8;
+        }
         mb_x += 1;
         if mb_x >= seq.mb_width {
             mb_x = 0;

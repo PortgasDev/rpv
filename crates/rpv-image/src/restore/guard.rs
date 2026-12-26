@@ -32,7 +32,7 @@ pub fn guard(
     {
         return Err(Error::Limit("restore guard plane"));
     }
-    if !matches!(depth, 8 | 10) || floor.iter().any(|v| !v.is_finite() || *v < 0.0) {
+    if !matches!(depth, 8 | 10 | 12) || floor.iter().any(|v| !v.is_finite() || *v < 0.0) {
         return Err(Error::Invalid("restore guard parameters"));
     }
     let max = f64::from((1_u32 << depth) - 1);

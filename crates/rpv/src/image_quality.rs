@@ -71,7 +71,7 @@ pub struct Key {
 fn wants_edge(settings: &Settings, upscaled_master: bool) -> bool {
     let (s, out) = (settings.source, settings.output);
     let supported = s.subsampling == [1, 1]
-        && matches!(s.depth, 8 | 10)
+        && matches!(s.depth, 8 | 10 | 12)
         && s.packing != Packing::Gbr
         && !matches!(settings.color.transfer, 16 | 18);
     let enlarged = out[0] > s.visible[0] && out[1] > s.visible[1];
@@ -97,8 +97,8 @@ impl Key {
     pub fn set_neural(&mut self, on: bool, double: bool) -> bool {
         let s = self.settings.source;
         self.settings.neural = on
-            && s.subsampling == [1, 1]
-            && matches!(s.depth, 8 | 10)
+            && matches!(s.subsampling, [1, 1] | [1, 0] | [0, 0])
+            && matches!(s.depth, 8 | 10 | 12)
             && s.packing != Packing::Gbr
             && !matches!(self.settings.color.transfer, 16 | 18);
         self.settings.edge = if self.settings.neural {
@@ -124,7 +124,7 @@ impl Key {
         if self.metadata.stream_grain
             || matches!(self.settings.color.transfer, 16 | 18)
             || s.subsampling != [1, 1]
-            || !matches!(s.depth, 8 | 10)
+            || !matches!(s.depth, 8 | 10 | 12)
             || s.packing == Packing::Gbr
         {
             return;
@@ -639,11 +639,10 @@ mod tests {
         key.settings = settings;
         key.set_grain(Some(&g), 0.0, 1.0);
         assert!(key.grain.is_empty());
-        for format in [
-            PixelFormat::Yuv420p12,
-            PixelFormat::Yuv422p,
-            PixelFormat::Yuv444p,
-        ] {
+        let mut key12 = request(&Frame::Cpu(frame(PixelFormat::Yuv420p12)), [128, 128], 0).unwrap();
+        key12.set_grain(Some(&g), 1.0, 1.0);
+        assert!(!key12.grain.is_empty());
+        for format in [PixelFormat::Yuv422p, PixelFormat::Yuv444p] {
             let mut key = request(&Frame::Cpu(frame(format)), [128, 128], 0).unwrap();
             key.set_grain(Some(&g), 1.0, 1.0);
             assert!(key.grain.is_empty());
@@ -775,9 +774,22 @@ mod tests {
         let mut hdr = key.clone();
         hdr.settings.color.transfer = 16;
         assert!(!hdr.set_neural(true, true) && !hdr.settings.edge);
-        let mut planar = key;
-        planar.settings.source.subsampling = [0, 0];
-        assert!(!planar.set_neural(true, false));
+        let mut y422 = key.clone();
+        y422.settings.source.subsampling = [1, 0];
+        assert!(y422.set_neural(true, false));
+        let mut y444 = key.clone();
+        y444.settings.source.subsampling = [0, 0];
+        assert!(y444.set_neural(true, false));
+        let mut d12 = key.clone();
+        d12.settings.source.depth = 12;
+        assert!(d12.set_neural(true, false));
+        let mut y440 = key.clone();
+        y440.settings.source.subsampling = [0, 1];
+        assert!(!y440.set_neural(true, false));
+        let mut gbr = key;
+        gbr.settings.source.subsampling = [0, 0];
+        gbr.settings.source.packing = Packing::Gbr;
+        assert!(!gbr.set_neural(true, false));
     }
     #[test]
     fn cache_includes_picture_metadata_canvas_and_overlay_and_commits_only_on_submit() {

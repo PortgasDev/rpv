@@ -159,6 +159,7 @@ impl Decoder {
             let mut frame = self.frame_pool.swap_remove(i);
             // Shadow samples belong only to a partially reconstructed picture.
             frame.shadow_valid = false;
+            frame.block_qp = None;
             return frame;
         }
         Frame::new(width, height, depth, ss_x, ss_y)
@@ -383,6 +384,7 @@ impl Decoder {
             seg_pred: seg.segmentation_pred_prob,
             feat_enabled: [[false; 4]; 8],
             feat: [[0; 4]; 8],
+            seg_q_idx: [0; 8],
             qmul: [[[0; 2]; 2]; 8],
             lflvl: [[[0; 2]; 4]; 8],
             lf_level: f.loop_filter_level,
@@ -440,6 +442,11 @@ impl Decoder {
             let ydc = (base + i32::from(h.data.delta_q_y_dc)).clamp(0, 255);
             let uvdc = (base + i32::from(h.data.delta_q_uv_dc)).clamp(0, 255);
             let uvac = (base + i32::from(h.data.delta_q_uv_ac)).clamp(0, 255);
+            cfg.seg_q_idx[i] = if cfg.lossless || (base == 0 && ydc == 0 && uvdc == 0 && uvac == 0) {
+                0
+            } else {
+                base as u8
+            };
             let (dcq, acq) = quant_tables(depth);
             cfg.qmul[i][0][0] = dcq[ydc as usize];
             cfg.qmul[i][0][1] = acq[base as usize];
@@ -580,6 +587,20 @@ impl Decoder {
                         }
                         loopfilter::apply_row(&mut frame, &w_cfg, sb_row, None)?;
                         let is_last = sb_row + 1 == sb_rows;
+                        if is_last {
+                            w_shared.set_block_qp(
+                                build_vp9_block_qp(
+                                    &frame.segmap,
+                                    frame.mi_cols,
+                                    frame.mi_rows,
+                                    frame.width,
+                                    frame.height,
+                                    &w_cfg.seg_q_idx,
+                                    frame.depth,
+                                )
+                                .map(Arc::new),
+                            );
+                        }
                         w_shared.publish_sb_row(&frame, sb_row, is_last);
                         if is_last {
                             published_last = true;
@@ -587,6 +608,18 @@ impl Decoder {
                     }
                 }
                 if !published_last {
+                    w_shared.set_block_qp(
+                        build_vp9_block_qp(
+                            &frame.segmap,
+                            frame.mi_cols,
+                            frame.mi_rows,
+                            frame.width,
+                            frame.height,
+                            &w_cfg.seg_q_idx,
+                            frame.depth,
+                        )
+                        .map(Arc::new),
+                    );
                     w_shared.publish_all(&frame);
                 }
                 fail_guard.1 = false;
@@ -894,6 +927,16 @@ impl Decoder {
         if cfg.seg_enabled {
             self.last_segmap = Some((mi_cols, mi_rows, Arc::new(frame.segmap.clone())));
         }
+        frame.block_qp = build_vp9_block_qp(
+            &frame.segmap,
+            frame.mi_cols,
+            frame.mi_rows,
+            frame.width,
+            frame.height,
+            &cfg.seg_q_idx,
+            frame.depth,
+        )
+        .map(Arc::new);
         let frame = Arc::new(RefFrame::from_frame(frame));
         if let Some(old) = self.frames[pic.slot as usize].take() {
             self.reclaim(old);
@@ -1046,6 +1089,54 @@ mod compression_table_tests {
 fn tile_offset(tile: usize, mis: usize, log2: u8) -> usize {
     let sbs = mis.div_ceil(8);
     (((tile * sbs) >> log2) << 3).min(mis)
+}
+
+fn build_vp9_block_qp(
+    segmap: &[u8],
+    mi_cols: usize,
+    mi_rows: usize,
+    width: usize,
+    height: usize,
+    seg_q_idx: &[u8; 8],
+    depth: u8,
+) -> Option<rpv_core::video_metadata::BlockQpMap> {
+    if mi_cols == 0 || mi_rows == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let cols = width.div_ceil(16);
+    let rows = height.div_ceil(16);
+    let mut block_q = Vec::with_capacity(cols * rows);
+    for by in 0..rows {
+        let r0 = (by * 2).min(mi_rows - 1);
+        let r1 = ((by + 1) * 2).min(mi_rows).max(r0 + 1);
+        for bx in 0..cols {
+            let c0 = (bx * 2).min(mi_cols - 1);
+            let c1 = ((bx + 1) * 2).min(mi_cols).max(c0 + 1);
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for r in r0..r1 {
+                let base = r * mi_cols;
+                for c in c0..c1 {
+                    let seg = usize::from(segmap[base + c]).min(7);
+                    sum += u32::from(seg_q_idx[seg]);
+                    count += 1;
+                }
+            }
+            let q = if sum == 0 {
+                0
+            } else {
+                ((sum + count / 2) / count).min(255) as u8
+            };
+            block_q.push(q);
+        }
+    }
+    rpv_core::video_metadata::BlockQpMap::from_indexed(
+        rpv_core::video_metadata::CleanupCodec::Vp9,
+        cols as u32,
+        rows as u32,
+        &block_q,
+        depth,
+    )
 }
 
 fn color_info(c: &ash::vk::native::StdVideoVP9ColorConfig) -> ColorInfo {

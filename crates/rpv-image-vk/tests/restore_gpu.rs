@@ -35,6 +35,8 @@ mod legacy;
 mod neural;
 #[path = "restore/proofs.rs"]
 mod proofs;
+#[path = "restore/subsampling.rs"]
+mod subsampling;
 
 // Match the other GPU proofs' local validation runtime without mutating the
 // multi-threaded Rust test harness environment. The child remains in the

@@ -9,9 +9,12 @@ mod osd;
 mod output;
 #[path = "gpu_profile.rs"]
 mod profile;
+#[path = "gpu_neural_jobs.rs"]
+mod neural_jobs;
 #[path = "gpu_quality.rs"]
 mod quality;
-pub use quality::{SynthDraw, frame_to_yuv420_bytes};
+pub use neural_jobs::SynthDraw;
+pub use quality::frame_to_yuv420_bytes;
 
 /// Live before/after comparison mode on the image-quality path.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -148,7 +151,7 @@ pub struct Gpu {
     quality_float16: bool,
     quality_storage16: bool,
     has_memory_budget: bool,
-    quality_neural: quality::NeuralState,
+    quality_neural: neural_jobs::NeuralState,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
     quality_grain_floor: [f64; 8],
     /// The file is an upscaled master (background scan); set per file like the grain model.

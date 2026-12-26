@@ -53,7 +53,7 @@ impl<'a> Plane<'a> {
         {
             return Err(Error::Limit("chroma reconstruction geometry"));
         }
-        if !matches!(depth, 8 | 10) {
+        if !matches!(depth, 8 | 10 | 12) {
             return Err(Error::Invalid("chroma reconstruction depth"));
         }
         let offset = location.offset([1, 1])?;

@@ -108,7 +108,8 @@ fn edge_luma(at:vec2<u32>) {
  let st_hi=max(s0,st_lo+2.0);
  let w_edge=edge_smoothstep(st_lo,st_hi,et.st)*edge_smoothstep(0.30,c0,et.mu);
  let edi=clamp(acc+vec4(mean),vec4(lo),vec4(hi));
- let out=mix(bilinear,edi,w_edge)/255.0;
+ let out_max=f32((1u<<params[8u])-1u)/edge_scale();
+ let out=mix(bilinear,edi,w_edge)/out_max;
  let plane=tables[params[839u]+4u];
  let width=dispatch.width;
  restored[plane+(2u*at.y)*width+at.x]=pack2x16unorm(out.xy);
@@ -198,7 +199,7 @@ fn edge_grain(plane:i32,at:vec2<u32>,original:f32)->f32 {
 fn edge_convert(at:vec2<u32>) {
  let width=dispatch.width/2u;
  let word=restored[tables[params[839u]+4u]+at.y*width+at.x/2u];
- let luma=unpack2x16unorm(word)[at.x%2u]*255.0*edge_scale();
+ let luma=unpack2x16unorm(word)[at.x%2u]*f32((1u<<params[8u])-1u);
  let place=vec2<f32>(at)*0.5-vec2(0.25)+vec2<f32>(f32(params[2u]),f32(params[3u]));
  var uv=edge_uv(place);
  if params[837u]!=0u {uv=edge_guided(place,luma,uv);}

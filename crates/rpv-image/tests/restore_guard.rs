@@ -131,7 +131,8 @@ fn invalid_input_is_rejected() {
     let floor = [1.0; 8];
     assert!(guard(&ok, &ok, 0, H, 8, &floor).is_err());
     assert!(guard(&ok, &ok[1..], W, H, 8, &floor).is_err());
-    assert!(guard(&ok, &ok, W, H, 12, &floor).is_err());
+    assert!(guard(&ok, &ok, W, H, 12, &floor).is_ok());
+    assert!(guard(&ok, &ok, W, H, 16, &floor).is_err());
     assert!(guard(&ok, &ok, W, H, 8, &[f64::NAN; 8]).is_err());
     assert!(guard(&ok, &ok, W, H, 8, &[-1.0; 8]).is_err());
     let mut bad = ok.clone();

@@ -24,7 +24,29 @@ pub fn deblock_luma(
 
 /// Content-adaptive 4x4 chroma deblocking (8x8 and 16x16 luma-aligned 4:2:0 boundaries).
 pub fn deblock_chroma(input: &[f64], width: u32, height: u32, depth: u8) -> Result<Vec<f64>> {
-    deblock(input, width, height, depth, 4, CHROMA_MAX_JUMP, &[0.0; 8])
+    deblock_chroma_sub(input, width, height, depth, [1, 1])
+}
+
+/// Content-adaptive chroma deblocking for subsampling `[sx, sy]` (8x8 luma-aligned boundaries).
+pub fn deblock_chroma_sub(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    subsampling: [u8; 2],
+) -> Result<Vec<f64>> {
+    if subsampling.iter().any(|&v| v > 1) {
+        return Err(Error::Invalid("restore deblock subsampling"));
+    }
+    deblock_axes(
+        input,
+        width,
+        height,
+        depth,
+        [8 >> subsampling[0], 8 >> subsampling[1]],
+        CHROMA_MAX_JUMP,
+        &[0.0; 8],
+    )
 }
 
 /// Content-adaptive block-boundary deblocking on a single plane (`period` = 8 for luma,
@@ -39,6 +61,26 @@ pub fn deblock(
     max_jump: f64,
     floor: &[f64; 8],
 ) -> Result<Vec<f64>> {
+    deblock_axes(
+        input,
+        width,
+        height,
+        depth,
+        [period, period],
+        max_jump,
+        floor,
+    )
+}
+
+fn deblock_axes(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    period: [u32; 2],
+    max_jump: f64,
+    floor: &[f64; 8],
+) -> Result<Vec<f64>> {
     let n = (width as usize).checked_mul(height as usize);
     if width == 0
         || height == 0
@@ -48,8 +90,8 @@ pub fn deblock(
     {
         return Err(Error::Limit("restore deblock plane"));
     }
-    if !matches!(depth, 8 | 10)
-        || !matches!(period, 4 | 8)
+    if !matches!(depth, 8 | 10 | 12)
+        || !period.iter().all(|&p| matches!(p, 4 | 8))
         || !max_jump.is_finite()
         || max_jump <= 0.0
         || floor.iter().any(|v| !v.is_finite() || *v < 0.0)
@@ -64,18 +106,18 @@ pub fn deblock(
         return Err(Error::Invalid("restore code"));
     }
     let scale = f64::from(1_u32 << (depth - 8));
-    let half = if period == 8 { 3_u32 } else { 2_u32 };
     let at = |x: u32, y: u32| input[(y * width + x) as usize] / scale;
 
     // Effective coherent block discontinuity across a seam at `boundary` (between `boundary-1`
     // and `boundary`) at orthogonal coordinate `ortho`, in 8-bit code units.
     let seam_eff = |boundary: u32, ortho: u32, vertical_seam: bool| -> f64 {
-        let (along_len, perp_len) = if vertical_seam {
-            (width, height)
+        let (along_len, perp_len, perp_period, along_period) = if vertical_seam {
+            (width, height, period[1], period[0])
         } else {
-            (height, width)
+            (height, width, period[0], period[1])
         };
-        if boundary < period || boundary + half > perp_len {
+        let half = if perp_period == 8 { 3_u32 } else { 2_u32 };
+        if boundary < perp_period || boundary + half > perp_len {
             return 0.0;
         }
         let sample = |perp: u32, along: u32| {
@@ -92,8 +134,8 @@ pub fn deblock(
         if araw >= 1.5 * max_jump {
             return 0.0;
         }
-        let blk0 = (ortho / period) * period;
-        let blk1 = (blk0 + period).min(along_len);
+        let blk0 = (ortho / along_period) * along_period;
+        let blk1 = (blk0 + along_period).min(along_len);
         let lo = ortho.saturating_sub(2).max(blk0);
         let hi = (ortho + 2).min(blk1 - 1);
         let mut count = 0.0;
@@ -115,7 +157,7 @@ pub fn deblock(
             d_sum += q0 - p0;
             sp1_sum += p0 - p1;
             sq1_sum += q1 - q0;
-            if period == 8 {
+            if perp_period == 8 {
                 let p2 = sample(boundary - 3, pos);
                 let q2 = sample(boundary + 2, pos);
                 sp2_sum += p1 - p2;
@@ -151,8 +193,9 @@ pub fn deblock(
     };
 
     let axis_delta = |coord: u32, ortho: u32, vertical_seam: bool| -> f64 {
-        let m = coord % period;
-        let (boundary, weight) = if period == 8 {
+        let perp_period = if vertical_seam { period[1] } else { period[0] };
+        let m = coord % perp_period;
+        let (boundary, weight) = if perp_period == 8 {
             match m {
                 0 => (coord, -0.3750),
                 1 => (coord - 1, -0.1875),

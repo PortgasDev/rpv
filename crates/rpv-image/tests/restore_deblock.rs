@@ -176,7 +176,8 @@ fn flat_grain_survives_and_grainy_block_step_cleans_while_keeping_grain() {
 #[test]
 fn invalid_parameters_and_inputs_are_rejected() {
     let ok = vec![100.0; 64];
-    assert!(deblock(&ok, 8, 8, 12, 8, 12.0, &[0.0; 8]).is_err());
+    assert!(deblock(&ok, 8, 8, 12, 8, 12.0, &[0.0; 8]).is_ok());
+    assert!(deblock(&ok, 8, 8, 16, 8, 12.0, &[0.0; 8]).is_err());
     assert!(deblock(&ok, 8, 8, 8, 6, 12.0, &[0.0; 8]).is_err());
     assert!(deblock(&ok, 8, 8, 8, 8, 0.0, &[0.0; 8]).is_err());
     assert!(deblock(&ok, 8, 7, 8, 8, 12.0, &[0.0; 8]).is_err());

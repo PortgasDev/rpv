@@ -8,6 +8,8 @@ pub enum Codec {
     Hevc,
     Av1,
     Vp9,
+    Mpeg2,
+    Mpeg4,
 }
 
 /// Slice/header quantization only; adaptive block deltas are not observable here.
@@ -28,6 +30,13 @@ impl Quantizer {
             codec,
             step: scale * 2_f64.powi(qp.div_euclid(6)),
         }
+    }
+    /// MPEG-1/2/4 / H.263 AC step in 8-bit luma code units (typically `2 * qscale`).
+    pub fn mpeg(codec: Codec, step: f64) -> Option<Self> {
+        if !matches!(codec, Codec::Mpeg2 | Codec::Mpeg4) || !step.is_finite() || step <= 0.0 {
+            return None;
+        }
+        Some(Self { codec, step })
     }
     /// AC tables are Q3 transform units; divide by eight and by the depth scale.
     pub fn indexed(codec: Codec, index: u8, depth: u8) -> Option<Self> {
@@ -92,7 +101,7 @@ pub fn expected_error(q: Quantizer) -> f64 {
         return 0.0;
     }
     let row = &CALIBRATION[match q.codec {
-        Codec::H264 => 0,
+        Codec::H264 | Codec::Mpeg2 | Codec::Mpeg4 => 0,
         Codec::Hevc => 1,
         Codec::Av1 => 2,
         Codec::Vp9 => 3,

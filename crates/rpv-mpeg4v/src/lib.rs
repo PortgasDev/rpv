@@ -571,6 +571,32 @@ impl Decoder {
             ],
         });
         vf.set_scan_mode(frame.scan_mode);
+        let mb_count = frame.mb_width * frame.mb_height;
+        let mut nonzero: Vec<u8> = frame.qscale.iter().copied().filter(|&q| q != 0).collect();
+        if !nonzero.is_empty() && frame.qscale.len() == mb_count {
+            nonzero.sort_unstable();
+            let median_qs = nonzero[nonzero.len() / 2];
+            let steps: Vec<f64> = frame
+                .qscale
+                .iter()
+                .map(|&q| 2.0 * f64::from(if q == 0 { median_qs } else { q }))
+                .collect();
+            let mut m = vf.metadata();
+            m.cleanup_codec = Some(rpv_core::video_metadata::CleanupCodec::Mpeg4);
+            m.quantizer = rpv_core::Quantizer::mpeg(
+                rpv_core::video_metadata::CleanupCodec::Mpeg4,
+                2.0 * f64::from(median_qs),
+            );
+            vf = vf.with_metadata(m);
+            let map = rpv_core::video_metadata::BlockQpMap::from_steps(
+                rpv_core::video_metadata::CleanupCodec::Mpeg4,
+                frame.mb_width as u32,
+                frame.mb_height as u32,
+                &steps,
+            )
+            .and_then(|map| map.crop_luma(0, 0, width, height));
+            vf.set_block_qp(map.map(std::sync::Arc::new));
+        }
         Some(vf)
     }
 }

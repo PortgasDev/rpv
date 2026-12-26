@@ -1176,7 +1176,10 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 let [w, h] = if c == 0 {
                     src.extent
                 } else {
-                    src.extent.map(|n| n.div_ceil(2))
+                    [
+                        src.extent[0].div_ceil(1 << src.subsampling[0]),
+                        src.extent[1].div_ceil(1 << src.subsampling[1]),
+                    ]
                 };
                 let maximum = f64::from((1u32 << src.depth) - 1);
                 rpv_image::restore::deband(

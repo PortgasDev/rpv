@@ -1037,6 +1037,7 @@ impl Pipeline {
         out.params[236] = u32::from(out.plan.settings.soft_gamut && hdr_to_sdr);
         out.params[237] = u32::from(out.plan.linear_fp16());
         out.params[238] = (peak_cfg.min_peak_nits as f32).to_bits();
+        out.params[239] = u32::from(s.subsampling[0]) | (u32::from(s.subsampling[1]) << 1);
         for (i, p) in out.params[576..832].iter_mut().enumerate() {
             *p = (rpv_image::color::pq_decode((i + 1) as f64 / 256.0) as f32).to_bits();
         }
@@ -1850,7 +1851,7 @@ impl Pipeline {
         if enabled
             && !stream_grain
             && s.subsampling == [1, 1]
-            && matches!(s.depth, 8 | 10)
+            && matches!(s.depth, 8 | 10 | 12)
             && s.packing != Packing::Gbr
             && !matches!(self.plan.settings.color.transfer, 16 | 18)
             && let Some(model) = model
@@ -2886,9 +2887,9 @@ impl Pipeline {
             self.device_buffer(bytes)?;
             self.buffers.len() - 1
         };
-        self.buffer(32 * 4)?;
+        self.buffer(240 * 4)?;
         let slice_params = self.buffers.len() - 1;
-        self.write_words(slice_params, &self.params[..32])?;
+        self.write_words(slice_params, &self.params[..240])?;
         let input_info = vk::DescriptorBufferInfo::default()
             .buffer(input.0)
             .range(input.1);
@@ -3012,8 +3013,9 @@ impl Pipeline {
             return Err(Error::Invalid("slicing not enabled"));
         };
         let dummy = self.images[0].view;
-        let mut slice_params = [0u32; 32];
+        let mut slice_params = [0u32; 240];
         slice_params[..10].copy_from_slice(&self.params[..10]);
+        slice_params[239] = self.params[239];
         let source = match input {
             Input::Gpu(views) => {
                 if views.views.iter().any(|v| *v == vk::ImageView::null()) {

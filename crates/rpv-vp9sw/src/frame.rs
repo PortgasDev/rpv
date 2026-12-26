@@ -26,6 +26,7 @@ pub(crate) struct Frame {
     /// Coded bit depth (8, 10 or 12).
     pub depth: u8,
     pub quantizer: Option<rpv_core::Quantizer>,
+    pub block_qp: Option<Arc<rpv_core::video_metadata::BlockQpMap>>,
     /// Chroma subsampling shifts.
     pub ss_x: u8,
     pub ss_y: u8,
@@ -170,6 +171,7 @@ impl Frame {
             height,
             depth,
             quantizer: None,
+            block_qp: None,
             ss_x,
             ss_y,
             max,
@@ -316,7 +318,7 @@ impl Frame {
                 data,
             });
         }
-        VideoFrame::new(rpv_core::VideoFrameParts {
+        let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
             pts,
             width: self.width as u32,
             height: self.height as u32,
@@ -327,13 +329,16 @@ impl Frame {
         .with_metadata({
             let mut m = rpv_core::VideoMetadata::decoded(color, self.depth);
             m.quantizer = self.quantizer;
+            m.cleanup_codec = Some(rpv_core::video_metadata::CleanupCodec::Vp9);
             m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
             m.decoded.presence.matrix = color.matrix != 2;
             m.decoded.presence.primaries = color.primaries != 2;
             m.decoded.presence.transfer = color.transfer != 2;
             m.decoded.presence.range = color.full_range;
             m
-        })
+        });
+        vf.set_block_qp(self.block_qp.clone());
+        vf
     }
 
     /// Copies the reconstructed rows and filter bookkeeping of `src` for one
@@ -545,6 +550,7 @@ pub(crate) struct RefFrame {
     pub height: usize,
     pub depth: u8,
     pub quantizer: Option<rpv_core::Quantizer>,
+    block_qp: OnceLock<Option<Arc<rpv_core::video_metadata::BlockQpMap>>>,
     pub ss_x: u8,
     pub ss_y: u8,
     pub max: i32,
@@ -585,6 +591,7 @@ impl RefFrame {
             height,
             depth,
             quantizer,
+            block_qp: OnceLock::new(),
             ss_x,
             ss_y,
             max: (1i32 << depth) - 1,
@@ -602,11 +609,14 @@ impl RefFrame {
     }
 
     pub(crate) fn from_frame(frame: Frame) -> Self {
+        let block_qp = OnceLock::new();
+        let _ = block_qp.set(frame.block_qp.clone());
         Self {
             width: frame.width,
             height: frame.height,
             depth: frame.depth,
             quantizer: frame.quantizer,
+            block_qp,
             ss_x: frame.ss_x,
             ss_y: frame.ss_y,
             max: frame.max,
@@ -616,6 +626,10 @@ impl RefFrame {
             ch: frame.ch,
             storage: RefStorage::Whole(frame),
         }
+    }
+
+    pub(crate) fn set_block_qp(&self, map: Option<Arc<rpv_core::video_metadata::BlockQpMap>>) {
+        let _ = self.block_qp.set(map);
     }
 
     pub(crate) fn into_frame(self) -> Option<Frame> {
@@ -812,7 +826,7 @@ impl RefFrame {
                 data,
             });
         }
-        Ok(VideoFrame::new(rpv_core::VideoFrameParts {
+        let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
             pts,
             width: self.width as u32,
             height: self.height as u32,
@@ -823,13 +837,18 @@ impl RefFrame {
         .with_metadata({
             let mut m = rpv_core::VideoMetadata::decoded(color, self.depth);
             m.quantizer = self.quantizer;
+            m.cleanup_codec = Some(rpv_core::video_metadata::CleanupCodec::Vp9);
             m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
             m.decoded.presence.matrix = color.matrix != 2;
             m.decoded.presence.primaries = color.primaries != 2;
             m.decoded.presence.transfer = color.transfer != 2;
             m.decoded.presence.range = color.full_range;
             m
-        }))
+        });
+        if let Some(map) = self.block_qp.get().and_then(Clone::clone) {
+            vf.set_block_qp(Some(map));
+        }
+        Ok(vf)
     }
 
     #[cfg(test)]

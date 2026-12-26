@@ -125,7 +125,7 @@ pub fn dering(
     {
         return Err(Error::Limit("restore dering plane"));
     }
-    if !matches!(depth, 8 | 10) {
+    if !matches!(depth, 8 | 10 | 12) {
         return Err(Error::Invalid("restore dering parameters"));
     }
     let max = f64::from((1_u32 << depth) - 1);
@@ -238,7 +238,26 @@ pub fn dering_chroma(
     depth: u8,
     grain_model: bool,
 ) -> Result<Vec<f64>> {
-    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    dering_chroma_sub(chroma, luma, width, height, depth, grain_model, [1, 1])
+}
+
+/// Edge-excluding contour cleanup on a chroma plane with subsampling `[sx, sy]`.
+/// A chroma sample is an edge when any luma pixel of its `fx x fy` footprint is a stroke edge.
+pub fn dering_chroma_sub(
+    chroma: &[f64],
+    luma: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    grain_model: bool,
+    subsampling: [u8; 2],
+) -> Result<Vec<f64>> {
+    if !matches!(subsampling, [1, 1] | [1, 0] | [0, 0]) {
+        return Err(Error::Invalid("restore dering subsampling"));
+    }
+    let fx = 1_u32 << subsampling[0];
+    let fy = 1_u32 << subsampling[1];
+    let (cw, ch) = (width.div_ceil(fx), height.div_ceil(fy));
     if width == 0
         || height == 0
         || width > 8192
@@ -250,7 +269,7 @@ pub fn dering_chroma(
     {
         return Err(Error::Limit("restore chroma dering plane"));
     }
-    if !matches!(depth, 8 | 10) {
+    if !matches!(depth, 8 | 10 | 12) {
         return Err(Error::Invalid("restore dering parameters"));
     }
     let max = f64::from((1_u32 << depth) - 1);
@@ -282,9 +301,9 @@ pub fn dering_chroma(
     let mut edges = vec![false; chroma.len()];
     for cy in 0..ch {
         for cx in 0..cw {
-            edges[(cy * cw + cx) as usize] = (0..2).any(|j| {
-                (0..2).any(|i| {
-                    let (x, y) = (2 * cx + i, 2 * cy + j);
+            edges[(cy * cw + cx) as usize] = (0..fy as i32).any(|j| {
+                (0..fx as i32).any(|i| {
+                    let (x, y) = (fx as i32 * cx + i, fy as i32 * cy + j);
                     x < w && y < h && luma_edge(x, y)
                 })
             });

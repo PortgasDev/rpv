@@ -22,6 +22,31 @@ pub fn clean_qp(
     block: u32,
     strengths: &[f64],
 ) -> Result<Vec<f64>> {
+    clean_qp_rect(
+        input,
+        width,
+        height,
+        depth,
+        steps,
+        map,
+        [block, block],
+        strengths,
+    )
+}
+
+/// Variant of [`clean_qp`] with separate horizontal and vertical block sizes `block = [bx, by]`
+/// (for example `[8, 16]` for 4:2:2 chroma and `[16, 16]` for 4:4:4 chroma).
+#[allow(clippy::too_many_arguments)]
+pub fn clean_qp_rect(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    steps: &[f64],
+    map: [u32; 2],
+    block: [u32; 2],
+    strengths: &[f64],
+) -> Result<Vec<f64>> {
     if width == 0
         || height == 0
         || width > 8192
@@ -33,18 +58,20 @@ pub fn clean_qp(
         return Err(Error::Limit("restore clean plane"));
     }
     let [columns, rows] = map;
-    if block == 0
+    let [bx, by] = block;
+    if bx == 0
+        || by == 0
         || columns == 0
         || rows == 0
-        || u64::from(columns) * u64::from(block) < u64::from(width)
-        || u64::from(rows) * u64::from(block) < u64::from(height)
+        || u64::from(columns) * u64::from(bx) < u64::from(width)
+        || u64::from(rows) * u64::from(by) < u64::from(height)
         || (columns as usize)
             .checked_mul(rows as usize)
             .is_none_or(|n| n != steps.len() || n != strengths.len())
     {
         return Err(Error::Invalid("restore clean map"));
     }
-    if !matches!(depth, 8 | 10)
+    if !matches!(depth, 8 | 10 | 12)
         || steps
             .iter()
             .any(|s| !s.is_finite() || !(0.0..=65536.0).contains(s))
@@ -66,18 +93,18 @@ pub fn clean_qp(
         return Ok(out);
     }
     // Block-centre coordinates of every column and row, with the two blocks and the weight.
-    let axis = |n: u32, blocks: u32| -> Vec<(usize, usize, f64)> {
+    let axis = |n: u32, blocks: u32, blk: u32| -> Vec<(usize, usize, f64)> {
         (0..n)
             .map(|p| {
-                let u = ((f64::from(p) + 0.5) / f64::from(block) - 0.5)
+                let u = ((f64::from(p) + 0.5) / f64::from(blk) - 0.5)
                     .clamp(0.0, f64::from(blocks - 1));
                 let i = u.floor() as usize;
                 (i, (i + 1).min(blocks as usize - 1), u - i as f64)
             })
             .collect()
     };
-    let xs = axis(width, columns);
-    let ys = axis(height, rows);
+    let xs = axis(width, columns, bx);
+    let ys = axis(height, rows, by);
     let at = |x: usize, y: usize| steps[y * columns as usize + x];
     let at_s = |x: usize, y: usize| strengths[y * columns as usize + x];
     for y in 0..height as i32 {

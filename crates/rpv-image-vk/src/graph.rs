@@ -10,7 +10,13 @@ pub const NEURAL_2X_BUDGET: u64 = 400 * 1024 * 1024;
 /// The ceiling of a plan with these settings. The 2x network gets `NEURAL_2X_BUDGET` on sources
 /// above 800 lines or on large canvases (> 1440 lines, e.g. 720p 2x on 4K displays).
 pub fn budget_for(settings: &Settings) -> u64 {
-    if settings.neural && settings.edge && (settings.source.visible[1] > 800 || settings.canvas[1] > 1440) {
+    if (settings.neural
+        && settings.edge
+        && (settings.source.visible[1] > 800 || settings.canvas[1] > 1440))
+        || (settings.source.subsampling != [1, 1]
+            && restore_bytes(settings) != 0
+            && (settings.source.extent[0] > 2048 || settings.source.extent[1] > 1200))
+    {
         NEURAL_2X_BUDGET
     } else {
         BUDGET
@@ -77,7 +83,7 @@ impl Settings {
         let s = &self.source;
         self.chroma_guided
             && s.subsampling == [1, 1]
-            && matches!(s.depth, 8 | 10)
+            && matches!(s.depth, 8 | 10 | 12)
             && s.packing != Packing::Gbr
     }
 }
@@ -390,16 +396,17 @@ impl Plan {
             ));
         }
         if settings.edge
+            && !settings.neural
             && (s.subsampling != [1, 1]
-                || !matches!(s.depth, 8 | 10)
+                || !matches!(s.depth, 8 | 10 | 12)
                 || s.packing == Packing::Gbr
                 || matches!(settings.color.transfer, 16 | 18))
         {
             return Err(Error::Invalid("edge stage source"));
         }
         if settings.neural
-            && (s.subsampling != [1, 1]
-                || !matches!(s.depth, 8 | 10)
+            && (!matches!(s.subsampling, [1, 1] | [1, 0] | [0, 0])
+                || !matches!(s.depth, 8 | 10 | 12)
                 || s.packing == Packing::Gbr
                 || matches!(settings.color.transfer, 16 | 18))
         {
@@ -552,7 +559,7 @@ impl Plan {
             let scale = if settings.edge { 2 } else { 1 };
             16 * u64::from(s.extent[0]) * u64::from(s.extent[1]) * scale * scale
                 + upload_bytes
-                + 128
+                + 960
         } else {
             0
         };
@@ -694,27 +701,30 @@ pub(crate) fn restore_bytes(settings: &Settings) -> u64 {
         (settings.deblock, settings.clean, settings.dering)
     };
     if !(settings.deband.enabled || deblock || clean || dering || settings.denoise)
-        || s.subsampling != [1, 1]
-        || !matches!(s.depth, 8 | 10)
+        || !matches!(s.subsampling, [1, 1] | [1, 0] | [0, 0])
+        || !matches!(s.depth, 8 | 10 | 12)
         || s.packing == Packing::Gbr
     {
         return 0;
     }
     let [w, h] = s.extent;
-    4 * u64::from(w.div_ceil(2))
-        * u64::from(h + h.div_ceil(2))
-        * if u64::from(deblock)
-            + u64::from(clean)
-            + u64::from(dering)
-            + u64::from(settings.denoise)
-            + u64::from(settings.guard && (deblock || clean || dering || settings.denoise))
-            + u64::from(settings.deband.enabled)
-            >= 2
-        {
-            2
-        } else {
-            1
-        }
+    let cw = w.div_ceil(1 << s.subsampling[0]);
+    let ch = h.div_ceil(1 << s.subsampling[1]);
+    let luma_words = u64::from(w.div_ceil(2)) * u64::from(h);
+    let chroma_words = u64::from(cw) * u64::from(ch);
+    let regions = if u64::from(deblock)
+        + u64::from(clean)
+        + u64::from(dering)
+        + u64::from(settings.denoise)
+        + u64::from(settings.guard && (deblock || clean || dering || settings.denoise))
+        + u64::from(settings.deband.enabled)
+        >= 2
+    {
+        2
+    } else {
+        1
+    };
+    4 * (luma_words + chroma_words) * regions
 }
 pub(crate) fn validate_chroma_tiles(weights: &rpv_image::filter::Weights) -> Result<()> {
     if weights.rows.is_empty() {
@@ -1124,16 +1134,23 @@ pub(crate) mod tests {
                     s.color.bit_depth = depth;
                     s.source.subsampling = subsampling;
                     s.deband.enabled = enabled;
-                    let expected = enabled && depth != 12 && subsampling == [1, 1];
+                    let expected = enabled;
                     let p = Plan::new(s, 0).unwrap();
                     assert_eq!(p.restore_bytes() != 0, expected);
                     if expected {
-                        assert_eq!(p.restore_bytes(), 4 * (66 * 67 + 66 * 34));
+                        let cw = 131u64.div_ceil(1 << subsampling[0]);
+                        let ch = 67u64.div_ceil(1 << subsampling[1]);
+                        assert_eq!(p.restore_bytes(), 4 * (66 * 67 + cw * ch));
                     }
                     assert!(p.float_extents.len() <= 2);
                 }
             }
         }
+        let mut s440 = settings([131, 67], [262, 134]);
+        s440.source.packing = Packing::Planar;
+        s440.source.subsampling = [0, 1];
+        s440.deband.enabled = true;
+        assert_eq!(Plan::new(s440, 0).unwrap().restore_bytes(), 0);
         let mut s = settings([3840, 2160], [2560, 1440]);
         s.deband.enabled = true;
         assert!(Plan::new(s, 24_883_200).unwrap().nominal_bytes() <= BUDGET);
@@ -1161,7 +1178,7 @@ pub(crate) mod tests {
         let classic = Plan::new(settings([1920, 1080], [2560, 1440]), 3_110_400).unwrap();
         assert_eq!(
             small.nominal_bytes() - classic.nominal_bytes(),
-            16 * 1920 * 1080 + 3_110_400 + 128,
+            16 * 1920 * 1080 + 3_110_400 + 960,
             "the hold buffer, the second upload, and the slice params buffer"
         );
         // 4K to 1440p: the classic plan fits, the network plan does not (it used to pass here
