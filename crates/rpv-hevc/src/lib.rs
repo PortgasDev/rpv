@@ -21,6 +21,8 @@ pub struct Picture {
     pub offsets: Vec<u32>,
     pub slot: u8,
     pub references: Vec<(u8, ash::vk::native::StdVideoDecodeH265ReferenceInfo)>,
+    /// Pictures this one does not use but later ones may (the RPS "Foll" sets).
+    pub kept: Vec<(u8, ash::vk::native::StdVideoDecodeH265ReferenceInfo)>,
     pub pts: i64,
     pub missing: bool,
     pub incomplete_refs: bool,

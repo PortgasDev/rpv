@@ -115,11 +115,7 @@ impl Session {
                 }
             })
             .map_err(vk_error)?;
-        unsafe {
-            self.api
-                .destroy_video_session_parameters(self.parameters, None);
-        }
-        self.parameters = handle;
+        self.gpu.replace_parameters(handle);
         self.params = params;
         Ok(false)
     }
