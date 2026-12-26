@@ -424,11 +424,7 @@ impl Gpu {
             r.extensions.retain(|e| *e != ash::nv::optical_flow::NAME);
         }
         let no_present_timing = std::env::var_os("RPV_NO_PRESENT_TIMING").is_some();
-        let allow_present_timing = if cfg!(windows) {
-            std::env::var_os("RPV_PRESENT_TIMING").is_some() && !no_present_timing
-        } else {
-            !no_present_timing
-        };
+        let allow_present_timing = present_timing_allowed(no_present_timing);
         let has_id2 = safe_mode == 0 && q_id2.present_id2 != 0;
         let has_wait2 = has_id2 && q_wait2.present_wait2 != 0;
         let has_timing = safe_mode == 0
@@ -1388,7 +1384,7 @@ impl Gpu {
             Some(stage) if flags.contains(vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT) => {
                 let fp = ext::present_timing::Device::load(&self.instance, &self.device);
                 match unsafe { self.setup_timing(&fp, handle) } {
-                    Ok((domain_id, domain)) => {
+                    Ok((domain_id, domain, domains_counter)) => {
                         let qpc_freq = rpv_core::clock::qpc_frequency();
                         let native = is_native_host_domain(domain, qpc_freq);
                         self.mode = "present_timing";
@@ -1412,7 +1408,7 @@ impl Gpu {
                             offset_ns: offset_ns.unwrap_or(0),
                             since_calibration: 0,
                             props_counter: u64::MAX,
-                            domains_counter: 0,
+                            domains_counter,
                         }
                     }
                     Err(e) => {
@@ -1447,23 +1443,21 @@ impl Gpu {
         Ok(())
     }
 
-    /// Sizes the timing queue and picks CLOCK_MONOTONIC as the reporting domain when offered;
-    /// tells whether it was.
-    unsafe fn setup_timing(
-        &self,
+    /// Queries the swapchain's preferred presentation time domain and its counter.
+    unsafe fn query_time_domain(
+        device: vk::Device,
         fp: &ext::present_timing::Device,
         sc: vk::SwapchainKHR,
-    ) -> Res<(u64, vk::TimeDomainKHR)> {
-        let d = self.device.handle();
+    ) -> Result<(u64, vk::TimeDomainKHR, u64), vk::Result> {
+        let d = device;
         unsafe {
-            (fp.fp().set_swapchain_present_timing_queue_size_ext)(d, sc, TIMING_QUEUE).result()?;
             let mut counter = 0;
             let mut props = vk::SwapchainTimeDomainPropertiesEXT::default();
             (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter)
                 .result()?;
             let n = props.time_domain_count as usize;
             if n == 0 {
-                return Err("o driver não informou domínio de tempo".into());
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
             }
             let mut domains = vec![vk::TimeDomainKHR::default(); n];
             let mut ids = vec![0u64; n];
@@ -1475,7 +1469,7 @@ impl Gpu {
                 .min(domains.len())
                 .min(ids.len());
             if n == 0 {
-                return Err("o driver não informou domínio de tempo".into());
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
             }
             let preferred = preferred_host_time_domain();
             let pick = domains[..n]
@@ -1483,8 +1477,23 @@ impl Gpu {
                 .position(|&t| t == preferred)
                 .unwrap_or(0);
             ids.get(pick)
-                .map(|&id| (id, domains[pick]))
-                .ok_or_else(|| "o driver não informou domínio de tempo".into())
+                .map(|&id| (id, domains[pick], counter))
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)
+        }
+    }
+
+    /// Sizes the timing queue and picks CLOCK_MONOTONIC as the reporting domain when offered;
+    /// returns `(domain_id, domain, domains_counter)`.
+    unsafe fn setup_timing(
+        &self,
+        fp: &ext::present_timing::Device,
+        sc: vk::SwapchainKHR,
+    ) -> Res<(u64, vk::TimeDomainKHR, u64)> {
+        let d = self.device.handle();
+        unsafe {
+            (fp.fp().set_swapchain_present_timing_queue_size_ext)(d, sc, TIMING_QUEUE).result()?;
+            Self::query_time_domain(self.device.handle(), fp, sc)
+                .map_err(|_| "o driver não informou domínio de tempo".into())
         }
     }
 
@@ -1887,6 +1896,19 @@ impl Gpu {
             self.last_actual_ns = 0;
         }
     }
+    /// Clears stale present calibration and refresh observations after moving to another monitor.
+    pub fn on_monitor_change(&mut self) {
+        self.aim_bias_ns = 0;
+        self.aims.clear();
+        self.last_actual_ns = 0;
+        self.observed_refresh.reset();
+        if let Clock::PresentTiming {
+            since_calibration, ..
+        } = &mut self.clock
+        {
+            *since_calibration = 256;
+        }
+    }
     /// The refresh period the presentation timing or the monitor mode reports, never measured.
     pub fn reported_refresh_ns(&self) -> Option<u64> {
         (self.refresh_ns > 0)
@@ -1911,7 +1933,7 @@ impl Gpu {
             .and_then(|p| p.synth_ns());
         let mut slice_ns = self.slice_peak_ns().unwrap_or(0);
         if self.camera_rife_engaged() {
-            slice_ns = slice_ns.max(2_200_000);
+            slice_ns = slice_ns.max(self.camera_rife_slice_floor_ns());
         }
         (picture, synth, slice_ns)
     }
@@ -2214,6 +2236,8 @@ impl Gpu {
                             out_of_date = true;
                         } else {
                             tr.result()?;
+                            let old_refresh = self.refresh_ns;
+                            let old_interval = self.refresh_interval_ns;
                             // Under VRR (`refreshInterval == UINT64_MAX`) the duration is the shortest
                             // refresh; 0 means unknown, and the analysis then uses the intervals.
                             self.refresh_ns = if tp.refresh_duration == u64::MAX {
@@ -2222,12 +2246,58 @@ impl Gpu {
                                 tp.refresh_duration
                             };
                             self.refresh_interval_ns = tp.refresh_interval;
+                            if should_reset_aim_bias(
+                                old_refresh,
+                                old_interval,
+                                self.refresh_ns,
+                                self.refresh_interval_ns,
+                            ) {
+                                self.aim_bias_ns = 0;
+                                self.aims.clear();
+                                self.last_actual_ns = 0;
+                            }
                         }
                     }
                     if out_of_date {
                         Ok(None)
+                    } else if should_refresh_domains(*domains_counter, props.time_domains_counter) {
+                        match unsafe { Self::query_time_domain(d, fp, self.sc.handle) } {
+                            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(None),
+                            Err(e) => Err(e.into()),
+                            Ok((new_id, new_domain, new_counter)) => {
+                                *domain_id = new_id;
+                                *domain = new_domain;
+                                *domains_counter = new_counter;
+                                let qpc_freq = rpv_core::clock::qpc_frequency();
+                                let native = is_native_host_domain(new_domain, qpc_freq);
+                                if native {
+                                    *calibrated = None;
+                                    *offset_ns = 0;
+                                    *monotonic = true;
+                                } else {
+                                    let cal = calibrated.get_or_insert_with(|| {
+                                        khr::calibrated_timestamps::Device::load(
+                                            &self.instance,
+                                            &self.device,
+                                        )
+                                    });
+                                    let new_offset = calibrate(
+                                        cal,
+                                        self.sc.handle,
+                                        *stage,
+                                        (new_domain, new_id),
+                                    );
+                                    *offset_ns = new_offset.unwrap_or(0);
+                                    *monotonic = new_offset.is_some();
+                                }
+                                *since_calibration = 0;
+                                self.aim_bias_ns = 0;
+                                self.aims.clear();
+                                self.last_actual_ns = 0;
+                                Ok(Some(Vec::new()))
+                            }
+                        }
                     } else {
-                        *domains_counter = props.time_domains_counter;
                         let mut rows = Vec::new();
                         let timing_count =
                             (props.presentation_timing_count as usize).min(past.len());
@@ -2269,6 +2339,23 @@ impl Gpu {
             }
         }
     }
+}
+
+fn present_timing_allowed(no_present_timing: bool) -> bool {
+    !no_present_timing
+}
+
+fn should_refresh_domains(prev: u64, next: u64) -> bool {
+    prev != next
+}
+
+fn should_reset_aim_bias(
+    old_refresh: u64,
+    old_interval: u64,
+    new_refresh: u64,
+    new_interval: u64,
+) -> bool {
+    old_refresh != new_refresh || old_interval != new_interval
 }
 
 pub(super) fn is_vk_oom_result(err: vk::Result) -> bool {
@@ -2908,5 +2995,16 @@ mod tests {
         );
         assert_eq!(fatal, Err(vk::Result::ERROR_DEVICE_LOST));
         assert_eq!(lost_shed, 0);
+    }
+
+    #[test]
+    fn present_timing_default_and_calibration_reset_guards() {
+        assert!(present_timing_allowed(false));
+        assert!(!present_timing_allowed(true));
+        assert!(!should_refresh_domains(3, 3));
+        assert!(should_refresh_domains(3, 4));
+        assert!(!should_reset_aim_bias(6_060_606, 6_060_606, 6_060_606, 6_060_606));
+        assert!(should_reset_aim_bias(6_060_606, 6_060_606, 16_666_667, 16_666_667));
+        assert!(should_reset_aim_bias(6_060_606, 6_060_606, 6_060_606, u64::MAX));
     }
 }

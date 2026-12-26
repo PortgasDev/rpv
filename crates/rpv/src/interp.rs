@@ -876,7 +876,12 @@ impl Interp {
         };
         let eff_synth_ns = self.synth_ns.map(|s| {
             if self.stride.current >= 2 && input.last_was_sliced {
-                s.saturating_add(self.stride.sliced_half1_est_ns.max(400_000))
+                let half1 = if self.stride.sliced_half1_est_ns > 0 {
+                    self.stride.sliced_half1_est_ns
+                } else {
+                    400_000
+                };
+                s.saturating_add(half1)
             } else {
                 s
             }
@@ -964,6 +969,7 @@ impl Interp {
             run: input.run,
         };
         let step = (t_frac, [0.0, 0.0]);
+        self.stride.note_heavy_gpu(std::time::Instant::now());
         self.last_camera_rife = Some((cs.clone(), canon_a, step));
         self.built_ago = Some(0);
         self.last_step = step;
@@ -2288,6 +2294,9 @@ fn stride(
     (((synth + draw as f64) / room).ceil() as u64).max(1)
 }
 
+/// Idle GPU interval after which modern GPUs may drop to low power clocks (~250-300 ms).
+const COLD_GPU_IDLE_NS: u64 = 300_000_000;
+
 /// Refreshes each built picture stays on screen (0 before the first).
 #[derive(Default)]
 struct Stride {
@@ -2299,7 +2308,7 @@ struct Stride {
     floor_ns: u64,
     paused_held_ns: u64,
     sliced_half1_est_ns: u64,
-    last_active_at: Option<std::time::Instant>,
+    last_heavy_gpu_at: Option<std::time::Instant>,
 }
 
 impl Stride {
@@ -2307,11 +2316,11 @@ impl Stride {
         self.floor = self.floor.max(2);
         self.floor_ns = 500_000_000;
         self.paused_held_ns = 0;
-        self.last_active_at = None;
+        self.last_heavy_gpu_at = None;
     }
 
     fn note_idle_gap(&mut self, gap_ns: u64) {
-        if gap_ns >= 1_000_000_000 {
+        if gap_ns >= COLD_GPU_IDLE_NS {
             self.floor = self.floor.max(2);
             self.floor_ns = 500_000_000;
         }
@@ -2319,22 +2328,25 @@ impl Stride {
 
     fn note_hold(&mut self, interval_ns: u64) {
         self.paused_held_ns = self.paused_held_ns.saturating_add(interval_ns);
-        if self.paused_held_ns >= 1_000_000_000 {
+        if self.paused_held_ns >= COLD_GPU_IDLE_NS {
             self.floor = self.floor.max(2);
             self.floor_ns = 500_000_000;
         }
     }
 
+    fn note_heavy_gpu(&mut self, now: std::time::Instant) {
+        self.last_heavy_gpu_at = Some(now);
+    }
+
     fn next_camera_rife(&mut self, fits: u64, min_floor: u64, interval_ns: u64) -> u64 {
         let now = std::time::Instant::now();
-        if let Some(prev) = self.last_active_at {
+        if let Some(prev) = self.last_heavy_gpu_at {
             let gap_ns = now
                 .saturating_duration_since(prev)
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
             self.note_idle_gap(gap_ns);
         }
-        self.last_active_at = Some(now);
         self.paused_held_ns = 0;
         if self.floor_ns > 0 {
             self.floor_ns = self.floor_ns.saturating_sub(interval_ns);
@@ -2457,8 +2469,13 @@ mod tests {
         let ms10 = 10_000_000;
         let mut st = Stride::default();
         assert_eq!(st.next_camera_rife(1, 1, ms10), 1);
-        // Pause >= 1.0 s triggers cold-GPU floor >= 2 for 500 ms.
-        for _ in 0..100 {
+        // Pause < 300 ms keeps stride 1.
+        for _ in 0..20 {
+            st.note_hold(ms10);
+        }
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 1);
+        // Pause >= 300 ms triggers cold-GPU floor >= 2 for 500 ms.
+        for _ in 0..30 {
             st.note_hold(ms10);
         }
         assert_eq!(st.next_camera_rife(1, 1, ms10), 2);
@@ -2481,8 +2498,11 @@ mod tests {
         let ms10 = 10_000_000;
         let mut st = Stride::default();
         assert_eq!(st.next_camera_rife(1, 1, ms10), 1);
-        // Zero note_hold calls (hold_still pause): wall-clock idle gap >= 1.0 s triggers floor >= 2 for 500 ms.
-        st.note_idle_gap(2_000_000_000);
+        // 200 ms gap stays at stride 1.
+        st.note_idle_gap(200_000_000);
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 1);
+        // Idle gap >= 300 ms (hold_still or static scene without heavy GPU) arms floor >= 2.
+        st.note_idle_gap(350_000_000);
         assert_eq!(st.next_camera_rife(1, 1, ms10), 2);
         for _ in 0..48 {
             assert_eq!(st.next_camera_rife(1, 1, ms10), 2);
@@ -2492,6 +2512,72 @@ mod tests {
             st.next_camera_rife(1, 1, ms10);
         }
         assert_eq!(st.next_camera_rife(1, 1, ms10), 1);
+    }
+
+    #[test]
+    fn static_refreshes_do_not_keep_heavy_gpu_warm_and_scaled_half1_is_not_clamped() {
+        let frame_ns = 41_708_333i64;
+        let refresh_ns = 6_011_422u64;
+        let tb = rpv_core::Rational {
+            num: 1,
+            den: 1_000_000,
+        };
+        let mut interp = Interp::new(Mode::Camera);
+        let stale = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(350))
+            .unwrap();
+        interp.stride.note_heavy_gpu(stale);
+
+        let static_in = CameraRifeInput {
+            pan_pair: Some((1, 2)),
+            is_pan: false,
+            is_dup: false,
+            is_cut: false,
+            run: 0,
+            m_cam: 0.0,
+            sigma_bg: 0.0,
+            h_cam_xy: [0.0, 0.0],
+            rep_ready: true,
+            no_coop: false,
+            last_was_sliced: false,
+            pair_ready: true,
+            span: None,
+            canon_pair_a: Some(1),
+        };
+        let (o, k) = interp.poll_and_pick_camera_rife_pair(
+            0, frame_ns, (1, 2), 1920, 1080, tb, 0.01, refresh_ns, false, static_in,
+        );
+        assert!(o.is_none() && k == Kind::Source);
+        assert_eq!(
+            interp.stride.last_heavy_gpu_at,
+            Some(stale),
+            "Kind::Source must not refresh last_heavy_gpu_at"
+        );
+        assert_eq!(interp.stride.floor, 2);
+
+        // Scaled 480p half1 estimate (298 us) must NOT be clamped up to 400 us.
+        let mut s480 = Interp::new(Mode::Camera);
+        s480.synth_ns = Some(3_000_000);
+        s480.slice_ns = 716_000;
+        s480.stride.current = 2;
+        s480.set_camera_rife_half1_ns(298_000);
+        let eff_interval = 4_000_000u64; // room = 0.95*4.0 - 0.716 = 3.084 ms
+        // 3.0 + 0.298 = 3.298 ms -> fits stride 2 (not pushed higher); confirm raw helper directly.
+        let mut pan_in = static_in;
+        pan_in.is_pan = true;
+        pan_in.last_was_sliced = true;
+        let (synth, kind) = s480.poll_and_pick_camera_rife_pair(
+            0, frame_ns, (1, 2), 854, 480, tb, 0.01, eff_interval, false, pan_in,
+        );
+        assert_eq!(kind, Kind::Interp);
+        assert!(synth.is_some());
+        assert_eq!(s480.stride.sliced_half1_est_ns, 298_000);
+        // With room = 0.95*4.3 - 0.716 = 3.369 ms: 3.0 + 0.298 = 3.298 ms fits stride 1,
+        // whereas clamping to 0.400 ms would yield 3.400 ms -> stride 2.
+        let room_s1 = stride(854.0 * 480.0, None, Some(3_000_000 + 298_000), 716_000, 4_300_000);
+        let room_clamped = stride(854.0 * 480.0, None, Some(3_000_000 + 400_000), 716_000, 4_300_000);
+        assert_eq!(room_s1, 1);
+        assert_eq!(room_clamped, 2);
     }
 
     #[test]

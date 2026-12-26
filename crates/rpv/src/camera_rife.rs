@@ -1052,6 +1052,7 @@ pub(super) struct CameraRife {
     pub(super) last_was_sliced: bool,
     pub(super) retained_gpu: Vec<GpuFrame>,
     pub(super) active_coarse_size: [u32; 2],
+    pub(super) active_source_size: [u32; 2],
     pub(super) active_internal_size: [u32; 2],
     /// Pending anchor finish requested on `Stride-1` warm entry (runs inline in draw CB).
     pub(super) inline_finish_anchor: bool,
@@ -1099,6 +1100,7 @@ impl Default for CameraRife {
             last_was_sliced: false,
             retained_gpu: Vec::new(),
             active_coarse_size: [0, 0],
+            active_source_size: [0, 0],
             active_internal_size: [0, 0],
             inline_finish_anchor: false,
             handover_queued: false,
@@ -1112,7 +1114,40 @@ impl Default for CameraRife {
     }
 }
 
+const FHD_PIXELS: f64 = 1920.0 * 1080.0;
+
+/// Conservative `Detect`/`FinishAnchor` slice floor (ns) scaled from the 1080p anchor (2.2 ms).
+pub fn scaled_detect_slice_ns(source_size: [u32; 2], internal_size: [u32; 2]) -> u64 {
+    if internal_size[0] == 0 || internal_size[1] == 0 {
+        return 2_200_000;
+    }
+    let r_int = (f64::from(internal_size[0]) * f64::from(internal_size[1])) / FHD_PIXELS;
+    let base = 350_000.0 + 1_850_000.0 * r_int.clamp(0.15, 1.5);
+    let src_uplift = if source_size[0] > 0 && source_size[1] > 0 {
+        let r_src = (f64::from(source_size[0]) * f64::from(source_size[1])) / FHD_PIXELS;
+        400_000.0 * (r_src - 1.0).clamp(0.0, 3.0) / 3.0
+    } else {
+        0.0
+    };
+    (base + src_uplift).round() as u64
+}
+
+/// Conservative `InstantHalf1` GPU estimate (ns) scaled from the 1080p anchor (0.9 ms).
+pub fn scaled_half1_est_ns(internal_size: [u32; 2]) -> u64 {
+    if internal_size[0] == 0 || internal_size[1] == 0 {
+        return 900_000;
+    }
+    let r_int = (f64::from(internal_size[0]) * f64::from(internal_size[1])) / FHD_PIXELS;
+    (150_000.0 + 750_000.0 * r_int.clamp(0.15, 1.5)).round() as u64
+}
+
 impl CameraRife {
+    pub(super) fn update_sizes(&mut self, source: [u32; 2], internal: [u32; 2]) {
+        self.active_source_size = source;
+        self.active_internal_size = internal;
+        self.half1_est_ns = scaled_half1_est_ns(internal);
+    }
+
     pub(super) fn destroy(&mut self, device: &ash::Device) {
         self.planar.destroy(device);
         self.synth_yuv.destroy(device);
@@ -1764,5 +1799,29 @@ mod tests {
         assert_eq!(cr.canonical_pair((20, 40)), (10, 40));
         assert_eq!(cr.canonical_a_ns((20, 40), 1_041_708_000), 1_000_000_000);
         assert_eq!(cr.canonical_a_ns((30, 40), 1_083_416_000), 1_000_000_000);
+    }
+
+    #[test]
+    fn scaled_estimates_anchor_at_1080p_and_scale_across_resolutions() {
+        assert_eq!(scaled_detect_slice_ns([0, 0], [0, 0]), 2_200_000);
+        assert_eq!(scaled_half1_est_ns([0, 0]), 900_000);
+        assert_eq!(scaled_detect_slice_ns([1920, 1080], [1920, 1080]), 2_200_000);
+        assert_eq!(scaled_half1_est_ns([1920, 1080]), 900_000);
+        // 480p (scale=1): well below 1080p anchor and below the old 400 us half1 floor.
+        let s480 = scaled_detect_slice_ns([854, 480], [854, 480]);
+        let h480 = scaled_half1_est_ns([854, 480]);
+        assert!((680_000..750_000).contains(&s480), "s480={s480}");
+        assert!((280_000..320_000).contains(&h480), "h480={h480}");
+        // 720p (scale=1)
+        let s720 = scaled_detect_slice_ns([1280, 720], [1280, 720]);
+        let h720 = scaled_half1_est_ns([1280, 720]);
+        assert!((1_150_000..1_200_000).contains(&s720), "s720={s720}");
+        assert!((470_000..500_000).contains(&h720), "h720={h720}");
+        // 1440p (scale=2 -> 1280x720 internal)
+        let s1440 = scaled_detect_slice_ns([2560, 1440], [1280, 720]);
+        assert!(s1440 > s720 && s1440 < 1_300_000, "s1440={s1440}");
+        // 4K (scale=2 -> 1920x1080 internal)
+        assert_eq!(scaled_detect_slice_ns([3840, 2160], [1920, 1080]), 2_600_000);
+        assert_eq!(scaled_half1_est_ns([1920, 1080]), 900_000);
     }
 }

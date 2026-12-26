@@ -46,11 +46,28 @@ impl Mode {
             Mode::Exact => usable.then_some(caps.min_refresh_ns),
         }
     }
+
+    /// Like [`Mode::exact`], also falling back to nearest in [`Mode::Auto`] when a known
+    /// `step_ns` cannot stay at or under [`VRR_FLOOR_SPACING_NS`] on the panel's shortest refresh.
+    pub fn exact_for_step(self, caps: PresentCaps, step_ns: Option<u64>) -> Option<u64> {
+        let min = self.exact(caps)?;
+        if self == Mode::Auto
+            && caps.vrr
+            && let Some(step) = step_ns.filter(|&s| s > 0)
+            && !fits_vrr_floor(step, min)
+        {
+            return None;
+        }
+        Some(min)
+    }
 }
 
 /// Longest spacing under VRR: past it a late present nears the panel's lowest rate (48 Hz,
 /// 20.8 ms), where the panel rescans on its own and the present waits a whole scanout more.
 const MAX_SPACING_NS: u64 = 16_900_000;
+/// Hard spacing floor under VRR (50 Hz): if keeping spacing at or under this fits within the
+/// panel's shortest refresh, add presents even without [`VRR_SLACK_NS`].
+pub const VRR_FLOOR_SPACING_NS: u64 = 20_000_000;
 /// Least slack over the shortest refresh when a frame takes one more present to stay under
 /// [`MAX_SPACING_NS`].
 const VRR_SLACK_NS: u64 = 3_000_000;
@@ -67,13 +84,24 @@ pub fn slots(step_ns: u64, min_refresh_ns: u64, vrr: bool) -> u32 {
     if !vrr {
         return (step_ns / min_refresh_ns).clamp(1, u32::MAX as u64) as u32;
     }
-    let n = (step_ns / (2 * min_refresh_ns)).max(1);
-    let n = if step_ns / n > MAX_SPACING_NS && step_ns / (n + 1) >= min_refresh_ns + VRR_SLACK_NS {
-        n + 1
-    } else {
-        n
-    };
+    let mut n = (step_ns / (2 * min_refresh_ns)).max(1);
+    while step_ns / n > MAX_SPACING_NS && step_ns / (n + 1) >= min_refresh_ns + VRR_SLACK_NS {
+        n += 1;
+    }
+    while step_ns / n > VRR_FLOOR_SPACING_NS && step_ns / (n + 1) >= min_refresh_ns {
+        n += 1;
+    }
     n.min(u32::MAX as u64) as u32
+}
+
+/// Whether VRR pacing can keep presents at or under [`VRR_FLOOR_SPACING_NS`] (50 Hz) for a
+/// source frame lasting `step_ns` on a panel whose shortest refresh is `min_refresh_ns`.
+pub fn fits_vrr_floor(step_ns: u64, min_refresh_ns: u64) -> bool {
+    if step_ns == 0 || min_refresh_ns == 0 {
+        return false;
+    }
+    let n = slots(step_ns, min_refresh_ns, true);
+    step_ns / u64::from(n) <= VRR_FLOOR_SPACING_NS
 }
 
 /// Whether the panel really left its fixed grid. Hyprland turns VRR on a few hundred ms before
@@ -266,7 +294,12 @@ impl PaceClock {
         let (media_ns, mut target_ns) = match self.last {
             Some(l) if paused => {
                 self.resume = true;
-                (audio_ns, l.target_ns + l.interval_ns.max(min_refresh_ns))
+                let spacing = if self.vrr {
+                    l.interval_ns.min(VRR_FLOOR_SPACING_NS).max(min_refresh_ns)
+                } else {
+                    l.interval_ns.max(min_refresh_ns)
+                };
+                (audio_ns, l.target_ns + spacing)
             }
             Some(l) if !self.resume => {
                 let media = match frame {
@@ -320,9 +353,13 @@ impl PaceClock {
                 self.late += 1;
             }
         } else {
-            let spacing = self
-                .last
-                .map_or(step as u64, |l| l.interval_ns.max(min_refresh_ns));
+            let spacing = self.last.map_or(step as u64, |l| {
+                if self.vrr {
+                    l.interval_ns.min(VRR_FLOOR_SPACING_NS).max(min_refresh_ns)
+                } else {
+                    l.interval_ns.max(min_refresh_ns)
+                }
+            });
             while target_ns < earliest_ns {
                 target_ns += spacing.max(1);
             }
@@ -924,5 +961,109 @@ mod tests {
         assert_eq!(run.pace.reanchors(), 2);
         let &(_, media, target) = run.shown.last().unwrap();
         assert!((target as i64 - (media - run.audio_offset)).abs() <= 2_000_000);
+    }
+
+    #[test]
+    fn vrr_floor_handles_60hz_and_75hz_panels_and_exact_for_step() {
+        let fps = |n: f64, d: f64| (1e9 * d / n).round() as u64;
+        let hz60 = 1_000_000_000_000 / 60_000;
+        let hz75 = 1_000_000_000_000 / 75_000;
+
+        // 60 Hz VRR: 23.976/24 fps cannot stay at or under 20 ms (20.85/20.83 ms); faster rates and
+        // 55 ms VFR fit.
+        for (step, want_slots, want_fit) in [
+            (fps(24000.0, 1001.0), 2, false),
+            (ns(24.0), 2, false),
+            (ns(25.0), 2, true),
+            (fps(30000.0, 1001.0), 2, true),
+            (ns(30.0), 2, true),
+            (ns(50.0), 1, true),
+            (fps(60000.0, 1001.0), 1, true),
+            (ns(60.0), 1, true),
+            (55_000_000, 3, true),
+        ] {
+            assert_eq!(slots(step, hz60, true), want_slots, "60Hz step={step}");
+            assert_eq!(
+                fits_vrr_floor(step, hz60),
+                want_fit,
+                "60Hz fits step={step}"
+            );
+        }
+
+        // 75 Hz VRR: every standard rate and 55 ms VFR stays at or under 20 ms.
+        for (step, want_slots) in [
+            (fps(24000.0, 1001.0), 3),
+            (ns(24.0), 3),
+            (ns(25.0), 2),
+            (fps(30000.0, 1001.0), 2),
+            (ns(30.0), 2),
+            (ns(50.0), 1),
+            (fps(60000.0, 1001.0), 1),
+            (ns(60.0), 1),
+            (55_000_000, 3),
+        ] {
+            assert_eq!(slots(step, hz75, true), want_slots, "75Hz step={step}");
+            assert!(fits_vrr_floor(step, hz75), "75Hz fits step={step}");
+        }
+
+        assert!(!fits_vrr_floor(0, hz60));
+        assert!(!fits_vrr_floor(ns(24.0), 0));
+
+        let caps60 = PresentCaps {
+            absolute: true,
+            monotonic: true,
+            vrr: true,
+            min_refresh_ns: hz60,
+        };
+        assert_eq!(Mode::Auto.exact_for_step(caps60, None), Some(hz60));
+        assert_eq!(Mode::Auto.exact_for_step(caps60, Some(0)), Some(hz60));
+        assert_eq!(
+            Mode::Auto.exact_for_step(caps60, Some(fps(24000.0, 1001.0))),
+            None
+        );
+        assert_eq!(
+            Mode::Auto.exact_for_step(caps60, Some(ns(24.0))),
+            None
+        );
+        assert_eq!(
+            Mode::Auto.exact_for_step(caps60, Some(ns(25.0))),
+            Some(hz60)
+        );
+        assert_eq!(
+            Mode::Exact.exact_for_step(caps60, Some(fps(24000.0, 1001.0))),
+            Some(hz60)
+        );
+        assert_eq!(
+            Mode::Nearest.exact_for_step(caps60, Some(ns(25.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn paused_vrr_clamps_spacing_to_floor() {
+        let hz60 = 1_000_000_000_000 / 60_000;
+        let mut pace = PaceClock {
+            vrr: true,
+            last: Some(Last {
+                media_ns: 0,
+                target_ns: 1_000_000_000,
+                interval_ns: 28_000_000,
+            }),
+            ..Default::default()
+        };
+        let s1 = pace.next(1_000_000_000, 0, 1_000_000_000, None, hz60, true);
+        assert_eq!(s1.target_ns - 1_000_000_000, VRR_FLOOR_SPACING_NS);
+        // Stall catch-up also keeps paused VRR spacing clamped to 20 ms.
+        let s2 = pace.next(
+            1_100_000_000,
+            0,
+            1_105_000_000,
+            None,
+            hz60,
+            true,
+        );
+        assert!(s2.target_ns >= 1_105_000_000);
+        assert_eq!((s2.target_ns - s1.target_ns) % VRR_FLOOR_SPACING_NS, 0);
+        assert_eq!(pace.last_spacing(), Some(28_000_000));
     }
 }

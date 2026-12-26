@@ -598,7 +598,7 @@ pub fn validate_url(url: &str, allow_localhost: bool) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Num(u64),
@@ -608,36 +608,46 @@ enum Json {
 }
 
 impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         let Json::Obj(entries) = self else {
             return None;
         };
         entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Num(n) => Some(*n),
             _ => None,
         }
     }
-    fn as_array(&self) -> Option<&[Json]> {
+    pub(crate) fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(a) => Some(a.as_slice()),
             _ => None,
         }
     }
+}
+
+pub(crate) fn parse_json(input: &str) -> Result<Json, String> {
+    let mut parser = JsonParser::new(input);
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("trailing characters in json".into());
+    }
+    Ok(val)
 }
 
 struct JsonParser<'a> {
@@ -668,7 +678,7 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
     fn parse_value(&mut self, depth: usize) -> Result<Json, String> {
-        if depth > 32 {
+        if depth > 64 {
             return Err("json nesting too deep".into());
         }
         match self.peek() {

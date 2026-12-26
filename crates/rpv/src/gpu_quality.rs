@@ -2939,6 +2939,13 @@ impl Gpu {
         if self.quality_neural.shared_rife.is_some() {
             self.quality_neural.camera_rife.reset_state(None);
         }
+        if let Some(s) = next.as_ref() {
+            self.quality_neural
+                .camera_rife
+                .update_sizes(s.size, s.rife.internal_size());
+        } else {
+            self.quality_neural.camera_rife.update_sizes([0, 0], [0, 0]);
+        }
         self.quality_neural.shared_rife = next;
     }
     /// Drops the paired state once no slice in flight uses it. A build in flight ends at its next
@@ -3657,6 +3664,24 @@ impl Gpu {
 
     pub fn camera_rife_half1_est_ns(&self) -> u64 {
         self.quality_neural.camera_rife.half1_est_ns
+    }
+
+    pub fn camera_rife_slice_floor_ns(&self) -> u64 {
+        let cr = &self.quality_neural.camera_rife;
+        let source = if cr.active_source_size[0] > 0 && cr.active_source_size[1] > 0 {
+            cr.active_source_size
+        } else {
+            self.quality_neural.camera_rife_size.unwrap_or([0, 0])
+        };
+        let internal = if cr.active_internal_size[0] > 0 && cr.active_internal_size[1] > 0 {
+            cr.active_internal_size
+        } else {
+            self.quality_neural
+                .shared_rife
+                .as_ref()
+                .map_or([0, 0], |s| s.rife.internal_size())
+        };
+        camera_rife::scaled_detect_slice_ns(source, internal)
     }
 
     pub fn camera_rife_is_dup_id(&self, id: u64) -> bool {
@@ -4535,7 +4560,11 @@ impl Gpu {
                         }
                         cr.ensure_coarse_buffer(&device, &shared.rife, mem_type)?;
                         cr.active_coarse_size = shared.rife.coarse_flow_size();
-                        cr.active_internal_size = shared.rife.internal_size();
+                        let src_size = self
+                            .quality_neural
+                            .camera_rife_size
+                            .unwrap_or(ep_b.spec.extent);
+                        cr.update_sizes(src_size, shared.rife.internal_size());
                         shared
                             .rife
                             .set_color(ep_b.spec.matrix, ep_b.spec.full_range);

@@ -473,6 +473,9 @@ struct App {
     settle_until: Option<Instant>,
     /// Whether the panel left its fixed grid since the file opened.
     vrr_seen: rpv::pacing::VrrSeen,
+    /// Last observed monitor identity, used to reset pacing/VRR state across monitors (incl. Wayland).
+    current_monitor: Option<MonitorKey>,
+    last_caps_vrr: bool,
     selection_clock: rpv::selection::SelectionClock,
     /// Target times of the presents when pacing exactly.
     pace: rpv::pacing::PaceClock,
@@ -1751,6 +1754,43 @@ fn window_is_maximized(w: &Window) -> bool {
         let m = mon.size();
         fills_monitor((inner.width, inner.height), (m.width, m.height))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MonitorKey {
+    name: Option<String>,
+    refresh_mhz: Option<u32>,
+    size: (u32, u32),
+    position: (i32, i32),
+    #[cfg(windows)]
+    hmonitor: isize,
+}
+
+impl MonitorKey {
+    fn from_handle(m: &winit::monitor::MonitorHandle) -> Self {
+        #[cfg(windows)]
+        use winit::platform::windows::MonitorHandleExtWindows;
+        let sz = m.size();
+        let pos = m.position();
+        Self {
+            name: m.name(),
+            refresh_mhz: m.refresh_rate_millihertz(),
+            size: (sz.width, sz.height),
+            position: (pos.x, pos.y),
+            #[cfg(windows)]
+            hmonitor: m.hmonitor(),
+        }
+    }
+}
+
+/// Returns true only when transitioning from one known monitor to a different one
+/// (never on initial `None -> Some` setup).
+fn monitor_changed(prev: &mut Option<MonitorKey>, next: Option<MonitorKey>) -> bool {
+    let changed = matches!((prev.as_ref(), next.as_ref()), (Some(a), Some(b)) if a != b);
+    if next.is_some() {
+        *prev = next;
+    }
+    changed
 }
 
 /// Whether a paused frame may skip presentation: a panel under VRR still needs refreshes so it
@@ -4750,6 +4790,31 @@ impl App {
             }
         }
     }
+    fn check_monitor_change(&mut self) {
+        let next = self
+            .window
+            .as_ref()
+            .and_then(|w| w.current_monitor())
+            .map(|m| MonitorKey::from_handle(&m));
+        if monitor_changed(&mut self.current_monitor, next) {
+            self.vrr_seen.reset();
+            self.pace.reset();
+            self.selection_clock.reset();
+            self.interp.reset();
+            self.pace_caps = None;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.on_monitor_change();
+            }
+            #[cfg(unix)]
+            if let Some(watch) = self.vrr_watch.as_ref() {
+                watch.follow(self.current_monitor.as_ref().and_then(|m| m.name.clone()));
+            }
+            if self.opts.log_timing.is_some() {
+                eprintln!("rpv: monitor changed to {:?}", self.current_monitor);
+            }
+        }
+    }
+
     fn frame(&mut self, el: &ActiveEventLoop) {
         rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFrameStart);
         if self.is_minimized() {
@@ -4768,6 +4833,10 @@ impl App {
             self.settle_until = None;
         }
         self.prepare_fit_return(el, Instant::now());
+        if self.gpu.is_none() {
+            return;
+        }
+        self.check_monitor_change();
         let Some(gpu) = self.gpu.as_mut() else { return };
         let accepted_before = gpu.accepted_present_id;
         let step = (gpu.extent().width / 240).max(1);
@@ -4791,10 +4860,11 @@ impl App {
                 .and_then(|m| m.refresh_rate_millihertz())
                 .filter(|&mhz| mhz > 0)
                 .map(|mhz| 1_000_000_000_000 / u64::from(mhz));
-            // Hyprland reports VRR even when NVIDIA's presentation timing does not.
+            // Compositor IPC or DRM KMS reports VRR even when NVIDIA's presentation timing does not.
+            // Raw DRM KMS is CRTC-scoped, so gate it by `!self.occluded` to avoid disabling idle hold.
             let watched_vrr = self.vrr_watch.as_ref().is_some_and(|watch| {
                 watch.follow(monitor.as_ref().and_then(|m| m.name()));
-                watch.on()
+                watch.on() && (watch.is_compositor_scoped() || !self.occluded)
             });
             use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
             let wayland = window
@@ -4821,6 +4891,13 @@ impl App {
             gpu.set_monitor_refresh(refresh.filter(|_| fixed));
             caps = gpu.present_caps();
         }
+        if caps.vrr && caps.min_refresh_ns == 0 {
+            caps.min_refresh_ns = mode_refresh_ns.unwrap_or(0);
+        }
+        if caps.vrr != self.last_caps_vrr {
+            self.last_caps_vrr = caps.vrr;
+            self.vrr_seen.reset();
+        }
         let flags =
             |c: rpv::pacing::PresentCaps| (c.absolute, c.monotonic, c.vrr, c.min_refresh_ns > 0);
         if self.opts.log_timing.is_some() && self.pace_caps.map(flags) != Some(flags(caps)) {
@@ -4839,7 +4916,7 @@ impl App {
         let exact = if building || !normal_speed {
             None
         } else {
-            self.settings.pacing.exact(caps)
+            self.settings.pacing.exact_for_step(caps, self.frame_step_ns)
         };
         // Hyprland turns VRR on a few hundred ms before the panel follows: the first picture
         // waits for the panel, at most 500 ms, so playing starts on the even spacing. A monitor
@@ -4855,6 +4932,19 @@ impl App {
                     .as_ref()
                     .is_some_and(|w| w.fullscreen().is_some())
                 && !building
+                && self.settings.pacing != rpv::pacing::Mode::Nearest;
+        }
+        #[cfg(windows)]
+        {
+            let fullscreen = self
+                .window
+                .as_ref()
+                .is_some_and(|w| w.fullscreen().is_some());
+            vrr_expected = rpv::hdr_win32::windows_vrr_expects(
+                self.hdr_win32.allow_tearing(),
+                gpu.safe_mode(),
+                fullscreen,
+            ) && !building
                 && self.settings.pacing != rpv::pacing::Mode::Nearest;
         }
         let media_ready_before = self.playback.as_ref().is_some_and(|m| {
@@ -8011,7 +8101,10 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
-            WindowEvent::Moved(_) => self.schedule_geometry_save(Instant::now()),
+            WindowEvent::Moved(_) => {
+                self.schedule_geometry_save(Instant::now());
+                self.check_monitor_change();
+            }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 self.schedule_geometry_save(Instant::now());
                 #[cfg(windows)]
@@ -8163,6 +8256,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.expose();
                 }
+                self.check_monitor_change();
             }
             WindowEvent::HoveredFile(path) => {
                 let hovered = self.hovered.get_or_insert_default();
@@ -8934,6 +9028,8 @@ fn main() -> ExitCode {
         pace_screen: None,
         frame_step_ns: None,
         pace_caps: None,
+        current_monitor: None,
+        last_caps_vrr: false,
         interp: rpv::interp::Interp::new(interp_mode),
         comb_tracker: rpv::deinterlace::CombTracker::new(),
         deint_second_field: false,
@@ -10188,6 +10284,33 @@ mod subtitle_clock_tests {
         assert!(fills_monitor((1878, 1038), mon));
         assert!(fills_monitor((1920, 1040), mon));
         assert!(fills_monitor((1040, 1878), mon));
+    }
+
+    #[test]
+    fn monitor_changed_ignores_initial_and_detects_real_switch() {
+        use super::{MonitorKey, monitor_changed};
+        let dp3 = MonitorKey {
+            name: Some("DP-3".into()),
+            refresh_mhz: Some(165_000),
+            size: (2560, 1440),
+            position: (0, 0),
+            #[cfg(windows)]
+            hmonitor: 1,
+        };
+        let hdmi = MonitorKey {
+            name: Some("HDMI-A-4".into()),
+            refresh_mhz: Some(60_000),
+            size: (2560, 1440),
+            position: (2560, 0),
+            #[cfg(windows)]
+            hmonitor: 2,
+        };
+        let mut cur = None;
+        assert!(!monitor_changed(&mut cur, Some(dp3.clone())));
+        assert!(!monitor_changed(&mut cur, Some(dp3.clone())));
+        assert!(!monitor_changed(&mut cur, None));
+        assert!(monitor_changed(&mut cur, Some(hdmi)));
+        assert!(monitor_changed(&mut cur, Some(dp3)));
     }
     #[test]
     fn unfocused_or_occluded_paused_window_holds_still_and_sleeps_idle() {
