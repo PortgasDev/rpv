@@ -8,9 +8,11 @@
 //! one event are emitted shadow first, outline second and fill last, like `render_text`.
 
 use crate::FontSelector;
-use crate::drawing::parse_drawing;
+use crate::drawing::{Drawing, parse_drawing};
 use crate::geometry::{Transform, stroke_font_outline, stroke_signed};
-use crate::layout::{EventLayout, GlyphLayout, LayoutEngine, LayoutFrame, Rect, Scales};
+use crate::layout::{
+    ClipDrawing, EventLayout, GlyphLayout, LayoutEngine, LayoutFrame, Rect, Scales,
+};
 use crate::raster::{Mask, be_blur, blur_sigma, gaussian_blur, rasterize, shift_quantized};
 use rpv_ass::{Color, Script, YcbcrMatrix};
 use rpv_text::outline::{Outline, Point, Segment};
@@ -229,6 +231,11 @@ pub struct Frame {
     pub changed: bool,
 }
 
+enum RunMasksSource {
+    Ready(RunMasks),
+    CachedShift { masks: RunMasks, dx: f64, dy: f64 },
+}
+
 /// One run of one event, planned before any bitmap is built.
 struct RunPlan {
     event: usize,
@@ -236,7 +243,7 @@ struct RunPlan {
     end: usize,
     flags: u8,
     key: RunKey,
-    masks: Option<RunMasks>,
+    masks: Option<RunMasksSource>,
 }
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -313,10 +320,14 @@ impl ThreadPool {
 fn pool() -> &'static ThreadPool {
     static POOL: std::sync::OnceLock<ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let workers = std::thread::available_parallelism()
-            .map(|value| value.get())
-            .unwrap_or(1)
-            .min(8);
+        let workers = match crate::raster::configured_threads() {
+            Some(1) => 0,
+            Some(n) => n.min(8),
+            None => std::thread::available_parallelism()
+                .map(|value| value.get())
+                .unwrap_or(1)
+                .min(8),
+        };
         ThreadPool::new(workers)
     })
 }
@@ -376,6 +387,9 @@ where
     let count = items.len();
     if count == 0 {
         return Vec::new();
+    }
+    if crate::raster::force_single_thread_active() {
+        return items.into_iter().map(f).collect();
     }
     let pool = pool();
     let chunks = count.min(pool.workers.max(1));
@@ -660,10 +674,54 @@ impl Renderer {
         let scales = self.engine.scales();
         let (frame_w, frame_h) = self.engine.frame_size();
         let events = &layout.events;
-        let mut clips: Vec<ClipFilter> = Vec::with_capacity(events.len());
+
+        // Collect missed vector clip drawings in deterministic event order and rasterize in parallel.
+        let mut clip_map: HashMap<ClipKey, Option<Mask>> = HashMap::new();
+        let mut clip_misses: Vec<(ClipKey, ClipDrawing)> = Vec::new();
+        let mut seen_clip_misses: HashSet<ClipKey> = HashSet::new();
         for event in events {
-            clips.push(self.build_clip(event, scales, frame_w, frame_h));
+            let Some(clip) = &event.clip else {
+                continue;
+            };
+            let Some(drawing) = &clip.drawing else {
+                continue;
+            };
+            // The clip drawing lives in screen coordinates and does not move with its event
+            // (only `\move`/`\t` move the ink box). Rasterize it once against the frame:
+            // keying the cache by the event's ink box would rebuild an identical mask every
+            // frame of a moving subtitle.
+            let key = ClipKey {
+                commands: drawing.commands.clone(),
+                scale: drawing.scale,
+                frame_w,
+                frame_h,
+            };
+            if clip_map.contains_key(&key) {
+                continue;
+            }
+            if let Some(mask) = self.clip_cache.get(&key) {
+                clip_map.insert(key, mask.clone());
+            } else if seen_clip_misses.insert(key.clone()) {
+                clip_misses.push((key, drawing.clone()));
+            }
         }
+        if !clip_misses.is_empty() {
+            let built_clips = parallel_run(clip_misses, move |(key, drawing)| {
+                crate::raster::set_blur_threads(3);
+                let mask = rasterize_clip(&drawing, scales, frame_w, frame_h);
+                (key, mask)
+            });
+            for (key, mask) in built_clips {
+                let bytes = mask.as_ref().map_or(0, |m| m.data.len());
+                self.clip_cache
+                    .insert(key.clone(), mask.clone(), bytes, CACHE_LIMIT, CACHE_BYTES);
+                clip_map.insert(key, mask);
+            }
+        }
+        let clips: Vec<ClipFilter> = events
+            .iter()
+            .map(|event| Self::resolve_clip(event, frame_w, frame_h, &clip_map))
+            .collect();
 
         let mut runs: Vec<RunPlan> = Vec::new();
         let mut glyphs_done = 0usize;
@@ -698,11 +756,17 @@ impl Renderer {
                     phase_y: if smooth { 0 } else { subpixel_phase(first.y) },
                 };
                 let masks = self.run_cache.get(&key).map(|cached| {
-                    shift_run_masks(
-                        &cached.masks,
-                        first.x - cached.origin_x,
-                        first.y - cached.origin_y,
-                    )
+                    let dx = first.x - cached.origin_x;
+                    let dy = first.y - cached.origin_y;
+                    if dx == 0.0 && dy == 0.0 {
+                        RunMasksSource::Ready(cached.masks.clone())
+                    } else {
+                        RunMasksSource::CachedShift {
+                            masks: cached.masks.clone(),
+                            dx,
+                            dy,
+                        }
+                    }
                 });
                 runs.push(RunPlan {
                     event: event_index,
@@ -724,36 +788,35 @@ impl Renderer {
             .collect();
         if !misses.is_empty() {
             // Outlines come from the layout engine's cache and must be fetched serially.
-            let mut prepared: HashMap<GlyphKey, (usize, usize, PreparedGlyph)> = HashMap::new();
+            // Preserve exact encounter order so LRU eviction is deterministic across runs.
+            let mut prepared: Vec<(GlyphKey, GlyphLayout, RawPreparedGlyph)> = Vec::new();
+            let mut seen_prepared: HashSet<GlyphKey> = HashSet::new();
+            let mut failed_order: Vec<GlyphKey> = Vec::new();
             let mut failed: HashSet<GlyphKey> = HashSet::new();
             for &run_index in &misses {
                 let run = &runs[run_index];
                 let glyphs = &events[run.event].glyphs[run.start..run.end];
-                for (offset, glyph) in glyphs.iter().enumerate() {
+                for glyph in glyphs {
                     let key = GlyphKey::new(glyph);
                     if self.cache.contains_key(&key)
-                        || prepared.contains_key(&key)
+                        || seen_prepared.contains(&key)
                         || failed.contains(&key)
                     {
                         continue;
                     }
-                    match prepare_glyph(&mut self.engine, glyph, scales) {
+                    match prepare_glyph(&mut self.engine, glyph) {
                         Some(value) => {
-                            prepared.insert(key, (run.event, run.start + offset, value));
+                            seen_prepared.insert(key.clone());
+                            prepared.push((key, glyph.clone(), value));
                         }
                         None => {
-                            failed.insert(key);
+                            failed.insert(key.clone());
+                            failed_order.push(key);
                         }
                     }
                 }
             }
-            let jobs: Vec<(GlyphKey, GlyphLayout, PreparedGlyph)> = prepared
-                .into_iter()
-                .map(|(key, (event, index, value))| {
-                    (key, events[event].glyphs[index].clone(), value)
-                })
-                .collect();
-            let rasterized = parallel_run(jobs, move |(key, glyph, prepared)| {
+            let rasterized = parallel_run(prepared, move |(key, glyph, prepared)| {
                 (key, rasterize_glyph(&glyph, scales, &prepared))
             });
             // Keep the new pieces locally as well: an LRU eviction during insertion below
@@ -776,7 +839,7 @@ impl Renderer {
                     .insert(key.clone(), piece.clone(), bytes, CACHE_LIMIT, CACHE_BYTES);
                 pieces.insert(key, piece);
             }
-            for key in failed {
+            for key in failed_order {
                 let empty = RawMasks {
                     fill: Mask::empty(),
                     outline: Mask::empty(),
@@ -830,29 +893,56 @@ impl Renderer {
                     CACHE_LIMIT,
                     CACHE_BYTES,
                 );
-                run.masks = Some(masks);
+                run.masks = Some(RunMasksSource::Ready(masks));
             }
         }
 
-        let mut images = Vec::new();
-        let mut frame_bytes = 0usize;
-        for run in &runs {
-            let Some(masks) = &run.masks else {
-                continue;
+        // Perform cache-hit subpixel shifts, run image emission, and clip masking in parallel,
+        // then concatenate in exact run order enforcing the global frame caps.
+        let color_transform = self.color_transform;
+        let emit_jobs: Vec<(GlyphLayout, RunMasksSource, ClipFilter)> = runs
+            .into_iter()
+            .filter_map(|run| {
+                let source = run.masks?;
+                let first = events[run.event].glyphs[run.start].clone();
+                let clip = clips[run.event].clone();
+                Some((first, source, clip))
+            })
+            .collect();
+        let emit_one = move |(first, source, clip): (GlyphLayout, RunMasksSource, ClipFilter)| {
+            let masks = match source {
+                RunMasksSource::Ready(masks) => masks,
+                RunMasksSource::CachedShift { masks, dx, dy } => shift_run_masks(&masks, dx, dy),
             };
-            let first = &events[run.event].glyphs[run.start];
+            let mut run_images = Vec::new();
+            let mut run_bytes = 0usize;
             emit_run(
-                first,
-                masks,
-                &clips[run.event],
-                &mut images,
-                &mut frame_bytes,
+                &first,
+                &masks,
+                &clip,
+                &mut run_images,
+                &mut run_bytes,
                 frame_w,
                 frame_h,
-                self.color_transform.as_ref(),
+                color_transform.as_ref(),
             );
-            if frame_bytes >= MAX_FRAME_MASK_BYTES || images.len() >= MAX_IMAGES {
-                break;
+            run_images
+        };
+        let emitted: Vec<Vec<Image>> = if emit_jobs.len() >= 2 {
+            parallel_run(emit_jobs, emit_one)
+        } else {
+            emit_jobs.into_iter().map(emit_one).collect()
+        };
+
+        let mut images = Vec::new();
+        let mut frame_bytes = 0usize;
+        'concat: for run_images in emitted {
+            for image in run_images {
+                if frame_bytes >= MAX_FRAME_MASK_BYTES || images.len() >= MAX_IMAGES {
+                    break 'concat;
+                }
+                frame_bytes = frame_bytes.saturating_add(image.stride as usize * image.h as usize);
+                images.push(image);
             }
         }
         let changed = images.len() != self.previous.len()
@@ -865,39 +955,25 @@ impl Renderer {
         Frame { images, changed }
     }
 
-    fn build_clip(
-        &mut self,
+    fn resolve_clip(
         event: &EventLayout,
-        scales: Scales,
         frame_w: u32,
         frame_h: u32,
+        clip_map: &HashMap<ClipKey, Option<Mask>>,
     ) -> ClipFilter {
         let Some(clip) = &event.clip else {
             return ClipFilter::None;
         };
         if let Some(drawing) = &clip.drawing {
-            // The clip drawing lives in screen coordinates and does not move with its event
-            // (only `\move`/`\t` move the ink box). Rasterize it once against the frame:
-            // keying the cache by the event's ink box would rebuild an identical mask every
-            // frame of a moving subtitle.
             let key = ClipKey {
                 commands: drawing.commands.clone(),
                 scale: drawing.scale,
                 frame_w,
                 frame_h,
             };
-            let mask = if let Some(mask) = self.clip_cache.get(&key) {
-                mask.clone()
-            } else {
-                let mask = rasterize_clip(drawing, scales, frame_w, frame_h);
-                let bytes = mask.as_ref().map_or(0, |m| m.data.len());
-                self.clip_cache
-                    .insert(key, mask.clone(), bytes, CACHE_LIMIT, CACHE_BYTES);
-                mask
-            };
-            return match mask {
+            return match clip_map.get(&key).and_then(|m| m.as_ref()) {
                 Some(mask) => ClipFilter::Vector {
-                    mask,
+                    mask: mask.clone(),
                     inverse: clip.inverse,
                 },
                 None => ClipFilter::None,
@@ -1275,23 +1351,98 @@ fn shear_outline(outline: &mut Outline, slant: f64) {
     }
 }
 
-/// Outline plus transform of one glyph, fetched serially because the layout engine owns the
-/// outline cache. The rasterization below is independent and can run on worker threads.
-struct PreparedGlyph {
-    outline: Outline,
-    matrix: [[f64; 3]; 3],
+enum RawOutline {
+    Font(Arc<Outline>),
+    Drawing(Arc<Drawing>),
 }
 
-fn prepare_glyph(
-    engine: &mut LayoutEngine,
-    glyph: &GlyphLayout,
-    scales: Scales,
-) -> Option<PreparedGlyph> {
+/// Shared outline reference fetched serially from the layout engine's cache. All cloning,
+/// synthetic bold/italic, rotation, underline/strikeout, and matrix computation run on workers.
+struct RawPreparedGlyph {
+    outline: RawOutline,
+    em_ratio: Option<f64>,
+}
+
+fn prepare_glyph(engine: &mut LayoutEngine, glyph: &GlyphLayout) -> Option<RawPreparedGlyph> {
     if !glyph.size.is_finite() || glyph.size > 1024.0 {
         return None;
     }
+    if let Some(drawing) = &glyph.drawing {
+        return Some(RawPreparedGlyph {
+            outline: RawOutline::Drawing(Arc::clone(drawing)),
+            em_ratio: None,
+        });
+    }
+    if glyph.size <= 0.0 {
+        return None;
+    }
+    let outline = engine.glyph_outline(&glyph.font, glyph.glyph_id, glyph.size)?;
+    let em_ratio = if synthetic_bold(glyph) {
+        Some(engine.em_ratio(&glyph.font).unwrap_or(1.0))
+    } else {
+        None
+    };
+    Some(RawPreparedGlyph {
+        outline: RawOutline::Font(outline),
+        em_ratio,
+    })
+}
+
+fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, raw: &RawPreparedGlyph) -> RawMasks {
+    let empty = RawMasks {
+        fill: Mask::empty(),
+        outline: Mask::empty(),
+    };
     let distance = 20000.0 * scales.blur_y;
-    let (mut outline, transform) = glyph_outline(engine, glyph, scales, distance)?;
+    let (mut outline, transform) = match &raw.outline {
+        RawOutline::Drawing(drawing) => {
+            let shift = glyph.drawing_scale.saturating_sub(1).min(60);
+            let unit = 1.0 / (1u64 << shift) as f64;
+            let scale_x = glyph.scale_x * unit * scales.screen_x;
+            let scale_y = glyph.scale_y * unit * scales.screen_y;
+            let asc_units = drawing.height - glyph.pbo;
+            let transform = Transform {
+                scale_x,
+                scale_y,
+                offset_y: -asc_units * scale_y,
+                x: glyph.x,
+                y: glyph.y,
+                center_x: glyph.center_x,
+                center_y: glyph.center_y,
+                ascender: glyph.asc,
+                frx: glyph.rotate_x,
+                fry: glyph.rotate_y,
+                frz: glyph.rotate_z,
+                fax: glyph.shear_x,
+                fay: glyph.shear_y,
+                distance,
+            };
+            (drawing.outline.clone(), transform)
+        }
+        RawOutline::Font(font_outline) => {
+            let transform = Transform {
+                scale_x: glyph.scale_x,
+                scale_y: glyph.scale_y,
+                offset_y: 0.0,
+                x: glyph.x,
+                y: glyph.y,
+                center_x: glyph.center_x,
+                center_y: glyph.center_y,
+                ascender: glyph.asc,
+                frx: glyph.rotate_x,
+                fry: glyph.rotate_y,
+                frz: glyph.rotate_z,
+                fax: glyph.shear_x,
+                fay: glyph.shear_y,
+                distance,
+            };
+            ((**font_outline).clone(), transform)
+        }
+    };
+    let matrix = transform.matrix();
+    if matrix.iter().flatten().any(|value| !value.is_finite()) {
+        return empty;
+    }
     if glyph.drawing.is_none() && synthetic_italic(glyph) {
         // libass shears a face without an italic style: 10 degrees for PostScript outlines and
         // the GDI-matching 18.77 degrees otherwise.
@@ -1306,7 +1457,7 @@ fn prepare_glyph(
         // libass calls `FT_Outline_Embolden` with `FT_MulFix(upem, y_scale) / 64`, i.e. one
         // pixel of total width per 64 pixels of em size. The em is `size * upem / (asc - desc)`,
         // not the requested size.
-        let ratio = engine.em_ratio(&glyph.font).unwrap_or(1.0);
+        let ratio = raw.em_ratio.unwrap_or(1.0);
         let strength = (glyph.size * ratio).floor();
         let per_side = (strength / 2.0).floor() / 64.0;
         embolden_outline(&mut outline, per_side);
@@ -1337,23 +1488,9 @@ fn prepare_glyph(
             }
         }
     }
-    let matrix = transform.matrix();
-    if matrix.iter().flatten().any(|value| !value.is_finite()) {
-        return None;
-    }
-    Some(PreparedGlyph { outline, matrix })
-}
-
-fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph) -> RawMasks {
-    let empty = RawMasks {
-        fill: Mask::empty(),
-        outline: Mask::empty(),
-    };
     // libass's `RASTERIZER_PRECISION` is 16/64 px, so a spline error of 0.25 is the reference
     // tessellation. Finer points only added edges and made the exact area pass slower.
-    let polylines = prepared
-        .outline
-        .transform_and_flatten(&prepared.matrix, 0.25);
+    let polylines = outline.transform_and_flatten(&matrix, 0.25);
     // A space has no ink but still carries its part of the opaque box.
     if polylines.is_empty() && glyph.border_style != 3 {
         return empty;
@@ -1403,7 +1540,7 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
                     adv_local + bx_local,
                     desc_local + by_local,
                 );
-                let box_poly = box_outline.transform_and_flatten(&prepared.matrix, 0.25);
+                let box_poly = box_outline.transform_and_flatten(&matrix, 0.25);
                 rasterize(&box_poly, 0)
             } else {
                 let x0 = glyph.x;
@@ -1594,59 +1731,6 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
         outline,
         shadow,
     }
-}
-
-fn glyph_outline(
-    engine: &mut LayoutEngine,
-    glyph: &GlyphLayout,
-    scales: Scales,
-    distance: f64,
-) -> Option<(Outline, Transform)> {
-    if let Some(drawing) = &glyph.drawing {
-        let shift = glyph.drawing_scale.saturating_sub(1).min(60);
-        let unit = 1.0 / (1u64 << shift) as f64;
-        let scale_x = glyph.scale_x * unit * scales.screen_x;
-        let scale_y = glyph.scale_y * unit * scales.screen_y;
-        let asc_units = drawing.height - glyph.pbo;
-        let transform = Transform {
-            scale_x,
-            scale_y,
-            offset_y: -asc_units * scale_y,
-            x: glyph.x,
-            y: glyph.y,
-            center_x: glyph.center_x,
-            center_y: glyph.center_y,
-            ascender: glyph.asc,
-            frx: glyph.rotate_x,
-            fry: glyph.rotate_y,
-            frz: glyph.rotate_z,
-            fax: glyph.shear_x,
-            fay: glyph.shear_y,
-            distance,
-        };
-        return Some((drawing.outline.clone(), transform));
-    }
-    if glyph.size <= 0.0 {
-        return None;
-    }
-    let outline = engine.glyph_outline(&glyph.font, glyph.glyph_id, glyph.size)?;
-    let transform = Transform {
-        scale_x: glyph.scale_x,
-        scale_y: glyph.scale_y,
-        offset_y: 0.0,
-        x: glyph.x,
-        y: glyph.y,
-        center_x: glyph.center_x,
-        center_y: glyph.center_y,
-        ascender: glyph.asc,
-        frx: glyph.rotate_x,
-        fry: glyph.rotate_y,
-        frz: glyph.rotate_z,
-        fax: glyph.shear_x,
-        fay: glyph.shear_y,
-        distance,
-    };
-    Some(((*outline).clone(), transform))
 }
 
 fn rotate_outline_ccw90(outline: &mut Outline, cx: f64, cy: f64) {
@@ -2436,5 +2520,68 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\an7\\pos(10,10)\\b1\\i1\\u
             "PC -> TV mid-gray should brighten slightly, got {gr}"
         );
         assert_eq!(shifted_gray & 0xff, 0x05);
+    }
+
+    #[test]
+    fn parallel_render_is_bit_exact_with_single_threaded_across_dense_script() {
+        let script_text = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,DejaVu Sans,42,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,2,2,20,20,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(320,100)\\blur2.0\\kf20}Ka{\\kf25}ra{\\kf30}oke {\\kf20}test
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(320,160)\\be3\\b1\\i1}Synthetic bold italic line
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\move(100,220,220,260,0,2000)\\blur1.5}Moving blurred sign
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\move(600,220,760,240,0,2000)\\clip(m 550 180 l 820 180 820 310 550 310)}Vector clipped sign
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,340)\\iclip(m 610 310 l 670 310 670 370 610 370)}Inverse clip line
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,410)}שלום (world) 12:30 כאן
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,470)}مرحبا {\\c&H0000FF&}بالعالم 1,000
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(220,520)\\u1\\s1}Underlined strikeout
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,560)\\p1}m 0 0 l 120 0 120 40 0 40{\\p0}
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(950,120)\\frz15}Rotated text A
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(950,200)\\blur5.0\\move(950,200,980,210,0,2000)}Smooth blur move
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(950,300)}Dense overlapping 12
+";
+        let script = rpv_ass::parse_script(script_text);
+        let fonts = FontSelector::new(&[], &script.fonts);
+        let mut serial_renderer = Renderer::new(&script, fonts.clone());
+        serial_renderer.set_frame_size(1280, 720, 1280, 720);
+        let mut parallel_renderer = Renderer::new(&script, fonts);
+        parallel_renderer.set_frame_size(1280, 720, 1280, 720);
+
+        // Render 3 timestamps to cover cold miss, cache-hit shift_run_masks, and karaoke progress.
+        for time_ms in [100i64, 500, 1200] {
+            let expected = crate::raster::with_single_thread(|| serial_renderer.render(time_ms));
+            let actual = parallel_renderer.render(time_ms);
+            assert!(
+                !expected.images.is_empty(),
+                "expected visible images at {time_ms} ms"
+            );
+            assert_eq!(
+                expected.images.len(),
+                actual.images.len(),
+                "image count mismatch at {time_ms} ms"
+            );
+            for (idx, (a, b)) in expected.images.iter().zip(actual.images.iter()).enumerate() {
+                assert_eq!(
+                    (a.x, a.y, a.w, a.h, a.stride, a.color),
+                    (b.x, b.y, b.w, b.h, b.stride, b.color),
+                    "image {idx} metadata mismatch at {time_ms} ms"
+                );
+                assert_eq!(
+                    a.mask.as_slice(),
+                    b.mask.as_slice(),
+                    "image {idx} mask bytes mismatch at {time_ms} ms"
+                );
+            }
+        }
     }
 }

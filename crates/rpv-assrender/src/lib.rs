@@ -5,6 +5,7 @@
 //! positioned glyphs and draws them into libass-shaped `Image` masks for a video timestamp.
 #![forbid(unsafe_code)]
 
+mod bidi;
 mod drawing;
 mod geometry;
 pub mod icon;

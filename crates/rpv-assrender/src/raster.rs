@@ -24,6 +24,47 @@ pub(crate) fn set_blur_threads(threads: usize) {
     BLUR_THREADS.with(|value| value.set(threads.clamp(1, 4)));
 }
 
+/// Optional thread-count override parsed once from `RPV_ASS_THREADS` (clamped to `1..=16`).
+pub(crate) fn configured_threads() -> Option<usize> {
+    static CONFIGURED: OnceLock<Option<usize>> = OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        std::env::var("RPV_ASS_THREADS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|&count| count > 0)
+            .map(|count| count.clamp(1, 16))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_SINGLE_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn force_single_thread_active() -> bool {
+    FORCE_SINGLE_THREAD.with(Cell::get)
+}
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn force_single_thread_active() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn with_single_thread<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_SINGLE_THREAD.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = FORCE_SINGLE_THREAD.with(|flag| flag.replace(true));
+    let _reset = Reset(previous);
+    f()
+}
+
 /// Largest bitmap side, matching the limit the text crate uses.
 const MAX_SIDE: u32 = 8192;
 /// Largest bitmap area (16 megapixels); larger outlines are dropped instead of allocating them.
@@ -306,6 +347,66 @@ pub fn rasterize_within(
     // span sweep, the cost is proportional to the number of cells the outline actually crosses,
     // so glyphs made of thousands of short flattened segments stay linear.
     let stride = w + 1;
+    let threads = if h >= 256 {
+        effective_blur_threads(w, h, 65_536)
+    } else {
+        1
+    };
+    if threads > 1 {
+        let edges = collect_clipped_edges(polylines, x0, y0, h);
+        let edges = Arc::new(edges);
+        let bands = run_bands_u8(h, threads, move |band_y0, band_y1| {
+            let band_h = band_y1 - band_y0;
+            let mut area = vec![0.0f32; w * band_h];
+            let mut cover = vec![0.0f32; stride * band_h];
+            let y0_f = band_y0 as f64;
+            let y1_f = band_y1 as f64;
+            for edge in edges.iter() {
+                if edge.bottom_y <= y0_f || edge.top_y >= y1_f {
+                    continue;
+                }
+                let mut y = edge.top_y.max(y0_f);
+                let y_end = edge.bottom_y.min(y1_f);
+                while y < y_end {
+                    let row = (y.floor() as usize).min(band_y1 - 1);
+                    let row_top = row as f64;
+                    let next_y = (row_top + 1.0).min(y_end);
+                    let ya = y - row_top;
+                    let yb = next_y - row_top;
+                    add_edge_segment(
+                        &mut area,
+                        &mut cover,
+                        w,
+                        row - band_y0,
+                        edge.top_x + (y - edge.top_y) * edge.slope,
+                        ya,
+                        edge.top_x + (next_y - edge.top_y) * edge.slope,
+                        yb,
+                        edge.direction,
+                    );
+                    y = next_y;
+                }
+            }
+            let mut out = vec![0u8; w * band_h];
+            for row in 0..band_h {
+                let cover_row = &cover[row * stride..row * stride + w];
+                let area_row = &area[row * w..row * w + w];
+                let data_row = &mut out[row * w..row * w + w];
+                let mut acc = 0.0f32;
+                for ((&value, &delta), dst) in area_row.iter().zip(cover_row).zip(data_row) {
+                    acc += delta;
+                    *dst = (((value + acc).abs().min(1.0)) * 255.0 + 0.5) as u8;
+                }
+            }
+            out
+        });
+        let mut data = Vec::with_capacity(w * h);
+        for band in bands {
+            data.extend_from_slice(&band);
+        }
+        return Mask::from_vec(x0, y0, w as u32, h as u32, data);
+    }
+
     RASTER_SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let (area, cover) = &mut *scratch;
@@ -402,6 +503,84 @@ pub fn rasterize_within(
         }
         Mask::from_vec(x0, y0, w as u32, h as u32, data)
     })
+}
+
+struct ClippedEdge {
+    direction: f32,
+    top_x: f64,
+    top_y: f64,
+    bottom_y: f64,
+    slope: f64,
+}
+
+fn collect_clipped_edges(
+    polylines: &[Vec<Point>],
+    x0: i32,
+    y0: i32,
+    h: usize,
+) -> Vec<ClippedEdge> {
+    let mut edges = Vec::new();
+    let h_f = h as f64;
+    for points in polylines {
+        let count = points.len();
+        if count < 3 {
+            continue;
+        }
+        for index in 0..count {
+            let a = points[index];
+            let b = if index + 1 < count {
+                points[index + 1]
+            } else {
+                points[0]
+            };
+            if !a.x.is_finite()
+                || !a.y.is_finite()
+                || !b.x.is_finite()
+                || !b.y.is_finite()
+                || a.y == b.y
+            {
+                continue;
+            }
+            let ax = ((a.x * 64.0).round() / 64.0) - f64::from(x0);
+            let ay = ((a.y * 64.0).round() / 64.0) - f64::from(y0);
+            let bx = ((b.x * 64.0).round() / 64.0) - f64::from(x0);
+            let by = ((b.y * 64.0).round() / 64.0) - f64::from(y0);
+            if ay == by {
+                continue;
+            }
+            let direction = if ay > by { 1.0f32 } else { -1.0f32 };
+            let (mut top_x, mut top_y, mut bottom_x, mut bottom_y) = if ay < by {
+                (ax, ay, bx, by)
+            } else {
+                (bx, by, ax, ay)
+            };
+            if top_y >= h_f || bottom_y <= 0.0 {
+                continue;
+            }
+            if top_y < 0.0 {
+                let t = (0.0 - top_y) / (bottom_y - top_y);
+                top_x += t * (bottom_x - top_x);
+                top_y = 0.0;
+            }
+            if bottom_y > h_f {
+                let t = (h_f - top_y) / (bottom_y - top_y);
+                bottom_x = top_x + t * (bottom_x - top_x);
+                bottom_y = h_f;
+            }
+            if top_y >= bottom_y {
+                continue;
+            }
+            let slope = (bottom_x - top_x) / (bottom_y - top_y);
+            edges.push(ClippedEdge {
+                direction,
+                top_x,
+                top_y,
+                bottom_y,
+                slope,
+            });
+        }
+    }
+    edges
 }
 
 thread_local! {
@@ -631,8 +810,13 @@ fn blur_pool() -> &'static BlurPool {
     static POOL: OnceLock<BlurPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let queue = Arc::new((Mutex::new(VecDeque::<BlurTask>::new()), Condvar::new()));
+        let max_workers = match configured_threads() {
+            Some(1) => 0,
+            Some(n) => n.saturating_sub(1).min(3),
+            None => 3,
+        };
         let mut workers = 0;
-        for index in 0..3 {
+        for index in 0..max_workers {
             let shared = Arc::clone(&queue);
             if std::thread::Builder::new()
                 .name(format!("rpv-blur-{index}"))
@@ -660,15 +844,13 @@ fn blur_pool() -> &'static BlurPool {
     })
 }
 
-/// Runs `f(row, destination_row)` over every output row, reusing a persistent worker pool for
-/// large bitmaps without recursive pool calls.
-fn run_rows_parallel<F>(w: usize, h: usize, f: F) -> Vec<f32>
-where
-    F: Fn(usize, &mut [f32]) + Send + Sync + 'static,
-{
+fn effective_blur_threads(w: usize, h: usize, min_area: usize) -> usize {
+    if force_single_thread_active() || configured_threads() == Some(1) {
+        return 1;
+    }
     let budget = BLUR_THREADS.with(Cell::get);
     let pool = blur_pool();
-    let threads = if budget > 1 && pool.workers > 0 && w * h >= 50_000 {
+    if budget > 1 && pool.workers > 0 && w.saturating_mul(h) >= min_area {
         std::thread::available_parallelism()
             .map(|value| value.get())
             .unwrap_or(1)
@@ -677,7 +859,75 @@ where
             .min(h)
     } else {
         1
+    }
+}
+
+/// Runs `f(band_y0, band_y1)` over contiguous row bands on `blur_pool()`, returning one `Vec<u8>`
+/// per band in ascending row order. Chunk 0 executes inline on the calling thread.
+fn run_bands_u8<F>(h: usize, threads: usize, f: F) -> Vec<Vec<u8>>
+where
+    F: Fn(usize, usize) -> Vec<u8> + Send + Sync + 'static,
+{
+    let chunk_rows = h.div_ceil(threads);
+    let chunk_count = h.div_ceil(chunk_rows);
+    if chunk_count <= 1 {
+        return vec![f(0, h)];
+    }
+    let pool = blur_pool();
+    let func = Arc::new(f);
+    let state = Arc::new((
+        Mutex::new((vec![None; chunk_count], chunk_count - 1)),
+        Condvar::new(),
+    ));
+    {
+        let (lock, ready) = &*pool.queue;
+        let mut pending = lock.lock().unwrap();
+        for chunk in 1..chunk_count {
+            let start = chunk * chunk_rows;
+            let end = (start + chunk_rows).min(h);
+            let func = Arc::clone(&func);
+            let state = Arc::clone(&state);
+            pending.push_back(Box::new(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    func(start, end)
+                }));
+                let (lock, done) = &*state;
+                let mut guard = lock.lock().unwrap();
+                if let Ok(part) = res {
+                    guard.0[chunk] = Some(part);
+                }
+                guard.1 -= 1;
+                if guard.1 == 0 {
+                    done.notify_one();
+                }
+            }));
+        }
+        ready.notify_all();
+    }
+    let part0 = func(0, chunk_rows.min(h));
+    let mut parts = {
+        let (lock, done) = &*state;
+        let mut guard = lock.lock().unwrap();
+        while guard.1 > 0 {
+            guard = done.wait(guard).unwrap();
+        }
+        std::mem::take(&mut guard.0)
     };
+    let mut out = Vec::with_capacity(chunk_count);
+    out.push(part0);
+    for slot in parts.iter_mut().skip(1) {
+        out.push(slot.take().expect("blur band worker panicked"));
+    }
+    out
+}
+
+/// Runs `f(row, destination_row)` over every output row, reusing a persistent worker pool for
+/// large bitmaps without recursive pool calls.
+fn run_rows_parallel<F>(w: usize, h: usize, f: F) -> Vec<f32>
+where
+    F: Fn(usize, &mut [f32]) + Send + Sync + 'static,
+{
+    let threads = effective_blur_threads(w, h, 50_000);
     if threads <= 1 {
         let mut out = vec![0.0f32; w * h];
         for (row, dst) in out.chunks_mut(w).enumerate() {
@@ -685,6 +935,7 @@ where
         }
         return out;
     }
+    let pool = blur_pool();
 
     let chunk_rows = h.div_ceil(threads);
     let chunk_count = h.div_ceil(chunk_rows);
@@ -1020,6 +1271,93 @@ fn fill_horizontal_box_row(src: &[u8], dst: &mut [u16]) {
 /// L1-hot ring buffer with zero full-frame temporary allocation.
 fn box_blur_once(buf: &mut [u8], w: usize, h: usize) {
     if w < 2 || h < 2 {
+        return;
+    }
+    let threads = effective_blur_threads(w, h, 50_000);
+    if threads > 1 {
+        let src = Arc::new(buf.to_vec());
+        let bands = run_bands_u8(h, threads, move |y0, y1| {
+            let band_h = y1 - y0;
+            let mut out = vec![0u8; band_h * w];
+            let mut ring = vec![0u16; 3 * w];
+            let (r0, rest) = ring.split_at_mut(w);
+            let (r1, r2) = rest.split_at_mut(w);
+            let fill_row = |src_row: usize, slot: &mut [u16]| {
+                fill_horizontal_box_row(&src[src_row * w..(src_row + 1) * w], slot);
+            };
+            if y0 > 0 {
+                fill_row(y0 - 1, r0);
+            }
+            fill_row(y0, r1);
+            if y0 + 1 < h {
+                fill_row(y0 + 1, r2);
+            }
+            let mut prev_slot = 0usize;
+            let mut curr_slot = 1usize;
+            let mut next_slot = 2usize;
+            for (local, row) in (y0..y1).enumerate() {
+                if local > 0 && row + 1 < h {
+                    let target = match next_slot {
+                        0 => &mut *r0,
+                        1 => &mut *r1,
+                        _ => &mut *r2,
+                    };
+                    fill_row(row + 1, target);
+                }
+                let curr = match curr_slot {
+                    0 => &*r0,
+                    1 => &*r1,
+                    _ => &*r2,
+                };
+                let dst_row = &mut out[local * w..(local + 1) * w];
+                if row == 0 {
+                    let down = match next_slot {
+                        0 => &*r0,
+                        1 => &*r1,
+                        _ => &*r2,
+                    };
+                    for (dst, (&mid, &d)) in dst_row.iter_mut().zip(curr.iter().zip(down)) {
+                        *dst = ((2 * u32::from(mid) + u32::from(d)) >> 4) as u8;
+                    }
+                } else if row + 1 == h {
+                    let up = match prev_slot {
+                        0 => &*r0,
+                        1 => &*r1,
+                        _ => &*r2,
+                    };
+                    for (dst, (&u, &mid)) in dst_row.iter_mut().zip(up.iter().zip(curr)) {
+                        *dst = ((u32::from(u) + 2 * u32::from(mid)) >> 4) as u8;
+                    }
+                } else {
+                    let up = match prev_slot {
+                        0 => &*r0,
+                        1 => &*r1,
+                        _ => &*r2,
+                    };
+                    let down = match next_slot {
+                        0 => &*r0,
+                        1 => &*r1,
+                        _ => &*r2,
+                    };
+                    for (dst, ((&u, &mid), &d)) in
+                        dst_row.iter_mut().zip(up.iter().zip(curr).zip(down))
+                    {
+                        *dst = ((u32::from(u) + 2 * u32::from(mid) + u32::from(d)) >> 4) as u8;
+                    }
+                }
+                let free = prev_slot;
+                prev_slot = curr_slot;
+                curr_slot = next_slot;
+                next_slot = free;
+            }
+            out
+        });
+        let mut offset = 0usize;
+        for band in bands {
+            let end = offset + band.len();
+            buf[offset..end].copy_from_slice(&band);
+            offset = end;
+        }
         return;
     }
     BOX_BLUR_RING.with(|cell| {
@@ -1366,5 +1704,56 @@ mod tests {
         let shifted = shift_quantized(&mask, 0.5, 0.0);
         assert!((127..=128).contains(&shifted.pixel(0, 1)));
         assert!((127..=128).contains(&shifted.pixel(4, 1)));
+    }
+
+    #[test]
+    fn parallel_be_blur_matches_single_threaded_bit_for_bit() {
+        let (w, h) = (320usize, 240usize);
+        let data: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                let y = i / w;
+                if ((x.wrapping_mul(17) ^ y.wrapping_mul(31)) & 0x3f) < 16 {
+                    ((x + y) & 0xff) as u8
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mask = Mask::from_vec(10, 20, w as u32, h as u32, data);
+        for be in [1u8, 2, 5, 8] {
+            let serial = with_single_thread(|| be_blur(&mask, be));
+            let parallel = be_blur(&mask, be);
+            assert_eq!(serial.x, parallel.x, "be={be}");
+            assert_eq!(serial.y, parallel.y, "be={be}");
+            assert_eq!(serial.w, parallel.w, "be={be}");
+            assert_eq!(serial.h, parallel.h, "be={be}");
+            assert_eq!(
+                serial.data.as_slice(),
+                parallel.data.as_slice(),
+                "be={be} pixel mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_rasterize_within_matches_single_threaded_bit_for_bit() {
+        let mut poly = Vec::new();
+        let steps = 128usize;
+        let (cx, cy) = (200.0f64, 160.0f64);
+        for i in 0..steps {
+            let angle = (i as f64) * std::f64::consts::TAU / (steps as f64);
+            let r = if i % 2 == 0 { 150.0 } else { 72.5 };
+            poly.push(Point::new(cx + r * angle.cos(), cy + r * angle.sin()));
+        }
+        let hole = rect(160.0, 120.0, 240.0, 200.0);
+        let bounds = Some((0, 0, 400, 320));
+        let serial = with_single_thread(|| rasterize_within(&[poly.clone(), hole.clone()], 0, bounds));
+        let parallel = rasterize_within(&[poly, hole], 0, bounds);
+        assert_eq!(serial.x, parallel.x);
+        assert_eq!(serial.y, parallel.y);
+        assert_eq!(serial.w, parallel.w);
+        assert_eq!(serial.h, parallel.h);
+        assert_eq!(serial.data.as_slice(), parallel.data.as_slice());
     }
 }
