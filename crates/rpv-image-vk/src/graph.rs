@@ -69,6 +69,7 @@ pub struct Settings {
     pub chroma_guided: bool,
     pub measure_peak: bool,
     pub linear_fp16: bool,
+    pub soft_gamut: bool,
 }
 impl Settings {
     /// The guided chroma is set and the source can have it; a picture turns it on.
@@ -300,6 +301,7 @@ impl Plan {
     }
     pub fn tone_is_clamp(&self) -> bool {
         let by_words = !self.settings.measure_peak
+            && !self.settings.soft_gamut
             && self.parameter_words[2][4] == 0
             && self.parameter_words[2][3] == self.parameter_words[2][5];
         debug_assert_eq!(by_words, tone_is_clamp(&self.settings));
@@ -617,9 +619,7 @@ pub(crate) fn fuses_peak_histogram(settings: &Settings) -> bool {
         && dst[0] >= seen[0]
         && dst[1] >= seen[1];
     let fuse_2x_h = settings.neural && settings.edge && !polar_scale && horizontal;
-    let separable_2d = !polar_scale && horizontal && vertical;
-    let linear_fp16 = settings.linear_fp16 && (!separable_2d || fuse_2x_h);
-    !linear_fp16 && (polar_scale || vertical || (horizontal && !fuse_2x_h) || !settings.edge)
+    polar_scale || vertical || (horizontal && !fuse_2x_h) || !settings.edge
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -676,6 +676,7 @@ fn edge_plane_bytes(settings: &Settings) -> u64 {
 }
 pub(crate) fn tone_is_clamp(settings: &Settings) -> bool {
     !settings.measure_peak
+        && !settings.soft_gamut
         && (settings.target.black_nits as f32).to_bits() == 0
         && (settings.source_peak_nits as f32).to_bits()
             == (settings.source_peak_nits.min(settings.target.peak_nits) as f32).to_bits()
@@ -816,6 +817,7 @@ pub(crate) mod tests {
             chroma_guided: false,
             measure_peak: false,
             linear_fp16: false,
+            soft_gamut: false,
         }
     }
     #[test]

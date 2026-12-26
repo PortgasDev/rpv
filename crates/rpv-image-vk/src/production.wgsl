@@ -1385,7 +1385,7 @@ fn aperture_enabled() -> bool {
  // params[277] is the target transfer from the color-encode plan.
  let transfer_out=params[277u];
  // The correction must precede only an identity tone curve plus clipping.
- let tone_is_clamp=params[50u]==0u && params[196u]==0u && params[195u]==params[197u];
+ let tone_is_clamp=params[50u]==0u && params[236u]==0u && params[196u]==0u && params[195u]==params[197u];
  return params[232u]==3u && params[66u]!=0u && transfer_out!=16u && transfer_out!=18u &&
         tone_is_clamp;
 }
@@ -1636,9 +1636,47 @@ fn ipt_matrix(b:u32)->mat3x3<f32> {
 // Inverse of the Ebner-Fairchild LMS->IPT matrix, column-major.
 const IPT_TO_LMS=mat3x3<f32>(0.9999999999999999,0.9999999999999999,1.0,0.09756893051461393,-0.11387648547314712,0.0326151099170664,0.20522643316459166,0.1332171583699981,-0.6768871830691793);
 fn hull(x:f32)->f32 {return ((x-6.0)*x+9.0)*x;}
+fn soft_gamut_compress(rgb:vec3<f32>,luma_w:vec3<f32>,black:f32,white:f32)->vec3<f32> {
+ if !(all(rgb==rgb)&&all(abs(rgb)<vec3(3.4e38))&&white>black) {
+  return clamp(select(vec3(black),rgb,rgb==rgb),vec3(black),vec3(white));
+ }
+ let knee=0.85;
+ let width=0.15;
+ let span=white-black;
+ let c=(rgb-vec3(black))/span;
+ let y=dot(c,luma_w);
+ if y<=1e-6 {return vec3(black);}
+ let d=c-vec3(y);
+ let neg=max(-d,vec3(0.0));
+ let r_lo=max(max(neg.x,neg.y),neg.z)/y;
+ var c1=c;
+ if r_lo>knee {
+  let u=(r_lo-knee)/width;
+  let scale=(knee+width*(u/(1.0+u)))/r_lo;
+  c1=vec3(y)+d*scale;
+ }
+ c1=max(c1,vec3(0.0));
+ let lo=min(min(c1.x,c1.y),c1.z);
+ let hi=max(max(c1.x,c1.y),c1.z);
+ let a=min(lo,1.0);
+ let avail=1.0-a;
+ if avail<=1e-6 {return vec3(white);}
+ let r_hi=(hi-a)/avail;
+ var out=c1;
+ if r_hi>knee {
+  let u=(r_hi-knee)/width;
+  let scale=(knee+width*(u/(1.0+u)))/r_hi;
+  out=vec3(a)+(c1-vec3(a))*scale;
+ }
+ return clamp(vec3(black)+clamp(out,vec3(0.0),vec3(1.0))*span,vec3(black),vec3(white));
+}
 fn tone_ipt(input:vec3<f32>)->vec3<f32> {
  let black=pf(4u);let white=pf(5u);
- if black==0.0&&white==pf(3u) {return clamp(input,vec3(black),vec3(white));}
+ let luma_w=vec3<f32>(bitcast<f32>(params[47u]),bitcast<f32>(params[48u]),bitcast<f32>(params[49u]));
+ if black==0.0&&white==pf(3u) {
+  if params[236u]!=0u {return soft_gamut_compress(input,luma_w,black,white);}
+  return clamp(input,vec3(black),vec3(white));
+ }
  let l=ipt_matrix(214u)*input;
  let lms=vec3(pq_encode_wide(l.x),pq_encode_wide(l.y),pq_encode_wide(l.z));
  let i0=dot(vec3(0.4,0.4,0.2),lms);let p=dot(vec3(4.455,-4.851,0.396),lms);let t=dot(vec3(0.8056,0.3572,-1.1628),lms);
@@ -1664,22 +1702,29 @@ fn tone_ipt(input:vec3<f32>)->vec3<f32> {
  let k=min(i0/i1,hull(i1)/hull(i0));
  let q=IPT_TO_LMS*vec3(i1,p*k,t*k);
  let out=ipt_matrix(223u)*vec3(pq_decode_wide(q.x),pq_decode_wide(q.y),pq_decode_wide(q.z));
+ if params[236u]!=0u {return soft_gamut_compress(out,luma_w,black,white);}
  return clamp(out,vec3(black),vec3(white));
 }
 fn endpoint(h0:f32,h1:f32,d0:f32,d1:f32)->f32 {return clamp(((2.0*h0+h1)*d0-h0*d1)/(h0+h1),0.0,3.0*d0);}
 fn update_peak() {
  if peak_state[0u]!=0u&&peak_state[1u]==params[11u]&&peak_state[2u]==params[12u]&&params[51u]==0u {return;}
  if peak_state[0u]!=0u&&params[51u]==0u&&bitcast<f32>(params[52u])==0.0 {peak_state[1u]=params[11u];peak_state[2u]=params[12u];return;}
- var total=0u;for(var i=0u;i<256u;i++){total+=atomicLoad(&histogram[i]);}
+ var total=0u;var avg_sum=0.0;
+ for(var i=0u;i<256u;i++){let c=atomicLoad(&histogram[i]);total+=c;avg_sum+=f32(c)*((f32(i)+0.5)/256.0);}
+ let avg_pq=select(0.0,avg_sum/f32(total),total>0u);
  let rank=(total/1000u)*998u+((total%1000u)*998u+999u)/1000u;var count=0u;var chosen=255u;
  for(var i=0u;i<256u;i++){count+=atomicLoad(&histogram[i]);if count>=rank {chosen=i;break;}}
- let measured=clamp(bitcast<f32>(params[576u+chosen]),1.0,10000.0);var source=measured;
+ let measured=clamp(bitcast<f32>(params[576u+chosen]),bitcast<f32>(params[238u]),10000.0);var source=measured;
  let previous=bitcast<f32>(peak_state[3u]);let previous_measured=bitcast<f32>(peak_state[4u]);
+ let prev_avg_pq=bitcast<f32>(peak_state[5u]);
  if peak_state[0u]!=0u&&params[51u]==0u {
   let ratio=max(measured/previous_measured,previous_measured/measured);
-  if ratio<bitcast<f32>(params[55u]) {let tau=select(bitcast<f32>(params[54u]),bitcast<f32>(params[53u]),measured>previous);source=measured+(previous-measured)*exp(-bitcast<f32>(params[52u])/tau);}
+  let avg_cut=bitcast<f32>(params[57u]);
+  let avg_delta=abs(avg_pq-prev_avg_pq);
+  let is_cut=(ratio>=bitcast<f32>(params[55u])&&avg_delta>=avg_cut)||avg_delta>=avg_cut*2.0;
+  if !is_cut {let tau=select(bitcast<f32>(params[54u]),bitcast<f32>(params[53u]),measured>previous);source=measured+(previous-measured)*exp(-bitcast<f32>(params[52u])/tau);}
  }
- peak_state[0u]=1u;peak_state[1u]=params[11u];peak_state[2u]=params[12u];peak_state[3u]=bitcast<u32>(source);peak_state[4u]=bitcast<u32>(measured);
+ peak_state[0u]=1u;peak_state[1u]=params[11u];peak_state[2u]=params[12u];peak_state[3u]=bitcast<u32>(source);peak_state[4u]=bitcast<u32>(measured);peak_state[5u]=bitcast<u32>(avg_pq);
  for(var i=0u;i<21u;i++){peak_state[16u+i]=params[192u+i];}
  let black=bitcast<f32>(params[196u]);let white=min(source,bitcast<f32>(params[279u]));
  peak_state[19u]=bitcast<u32>(source);peak_state[21u]=bitcast<u32>(white);
@@ -1693,11 +1738,15 @@ fn update_peak() {
  peak_state[31u]=bitcast<u32>(lo);peak_state[32u]=bitcast<u32>(span);peak_state[33u]=bitcast<u32>(minimum);peak_state[34u]=bitcast<u32>(maximum);peak_state[35u]=bitcast<u32>(1.5*maximum-0.5);peak_state[36u]=bitcast<u32>(select(4.0,min(4.0,1.0/minimum),minimum>0.0));
 }
 fn tone_is_clamp()->bool {
- return params[50u]==0u&&params[196u]==0u&&params[195u]==params[197u];
+ return params[50u]==0u&&params[236u]==0u&&params[196u]==0u&&params[195u]==params[197u];
 }
 fn linear_store(rgb:mat3x2<f32>)->vec4<f32> {
+ let v=vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x);
  if tone_is_clamp() {
-  return vec4<f32>(clamp(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x),vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0);
+  return vec4<f32>(clamp(v,vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0);
+ }
+ if params[237u]!=0u {
+  return vec4<f32>(clamp(select(vec3(0.0),v,v==v),vec3(-65504.0),vec3(65504.0)),1.0);
  }
  return wide_pack(rgb);
 }
@@ -1817,7 +1866,8 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
     var out=vec4<f32>(0.0);
     if params[16u]!=0u {
      let rgb=polar_rgb(at);
-     out=select(vec4<f32>(rgb,1.0),vec4<f32>(clamp(rgb,vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0),tone_is_clamp());
+     let finite_rgb=select(rgb,clamp(select(vec3(0.0),rgb,rgb==rgb),vec3(-65504.0),vec3(65504.0)),params[237u]!=0u);
+     out=select(vec4<f32>(finite_rgb,1.0),vec4<f32>(clamp(rgb,vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0),tone_is_clamp());
     } else {
      let rgb=wide_scaled(at,false);
      out=select(wide_pack(rgb),linear_store(rgb),!vertical);

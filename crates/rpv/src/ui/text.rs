@@ -158,6 +158,7 @@ messages! {
     PreferredAudio => ["Áudio preferido", "Preferred audio", "首选音频", "優先する音声言語"],
     PreferredSubtitles => ["Legenda preferida", "Preferred subtitles", "首选字幕", "優先する字幕言語"],
     EdgeUpscaling => ["Ampliação de contorno", "Edge upscaling", "边缘放大", "エッジ適応拡大"],
+    HdrOutput => ["Saída HDR", "HDR output", "HDR 输出", "HDR 出力"],
     HardwareDecoding => ["Decodificar pela placa", "Hardware decoding", "硬件解码", "ハードウェアデコード"],
     Pacing => ["Ritmo", "Frame pacing", "显示同步", "フレームペーシング"],
     DropRepeated => ["Remover quadros repetidos", "Drop repeated frames", "去除重复帧", "逆テレシネ"],

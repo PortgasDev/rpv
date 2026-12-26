@@ -1189,6 +1189,7 @@ fn baseline_settings(s: &Settings, restored_fp16: bool) -> Settings {
         edge: false,
         neural: false,
         chroma_guided: false,
+        soft_gamut: s.soft_gamut,
         linear_fp16: restored_fp16,
         ..s.clone()
     }
@@ -5331,8 +5332,7 @@ impl Gpu {
         }
         let wanted_net = self.peek_neural_net(&key);
         key.set_neural(wanted_net.is_some(), wanted_net.is_some_and(Net::is_2x));
-        key.settings.linear_fp16 =
-            self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);
+        key.settings.linear_fp16 = self.quality_float16;
         key.grain_model = self
             .quality_grain_model
             .as_ref()
@@ -5542,8 +5542,7 @@ impl Gpu {
             key.forbid_edge();
         }
         let wanted_net = self.update_quality_key(&mut key, source_ns, reset_peak, false);
-        key.settings.linear_fp16 =
-            self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);
+        key.settings.linear_fp16 = self.quality_float16;
         key.grain_model = self
             .quality_grain_model
             .as_ref()
@@ -9770,6 +9769,7 @@ mod progressive_open_tests {
             neural: false,
             chroma_guided: false,
             measure_peak: false,
+            soft_gamut: false,
             linear_fp16: true,
         };
         let mut preset = base.clone();
@@ -9840,10 +9840,12 @@ mod progressive_open_tests {
             neural: true,
             chroma_guided: true,
             measure_peak: true,
+            soft_gamut: true,
             linear_fp16: true,
         };
         let b = baseline_settings(&s, true);
         assert!(b.measure_peak);
+        assert!(b.soft_gamut);
         assert!(b.linear_fp16);
         assert!(!b.deband.enabled);
         assert!(

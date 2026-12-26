@@ -44,6 +44,8 @@ struct Opts {
     image_grain: Option<bool>,
     image_chroma_guided: Option<bool>,
     hdr: bool,
+    hdr_output: Option<bool>,
+    measure_peak: Option<bool>,
     log_timing: Option<String>,
     duration: Option<Duration>,
     monitor: Option<String>,
@@ -136,6 +138,17 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
     if let Some(on) = opts.deinterlace {
         settings.deinterlace = on;
     }
+    if let Some(on) = opts.hdr_output {
+        settings.hdr_output = on;
+    } else if opts.automated() && !opts.hdr {
+        settings.hdr_output = false;
+    }
+    if opts.hdr {
+        settings.hdr_output = true;
+    }
+    if let Some(on) = opts.measure_peak {
+        settings.measure_peak = on;
+    }
     if let Some(on) = opts.image_quality {
         settings.image_quality = on;
         settings.image_deband = opts.image_deband.unwrap_or(false);
@@ -171,6 +184,8 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         image_grain: None,
         image_chroma_guided: None,
         hdr: false,
+        hdr_output: None,
+        measure_peak: None,
         log_timing: None,
         duration: None,
         monitor: None,
@@ -232,7 +247,24 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             }
             "--hdr" => {
                 opts.hdr = true;
+                opts.hdr_output = Some(true);
                 opts.image_quality = Some(true);
+            }
+            "--hdr-output" => {
+                opts.hdr_output = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::settings::auto)
+                        .ok_or("--hdr-output requires auto or off")?,
+                )
+            }
+            "--measure-peak" => {
+                opts.measure_peak = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::settings::auto)
+                        .ok_or("--measure-peak requires auto or off")?,
+                )
             }
             "--image-quality" => opts.image_quality = Some(true),
             "--image-deband" => {
@@ -3686,6 +3718,7 @@ impl App {
                     self.settings.image_neural,
                     self.settings.image_grain,
                     self.settings.image_chroma_guided,
+                    self.settings.measure_peak,
                     None,
                     self.opts.gpu.as_deref(),
                 )
@@ -3762,7 +3795,8 @@ impl App {
             | Key::ImageEdgeUpscale
             | Key::ImageNeural
             | Key::ImageGrain
-            | Key::ImageChromaGuided => {
+            | Key::ImageChromaGuided
+            | Key::MeasurePeak => {
                 if simulated_failure() {
                     return Err("falha simulada (RPV_TEST_FAIL_APPLY)".into());
                 }
@@ -3779,6 +3813,7 @@ impl App {
                         neural: self.settings.image_neural,
                         grain: self.settings.image_grain,
                         chroma_guided: self.settings.image_chroma_guided,
+                        measure_peak: self.settings.measure_peak,
                         aspect: gpu.aspect_override(),
                         ..Default::default()
                     };
@@ -3796,6 +3831,22 @@ impl App {
                 } else {
                     None
                 }
+            }
+            Key::HdrOutput => {
+                if self.settings.hdr_output {
+                    #[cfg(unix)]
+                    if self.hdr_observer.is_none() {
+                        self.hdr_observer = Some(rpv::hdr_wayland::Observer::start());
+                    }
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.video_pts = None;
+                    }
+                } else if let Some(gpu) = &mut self.gpu {
+                    gpu.update_hdr(false, false, None, Default::default())
+                        .map_err(|e| e.to_string())?;
+                    gpu.video_pts = None;
+                }
+                return Ok(());
             }
             // Read once, when the file opens.
             Key::Hwdec | Key::CadenceDedup => Some(false),
@@ -6006,7 +6057,12 @@ impl App {
                 // Warm the graphics path while the media clock is still stopped.
                 let warmup = [1u32, 1, 0, 0, 1, 1, 0, 0, 0, 1];
                 let presentation_start = Instant::now();
-                let hdr_result = if self.opts.hdr {
+                let hdr_enabled = self.settings.hdr_output;
+                let hdr_result = if hdr_enabled {
+                    #[cfg(unix)]
+                    if self.hdr_observer.is_none() {
+                        self.hdr_observer = Some(rpv::hdr_wayland::Observer::start());
+                    }
                     let hdr_output = {
                         #[cfg(unix)]
                         {
@@ -6050,6 +6106,8 @@ impl App {
                         hdr_output,
                         source,
                     )
+                } else if gpu.output_hdr() {
+                    gpu.update_hdr(false, false, None, Default::default())
                 } else {
                     Ok(())
                 };
@@ -7452,6 +7510,7 @@ impl ApplicationHandler<AppEvent> for App {
             self.settings.image_neural,
             self.settings.image_grain,
             self.settings.image_chroma_guided,
+            self.settings.measure_peak,
             self.startup_crash_escalation,
             self.opts.gpu.as_deref(),
         ) {
@@ -8294,6 +8353,8 @@ Options:
       --cadence-dedup <auto|off>
       --deinterlace <auto|off>
       --hdr                 Enable HDR test/pipeline mode
+      --hdr-output <auto|off>
+      --measure-peak <auto|off>
       --ui-lang <pt|en|zh|ja>
       --monitor <NAME>      Target monitor output
       --duration <SECS>     Stop after SECS seconds
@@ -8670,6 +8731,8 @@ fn main() -> ExitCode {
         None
     };
     let interp_mode = settings.interp;
+    #[cfg(unix)]
+    let start_hdr_observer = settings.hdr_output;
     rpv::motion_path::set_lock(settings.still_lock);
     let initial_attachments = playback
         .as_ref()
@@ -8784,7 +8847,7 @@ fn main() -> ExitCode {
         open_gen: 0,
         prefetched_file_meta: None,
         #[cfg(unix)]
-        hdr_observer: opts.hdr.then(rpv::hdr_wayland::Observer::start),
+        hdr_observer: start_hdr_observer.then(rpv::hdr_wayland::Observer::start),
         #[cfg(windows)]
         hdr_win32: rpv::hdr_win32::Observer::default(),
         fit: None,
@@ -9525,12 +9588,33 @@ mod subtitle_clock_tests {
     fn hdr_is_explicit_and_implies_the_float_pipeline_without_enabling_deband() {
         let opts =
             parse_args_from(["--hdr".to_owned(), "movie.mkv".to_owned()].into_iter()).unwrap();
-        assert!(opts.hdr && opts.image_quality == Some(true) && opts.image_deband.is_none());
+        assert!(
+            opts.hdr
+                && opts.hdr_output == Some(true)
+                && opts.image_quality == Some(true)
+                && opts.image_deband.is_none()
+        );
         assert!(
             !parse_args_from(["movie.mkv".to_owned()].into_iter())
                 .unwrap()
                 .hdr
         );
+        let auto = parse_args_from(
+            ["--hdr-output", "auto", "--measure-peak", "auto", "movie.mkv"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(auto.hdr_output, Some(true));
+        assert_eq!(auto.measure_peak, Some(true));
+        let off = parse_args_from(
+            ["--hdr-output", "off", "--measure-peak", "off", "movie.mkv"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(off.hdr_output, Some(false));
+        assert_eq!(off.measure_peak, Some(false));
     }
     #[test]
     fn image_options_default_to_compatibility_and_deband_is_explicit() {

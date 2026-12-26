@@ -21,6 +21,8 @@ pub struct Options {
     pub neural: crate::neural::NeuralKey,
     pub grain: bool,
     pub chroma_guided: bool,
+    /// Dynamic peak tracking with anti-pumping hysteresis on HDR inputs (`measure-peak`).
+    pub measure_peak: bool,
     pub aspect: crate::display_shape::AspectOverride,
 }
 impl Default for Options {
@@ -36,6 +38,7 @@ impl Default for Options {
             neural: Default::default(),
             grain: false,
             chroma_guided: false,
+            measure_peak: true,
             aspect: crate::display_shape::AspectOverride::Auto,
         }
     }
@@ -428,9 +431,13 @@ pub fn request_with(
             edge: false,
             neural: false,
             chroma_guided: options.chroma_guided,
-            // As the mpv reference (--hdr-compute-peak=no): the static
-            // metadata, or the nominal fallback, sets the source peak.
-            measure_peak: false,
+            measure_peak: options.measure_peak
+                && matches!(color.transfer, 16 | 18)
+                && options.target.black_nits < 1.0,
+            soft_gamut: matches!(color.transfer, 16 | 18)
+                && color.primaries != options.target.primaries
+                && !matches!(options.target.transfer, rpv_image::OutputTransfer::H273(16 | 18))
+                && options.target.primaries == 1,
             linear_fp16: false,
         },
     };

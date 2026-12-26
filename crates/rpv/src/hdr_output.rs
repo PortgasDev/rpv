@@ -284,10 +284,8 @@ fn desired(request: Request) -> Option<(OutputKey, Config)> {
     let output = request.output?;
     if !request.enabled
         || !request.quality
-        || !request.fullscreen
         || !matches!(request.source.transfer, 16 | 18)
         || !request.support.hdr10
-        || !request.support.metadata
         || !request.support.float_pipeline
         || !output.ready
         || output.primaries != 9
@@ -317,7 +315,7 @@ fn desired(request: Request) -> Option<(OutputKey, Config)> {
                 peak_nits: output.peak_nits,
                 bit_depth: 10,
             },
-            metadata: Some(Metadata {
+            metadata: request.support.metadata.then_some(Metadata {
                 primaries: [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]],
                 white: [0.3127, 0.3290],
                 min_nits: 0.0,
@@ -474,9 +472,6 @@ mod tests {
         v.quality = false;
         rejected.push(v);
         v = r;
-        v.fullscreen = false;
-        rejected.push(v);
-        v = r;
         v.source.transfer = 1;
         rejected.push(v);
         v = r;
@@ -498,9 +493,6 @@ mod tests {
         }
         v = r;
         v.support.hdr10 = false;
-        rejected.push(v);
-        v = r;
-        v.support.metadata = false;
         rejected.push(v);
         v = r;
         v.support.float_pipeline = false;
@@ -532,6 +524,27 @@ mod tests {
         assert_eq!(b.calls.len(), 1);
     }
     #[test]
+    fn windowed_and_no_metadata_requests_enter_hdr_cleanly() {
+        let mut windowed = request();
+        windowed.fullscreen = false;
+        let mut c = HdrOutput::default();
+        let mut b = Sim::default();
+        assert_eq!(c.reconcile(windowed, &mut b).unwrap(), Outcome::Hdr);
+        assert_eq!(c.state(), State::Hdr);
+        assert_eq!(b.surface.config.encoding, Encoding::Hdr10Pq);
+        assert!(b.surface.config.metadata.is_some());
+
+        let mut no_meta = request();
+        no_meta.fullscreen = false;
+        no_meta.support.metadata = false;
+        let mut c2 = HdrOutput::default();
+        let mut b2 = Sim::default();
+        assert_eq!(c2.reconcile(no_meta, &mut b2).unwrap(), Outcome::Hdr);
+        assert_eq!(c2.state(), State::Hdr);
+        assert_eq!(b2.surface.config.encoding, Encoding::Hdr10Pq);
+        assert!(b2.surface.config.metadata.is_none());
+    }
+    #[test]
     fn every_exit_restores_the_exact_captured_sdr_state() {
         for reason in 0..5 {
             let mut c = HdrOutput::default();
@@ -541,7 +554,7 @@ mod tests {
             c.reconcile(request(), &mut b).unwrap();
             let mut r = request();
             match reason {
-                0 => r.fullscreen = false,
+                0 => r.quality = false,
                 1 => r.source.transfer = 1,
                 2 => r.output = None,
                 3 => r.enabled = false,
@@ -757,8 +770,14 @@ mod tests {
         let mut exit = r;
         exit.fullscreen = false;
         let outcome = controller.reconcile(exit, &mut backend).unwrap();
+        assert_eq!(outcome, Outcome::Unchanged);
+        assert_eq!(backend.surface.config.encoding, Encoding::Hdr10Pq);
+        record("stay_hdr_windowed", &controller, &backend, &outcome);
+        let mut disable = r;
+        disable.enabled = false;
+        let outcome = controller.reconcile(disable, &mut backend).unwrap();
         assert_eq!(backend.surface.config, original);
-        record("exit_fullscreen", &controller, &backend, &outcome);
+        record("disable_hdr", &controller, &backend, &outcome);
         let outcome = controller.reconcile(r, &mut backend).unwrap();
         record("sdr_to_hdr", &controller, &backend, &outcome);
         let mut sdr = r;

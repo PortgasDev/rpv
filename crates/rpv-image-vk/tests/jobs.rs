@@ -173,6 +173,7 @@ fn extended_h273_matrices_primaries_and_gbr_matrix_normalization_build_cleanly()
             chroma_guided: false,
             measure_peak: false,
             linear_fp16: false,
+            soft_gamut: false,
         },
         0,
     )

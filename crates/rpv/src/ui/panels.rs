@@ -410,6 +410,7 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
         &[
             Block::Ladder(Key::ImageQuality),
             Block::Op(Key::ImageEdgeUpscale, Msg::EdgeUpscaling),
+            Block::Op(Key::HdrOutput, Msg::HdrOutput),
             Block::Op(Key::Hwdec, Msg::HardwareDecoding),
         ],
     ),
@@ -1009,8 +1010,8 @@ pub(super) fn op(
         (x, width, top),
         measure,
     );
-    if key == Key::ImageEdgeUpscale && !view.values.image_quality {
-        // The contour upscale belongs to the image graph, which "Original" turns off.
+    if matches!(key, Key::ImageEdgeUpscale | Key::HdrOutput) && !view.values.image_quality {
+        // The contour upscale and HDR output belong to the image graph, which "Original" turns off.
         for item in &mut p.items[start..] {
             *item = moved(item.clone(), 0, 0.45);
         }

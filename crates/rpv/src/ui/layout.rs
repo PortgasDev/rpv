@@ -3067,8 +3067,9 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::KeepOpen
         | Key::NightMode => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
+        Key::HdrOutput => &[KindAuto, OffFem],
         Key::Hwdec => &[Auto, Never],
-        Key::CadenceDedup | Key::Deinterlace => &[Auto, OffMasc],
+        Key::CadenceDedup | Key::Deinterlace | Key::MeasurePeak => &[Auto, OffMasc],
         Key::SubSize => &[Small, Medium, Large],
         Key::SubPosition => &[Bottom, Top],
         Key::AutoplayNext => &[AutoplayOn, OffMasc],
@@ -4139,14 +4140,14 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
                 && (s.rect.y - full.2).abs() < 30)));
-        // A rule over every row: two in Picture, three in Motion, twelve in the third (incl. KeepOpen).
+        // A rule over every row: three in Picture, four in Motion, twelve in the third (incl. KeepOpen).
         let rules = items
             .iter()
             .filter(
                 |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
             )
             .count();
-        assert_eq!(rules, 2 + 4 + 12);
+        assert_eq!(rules, 3 + 4 + 12);
         answers(
             &hits,
             &[
@@ -4155,6 +4156,7 @@ mod tests {
                 Action::Setting(Key::ImageNeural, Some(1)),
                 Action::Setting(Key::ImageNeural, Some(3)),
                 Action::Setting(Key::ImageEdgeUpscale, Some(0)),
+                Action::Setting(Key::HdrOutput, Some(0)),
                 Action::Setting(Key::Hwdec, Some(1)),
                 Action::Setting(Key::Interp, Some(0)),
                 Action::Setting(Key::Interp, Some(3)),
@@ -4346,12 +4348,18 @@ mod tests {
         for scroll in [0.0, max / 2.0, max] {
             state.scroll = scroll;
             let (items, _) = layout(&state, &data, size, &mut fixed);
-            let ladder: Vec<_> = texts(&items)
+            let mut picture_labels = choice_names(Key::ImageQuality, UiLang::Pt);
+            picture_labels.extend([
+                Msg::EdgeUpscaling.text(UiLang::Pt),
+                Msg::HdrOutput.text(UiLang::Pt),
+                Msg::HardwareDecoding.text(UiLang::Pt),
+            ]);
+            let shown: Vec<_> = texts(&items)
                 .into_iter()
-                .filter(|r| choice_names(Key::ImageQuality, UiLang::Pt).contains(&r.0.as_str()))
+                .filter(|r| picture_labels.contains(&r.0.as_str()))
                 .collect();
-            assert!(!ladder.is_empty(), "{scroll}");
-            for r in &ladder {
+            assert!(!shown.is_empty(), "{scroll}");
+            for r in &shown {
                 assert!(
                     r.2 >= top && r.2 <= bottom,
                     "{} at {} in {top}..{bottom}",
@@ -4359,8 +4367,8 @@ mod tests {
                     r.2
                 );
             }
-            // A step in the outer half of a fade has at most half its ink (28 px fades here).
-            for r in &ladder {
+            // A row in the outer half of a fade has at most half its ink (28 px fades here).
+            for r in &shown {
                 let edge = if scroll > 0.0 {
                     (bottom - r.2).min(r.2 - top)
                 } else {

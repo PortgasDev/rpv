@@ -82,6 +82,7 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         chroma_guided: false,
         measure_peak: false,
         linear_fp16: false,
+        soft_gamut: false,
     }
 }
 /// The player's image path: polar upscaling (sigmoid/PQ domain) and IPT tone.
@@ -227,11 +228,13 @@ fn finish_reference(s: &Settings, linear: Vec<[f64; 3]>, flat: bool) -> Oracle {
                 .unwrap_or(255);
             bins[bin] += if flat { s.output[0] * s.output[1] } else { 1 };
         }
-        let value = rpv_image::tone::PeakState::new(Default::default())
-            .unwrap()
-            .update(&bins, 0, true)
-            .unwrap()
-            .nits;
+        let value = rpv_image::tone::PeakState::new(rpv_image::tone::PeakConfig::for_target(
+            s.target.peak_nits,
+        ))
+        .unwrap()
+        .update(&bins, 0, true)
+        .unwrap()
+        .nits;
         histogram = Some(bins);
         peak = Some(value);
         value
@@ -240,14 +243,32 @@ fn finish_reference(s: &Settings, linear: Vec<[f64; 3]>, flat: bool) -> Oracle {
     };
     let curve = Curve::new(s.tone, source, s.target).unwrap();
     let ipt = rpv_image::tone::Ipt::new(s.target.primaries).unwrap();
+    let (_, luma) = Transform::new(s.color, s.target)
+        .unwrap()
+        .luma_coefficients();
+    let hdr_to_sdr = s.soft_gamut
+        && matches!(s.color.transfer, 16 | 18)
+        && s.color.primaries != s.target.primaries
+        && !matches!(s.target.transfer, rpv_image::OutputTransfer::H273(16 | 18))
+        && s.target.primaries == 1;
     Oracle {
         linear: linear
             .into_iter()
             .map(|rgb| {
-                if s.tone_domain == ToneDomain::Ipt {
+                let mapped = if s.tone_domain == ToneDomain::Ipt {
                     curve.map_ipt(rgb, &ipt)
                 } else {
                     rgb.map(|v| curve.map_nits(v))
+                };
+                if hdr_to_sdr {
+                    rpv_image::tone::soft_gamut_compress(
+                        mapped,
+                        luma,
+                        s.target.black_nits,
+                        s.target.peak_nits,
+                    )
+                } else {
+                    mapped
                 }
             })
             .collect(),
@@ -440,12 +461,15 @@ fn history_check(
         (70, 3, 0.0, false),
         (220, 4, 0.04, false),
         (218, 5, 0.04, false),
-        (120, 6, 0.0, true),
-        (122, 7, 0.04, false),
-        (124, 8, 2.0, false),
-        (125, 9, 0.0, false),
-        (0, 10, 0.04, false),
-        (250, 11, 0.0, true),
+        (190, 6, 0.0, true),
+        (200, 7, 0.04, false),
+        (210, 8, 0.04, false),
+        (120, 9, 0.0, true),
+        (122, 10, 0.04, false),
+        (124, 11, 2.0, false),
+        (125, 12, 0.0, false),
+        (0, 13, 0.04, false),
+        (250, 14, 0.0, true),
     ];
     let data = sequence
         .iter()
@@ -481,7 +505,10 @@ fn history_check(
         &frames,
         &positions,
     )?;
-    let mut state = rpv_image::tone::PeakState::new(Default::default())?;
+    let mut state =
+        rpv_image::tone::PeakState::new(rpv_image::tone::PeakConfig::for_target(
+            s.target.peak_nits,
+        ))?;
     let mut pts = 0i64;
     let mut equal = 0;
     let mut different = 0;

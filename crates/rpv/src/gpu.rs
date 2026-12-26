@@ -278,6 +278,7 @@ impl Gpu {
         neural: rpv::neural::NeuralKey,
         grain: bool,
         chroma_guided: bool,
+        measure_peak: bool,
         crash_escalation: Option<u8>,
         gpu_override: Option<&str>,
     ) -> Res<Gpu> {
@@ -796,6 +797,7 @@ impl Gpu {
                 neural,
                 grain,
                 chroma_guided,
+                measure_peak,
                 ..Default::default()
             },
             quality_fma,
@@ -1253,7 +1255,7 @@ impl Gpu {
             self.pdev,
             &formats,
             self.hdr_metadata.is_some(),
-            self.quality_enabled,
+            self.quality_float_ok,
             self.quality_storage16,
         );
         let format = match hdr::selection(
@@ -1360,11 +1362,9 @@ impl Gpu {
         self.sc = next;
         self.sc.color_space = format.color_space;
         self.swapchain_suboptimal = false;
-        if let Some(metadata) = self.surface_state.config.metadata {
-            let fp = self
-                .hdr_metadata
-                .as_ref()
-                .ok_or("HDR metadata extension was not enabled")?;
+        if let (Some(metadata), Some(fp)) =
+            (self.surface_state.config.metadata, self.hdr_metadata.as_ref())
+        {
             let xy = |p: [f32; 2]| vk::XYColorEXT { x: p[0], y: p[1] };
             let value = vk::HdrMetadataEXT::default()
                 .display_primary_red(xy(metadata.primaries[0]))

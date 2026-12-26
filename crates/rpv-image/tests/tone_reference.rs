@@ -272,3 +272,133 @@ fn ipt_domain_is_identity_without_compression_and_bounded_and_monotonic_on_gray(
     }
     assert!((hull_gain(0.5, 0.5) - 1.0).abs() < 1e-15);
 }
+
+#[test]
+fn peak_for_target_suppresses_dark_scene_pumping_and_snaps_on_real_cuts() {
+    let bin_for = |nits: f64| ((rpv_image::color::pq_encode(nits) * 256.0).floor() as usize).min(255);
+    let make_hist = |bg_nits: f64, hi_nits: f64, hi_count: u32| {
+        let mut h = vec![0u32; 256];
+        let total = 1000u32;
+        h[bin_for(bg_nits)] += total - hi_count;
+        h[bin_for(hi_nits)] += hi_count;
+        h
+    };
+    let mut s = PeakState::new(PeakConfig::for_target(203.0)).unwrap();
+    let step_ns = 1_000_000_000i64 / 24;
+    let base = s.update(&make_hist(15.0, 15.0, 0), 0, true).unwrap();
+    assert!(base.reset);
+    assert_eq!(base.nits, 203.0);
+    // (a) 15-nit scene + 150-nit lamp stays pinned at target 203.0.
+    let lamp = s.update(&make_hist(15.0, 150.0, 50), step_ns, false).unwrap();
+    assert!(!lamp.reset);
+    assert_eq!(lamp.nits, 203.0);
+    // (b) 15-nit scene + 3-frame 1.5% 1500-nit flash must NOT trigger a cut reset.
+    let mut pts = step_ns;
+    let mut last = lamp;
+    for _ in 0..3 {
+        pts += step_ns;
+        let p = s.update(&make_hist(15.0, 1500.0, 15), pts, false).unwrap();
+        assert!(!p.reset, "small flash must not reset peak: {p:?}");
+        assert!(p.nits > last.nits && p.nits < 600.0, "bounded rise: {p:?}");
+        last = p;
+    }
+    // (c) Full-frame dark -> bright cut snaps immediately on frame 1.
+    pts += step_ns;
+    let cut = s.update(&make_hist(1200.0, 1200.0, 0), pts, false).unwrap();
+    assert!(cut.reset, "hard full-frame cut must snap immediately");
+    assert!(cut.nits >= 1100.0);
+}
+
+#[test]
+fn soft_gamut_compress_preserves_core_luma_and_is_monotonic_outside_gamut() {
+    let w = [0.2126, 0.7152, 0.0722];
+    let core = [100.0, 120.0, 90.0];
+    assert_eq!(soft_gamut_compress(core, w, 0.0, 203.0), core);
+    assert_eq!(soft_gamut_compress([0.0; 3], w, 0.0, 203.0), [0.0; 3]);
+    assert_eq!(soft_gamut_compress([50.0; 3], w, 0.0, 203.0), [50.0; 3]);
+    assert_eq!(soft_gamut_compress([203.0; 3], w, 0.0, 203.0), [203.0; 3]);
+    assert_eq!(soft_gamut_compress([400.0; 3], w, 0.0, 203.0), [203.0; 3]);
+
+    // BT.2020 -> BT.709 matrix for wide-gamut primary checks.
+    let m2020_to_709 = [
+        [1.6604910021084354, -0.5876411387885495, -0.0728498633198859],
+        [-0.1245504745215907, 1.1328998971259603, -0.0083494226043695],
+        [-0.0181507633549053, -0.1005788980080074, 1.1187296613629127],
+    ];
+    let to709 = |rgb: [f64; 3]| -> [f64; 3] { rpv_image::color::apply(m2020_to_709, rgb) };
+    let luma = |rgb: [f64; 3]| rgb[0] * w[0] + rgb[1] * w[1] + rgb[2] * w[2];
+
+    // Negative-only wide-gamut color below peak knee preserves exact luminance.
+    let neg_only = to709([1.0, 100.0, 1.0]);
+    assert!(neg_only[0] < 0.0 && neg_only[1] < 130.0);
+    let neg_out = soft_gamut_compress(neg_only, w, 0.0, 203.0);
+    assert!(
+        (luma(neg_out) - luma(neg_only)).abs() < 1e-6,
+        "negative-only wide-gamut luma shifted: {} -> {}",
+        luma(neg_only),
+        luma(neg_out)
+    );
+
+    // Vivid BT.2020 ramps remain strictly monotonic with zero white blowout.
+    let ramps: [(&str, [f64; 3], f64, usize); 4] = [
+        ("red", [1.0, 0.01, 0.01], 300.0, 0),
+        ("green", [0.01, 1.0, 0.01], 350.0, 1),
+        ("cyan", [0.01, 1.0, 0.85], 250.0, 1),
+        ("yellow", [1.0, 1.0, 0.01], 350.0, 0),
+    ];
+    for (name, dir, max_nits, dom) in ramps {
+        let mut prev = -1.0_f64;
+        let mut last = [0.0; 3];
+        for i in 0..=20 {
+            let nit = 20.0 + (max_nits - 20.0) * (i as f64 / 20.0);
+            let out = soft_gamut_compress(to709(dir.map(|c| c * nit)), w, 0.0, 203.0);
+            assert!(
+                out.iter().all(|v| v.is_finite() && (0.0..=203.0).contains(v)),
+                "{name} nit={nit} out={out:?}"
+            );
+            assert!(
+                out[dom] > prev,
+                "{name} not monotonic at nit={nit}: {prev} -> {}",
+                out[dom]
+            );
+            prev = out[dom];
+            last = out;
+        }
+        match name {
+            "green" => assert!(last[1] > 190.0 && last[0] < 25.0, "green blowout: {last:?}"),
+            "cyan" => assert!(
+                last[1] > 190.0 && last[2] > 150.0 && last[0] < 25.0,
+                "cyan blowout: {last:?}"
+            ),
+            "yellow" => assert!(
+                last[0] > 190.0 && last[1] > 180.0 && last[2] < 35.0,
+                "yellow blowout: {last:?}"
+            ),
+            _ => assert!(last[0] > 190.0 && last[1] < 25.0, "red blowout: {last:?}"),
+        }
+    }
+
+    // Pastel highlight ramp stays monotonic in luminance without darkening base channels.
+    let mut prev_y = -1.0_f64;
+    for g in [180, 190, 200, 210, 230, 260, 320] {
+        let out = soft_gamut_compress([180.0, g as f64, 180.0], w, 0.0, 203.0);
+        assert!((out[0] - 180.0).abs() < 1e-9 && (out[2] - 180.0).abs() < 1e-9, "g={g} out={out:?}");
+        let y_out = luma(out);
+        assert!(y_out >= prev_y, "pastel g={g} darkened: {prev_y} -> {y_out}");
+        prev_y = y_out;
+    }
+
+    // Continuity across y -> 0+ and non-zero black level.
+    let low = soft_gamut_compress([-5.0, 1.99, -5.0], w, 0.0, 203.0);
+    let above = soft_gamut_compress([-5.0, 2.0, -5.0], w, 0.0, 203.0);
+    assert_eq!(low, [0.0; 3]);
+    assert!(above.iter().all(|&v| (0.0..0.05).contains(&v)), "{above:?}");
+    let black05 = soft_gamut_compress([0.0; 3], w, 0.05, 203.0);
+    assert_eq!(black05, [0.05; 3]);
+    let oob_black05 = soft_gamut_compress([-100.0, 300.0, -20.0], w, 0.05, 203.0);
+    assert!(oob_black05.iter().all(|v| v.is_finite() && (0.05..=203.0).contains(v)));
+
+    // Finite on NaN / Inf / -Inf inputs.
+    let bad = soft_gamut_compress([f64::NAN, f64::INFINITY, f64::NEG_INFINITY], w, 0.0, 203.0);
+    assert!(bad.iter().all(|v| v.is_finite() && (0.0..=203.0).contains(v)));
+}

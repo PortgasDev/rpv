@@ -1018,13 +1018,25 @@ impl Pipeline {
         } else {
             1
         };
-        out.params[52..57].copy_from_slice(&[
+        let peak_cfg = rpv_image::tone::PeakConfig::for_target(out.plan.settings.target.peak_nits);
+        out.params[52..58].copy_from_slice(&[
             0.0f32.to_bits(),
-            0.2f32.to_bits(),
-            1.0f32.to_bits(),
-            4.0f32.to_bits(),
-            0.998f32.to_bits(),
+            (peak_cfg.rise_seconds as f32).to_bits(),
+            (peak_cfg.fall_seconds as f32).to_bits(),
+            (peak_cfg.scene_cut_ratio as f32).to_bits(),
+            (peak_cfg.percentile as f32).to_bits(),
+            (peak_cfg.scene_cut_avg_pq as f32).to_bits(),
         ]);
+        let hdr_to_sdr = matches!(out.plan.settings.color.transfer, 16 | 18)
+            && out.plan.settings.color.primaries != out.plan.settings.target.primaries
+            && !matches!(
+                out.plan.settings.target.transfer,
+                rpv_image::OutputTransfer::H273(16 | 18)
+            )
+            && out.plan.settings.target.primaries == 1;
+        out.params[236] = u32::from(out.plan.settings.soft_gamut && hdr_to_sdr);
+        out.params[237] = u32::from(out.plan.linear_fp16());
+        out.params[238] = (peak_cfg.min_peak_nits as f32).to_bits();
         for (i, p) in out.params[576..832].iter_mut().enumerate() {
             *p = (rpv_image::color::pq_decode((i + 1) as f64 / 256.0) as f32).to_bits();
         }
@@ -5747,7 +5759,7 @@ mod tests {
         assert!(!r[8] && !r[9] && !r[10] && !r[11] && !r[12] && !r[17]);
         assert_eq!(r.iter().filter(|&&b| b).count(), 4);
 
-        // HDR peak measurement fuses pass 6 when !linear_fp16 and keeps pass 7 + 26; pass 5 stays lazy.
+        // HDR peak measurement fuses pass 6 for both FP32 and FP16 linear canvases and keeps pass 7 + 26; pass 5 stays lazy.
         let mut hdr = basic.clone();
         hdr.measure_peak = true;
         hdr.source_peak_nits = 1000.0;
@@ -5756,7 +5768,7 @@ mod tests {
         let mut hdr_fp16 = hdr.clone();
         hdr_fp16.linear_fp16 = true;
         let r_hdr_fp16 = required_passes(&hdr_fp16);
-        assert!(r_hdr_fp16[3] && r_hdr_fp16[6] && r_hdr_fp16[7] && r_hdr_fp16[TONE_ENCODE]);
+        assert!(r_hdr_fp16[3] && !r_hdr_fp16[6] && r_hdr_fp16[7] && r_hdr_fp16[TONE_ENCODE]);
 
         // 1:1 SDR enables CONVERT_ENCODE (+ GUIDED_CONVERT_ENCODE when chroma guided).
         let mut conv = basic.clone();

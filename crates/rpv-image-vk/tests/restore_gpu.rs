@@ -591,6 +591,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
         chroma_guided: false,
         measure_peak: false,
         linear_fp16: false,
+        soft_gamut: false,
     }
 }
 fn fixture(extent: [u32; 2], depth: u8) -> ([Vec<f64>; 3], Vec<u8>) {
@@ -2219,4 +2220,299 @@ fn skip_uv_copy_preserves_chroma_across_multistage_restore_chains() {
         }
     }
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
+fn h10_anti_pumping_hdr_fp16_and_soft_gamut() {
+    use rpv_image_vk::production_proof::{HistoryFrame, run_history};
+    // 1. 4K HDR PQ linear_fp16 + measure_peak + soft_gamut uses RGBA16F inside the validated child.
+    let mut s4k = settings([3840, 2160], 10, false);
+    s4k.color.matrix = 9;
+    s4k.color.primaries = 9;
+    s4k.color.transfer = 16;
+    s4k.target = Target::sdr(203.0);
+    s4k.source_peak_nits = 1000.0;
+    s4k.tone_domain = ToneDomain::Ipt;
+    s4k.filter = Filter::PolarCubic;
+    s4k.output = [3840, 2160];
+    s4k.canvas = [3840, 2160];
+    s4k.measure_peak = true;
+    s4k.linear_fp16 = true;
+    s4k.soft_gamut = true;
+    if let Some(dev) = guarded_device("h10_anti_pumping_hdr_fp16_and_soft_gamut") {
+        let bytes4k = 3840usize * 2160 * 2 + 1920 * 1080 * 4;
+        let plan4k = Plan::new(s4k, bytes4k as u64).unwrap();
+        assert!(plan4k.linear_fp16());
+        let pipe4k = Pipeline::new(dev.clone(), plan4k, bytes4k as u64).unwrap();
+        assert_eq!(pipe4k.linear_format(), vk::Format::R16G16B16A16_SFLOAT);
+        drop(pipe4k);
+        assert_eq!(dev.errors.load(Ordering::SeqCst), 0);
+        return;
+    }
+
+    // Parent process is owned directly by phase7-offscreen-guard.py so Permit::from_env() matches.
+    let ctx = rpv_image_vk::Context::new(rpv_image_vk::Permit::from_env().unwrap()).unwrap();
+
+    // 2. 144-frame H10 anti-pumping sequence on real GPU Pipeline (128x72 for fast proof).
+    let (w, h) = (128usize, 72usize);
+    let mut sh = settings([w as u32, h as u32], 10, false);
+    sh.color.matrix = 9;
+    sh.color.primaries = 9;
+    sh.color.transfer = 16;
+    sh.target = Target::sdr(203.0);
+    sh.source_peak_nits = 1000.0;
+    sh.tone_domain = ToneDomain::Ipt;
+    sh.filter = Filter::PolarCubic;
+    sh.output = [w as u32, h as u32];
+    sh.canvas = [w as u32, h as u32];
+    sh.measure_peak = true;
+    sh.linear_fp16 = true;
+    sh.soft_gamut = true;
+
+    let pq_code = |nits: f64| -> u16 {
+        let e = rpv_image::color::pq_encode(nits).clamp(0.0, 1.0);
+        ((64.0 + e * 876.0).round().clamp(0.0, 1023.0) as u16) << 6
+    };
+    let make_p10_frame = |bg_nits: f64, ref_nits: f64, hi_nits: Option<(f64, usize)>| -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h + 2 * (w / 2) * (h / 2)) * 2];
+        let bg = pq_code(bg_nits);
+        let rf = pq_code(ref_nits);
+        for y in 0..h {
+            for x in 0..w {
+                let code = if y < 16 && x < 16 { rf } else { bg };
+                let idx = (y * w + x) * 2;
+                buf[idx..idx + 2].copy_from_slice(&code.to_le_bytes());
+            }
+        }
+        if let Some((nits, pixels)) = hi_nits {
+            let hc = pq_code(nits);
+            let mut placed = 0;
+            for y in 24..h {
+                for x in 24..w {
+                    if placed >= pixels {
+                        break;
+                    }
+                    let idx = (y * w + x) * 2;
+                    buf[idx..idx + 2].copy_from_slice(&hc.to_le_bytes());
+                    placed += 1;
+                }
+            }
+        }
+        let uv_off = w * h * 2;
+        let neutral = (512u16 << 6).to_le_bytes();
+        for i in 0..((w / 2) * (h / 2) * 2) {
+            buf[uv_off + i * 2..uv_off + i * 2 + 2].copy_from_slice(&neutral);
+        }
+        buf
+    };
+    let total_px = w * h;
+    let flash_px = (total_px * 15) / 1000; // 1.5%
+    let lamp_px = total_px / 20; // 5%
+    let frame_dark = make_p10_frame(15.0, 50.0, None);
+    let frame_lamp = make_p10_frame(15.0, 50.0, Some((150.0, lamp_px)));
+    let frame_flash = make_p10_frame(15.0, 50.0, Some((1500.0, flash_px)));
+    let frame_bright = make_p10_frame(1200.0, 100.0, None);
+
+    // 56-frame H10 anti-pumping sequence on real GPU Pipeline (within run_history's 64-frame cap).
+    let mut frames_vec = Vec::with_capacity(56);
+    for i in 0..56usize {
+        let bytes: &[u8] = if i < 48 {
+            if matches!(i, 12..=14 | 30..=32) {
+                &frame_flash
+            } else if matches!(i, 38..=42) {
+                &frame_lamp
+            } else {
+                &frame_dark
+            }
+        } else {
+            &frame_bright
+        };
+        frames_vec.push(HistoryFrame {
+            bytes,
+            source_id: i as u64 + 1,
+            quantizer: None,
+            delta_seconds: if i == 0 { 0.0 } else { 1.0 / 24.0 },
+            reset: i == 0,
+            overlay: None,
+        });
+    }
+    let plan_h = Plan::new(sh.clone(), frame_dark.len() as u64).unwrap();
+    let res = run_history(ctx.clone(), plan_h, &frames_vec, &[[4, 4]]).unwrap();
+    assert_eq!(res.len(), 56);
+    let mid_base = res[5].linear[0][0];
+    // Print key frames so we verify real GPU peak tracking, cut snap, and midtone stability.
+    for i in [5, 11, 12, 13, 14, 29, 30, 31, 32, 38, 40, 42, 47, 48, 49, 55] {
+        eprintln!(
+            "H10 f{i:02}: peak={:?} ref_rgb={:?}",
+            res[i].peak.unwrap(),
+            res[i].linear[0]
+        );
+    }
+    // Lamp (frames 38..42): measured peak stays pinned at target 203.0 and smoothed peak decays toward 203.0.
+    let mut prev_pk = res[37].peak.unwrap()[0];
+    for (i, r) in res.iter().enumerate().take(43).skip(38) {
+        let [sm, meas] = r.peak.unwrap();
+        assert!((meas - 203.0).abs() < 0.05, "lamp f{i} measured={meas}");
+        assert!(sm <= prev_pk + 0.05, "lamp f{i} rose: {prev_pk} -> {sm}");
+        prev_pk = sm;
+    }
+    // 1.5% flash (frames 12..14, 30..32): bounded rise, midtone drift < 5%.
+    for i in [12, 13, 14, 30, 31, 32] {
+        let pk = res[i].peak.unwrap()[0];
+        assert!(pk > 203.0 && pk < 700.0, "flash f{i} peak={pk}");
+        let drift = (res[i].linear[0][0] - mid_base).abs() / mid_base.max(1e-3);
+        assert!(drift < 0.05, "flash f{i} midtone drift={drift:.4} ({} vs {mid_base})", res[i].linear[0][0]);
+    }
+    // Hard cut dark -> bright (frame 48): snaps immediately on frame 1.
+    assert!(res[48].peak.unwrap()[0] >= 1100.0, "cut f48 peak={:?}", res[48].peak);
+
+    // 3. Out-of-gamut BT.2020->BT.709 red, green (Y>203), and cyan ramps under measure_peak=true.
+    // Keep super-white in a separate frame so 9000-nit pixels do not push p99.8 above the bars.
+    let (gw, gh) = (64usize, 24usize);
+    let mut sg = sh.clone();
+    sg.source.extent = [gw as u32, gh as u32];
+    sg.source.visible = [gw as u32, gh as u32];
+    sg.output = [gw as u32, gh as u32];
+    sg.canvas = [gw as u32, gh as u32];
+    sg.measure_peak = true;
+    sg.source_peak_nits = 203.0;
+    let ramp_rgb = |y: usize, t: f64| -> (f64, f64, f64) {
+        match y / 8 {
+            0 => (20.0 + t * 180.0, 20.0 * (1.0 - t * 0.9), 20.0 * (1.0 - t * 0.9)),
+            1 => (20.0 + t * (2.7 - 20.0), 20.0 + t * (315.0 - 20.0), 20.0 + t * (2.8 - 20.0)),
+            _ => (20.0 + t * (2.7 - 20.0), 20.0 + t * (233.0 - 20.0), 20.0 + t * (190.0 - 20.0)),
+        }
+    };
+    let mut gbuf = vec![0u8; (gw * gh + 2 * (gw / 2) * (gh / 2)) * 2];
+    for y in 0..gh {
+        for x in 0..gw {
+            let t = x as f64 / (gw - 1) as f64;
+            let (r_n, g_n, b_n) = ramp_rgb(y, t);
+            let er = rpv_image::color::pq_encode(r_n);
+            let eg = rpv_image::color::pq_encode(g_n);
+            let eb = rpv_image::color::pq_encode(b_n);
+            let yv = (0.2627 * er + 0.6780 * eg + 0.0593 * eb).clamp(0.0, 1.0);
+            let y10 = ((64.0 + yv * 876.0).round().clamp(0.0, 1023.0) as u16) << 6;
+            let idx = (y * gw + x) * 2;
+            gbuf[idx..idx + 2].copy_from_slice(&y10.to_le_bytes());
+        }
+    }
+    let uv_off = gw * gh * 2;
+    for cy in 0..(gh / 2) {
+        for cx in 0..(gw / 2) {
+            let x = cx * 2;
+            let t = x as f64 / (gw - 1) as f64;
+            let (r_n, g_n, b_n) = ramp_rgb(cy * 2, t);
+            let er = rpv_image::color::pq_encode(r_n);
+            let eg = rpv_image::color::pq_encode(g_n);
+            let eb = rpv_image::color::pq_encode(b_n);
+            let yv = 0.2627 * er + 0.6780 * eg + 0.0593 * eb;
+            let u = ((512.0 + ((eb - yv) / 1.8814) * 896.0).round().clamp(64.0, 960.0) as u16) << 6;
+            let v = ((512.0 + ((er - yv) / 1.4746) * 896.0).round().clamp(64.0, 960.0) as u16) << 6;
+            // P010 stores interleaved Cb, Cr pairs.
+            let ci = (cy * (gw / 2) + cx) * 4;
+            gbuf[uv_off + ci..uv_off + ci + 2].copy_from_slice(&u.to_le_bytes());
+            gbuf[uv_off + ci + 2..uv_off + ci + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let positions: Vec<[u32; 2]> = (0..gw as u32)
+        .map(|x| [x, 2])
+        .chain((0..gw as u32).map(|x| [x, 10]))
+        .chain((0..gw as u32).map(|x| [x, 18]))
+        .collect();
+    let plan_g = Plan::new(sg.clone(), gbuf.len() as u64).unwrap();
+    let gres = run_history(
+        ctx.clone(),
+        plan_g,
+        &[HistoryFrame {
+            bytes: &gbuf,
+            source_id: 1,
+            quantizer: None,
+            delta_seconds: 0.0,
+            reset: true,
+            overlay: None,
+        }],
+        &positions,
+    )
+    .unwrap();
+    let bands = [
+        ("red", &gres[0].linear[0..gw], 0usize),
+        ("green", &gres[0].linear[gw..2 * gw], 1usize),
+        ("cyan", &gres[0].linear[2 * gw..3 * gw], 1usize),
+    ];
+    for (name, row, dom) in bands {
+        let mut prev = -1.0_f32;
+        for (x, p) in row.iter().enumerate() {
+            assert!(
+                p.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 203.01),
+                "{name} grad x={x}: {p:?}"
+            );
+            // Left-sited 4:2:0 P010 chroma stops at cx=31 (x=62); allow 1 FP16 ULP (0.125 nits)
+            // plus 10-bit PQ rounding between adjacent pixels.
+            if x < gw - 1 {
+                assert!(
+                    p[dom] >= prev - 0.2,
+                    "vivid BT.2020 {name} regressed at x={x}: {prev} -> {}",
+                    p[dom]
+                );
+                if x >= 8 && x % 8 == 0 {
+                    assert!(
+                        p[dom] > row[x - 8][dom],
+                        "vivid BT.2020 {name} stalled over 8px at x={x}: {} -> {}",
+                        row[x - 8][dom],
+                        p[dom]
+                    );
+                }
+                prev = p[dom];
+            }
+        }
+        assert!(row[gw - 2][dom] > row[0][dom] + 100.0, "{name}: {:?} -> {:?}", row[0], row[gw - 2]);
+    }
+    let g_end = bands[1].1[gw - 2];
+    let c_end = bands[2].1[gw - 2];
+    assert!(g_end[1] > 190.0 && g_end[0] < 25.0, "vivid green blowout: {g_end:?}");
+    assert!(c_end[1] > 190.0 && c_end[2] > 150.0 && c_end[0] < 25.0, "vivid cyan blowout: {c_end:?}");
+
+    // 4. Separate super-white (9000 nits) frame check in RGBA16F: no NaN/Inf/black.
+    let (sw_w, sw_h) = (16usize, 16usize);
+    let mut ssw = sg;
+    ssw.source.extent = [sw_w as u32, sw_h as u32];
+    ssw.source.visible = [sw_w as u32, sw_h as u32];
+    ssw.output = [sw_w as u32, sw_h as u32];
+    ssw.canvas = [sw_w as u32, sw_h as u32];
+    ssw.measure_peak = false;
+    let sw_bytes = (sw_w * sw_h + 2 * (sw_w / 2) * (sw_h / 2)) * 2;
+    let mut sw_exact = vec![0u8; sw_bytes];
+    let y9000 = pq_code(9000.0).to_le_bytes();
+    for i in 0..(sw_w * sw_h) {
+        sw_exact[i * 2..i * 2 + 2].copy_from_slice(&y9000);
+    }
+    let uv_off_sw = sw_w * sw_h * 2;
+    let neutral = (512u16 << 6).to_le_bytes();
+    for i in 0..((sw_w / 2) * (sw_h / 2) * 2) {
+        sw_exact[uv_off_sw + i * 2..uv_off_sw + i * 2 + 2].copy_from_slice(&neutral);
+    }
+    let plan_sw = Plan::new(ssw, sw_exact.len() as u64).unwrap();
+    let sw_res = run_history(
+        ctx.clone(),
+        plan_sw,
+        &[HistoryFrame {
+            bytes: &sw_exact,
+            source_id: 1,
+            quantizer: None,
+            delta_seconds: 0.0,
+            reset: true,
+            overlay: None,
+        }],
+        &[[8, 8]],
+    )
+    .unwrap();
+    let sw = sw_res[0].linear[0];
+    eprintln!(
+        "SOFT_GAMUT peak={:?} red[62]={:?} green[62]={g_end:?} cyan[62]={c_end:?} superwhite={sw:?}",
+        gres[0].peak,
+        bands[0].1[gw - 2]
+    );
+    assert!(sw[0] > 195.0 && sw[1] > 195.0 && sw[2] > 195.0, "super-white must not turn black/NaN: {sw:?}");
 }

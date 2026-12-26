@@ -323,6 +323,8 @@ impl Screen {
                     image_neural: crate::neural::NeuralKey::Anime,
                     image_grain: false,
                     image_chroma_guided: false,
+                    hdr_output: true,
+                    measure_peak: true,
                     hwdec: true,
                     sub_size: crate::settings::SubSize::Medium,
                     sub_position: crate::settings::SubPosition::Bottom,

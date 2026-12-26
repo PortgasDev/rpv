@@ -1114,6 +1114,7 @@ mod tests {
                         rpv::neural::NeuralKey::Off,
                         false,
                         false,
+                        false,
                         None,
                         None,
                     )

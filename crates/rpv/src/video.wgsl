@@ -28,6 +28,44 @@ fn hlg_eotf(e: vec3<f32>, peak: f32) -> vec3<f32> {
     let gamma = 1.2 + 0.42 * log2(max(peak, 203.0) / 1000.0) / log2(10.0);
     return scene * pow(ys, max(gamma - 1.0, 0.0)) * max(peak, 203.0);
 }
+fn soft_gamut_compress(rgb: vec3<f32>, luma_w: vec3<f32>, black: f32, white: f32) -> vec3<f32> {
+    if !(all(rgb == rgb) && all(abs(rgb) < vec3(3.4e38)) && white > black) {
+        return clamp(select(vec3(black), rgb, rgb == rgb), vec3(black), vec3(white));
+    }
+    let knee = 0.85;
+    let width = 0.15;
+    let span = white - black;
+    let c = (rgb - vec3(black)) / span;
+    let y = dot(c, luma_w);
+    if y <= 1e-6 {
+        return vec3(black);
+    }
+    let d = c - vec3(y);
+    let neg = max(-d, vec3(0.0));
+    let r_lo = max(max(neg.x, neg.y), neg.z) / y;
+    var c1 = c;
+    if r_lo > knee {
+        let u = (r_lo - knee) / width;
+        let scale = (knee + width * (u / (1.0 + u))) / r_lo;
+        c1 = vec3(y) + d * scale;
+    }
+    c1 = max(c1, vec3(0.0));
+    let lo = min(min(c1.x, c1.y), c1.z);
+    let hi = max(max(c1.x, c1.y), c1.z);
+    let a = min(lo, 1.0);
+    let avail = 1.0 - a;
+    if avail <= 1e-6 {
+        return vec3(white);
+    }
+    let r_hi = (hi - a) / avail;
+    var out = c1;
+    if r_hi > knee {
+        let u = (r_hi - knee) / width;
+        let scale = (knee + width * (u / (1.0 + u))) / r_hi;
+        out = vec3(a) + (c1 - vec3(a)) * scale;
+    }
+    return clamp(vec3(black) + clamp(out, vec3(0.0), vec3(1.0)) * span, vec3(black), vec3(white));
+}
 fn hdr_to_sdr(rgb_encoded: vec3<f32>) -> vec3<f32> {
     let peak = max(p.peak_nits, 203.0);
     var lin = select(
@@ -50,11 +88,20 @@ fn hdr_to_sdr(rgb_encoded: vec3<f32>) -> vec3<f32> {
             vec3(0.0, 0.0, 1.0982737),
         ) * lin;
     }
-    lin = max(lin, vec3(0.0)) / 203.0;
-    let luma = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
-    let wp = max(peak / 203.0, 1.0);
-    let mapped = luma * (1.0 + luma / (wp * wp)) / (1.0 + luma);
-    let sdr_lin = clamp(lin * (mapped / luma), vec3(0.0), vec3(1.0));
+    lin = lin / 203.0;
+    let luma_w = vec3(0.2126, 0.7152, 0.0722);
+    let luma = max(dot(lin, luma_w), 0.0);
+    var sdr_lin = vec3(0.0);
+    if luma > 1e-6 {
+        let wp = max(peak / 203.0, 1.0);
+        let mapped = luma * (1.0 + luma / (wp * wp)) / (1.0 + luma);
+        let scaled = lin * (mapped / luma);
+        if p.primaries == 9u || p.primaries == 12u {
+            sdr_lin = soft_gamut_compress(scaled, luma_w, 0.0, 1.0);
+        } else {
+            sdr_lin = clamp(scaled, vec3(0.0), vec3(1.0));
+        }
+    }
     return select(
         1.055 * pow(sdr_lin, vec3(1.0 / 2.4)) - 0.055,
         12.92 * sdr_lin,

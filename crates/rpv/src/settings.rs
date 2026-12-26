@@ -25,6 +25,8 @@ pub enum Key {
     ImageNeural,
     ImageGrain,
     ImageChromaGuided,
+    HdrOutput,
+    MeasurePeak,
     Hwdec,
     SubSize,
     SubPosition,
@@ -46,7 +48,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 30] = [
+    pub const ALL: [Key; 32] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -59,6 +61,8 @@ impl Key {
         Key::ImageNeural,
         Key::ImageGrain,
         Key::ImageChromaGuided,
+        Key::HdrOutput,
+        Key::MeasurePeak,
         Key::Hwdec,
         Key::SubSize,
         Key::SubPosition,
@@ -94,6 +98,8 @@ impl Key {
             Key::ImageNeural => "image-neural",
             Key::ImageGrain => "image-grain",
             Key::ImageChromaGuided => "image-chroma-guided",
+            Key::HdrOutput => "hdr-output",
+            Key::MeasurePeak => "measure-peak",
             Key::Hwdec => "hwdec",
             Key::SubSize => "sub-size",
             Key::SubPosition => "sub-position",
@@ -174,6 +180,10 @@ pub struct Settings {
     pub image_grain: bool,
     /// Luma-guided chroma.
     pub image_chroma_guided: bool,
+    /// `auto`: output HDR10 on capable displays when playing PQ/HLG media with image quality on.
+    pub hdr_output: bool,
+    /// `auto`: dynamic HDR peak measurement with anti-pumping hysteresis (off until H10 proof passes).
+    pub measure_peak: bool,
     /// Decode on the graphics card when it can.
     pub hwdec: bool,
     pub sub_size: SubSize,
@@ -228,6 +238,8 @@ impl Default for Settings {
             image_neural: Default::default(),
             image_grain: false,
             image_chroma_guided: false,
+            hdr_output: true,
+            measure_peak: true,
             hwdec: true,
             sub_size: SubSize::Medium,
             sub_position: SubPosition::Bottom,
@@ -337,6 +349,8 @@ impl Settings {
                 Key::ImageChromaGuided => {
                     s.image_chroma_guided = flag(value).unwrap_or(s.image_chroma_guided)
                 }
+                Key::HdrOutput => s.hdr_output = auto(value).unwrap_or(s.hdr_output),
+                Key::MeasurePeak => s.measure_peak = auto(value).unwrap_or(s.measure_peak),
                 Key::Hwdec => {
                     s.hwdec = match value.to_ascii_lowercase().as_str() {
                         "auto" => true,
@@ -440,6 +454,8 @@ impl Settings {
             Key::ImageNeural => self.image_neural.text().into(),
             Key::ImageGrain => flag_text(self.image_grain).into(),
             Key::ImageChromaGuided => flag_text(self.image_chroma_guided).into(),
+            Key::HdrOutput => if self.hdr_output { "auto" } else { "off" }.into(),
+            Key::MeasurePeak => if self.measure_peak { "auto" } else { "off" }.into(),
             Key::Hwdec => if self.hwdec { "auto" } else { "no" }.into(),
             Key::SubSize => match self.sub_size {
                 SubSize::Small => "small",
@@ -514,6 +530,8 @@ impl Settings {
             Key::ImageNeural => self.image_neural as usize,
             Key::ImageGrain => off(self.image_grain),
             Key::ImageChromaGuided => off(self.image_chroma_guided),
+            Key::HdrOutput => off(self.hdr_output),
+            Key::MeasurePeak => off(self.measure_peak),
             Key::Hwdec => off(self.hwdec),
             Key::SubSize => self.sub_size as usize,
             Key::SubPosition => self.sub_position as usize,
@@ -574,6 +592,8 @@ impl Settings {
             }
             Key::ImageGrain => self.image_grain = on,
             Key::ImageChromaGuided => self.image_chroma_guided = on,
+            Key::HdrOutput => self.hdr_output = on,
+            Key::MeasurePeak => self.measure_peak = on,
             Key::Hwdec => self.hwdec = on,
             Key::SubSize => {
                 self.sub_size = [SubSize::Small, SubSize::Medium, SubSize::Large][index]
@@ -969,6 +989,29 @@ mod tests {
         assert!(!parsed.deinterlace);
         let parsed_on = super::Settings::parse("deinterlace = auto");
         assert!(parsed_on.deinterlace);
+    }
+    #[test]
+    fn hdr_output_and_measure_peak_round_trip() {
+        let mut s = super::Settings::default();
+        assert!(s.hdr_output);
+        assert_eq!(s.value(super::Key::HdrOutput), "auto");
+        assert_eq!(s.active(super::Key::HdrOutput), 0);
+        s.choose(super::Key::HdrOutput, 1);
+        assert!(!s.hdr_output);
+        assert_eq!(s.value(super::Key::HdrOutput), "off");
+        assert_eq!(s.active(super::Key::HdrOutput), 1);
+        assert!(!super::Settings::parse("hdr-output=off\nhdr-output=bogus").hdr_output);
+        assert!(super::Settings::parse("hdr-output = auto").hdr_output);
+
+        assert_eq!(super::Key::MeasurePeak.name(), "measure-peak");
+        assert!(s.measure_peak);
+        assert_eq!(s.value(super::Key::MeasurePeak), "auto");
+        s.choose(super::Key::MeasurePeak, 1);
+        assert!(!s.measure_peak);
+        assert_eq!(s.value(super::Key::MeasurePeak), "off");
+        s.choose(super::Key::MeasurePeak, 0);
+        assert!(s.measure_peak);
+        assert_eq!(s.value(super::Key::MeasurePeak), "auto");
     }
     #[test]
     fn dering_flag_defaults_off_and_preserves_file_syntax() {
