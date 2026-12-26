@@ -160,7 +160,21 @@ struct TexSample {
     v: f32,
     mag2: f32,
     diff_mad: f32,
+    tex_grad: f32,
     quad: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FitMetrics {
+    sim4: [f32; 4],
+    m_cam: f32,
+    inlier_frac_15: f32,
+    inlier_frac_25: f32,
+    a_still_bg: f32,
+    dir_agree_frac: f32,
+    quad_ok_25: u8,
+    dir_quad_ok: u8,
+    h_cam: [f32; 6],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -181,6 +195,7 @@ pub struct PanDetector {
     in_pan: bool,
     miss_streak: u8,
     tex_buf: Vec<TexSample>,
+    hi_tex_buf: Vec<TexSample>,
     rx: Vec<f32>,
     ry: Vec<f32>,
     ru: Vec<f32>,
@@ -203,6 +218,7 @@ impl PanDetector {
             in_pan: false,
             miss_streak: 0,
             tex_buf: Vec::with_capacity(4096),
+            hi_tex_buf: Vec::with_capacity(2048),
             rx: Vec::with_capacity(r_cap),
             ry: Vec::with_capacity(r_cap),
             ru: Vec::with_capacity(r_cap),
@@ -240,7 +256,7 @@ impl PanDetector {
         cell_step: u32,
         tex_thresh: f32,
         flow_scale: f32,
-    ) -> (f32, u32, u32) {
+    ) -> (f32, u32, u32, f32) {
         self.tex_buf.clear();
         self.sigma_buf.clear();
         self.lowtex_still_xy.clear();
@@ -260,6 +276,8 @@ impl PanDetector {
         let mut mad_sum = 0.0f32;
         let mut valid_cnt = 0u32;
         let mut lowtex_valid = 0u32;
+        let mut lowtex_mad_sum = 0.0f32;
+        let mut lowtex_all_cnt = 0u32;
         let mut sig_rem = 1usize;
         let mut lt_rem = 1usize;
 
@@ -273,6 +291,10 @@ impl PanDetector {
                 if c.valid > 0.5 {
                     mad_sum += c.diff_mad;
                     valid_cnt += 1;
+                    if c.tex_grad < tex_thresh {
+                        lowtex_mad_sum += c.diff_mad;
+                        lowtex_all_cnt += 1;
+                    }
 
                     let u = (c.fx1 - c.fx0) * flow_scale;
                     let v = (c.fy1 - c.fy0) * flow_scale;
@@ -311,6 +333,7 @@ impl PanDetector {
                                 v,
                                 mag2,
                                 diff_mad: c.diff_mad,
+                                tex_grad: c.tex_grad,
                                 quad: qy + u8::from(cx >= wm),
                             });
                         }
@@ -324,7 +347,12 @@ impl PanDetector {
         } else {
             0.0
         };
-        (mad, valid_cnt, lowtex_valid)
+        let lowtex_mad = if lowtex_all_cnt > 0 {
+            lowtex_mad_sum / lowtex_all_cnt as f32
+        } else {
+            0.0
+        };
+        (mad, valid_cnt, lowtex_valid, lowtex_mad)
     }
 
     /// Classifies one frame pair from `extract_s8_flow` output (`gw * gh` cells) at 1x scale.
@@ -380,7 +408,7 @@ impl PanDetector {
 
         // Single-pass 2D strided scan (step=1 directly on compact GPU grids <= 1100 cells).
         let step = ((total as f32 / 1500.0).sqrt().ceil() as usize).max(1);
-        let (mut mad, mut valid_cnt, mut lowtex_valid) = self.scan_grid(
+        let (mut mad, mut valid_cnt, mut lowtex_valid, mut lowtex_mad) = self.scan_grid(
             cells,
             gwu,
             ghu,
@@ -395,7 +423,7 @@ impl PanDetector {
         );
         if self.tex_buf.len() < 48 && step > 1 {
             let step2 = (step / 2).max(1);
-            (mad, valid_cnt, lowtex_valid) = self.scan_grid(
+            (mad, valid_cnt, lowtex_valid, lowtex_mad) = self.scan_grid(
                 cells,
                 gwu,
                 ghu,
@@ -434,7 +462,7 @@ impl PanDetector {
             return out;
         }
         if self.tex_buf.len() < 16 {
-            (mad, valid_cnt, lowtex_valid) = self.scan_grid(
+            (mad, valid_cnt, lowtex_valid, lowtex_mad) = self.scan_grid(
                 cells, gwu, ghu, cx0, cy0, inv_hx, inv_hy, 1, cell_step, 1.0, flow_scale,
             );
             out.mad = mad;
@@ -451,7 +479,192 @@ impl PanDetector {
             return out;
         }
 
-        // Build compact SoA sample buffers for zero-sqrt SIMD-friendly RANSAC.
+        // Build compact SoA sample buffers + 4-DOF similarity RANSAC + Huber IRLS + 6-DOF polish.
+        let fit = self.fit_sim_and_metrics(false, cx0, cy0, inv_hx, inv_hy, flow_scale);
+        let [tx, ty, s, r] = fit.sim4;
+        let m_cam = fit.m_cam;
+        out.sim4 = fit.sim4;
+        out.m_cam = m_cam;
+        out.inlier_frac_15 = fit.inlier_frac_15;
+        out.inlier_frac_25 = fit.inlier_frac_25;
+        out.a_still_bg = fit.a_still_bg;
+        out.dir_agree_frac = fit.dir_agree_frac;
+        out.quad_ok_25 = fit.quad_ok_25;
+        out.dir_quad_ok = fit.dir_quad_ok;
+        out.h_cam = fit.h_cam;
+
+        // Low-contrast still-background veto (catches dark static walls dropped by tex_min).
+        let mut lowtex_still = 0u32;
+        for &(x, y) in &self.lowtex_still_xy {
+            let pu = tx + s * x - r * y;
+            let pv = ty + r * x + s * y;
+            if pu * pu + pv * pv >= 0.4225 {
+                lowtex_still += 1;
+            }
+        }
+        out.a_still_bg_lowtex = if lowtex_valid > 0 {
+            lowtex_still as f32 / lowtex_valid as f32
+        } else {
+            0.0
+        };
+
+        // Estimate shot noise floor sigma_bg from cached sigma_buf (zero rescan of cells).
+        out.sigma_bg = estimate_sigma_bg(&self.sigma_buf, &mut self.wdiff_scratch, Some(out.sim4));
+
+        // Invariants 2 & 3: speed/MAD sanity + spatial consensus + still-BG vetoes.
+        let motion_ok = m_cam >= self.cfg.m_cam_min && (m_cam / mad.max(0.5)) <= self.cfg.mmad_max;
+        let primary_ok =
+            out.inlier_frac_25 >= self.cfg.inlier_min && out.quad_ok_25 >= self.cfg.quad_min;
+        let parallax_ok = self.cfg.dir_agree_min <= 1.0
+            && out.quad_ok_25 >= self.cfg.quad_min
+            && out.inlier_frac_25 >= 0.25
+            && out.dir_agree_frac >= self.cfg.dir_agree_min
+            && out.dir_quad_ok >= 3
+            && out.a_still_bg <= 0.03
+            && wdiff_med <= 0.45 * mad.max(0.5);
+        // Strong multi-quadrant camera pans can retain a static painted wall on one side (~20-30%
+        // of cells) once FP16 removes INT8 DC bias on zero-flow backdrop cells.
+        let strong_pan_static_wall = primary_ok
+            && m_cam >= 6.0
+            && mad >= 5.0
+            && out.inlier_frac_25 >= 0.45
+            && out.quad_ok_25 >= 3
+            && out.a_still_bg <= 0.30
+            && out.a_still_bg_lowtex <= 0.36;
+        let still_ok = (out.a_still_bg <= self.cfg.still_bg_max
+            && out.a_still_bg_lowtex <= self.cfg.still_bg_lowtex_max)
+            || strong_pan_static_wall;
+        let spatial_ok = still_ok && (primary_ok || parallax_ok);
+        // Slow radial push-in / zoom across all 4 quadrants.
+        let radial_zoom_ok = m_cam >= 0.45
+            && (m_cam / mad.max(0.5)) <= self.cfg.mmad_max
+            && s.abs() >= 0.45
+            && s.abs() >= 2.0 * r.abs()
+            && out.quad_ok_25 >= 4
+            && out.inlier_frac_25 >= 0.50
+            && out.a_still_bg <= 0.15
+            && out.a_still_bg_lowtex <= 0.30
+            && wdiff_med <= 0.45 * mad.max(0.5);
+        let mut pair_pan = (motion_ok && spatial_ok) || radial_zoom_ok;
+        let mut adopted_sim = fit.sim4;
+
+        // High-texture refinement (only when primary failed): isolates real structure in heavy
+        // grain flooding tex_min=2.5 and in dark sky / dim FP16 zero-flow flat-void scenes.
+        if !pair_pan {
+            let tex_frac = n_tex as f32 / valid_cnt as f32;
+            let grain_pre = tex_frac >= 0.80
+                && out.sigma_bg >= 1.5
+                && out.a_still_bg_lowtex <= self.cfg.still_bg_lowtex_max;
+            let flat_void_pre = motion_ok
+                && primary_ok
+                && out.a_still_bg_lowtex > self.cfg.still_bg_lowtex_max
+                && tex_frac <= 0.40
+                && lowtex_mad <= 1.6
+                && mad >= 1.5;
+            if grain_pre || flat_void_pre {
+                self.hi_tex_buf.clear();
+                let mut hi_q = [0u32; 4];
+                for &p in &self.tex_buf {
+                    if p.tex_grad >= 10.0 {
+                        hi_q[usize::from(p.quad)] += 1;
+                        self.hi_tex_buf.push(p);
+                    }
+                }
+                let hi_quad_count = hi_q.iter().filter(|&&c| c >= 3).count() as u8;
+                let grain_flood = grain_pre
+                    && self.hi_tex_buf.len() >= 48
+                    && self.hi_tex_buf.len() * 2 <= n_tex;
+                let flat_void_ready = flat_void_pre && self.hi_tex_buf.len() >= 20;
+                if hi_quad_count >= 3 && (grain_flood || flat_void_ready) {
+                    let hi = self.fit_sim_and_metrics(true, cx0, cy0, inv_hx, inv_hy, flow_scale);
+                    let hi_ratio_ok = (hi.m_cam / mad.max(0.5)) <= self.cfg.mmad_max;
+                    let hi_wdiff_ok = wdiff_med <= 0.45 * mad.max(0.5);
+                    let grain_hi_ok = grain_flood
+                        && hi.m_cam >= self.cfg.m_cam_min
+                        && hi_ratio_ok
+                        && hi.inlier_frac_25 >= self.cfg.inlier_min
+                        && hi.quad_ok_25 >= 3
+                        && hi.a_still_bg <= self.cfg.still_bg_max
+                        && hi_wdiff_ok;
+                    let flat_void_hi_ok = flat_void_ready
+                        && hi.m_cam >= self.cfg.m_cam_min
+                        && hi_ratio_ok
+                        && hi.inlier_frac_25 >= 0.70
+                        && hi.quad_ok_25 >= 3
+                        && hi.a_still_bg <= 0.18
+                        && hi_wdiff_ok;
+                    if grain_hi_ok || flat_void_hi_ok {
+                        out.sim4 = hi.sim4;
+                        out.m_cam = hi.m_cam;
+                        out.inlier_frac_15 = hi.inlier_frac_15;
+                        out.inlier_frac_25 = hi.inlier_frac_25;
+                        out.a_still_bg = hi.a_still_bg;
+                        out.dir_agree_frac = hi.dir_agree_frac;
+                        out.quad_ok_25 = hi.quad_ok_25;
+                        out.dir_quad_ok = hi.dir_quad_ok;
+                        out.h_cam = hi.h_cam;
+                        out.sigma_bg = estimate_sigma_bg(
+                            &self.sigma_buf,
+                            &mut self.wdiff_scratch,
+                            Some(hi.sim4),
+                        );
+                        adopted_sim = hi.sim4;
+                        pair_pan = true;
+                    }
+                }
+            }
+        }
+        out.pair_pan = pair_pan;
+
+        // Invariant 4: 4D isometric temporal coherence with bounded 1-pair exit hysteresis.
+        let [atx, aty, as_, ar] = adopted_sim;
+        let w = [atx, aty, as_ * SQRT_2_3, ar * SQRT_2_3];
+        let eff_m_cam = out.m_cam;
+        if pair_pan {
+            let coherent = self
+                .prev_w
+                .is_some_and(|pw| cos_4d(pw, w) >= self.cfg.temp_cos_min);
+            if coherent {
+                self.run += 1;
+            } else {
+                self.run = 1;
+            }
+            self.prev_w = Some(w);
+            self.miss_streak = 0;
+            self.in_pan = self.run >= self.cfg.min_run;
+        } else if self.in_pan
+            && !out.is_cut
+            && !out.is_dup
+            && self.miss_streak == 0
+            && eff_m_cam >= 0.7 * self.cfg.m_cam_min
+            && out.a_still_bg <= 0.35
+            && out.a_still_bg_lowtex <= 0.45
+            && self.prev_w.is_some_and(|pw| cos_4d(pw, w) >= 0.70)
+        {
+            self.miss_streak = 1;
+        } else {
+            self.reset();
+        }
+        out.run = self.run;
+        out.is_pan = self.in_pan;
+        out
+    }
+
+    fn fit_sim_and_metrics(
+        &mut self,
+        use_hi: bool,
+        cx0: f32,
+        cy0: f32,
+        inv_hx: f32,
+        inv_hy: f32,
+        flow_scale: f32,
+    ) -> FitMetrics {
+        let buf = if use_hi {
+            &self.hi_tex_buf
+        } else {
+            &self.tex_buf
+        };
+        let n_tex = buf.len();
         let r_cap = self.cfg.max_ransac_samples.max(16);
         let r_stride = n_tex.div_ceil(r_cap).max(1);
         self.rx.clear();
@@ -459,7 +672,7 @@ impl PanDetector {
         self.ru.clear();
         self.rv.clear();
         for k in (0..n_tex).step_by(r_stride) {
-            let p = self.tex_buf[k];
+            let p = buf[k];
             self.rx.push(p.x);
             self.ry.push(p.y);
             self.ru.push(p.u);
@@ -566,8 +779,7 @@ impl PanDetector {
             + (2.0 / 3.0) * (best_sim[2] * best_sim[2] + best_sim[3] * best_sim[3]);
         if m_best2 < self.cfg.m_cam_min * self.cfg.m_cam_min
             && best_mov_score >= ((nr as u32) * 35) / 100
-            && (best_score < ((nr as u32) * 55) / 100
-                || candidate_quad_ok(&self.tex_buf, best_mov_sim) >= 3)
+            && (best_score < ((nr as u32) * 55) / 100 || candidate_quad_ok(buf, best_mov_sim) >= 3)
         {
             best_sim = best_mov_sim;
             best_score = best_mov_score;
@@ -581,7 +793,7 @@ impl PanDetector {
         let mut init_inliers = 0usize;
         let [mut tx, mut ty, mut s, mut r] = best_sim;
         for k in (0..n_tex).step_by(i_stride) {
-            let t = self.tex_buf[k];
+            let t = buf[k];
             let p = Sample {
                 x: t.x,
                 y: t.y,
@@ -680,8 +892,6 @@ impl PanDetector {
 
         // Exact L2 RMS displacement over [-1, 1]^2.
         let m_cam = (tx * tx + ty * ty + (2.0 / 3.0) * (s * s + r * r)).sqrt();
-        out.sim4 = [tx, ty, s, r];
-        out.m_cam = m_cam;
 
         // Metric pass over compact textured samples + normal matrix for guarded 6-DOF polish.
         let mut inl15 = 0u32;
@@ -692,13 +902,12 @@ impl PanDetector {
         let mut q_inl25 = [0u32; 4];
         let mut q_dir = [0u32; 4];
 
-        // Normal equations A * pu6 = bu, A * pv6 = bv for [1, x, y] (f32 accum, f64 solve).
         let (mut a00f, mut a01f, mut a02f, mut a11f, mut a12f, mut a22f) =
             (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let (mut bu0f, mut bu1f, mut bu2f) = (0.0f32, 0.0f32, 0.0f32);
         let (mut bv0f, mut bv1f, mut bv2f) = (0.0f32, 0.0f32, 0.0f32);
 
-        for p in &self.tex_buf {
+        for p in buf {
             let q = usize::from(p.quad);
             q_tex[q] += 1;
 
@@ -759,26 +968,6 @@ impl PanDetector {
         let (bv0, bv1, bv2) = (f64::from(bv0f), f64::from(bv1f), f64::from(bv2f));
 
         let inv_ntex = 1.0 / n_tex as f32;
-        out.inlier_frac_15 = inl15 as f32 * inv_ntex;
-        out.inlier_frac_25 = inl25 as f32 * inv_ntex;
-        out.a_still_bg = still_bg as f32 * inv_ntex;
-        out.dir_agree_frac = dir_ok as f32 * inv_ntex;
-
-        // Low-contrast still-background veto (catches dark static walls dropped by tex_min).
-        let mut lowtex_still = 0u32;
-        for &(x, y) in &self.lowtex_still_xy {
-            let pu = tx + s * x - r * y;
-            let pv = ty + r * x + s * y;
-            if pu * pu + pv * pv >= 0.4225 {
-                lowtex_still += 1;
-            }
-        }
-        out.a_still_bg_lowtex = if lowtex_valid > 0 {
-            lowtex_still as f32 / lowtex_valid as f32
-        } else {
-            0.0
-        };
-
         let mut quad_ok_25 = 0u8;
         let mut dir_quad_ok = 0u8;
         for q in 0..4 {
@@ -792,8 +981,6 @@ impl PanDetector {
                 }
             }
         }
-        out.quad_ok_25 = quad_ok_25;
-        out.dir_quad_ok = dir_quad_ok;
 
         // Guarded 6-DOF affine polish on similarity inliers -> pixel-space h_cam.
         let (mut txn, mut a11n, mut a12n, mut tyn, mut a21n, mut a22n) = (tx, s, -r, ty, r, s);
@@ -839,75 +1026,25 @@ impl PanDetector {
         let h4 = a22n * inv_hy;
         let h5 = tyn - h3 * cx0 - h4 * cy0;
         let inv_scale = 1.0 / flow_scale;
-        out.h_cam = [
-            h0 * inv_scale,
-            h1 * inv_scale,
-            h2 * inv_scale,
-            h3 * inv_scale,
-            h4 * inv_scale,
-            h5 * inv_scale,
-        ];
 
-        // Estimate shot noise floor sigma_bg from cached sigma_buf (zero rescan of cells).
-        out.sigma_bg = estimate_sigma_bg(&self.sigma_buf, &mut self.wdiff_scratch, Some(out.sim4));
-
-        // Invariants 2 & 3: speed/MAD sanity + spatial consensus + still-BG vetoes.
-        let motion_ok = m_cam >= self.cfg.m_cam_min && (m_cam / mad.max(0.5)) <= self.cfg.mmad_max;
-        let primary_ok =
-            out.inlier_frac_25 >= self.cfg.inlier_min && out.quad_ok_25 >= self.cfg.quad_min;
-        let parallax_ok = self.cfg.dir_agree_min <= 1.0
-            && out.quad_ok_25 >= self.cfg.quad_min
-            && out.inlier_frac_25 >= 0.25
-            && out.dir_agree_frac >= self.cfg.dir_agree_min
-            && out.dir_quad_ok >= 3
-            && out.a_still_bg <= 0.03
-            && wdiff_med <= 0.45 * mad.max(0.5);
-        // Strong multi-quadrant camera pans can retain a static painted wall on one side (~20-30%
-        // of cells) once FP16 removes INT8 DC bias on zero-flow backdrop cells.
-        let strong_pan_static_wall = primary_ok
-            && m_cam >= 6.0
-            && mad >= 5.0
-            && out.inlier_frac_25 >= 0.45
-            && out.quad_ok_25 >= 3
-            && out.a_still_bg <= 0.30
-            && out.a_still_bg_lowtex <= 0.36;
-        let still_ok = (out.a_still_bg <= self.cfg.still_bg_max
-            && out.a_still_bg_lowtex <= self.cfg.still_bg_lowtex_max)
-            || strong_pan_static_wall;
-        let spatial_ok = still_ok && (primary_ok || parallax_ok);
-        let pair_pan = motion_ok && spatial_ok;
-        out.pair_pan = pair_pan;
-
-        // Invariant 4: 4D isometric temporal coherence with bounded 1-pair exit hysteresis.
-        let w = [tx, ty, s * SQRT_2_3, r * SQRT_2_3];
-        if pair_pan {
-            let coherent = self
-                .prev_w
-                .is_some_and(|pw| cos_4d(pw, w) >= self.cfg.temp_cos_min);
-            if coherent {
-                self.run += 1;
-            } else {
-                self.run = 1;
-            }
-            self.prev_w = Some(w);
-            self.miss_streak = 0;
-            self.in_pan = self.run >= self.cfg.min_run;
-        } else if self.in_pan
-            && !out.is_cut
-            && !out.is_dup
-            && self.miss_streak == 0
-            && m_cam >= 0.7 * self.cfg.m_cam_min
-            && out.a_still_bg <= 0.35
-            && out.a_still_bg_lowtex <= 0.45
-            && self.prev_w.is_some_and(|pw| cos_4d(pw, w) >= 0.70)
-        {
-            self.miss_streak = 1;
-        } else {
-            self.reset();
+        FitMetrics {
+            sim4: [tx, ty, s, r],
+            m_cam,
+            inlier_frac_15: inl15 as f32 * inv_ntex,
+            inlier_frac_25: inl25 as f32 * inv_ntex,
+            a_still_bg: still_bg as f32 * inv_ntex,
+            dir_agree_frac: dir_ok as f32 * inv_ntex,
+            quad_ok_25,
+            dir_quad_ok,
+            h_cam: [
+                h0 * inv_scale,
+                h1 * inv_scale,
+                h2 * inv_scale,
+                h3 * inv_scale,
+                h4 * inv_scale,
+                h5 * inv_scale,
+            ],
         }
-        out.run = self.run;
-        out.is_pan = self.in_pan;
-        out
     }
 }
 
@@ -1553,6 +1690,133 @@ mod tests {
         let mut det = PanDetector::new(PanConfig::default());
         let e1 = det.detect_pair(&cells, gw, gh, iw, ih);
         let e2 = det.detect_pair(&cells, gw, gh, iw, ih);
-        assert!(!e1.pair_pan && !e2.is_pan, "e1={e1:?} e2={e2:?}");
+        assert!(!e1.pair_pan && !e2.pair_pan, "e1={e1:?} e2={e2:?}");
+    }
+
+    #[test]
+    fn heavy_grain_flood_pan_recovers_via_high_texture_edges() {
+        let (iw, ih) = (640u32, 384u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+        let cells = make_grid(gw, gh, iw, ih, |cx, cy, xn, yn| {
+            let strong = (cx + cy) % 4 == 0;
+            if strong {
+                let mut c = sim_cell(-2.5, 0.0, 0.0, 0.0, xn, yn, 9.5, 2.2);
+                c.tex_grad = 12.0;
+                c
+            } else {
+                let sign = if (cx * 7 + cy * 13) % 2 == 0 { 1.0 } else { -1.0 };
+                let mut c = sim_cell(18.0 * sign, -14.0 * sign, 0.0, 0.0, xn, yn, 9.5, 2.2);
+                c.tex_grad = 3.5;
+                c
+            }
+        });
+        let mut det = PanDetector::new(PanConfig::default());
+        let e1 = det.detect_pair(&cells, gw, gh, iw, ih);
+        let e2 = det.detect_pair(&cells, gw, gh, iw, ih);
+        assert!(e1.pair_pan && e2.is_pan, "e1={e1:?} e2={e2:?}");
+        assert!((e2.sim4[0] + 2.5).abs() < 0.25, "sim4={:?}", e2.sim4);
+    }
+
+    #[test]
+    fn strong_pan_with_dark_smooth_sky_recovers_via_high_texture_edges() {
+        let (iw, ih) = (640u32, 384u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+        let cells = make_grid(gw, gh, iw, ih, |cx, cy, xn, yn| {
+            let dim_flat = !(cx % 3 == 0 && cy % 2 == 0);
+            if dim_flat {
+                let mut c = sim_cell(0.0, 0.0, 0.0, 0.0, xn, yn, 0.8, 0.4);
+                c.tex_grad = 1.2;
+                c
+            } else {
+                let mut c = sim_cell(0.0, 12.0, 0.0, 0.0, xn, yn, 6.0, 0.8);
+                c.tex_grad = 12.0;
+                c
+            }
+        });
+        let mut det = PanDetector::new(PanConfig::default());
+        let e1 = det.detect_pair(&cells, gw, gh, iw, ih);
+        let e2 = det.detect_pair(&cells, gw, gh, iw, ih);
+        assert!(e1.a_still_bg_lowtex > 0.26, "e1={e1:?}");
+        assert!(e1.pair_pan && e2.is_pan, "e1={e1:?} e2={e2:?}");
+    }
+
+    #[test]
+    fn mid_texture_non_grain_and_busy_lowtex_skip_hi_refinement() {
+        let (iw, ih) = (640u32, 384u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+
+        // (a) Mid-texture (~70%), low sigma_bg (~0.9) with noisy mid-tex failing primary (hikaru_1271 shape).
+        // Index with cx/2, cy/2 because scan_grid uses step=2 on an 80x48 grid.
+        let mid_tex = make_grid(gw, gh, iw, ih, |cx, cy, xn, yn| {
+            let slot = (cx / 2) % 10;
+            if slot < 3 {
+                let mut c = sim_cell(5.5, 5.5, 0.0, 0.0, xn, yn, 1.4, 0.9);
+                c.tex_grad = 1.2;
+                c
+            } else if slot < 5 {
+                let mut c = sim_cell(5.5, 5.5, 0.0, 0.0, xn, yn, 6.0, 0.9);
+                c.tex_grad = 12.0;
+                c
+            } else {
+                let (ux, uy) = match ((cx / 2) + (cy / 2)) % 3 {
+                    0 => (20.0, -15.0),
+                    1 => (-20.0, 15.0),
+                    _ => (-15.0, -20.0),
+                };
+                let mut c = sim_cell(ux, uy, 0.0, 0.0, xn, yn, 6.0, 0.9);
+                c.tex_grad = 4.0;
+                c
+            }
+        });
+        let mut det = PanDetector::new(PanConfig::default());
+        let ea1 = det.detect_pair(&mid_tex, gw, gh, iw, ih);
+        let ea2 = det.detect_pair(&mid_tex, gw, gh, iw, ih);
+        assert!(ea1.sigma_bg < 1.5, "ea1={ea1:?}");
+        assert!(!ea1.pair_pan && !ea2.pair_pan, "ea1={ea1:?} ea2={ea2:?}");
+
+        // (b) 50% textured with busy lowtex (lowtex_mad ~ 3.2) and lowtex still veto > 0.36 (gnosia_677 shape).
+        let busy_lt = make_grid(gw, gh, iw, ih, |cx, cy, xn, yn| {
+            if (cx / 2) % 2 == 0 {
+                if (cy / 2) % 5 < 4 {
+                    let mut c = sim_cell(0.0, 0.0, 0.0, 0.0, xn, yn, 1.0, 0.8);
+                    c.tex_grad = 1.2;
+                    c
+                } else {
+                    let mut c = sim_cell(0.0, -18.0, 0.0, 0.0, xn, yn, 12.0, 0.8);
+                    c.tex_grad = 1.2;
+                    c
+                }
+            } else {
+                let mut c = sim_cell(0.0, -18.0, 0.0, 0.0, xn, yn, 12.0, 1.0);
+                c.tex_grad = 12.0;
+                c
+            }
+        });
+        det.reset();
+        let eb1 = det.detect_pair(&busy_lt, gw, gh, iw, ih);
+        let eb2 = det.detect_pair(&busy_lt, gw, gh, iw, ih);
+        assert!(eb1.a_still_bg_lowtex > 0.26, "eb1={eb1:?}");
+        assert!(!eb1.pair_pan && !eb2.pair_pan, "eb1={eb1:?} eb2={eb2:?}");
+    }
+
+    #[test]
+    fn slow_radial_push_in_passes_and_static_closeup_stays_rejected() {
+        let (iw, ih) = (640u32, 384u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+        let zoom = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(0.0, 0.0, 0.70, 0.0, xn, yn, 2.5, 0.6)
+        });
+        let static_cu = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(0.25, 0.15, 0.05, 0.0, xn, yn, 2.4, 0.6)
+        });
+        let mut det = PanDetector::new(PanConfig::default());
+        let _ = det.detect_pair(&zoom, gw, gh, iw, ih);
+        let ez = det.detect_pair(&zoom, gw, gh, iw, ih);
+        assert!(ez.is_pan, "slow radial zoom should pass: {ez:?}");
+
+        det.reset();
+        let _ = det.detect_pair(&static_cu, gw, gh, iw, ih);
+        let es = det.detect_pair(&static_cu, gw, gh, iw, ih);
+        assert!(!es.pair_pan && !es.is_pan, "static closeup must fail: {es:?}");
     }
 }

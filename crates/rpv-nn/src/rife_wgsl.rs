@@ -2159,6 +2159,32 @@ fn sample_flow_at(sx: f32, sy: f32) -> vec4<f32> {
       + upflow3(px, py) * 2.0
       + upflow4(px, py);
 }
+struct CamSnap { fl: vec4<f32>, m: f32 }
+fn apply_cam_snap(sx: f32, sy: f32, pos_out: vec2<f32>, to_out: vec2<f32>, fl_in: vec4<f32>, m_in: f32) -> CamSnap {
+ let cam = vec2<f32>(p.h0 * sx + p.h1 * sy + p.h2, p.h3 * sx + p.h4 * sy + p.h5);
+ let cam_mag = length(cam);
+ if (cam_mag < 0.5) { return CamSnap(fl_in, m_in); }
+ let fl_cam = vec4<f32>(-p.t * cam, (1.0 - p.t) * cam);
+ let d_fl = max(length(fl_in.xy - fl_cam.xy), length(fl_in.zw - fl_cam.zw));
+ let u_fl = clamp((d_fl - 0.25) / 0.50, 0.0, 1.0);
+ let w_fl = 1.0 - u_fl * u_fl * (3.0 - 2.0 * u_fl);
+ if (w_fl <= 0.0) { return CamSnap(fl_in, m_in); }
+ let u_cam = clamp((cam_mag - 0.5) / 0.5, 0.0, 1.0);
+ let w_cam = u_cam * u_cam * (3.0 - 2.0 * u_cam);
+ let diff = abs(bil_pic0(sx + fl_cam.x, sy + fl_cam.y) - bil_pic1(sx + fl_cam.z, sy + fl_cam.w)) * 255.0;
+ let err = max(diff.x, max(diff.y, diff.z));
+ let u_err = clamp((err - 2.5) / 3.5, 0.0, 1.0);
+ let w_err = 1.0 - u_err * u_err * (3.0 - 2.0 * u_err);
+ let w_snap = w_cam * w_fl * w_err;
+ if (w_snap <= 0.0) { return CamSnap(fl_in, m_in); }
+ let a_pos = pos_out + fl_cam.xy * to_out;
+ let b_pos = pos_out + fl_cam.zw * to_out;
+ let in_a = a_pos.x >= 0.0 && a_pos.y >= 0.0 && a_pos.x <= f32(p.ow) && a_pos.y <= f32(p.oh);
+ let in_b = b_pos.x >= 0.0 && b_pos.y >= 0.0 && b_pos.x <= f32(p.ow) && b_pos.y <= f32(p.oh);
+ if (!in_a && !in_b) { return CamSnap(fl_in, m_in); }
+ let m_target = select(0.0, 1.0, in_a);
+ return CamSnap(mix4(fl_in, fl_cam, w_snap), mix1(m_in, m_target, w_snap));
+}
 var<workgroup> sm_base: array<vec3<f32>, 100>;
 @compute @workgroup_size(8, 8, 1)
 fn main(
@@ -2194,6 +2220,9 @@ fn main(
   fl = sample_flow_at(sx, sy);
   let mk = upmask4_b(clamp(sx, 0.0, f32(p.iw - 1u)), clamp(sy, 0.0, f32(p.ih - 1u))).x;
   m = 1.0 / (1.0 + exp(-mk));
+  let snap = apply_cam_snap(sx, sy, pos_out, to_out, fl, m);
+  fl = snap.fl;
+  m = snap.m;
   w0_c = catmull_rom_5tap(canvas0, pos_out + fl.xy * to_out).xyz;
   w1_c = catmull_rom_5tap(canvas1, pos_out + fl.zw * to_out).xyz;
   base_a = w0_c * m + w1_c * (1.0 - m);
@@ -2228,9 +2257,12 @@ fn main(
     let hpos = vec2<f32>(f32(gx - i32(p.ox)) + 0.5, f32(gy - i32(p.oy)) + 0.5);
     let hsx = hpos.x * to_src.x - 0.5;
     let hsy = hpos.y * to_src.y - 0.5;
-    let hfl = sample_flow_at(hsx, hsy);
+    let hfl_raw = sample_flow_at(hsx, hsy);
     let hmk = upmask4_b(clamp(hsx, 0.0, f32(p.iw - 1u)), clamp(hsy, 0.0, f32(p.ih - 1u))).x;
-    let hm = 1.0 / (1.0 + exp(-hmk));
+    let hm_raw = 1.0 / (1.0 + exp(-hmk));
+    let hsnap = apply_cam_snap(hsx, hsy, hpos, to_out, hfl_raw, hm_raw);
+    let hfl = hsnap.fl;
+    let hm = hsnap.m;
     let hc0 = catmull_rom_5tap(canvas0, hpos + hfl.xy * to_out).xyz;
     let hc1 = catmull_rom_5tap(canvas1, hpos + hfl.zw * to_out).xyz;
     hv = hc0 * hm + hc1 * (1.0 - hm);

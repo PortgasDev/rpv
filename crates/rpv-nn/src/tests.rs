@@ -2645,6 +2645,10 @@ fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
         .unwrap_or_else(|e| panic!("{name} wgsl validate: {e:?}"));
     }
     let fc = super::rife_wgsl::final_canvas_wgsl(true);
+    assert!(
+        fc.contains("apply_cam_snap"),
+        "final_canvas_wgsl must include Option B apply_cam_snap"
+    );
     let barrier_pos = fc
         .find("workgroupBarrier()")
         .expect("barrier in final_canvas");

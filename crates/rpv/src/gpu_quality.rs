@@ -4591,7 +4591,11 @@ impl Gpu {
                             cr.record_coarse_copy(&device, cb, &shared.rife)?;
                             if bundle {
                                 shared.rife.set_pan_params(rpv_nn::RifePanParams {
-                                    h_cam: cr.last_est.h_cam,
+                                    h_cam: if cr.last_est.is_pan {
+                                        cr.last_est.h_cam
+                                    } else {
+                                        [0.0; 6]
+                                    },
                                     sigma_bg: if cr.last_est.is_pan && cr.last_est.sigma_bg > 0.0 {
                                         cr.last_est.sigma_bg
                                     } else {

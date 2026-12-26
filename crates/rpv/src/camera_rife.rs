@@ -1341,7 +1341,7 @@ impl CameraRife {
                         h_cam: est.h_cam,
                     });
                     shared.rife.set_pan_params(RifePanParams {
-                        h_cam: est.h_cam,
+                        h_cam: if est.is_pan { est.h_cam } else { [0.0; 6] },
                         sigma_bg: if est.is_pan && est.sigma_bg > 0.0 {
                             est.sigma_bg
                         } else {

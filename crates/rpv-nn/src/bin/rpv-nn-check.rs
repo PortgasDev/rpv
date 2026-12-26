@@ -3639,6 +3639,255 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         );
     }
 
+    // 8. Option B per-pixel camera-flow residual snap: crisp rolling strokes, grain, static fg
+    {
+        let (w, h) = (640u32, 384u32);
+        let run_pair = |ycc0: &[f32],
+                        ycc1: &[f32],
+                        h_cam: [f32; 6],
+                        sigma_bg: f32,
+                        peak_nits: f32|
+         -> Res<Vec<f32>> {
+            let scale_rgba16f = |raw: &[u8]| -> Vec<u8> {
+                if (peak_nits - 1.0).abs() < 1e-6 {
+                    return raw.to_vec();
+                }
+                let mut out = Vec::with_capacity(raw.len());
+                for px in raw.as_chunks::<8>().0 {
+                    for ch in 0..3 {
+                        let v = f16_to_f32(u16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]));
+                        out.extend_from_slice(&f32_to_f16(v * peak_nits).to_le_bytes());
+                    }
+                    out.extend_from_slice(&px[6..8]);
+                }
+                out
+            };
+            let c0_raw = scale_rgba16f(&ycc_planar_to_rgba16f(ycc0, w, h));
+            let c1_raw = scale_rgba16f(&ycc_planar_to_rgba16f(ycc1, w, h));
+            let c0 = TestImg::create_uploaded(
+                gpu,
+                w,
+                h,
+                vk::Format::R16G16B16A16_SFLOAT,
+                vk::ImageUsageFlags::SAMPLED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                &c0_raw,
+            )?;
+            let c1 = TestImg::create_uploaded(
+                gpu,
+                w,
+                h,
+                vk::Format::R16G16B16A16_SFLOAT,
+                vk::ImageUsageFlags::SAMPLED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                &c1_raw,
+            )?;
+            let dst = TestImg::create(
+                gpu,
+                w,
+                h,
+                vk::Format::R16G16B16A16_SFLOAT,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?;
+            dst.transition(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)?;
+            let src = source_buffer(gpu, u64::from(w * h) * 16)?;
+            let mut r = Rife::new_with_options(
+                owner.clone(),
+                &manifest,
+                &msha,
+                [w, h],
+                Some((src.1, u64::from(w * h) * 16)),
+                NN_BUDGET,
+                RifeOptions {
+                    hold: true,
+                    tmu_input: true,
+                    canvas_only: true,
+                    internal_scale: 1,
+                    ..RifeOptions::default()
+                },
+            )?;
+            r.set_pan_params(RifePanParams {
+                h_cam,
+                sigma_bg,
+                var_b_grain: true,
+            });
+            upload(
+                &*owner,
+                q,
+                f,
+                src.1,
+                &to_quads(ycc0, [3, h as usize, w as usize]),
+            )?;
+            let (g0, s0) = r.push(true);
+            r.run(q, f, g0, s0)?;
+            r.confirm(g0);
+            upload(
+                &*owner,
+                q,
+                f,
+                src.1,
+                &to_quads(ycc1, [3, h as usize, w as usize]),
+            )?;
+            let (g1, _) = r.push(false);
+            run_cb(gpu, |cb| {
+                unsafe { r.record_detect(g1, cb)? };
+                Ok(())
+            })?;
+            r.confirm(g1);
+            run_cb(gpu, |cb| {
+                unsafe {
+                    r.record_finish_anchor(g1, cb)?;
+                    r.record_instant(g1, cb, 0.5)?;
+                    r.record_final_canvas(
+                        g1,
+                        cb,
+                        &RifeCanvasTarget {
+                            canvas0: c0.view,
+                            canvas1: c1.view,
+                            target: dst.view,
+                            layout0: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            layout1: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            target_layout: vk::ImageLayout::GENERAL,
+                            fp16: true,
+                            canvas: [w, h],
+                            origin: [0, 0],
+                            output: [w, h],
+                            black_nits: 0.0,
+                            peak_nits,
+                            has_b: true,
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+            let raw = dst.download(vk::ImageLayout::GENERAL, (w * h * 8) as usize)?;
+            let mut luma = Vec::with_capacity((w * h) as usize);
+            for c in raw.as_chunks::<8>().0 {
+                let rv = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                let gv = f16_to_f32(u16::from_le_bytes([c[2], c[3]]));
+                let bv = f16_to_f32(u16::from_le_bytes([c[4], c[5]]));
+                luma.push(0.2126 * rv + 0.7152 * gv + 0.0722 * bv);
+            }
+            Ok(luma)
+        };
+
+        let make_lines_ycc = |shift_y: i32| -> Vec<f32> {
+            let px = (w * h) as usize;
+            let mut out = vec![0.0f32; px * 3];
+            out[px..].fill(0.5);
+            for y in 0..h as i32 {
+                let ys = y - shift_y;
+                if (60..324).contains(&ys) && ys % 24 == 0 {
+                    for x in 120..520 {
+                        out[(y as u32 * w + x) as usize] = 1.0;
+                    }
+                }
+            }
+            out
+        };
+        let l0 = make_lines_ycc(0);
+        let l1 = make_lines_ycc(-6);
+        let l_mid = make_lines_ycc(-3);
+        let l_neutral = run_pair(&l0, &l1, [0.0; 6], 0.0, 1.0)?;
+        let l_snap = run_pair(&l0, &l1, [0.0, 0.0, 0.0, 0.0, 0.0, -6.0], 0.0, 1.0)?;
+        let l_snap_203 = run_pair(&l0, &l1, [0.0, 0.0, 0.0, 0.0, 0.0, -6.0], 0.0, 203.0)?;
+        let finite_ok = l_snap.iter().all(|v| v.is_finite());
+        let mut mae_neutral = 0.0f64;
+        let mut mae_snap = 0.0f64;
+        let mut peak_neutral = 0.0f32;
+        let mut peak_snap = 0.0f32;
+        let mut scale203_err = 0.0f32;
+        let mut cnt = 0usize;
+        for y in 50..334u32 {
+            for x in 120..520u32 {
+                let idx = (y * w + x) as usize;
+                let gt = l_mid[idx];
+                mae_neutral += (f64::from(l_neutral[idx]) - f64::from(gt)).abs();
+                mae_snap += (f64::from(l_snap[idx]) - f64::from(gt)).abs();
+                if gt > 0.5 {
+                    peak_neutral = peak_neutral.max(l_neutral[idx]);
+                    peak_snap = peak_snap.max(l_snap[idx]);
+                }
+                scale203_err = scale203_err.max((l_snap[idx] - l_snap_203[idx] / 203.0).abs());
+                cnt += 1;
+            }
+        }
+        mae_neutral /= cnt as f64;
+        mae_snap /= cnt as f64;
+        let stroke_ok = finite_ok
+            && mae_snap <= mae_neutral + 1e-4
+            && peak_snap >= peak_neutral - 1e-3
+            && scale203_err <= 2e-3;
+
+        // 8b: Grainy pan preservation (noise_sigma=4.5, sigma_bg=10.0)
+        let g0 = synthetic_ycc(w, h, 0.0, 0.0, 4.5);
+        let g1 = synthetic_ycc(w, h, 4.0, 0.0, 4.5);
+        let g_neutral = run_pair(&g0, &g1, [0.0; 6], 10.0, 1.0)?;
+        let g_snap = run_pair(&g0, &g1, [0.0, 0.0, 4.0, 0.0, 0.0, 0.0], 10.0, 1.0)?;
+        let mut g_diff_sum = 0.0f64;
+        let mut g_changed = 0usize;
+        let mut g_var_n = 0.0f64;
+        let mut g_var_s = 0.0f64;
+        for y in 40..(h - 40) {
+            for x in 40..(w - 40) {
+                let idx = (y * w + x) as usize;
+                let d = (f64::from(g_snap[idx]) - f64::from(g_neutral[idx])).abs();
+                g_diff_sum += d;
+                if d > 0.02 {
+                    g_changed += 1;
+                }
+                let dn = f64::from(g_neutral[idx]) - f64::from(g_neutral[idx - 1]);
+                let ds = f64::from(g_snap[idx]) - f64::from(g_snap[idx - 1]);
+                g_var_n += dn * dn;
+                g_var_s += ds * ds;
+            }
+        }
+        let g_px = ((w - 80) * (h - 80)) as f64;
+        let g_mae = g_diff_sum / g_px;
+        let g_changed_pct = 100.0 * g_changed as f64 / g_px;
+        let g_hf_ratio = if g_var_n > 1e-12 {
+            (g_var_s / g_var_n).sqrt()
+        } else {
+            1.0
+        };
+        let grain_ok = g_mae < 0.015 && (0.90..=1.15).contains(&g_hf_ratio);
+
+        // 8c: Static foreground on pan (zero displacement -> w_fl = 0)
+        let st = synthetic_ycc(w, h, 0.0, 0.0, 0.0);
+        let st_neutral = run_pair(&st, &st, [0.0; 6], 0.0, 1.0)?;
+        let st_pan = run_pair(&st, &st, [0.0, 0.0, 4.0, 0.0, 0.0, 0.0], 0.0, 1.0)?;
+        let mut st_max_err = 0.0f32;
+        for (a, b) in st_neutral.iter().zip(st_pan.iter()) {
+            st_max_err = st_max_err.max((a - b).abs());
+        }
+        let static_fg_ok = st_max_err <= 1e-4;
+
+        let optb_pass = stroke_ok && grain_ok && static_fg_ok;
+        all_ok &= optb_pass;
+        println!(
+            "{} option_b_snap: stroke(mae_n={mae_neutral:.5} mae_s={mae_snap:.5} peak_n={peak_neutral:.3} peak_s={peak_snap:.3} scale203={scale203_err:.6} ok={stroke_ok}) grain(mae={g_mae:.5} changed={g_changed_pct:.2}% hf_ratio={g_hf_ratio:.3} ok={grain_ok}) static_fg(max_err={st_max_err:.6} ok={static_fg_ok})",
+            if optb_pass { "pass" } else { "FAIL" }
+        );
+        report.insert(
+            "option_b_snap".into(),
+            json!({
+                "stroke_ok": stroke_ok,
+                "mae_neutral": mae_neutral,
+                "mae_snap": mae_snap,
+                "peak_neutral": peak_neutral,
+                "peak_snap": peak_snap,
+                "scale203_err": scale203_err,
+                "grain_ok": grain_ok,
+                "grain_mae": g_mae,
+                "grain_changed_pct": g_changed_pct,
+                "grain_hf_ratio": g_hf_ratio,
+                "static_fg_ok": static_fg_ok,
+                "static_fg_max_err": st_max_err,
+                "pass": optb_pass,
+            }),
+        );
+    }
+
     let findings = FINDINGS.load(Ordering::Relaxed);
     if gpu.debug.is_some() {
         println!("validation findings: {findings}");
