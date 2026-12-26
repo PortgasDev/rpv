@@ -45,7 +45,10 @@ MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and 
           'R2Sf',                                                  # R2S for 150k iterations with the rate falling twice: the full run of the pixel stage
           'R1JB',                                                    # R1L on target B (AnimeJaNai HD 2x, then the 2x2 mean) plus real 1080-line pairs: the 1080p pilot's pixel stage
           'R2K',                                                   # the larger 2x network (compact 64x16) for sources up to 576 lines, from scratch on R2S's recipe
-          'R2Kf')                                                  # R2K for 150k iterations with the rate falling twice (its 20k checkpoint is the pilot's point)
+          'R2Kf',                                                  # R2K for 150k iterations with the rate falling twice (its 20k checkpoint is the pilot's point)
+          'F1P', 'F1G',                                            # film 1x (compact 24x6): pixel+HF+temporal, then R3GAN+ycc_dunet judge stage
+          'R2S2p', 'R2S2g',                                        # 480p anime 2x (compact 32x8): fixed bf16/grad_clip/HF/temporal recipe + hinge/ycc_dunet
+          'R2K2p', 'R2K2g')                                        # 480p anime SD (compact 64x16): same fixed recipe for Restore2xAnimeSd
 
 
 def main_checkout():

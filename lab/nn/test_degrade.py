@@ -66,5 +66,45 @@ class ChromaSiting(unittest.TestCase):
         self.assertGreater(abs(edge_after(vf) - EXPECTED), 0.05)
 
 
+class Mpeg2Recipe(unittest.TestCase):
+    def test_draw_recipe_mpeg2_opt_in(self):
+        import random
+        rng_default = random.Random(42)
+        for _ in range(200):
+            r = degrade.draw_recipe(rng_default, "1x")
+            self.assertNotEqual(r["codec"], "mpeg2")
+            self.assertNotEqual(r["codec2"], "mpeg2")
+        rng_mpeg2 = random.Random(42)
+        seen_mpeg2 = False
+        for _ in range(200):
+            r = degrade.draw_recipe(rng_mpeg2, "1x", include_mpeg2=True)
+            for idx, codec in enumerate([r["codec"]] + ([r["codec2"]] if r["twice"] else [])):
+                if codec == "mpeg2":
+                    seen_mpeg2 = True
+                    self.assertTrue(4 <= r["crf"][idx] <= 14, r)
+        self.assertTrue(seen_mpeg2)
+
+    def test_mpeg2_encode_decode_roundtrip_1x_and_2x_chroma(self):
+        y = np.full((H, W), 128, np.uint8)
+        u = np.full((H // 2, W // 2), 60, np.uint8)
+        u[:, C0:] = 200
+        v = np.full((H // 2, W // 2), 128, np.uint8)
+        frame = np.concatenate([y.ravel(), u.ravel(), v.ravel()])
+        frames = np.stack([frame] * 6)
+        r1 = {"codec": "mpeg2", "twice": False, "crf": [6], "codec2": None}
+        out1, w1, h1 = degrade.encode_decode(frames, W, H, "24", r1)
+        self.assertEqual((out1.shape, w1, h1), (frames.shape, W, H))
+        vf = degrade.downscale_filter(recipe(down_filter="bicubic"), W, H)
+        r2 = {"codec": "mpeg2", "twice": False, "crf": [6], "codec2": None}
+        out2, w2, h2 = degrade.encode_decode(frames, W, H, "24", r2, vf=vf)
+        self.assertEqual((len(out2), w2, h2), (len(frames), W // 2, H // 2))
+        _, lu, _ = degrade.planes(out2[2], w2, h2)
+        up = degrade.upsample_chroma(lu)[H // 4]
+        grad = np.diff(up)
+        xs = np.arange(len(grad)) + 0.5
+        centroid = float((grad * xs).sum() / grad.sum())
+        self.assertLess(abs(centroid - EXPECTED), 0.15)
+
+
 if __name__ == "__main__":
     unittest.main()

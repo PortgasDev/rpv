@@ -1,0 +1,70 @@
+# R2K2p: pixel stage of the fixed 2x 480p-576p anime recipe (compact_qat 64x16, from scratch).
+# Same fixed recipe as R2S2p.yml on the real-sd576 mix used by R2K.yml.
+name: rpv-R2K2p
+scale: 2
+use_amp: true
+amp_bf16: true
+use_channels_last: true
+fast_matmul: false
+use_compile: false
+num_gpu: auto
+manual_seed: 1024
+
+datasets:
+  train:
+    name: anime-full-janai
+    type: temporalpairedimagedataset
+    dataroot_gt: [/media/SSD/IA/rpv-nn/anime/full-janai/tjsd-light, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-medium, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-current, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd]
+    dataroot_lq: [/media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-light, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-medium, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-current, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq]
+    lq_size: 96
+    use_hflip: true
+    use_rot: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 16
+    accum_iter: 1
+
+network_g:
+  type: compact_qat
+  num_feat: 64
+  num_conv: 16
+
+path:
+  param_key_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  ema_power: 0.75
+  grad_clip: true
+  grad_clip_max_norm: 2.0
+  optim_g:
+    type: AdamW
+    lr: !!float 2e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 80000]
+    gamma: 0.5
+  total_iter: 20000
+  warmup_iter: -1
+  losses:
+    - type: flatweightedcharbonnierloss
+      loss_weight: 1.0
+      flat_gain: 1.0
+    - type: mssimloss
+      loss_weight: 0.1
+      test_y_channel: false
+    - type: ycchighfreqloss
+      loss_weight: 0.2
+      flat_gain: 1.0
+    - type: ycctemporalloss
+      loss_weight: 0.2
+      flat_gain: 1.0
+
+logger:
+  print_freq: 50
+  save_checkpoint_freq: 1000
+  save_checkpoint_format: safetensors
+  use_tb_logger: true

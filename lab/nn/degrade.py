@@ -23,7 +23,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-FFMPEG = "/home/linuxbrew/.linuxbrew/bin/ffmpeg"
+FFMPEG = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+FFPROBE = shutil.which("ffprobe") or "/usr/bin/ffprobe"
 TILE = 512
 ALIGN_PSNR = {"1x": 30.0, "2x": 22.0}
 
@@ -86,11 +87,29 @@ def save_png(path, ycc):
     assert cv2.imwrite(str(path), np.ascontiguousarray(ycc[..., ::-1]), [cv2.IMWRITE_PNG_COMPRESSION, 3])
 
 
-def draw_recipe(rng, kind):
-    recipe = {"codec": rng.choice(["x264", "x264", "x265"]), "twice": rng.random() < 0.3}
-    lo, hi = (20, 32) if recipe["codec"] == "x264" else (22, 34)
-    recipe["crf"] = [rng.randint(lo, hi) for _ in range(2 if recipe["twice"] else 1)]
-    recipe["codec2"] = rng.choice(["x264", "x265"]) if recipe["twice"] else None
+def draw_recipe(rng, kind, include_mpeg2=False):
+    if include_mpeg2:
+        recipe = {"codec": rng.choice(["x264", "x264", "x265", "mpeg2"]), "twice": rng.random() < 0.3}
+    else:
+        recipe = {"codec": rng.choice(["x264", "x264", "x265"]), "twice": rng.random() < 0.3}
+    def crf_for(codec):
+        if codec == "x264":
+            return rng.randint(20, 32)
+        if codec == "x265":
+            return rng.randint(22, 34)
+        return rng.randint(4, 14)
+    recipe["codec2"] = (
+        rng.choice(["x264", "x265", "mpeg2"] if include_mpeg2 else ["x264", "x265"])
+        if recipe["twice"]
+        else None
+    )
+    if include_mpeg2:
+        recipe["crf"] = [crf_for(recipe["codec"])]
+        if recipe["twice"]:
+            recipe["crf"].append(crf_for(recipe["codec2"]))
+    else:
+        lo, hi = (20, 32) if recipe["codec"] == "x264" else (22, 34)
+        recipe["crf"] = [rng.randint(lo, hi) for _ in range(2 if recipe["twice"] else 1)]
     if kind == "2x":
         recipe["fake_hd"] = rng.random() < 0.25
         recipe["fake_hd_height"] = rng.choice([480, 540, 600, 720])
@@ -105,7 +124,8 @@ def encode_decode(frames, w, h, fps, recipe, vf=None, keep=None):
     """Encode raw yuv420p frames (optionally filtered), decode them back. Returns (n, size) array.
 
     keep: path where a copy of the final encoded file is left (for reading its quantizers)."""
-    with tempfile.TemporaryDirectory(dir="/media/SSD/IA/rpv-nn") as tmp:
+    tmp_root = "/media/SSD/IA/rpv-nn" if Path("/media/SSD/IA/rpv-nn").is_dir() else None
+    with tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
         data = frames.tobytes()
         src_w, src_h = w, h
         steps = [(recipe["codec"], recipe["crf"][0])]
@@ -116,11 +136,14 @@ def encode_decode(frames, w, h, fps, recipe, vf=None, keep=None):
             out = Path(tmp) / f"enc{i}.mkv"
             filters = vf if (i == 0 and vf) else None
             args = [FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p",
-                    "-s", f"{src_w}x{src_h}", "-r", fps, "-i", "-"]
+                    "-s", f"{src_w}x{src_h}", "-r", str(fps), "-i", "-"]
             if filters:
                 args += ["-vf", filters]
             if codec == "x264":
                 args += ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-threads", "4"]
+            elif codec == "mpeg2":
+                args += ["-c:v", "mpeg2video", "-q:v", str(crf), "-qmin", "2", "-qmax", "31", "-bf", "2",
+                         "-threads", "4"]
             else:
                 args += ["-c:v", "libx265", "-preset", "fast", "-crf", str(crf),
                          "-x265-params", "frame-threads=2:pools=4:log-level=error"]
@@ -129,10 +152,10 @@ def encode_decode(frames, w, h, fps, recipe, vf=None, keep=None):
             dec = [FFMPEG, "-v", "error", "-i", str(out), "-fps_mode", "passthrough",
                    "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
             data = subprocess.run(dec, capture_output=True, check=True).stdout
-            probe = subprocess.run(["/home/linuxbrew/.linuxbrew/bin/ffprobe", "-v", "error", "-select_streams",
+            probe = subprocess.run([FFPROBE, "-v", "error", "-select_streams",
                                     "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
                                     str(out)], capture_output=True, text=True, check=True).stdout
-            out_w, out_h = (int(v) for v in probe.strip().split(","))
+            out_w, out_h = (int(v) for v in probe.strip().split(",")[:2])
             src_w, src_h = out_w, out_h
         if keep:
             shutil.copyfile(out, keep)
@@ -196,12 +219,22 @@ def tile_score(y):
 
 
 def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_frame=4, max_tiles=110, bit_depth=8,
-                 only=None):
+                 only=None, include_mpeg2=False, temporal_pairs=False):
     """Cut tiles for one clip. Returns the clip record, or a rejection record (tiles == []).
 
     only="lq2x" re-cuts just the 2x degraded tiles into out_root/lq2x (same random stream, so the same tiles):
-    hr and lq1x are neither encoded nor written."""
-    kinds = ("2x",) if only == "lq2x" else ("1x", "2x")
+    hr and lq1x are neither encoded nor written.
+    only="1x" encodes and writes only hr and lq1x (skips 2x).
+    temporal_pairs=True also emits consecutive (i + 1, x, y) tiles for each kept pick."""
+    if only == "lq2x":
+        kinds = ("2x",)
+        out_kinds = ("lq2x",)
+    elif only == "1x":
+        kinds = ("1x",)
+        out_kinds = ("hr", "lq1x")
+    else:
+        kinds = ("1x", "2x")
+        out_kinds = ("hr", "lq1x", "lq2x")
     rng = random.Random(seed)
     target = read_clip(src, start, frames, w, h, fps, bit_depth)
     n = len(target)
@@ -211,7 +244,7 @@ def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_fra
         return record
     lq = {}
     for kind in ("1x", "2x"):
-        recipe = draw_recipe(rng, kind)   # always drawn: keeps the random stream identical to a full run
+        recipe = draw_recipe(rng, kind, include_mpeg2=include_mpeg2)   # always drawn: keeps the random stream identical to a full run
         if kind not in kinds:
             continue
         vf = downscale_filter(recipe, w, h) if kind == "2x" else None
@@ -264,25 +297,50 @@ def process_clip(clip_id, src, start, frames, w, h, fps, out_root, seed, per_fra
         picks += [(i, x, y) for x, y in chosen]
     if len(picks) > max_tiles:
         picks = sorted(rng.sample(picks, max_tiles))
-    outdir = {k: Path(out_root) / k for k in (("lq2x",) if only == "lq2x" else ("hr", "lq1x", "lq2x"))}
+    if temporal_pairs:
+        expanded = []
+        seen = set()
+        for i, x, y in picks:
+            for j in (i, i + 1):
+                if j < n - 1 and (j, x, y) not in seen:
+                    seen.add((j, x, y))
+                    expanded.append((j, x, y))
+        picks = sorted(expanded)
+    outdir = {k: Path(out_root) / k for k in out_kinds}
     for d in outdir.values():
         d.mkdir(parents=True, exist_ok=True)
     cache = {}
     for i, x, y in picks:
         if i not in cache:
-            cache = {i: (None, None, ycc444(lq["2x"][0][i], w // 2, h // 2)) if only == "lq2x" else
-                     (ycc444(target[i], w, h), ycc444(lq["1x"][0][i], w, h), ycc444(lq["2x"][0][i], w // 2, h // 2))}
+            if only == "lq2x":
+                entry = (None, None, ycc444(lq["2x"][0][i], w // 2, h // 2))
+            elif only == "1x":
+                entry = (ycc444(target[i], w, h), ycc444(lq["1x"][0][i], w, h), None)
+            else:
+                entry = (ycc444(target[i], w, h), ycc444(lq["1x"][0][i], w, h), ycc444(lq["2x"][0][i], w // 2, h // 2))
+            cache[i] = entry
         hr, lq1, lq2 = cache[i]
         name = f"{clip_id}_f{i:04d}_{x:04d}_{y:04d}.png"
-        if only != "lq2x":
+        if "hr" in outdir:
             save_png(outdir["hr"] / name, hr[y:y + TILE, x:x + TILE])
             save_png(outdir["lq1x"] / name, lq1[y:y + TILE, x:x + TILE])
-        save_png(outdir["lq2x"] / name, lq2[y // 2:y // 2 + TILE // 2, x // 2:x // 2 + TILE // 2])
+        if "lq2x" in outdir:
+            save_png(outdir["lq2x"] / name, lq2[y // 2:y // 2 + TILE // 2, x // 2:x // 2 + TILE // 2])
         record["tiles"].append(name)
     record["bytes"] = sum((outdir[k] / t).stat().st_size for k in outdir for t in record["tiles"])
-    if only != "lq2x":
+    if only is None:
         record["sha256"] = clip_digest(out_root, record["tiles"])
+    elif only == "1x":
+        record["sha256"] = clip_digest_kinds(out_root, record["tiles"], out_kinds)
     return record
+
+
+def clip_digest_kinds(out_root, tiles, kinds, roots=None):
+    digest = hashlib.sha256()
+    for name in sorted(tiles):
+        for kind in kinds:
+            digest.update(((roots or {}).get(kind) or Path(out_root) / kind).joinpath(name).read_bytes())
+    return digest.hexdigest()
 
 
 def clip_digest(out_root, tiles, roots=None):

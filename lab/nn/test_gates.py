@@ -87,6 +87,31 @@ class Targets(unittest.TestCase):
         janai = gates.DATA / "full-janai"
         self.assertEqual(self.measured("t1b"), [janai / "t1b", janai / "t1b/a.png", gates.DATA / "lq1x/a.png"])
 
+    def test_the_film_1x_set_pairs_film_val_folders(self):
+        self.assertEqual(
+            self.measured("film1x"),
+            [gates.FILM_DATA / "hr", gates.FILM_DATA / "hr/a.png", gates.FILM_DATA / "lq1x/a.png"],
+        )
+
+    def test_film_1x_verdicts_check_texture_bounds_and_chroma(self):
+        def film_result(ratio=0.95, worst_chroma=0.4):
+            return dict(
+                targets=gates.FILM_1X,
+                tiles=dict(film1x=dict(ratio=ratio, worst_band=0.2, worst_chroma=worst_chroma)),
+                flicker=dict(shots=dict(a=dict(output=1.0)), baseline=dict(a=dict(output=1.0))),
+                cost=dict(parameters=78681, installed_parameters=78681, same_structure=True),
+            )
+
+        self.assertEqual(gates.FILM_TEXTURE, (0.92, 1.05))
+        self.assertEqual(
+            gates.verdicts(film_result(ratio=0.92, worst_chroma=0.5)),
+            dict(texture=True, level=True, flicker=True, cost=True, chroma=True),
+        )
+        self.assertFalse(gates.verdicts(film_result(ratio=0.91))["texture"])
+        self.assertFalse(gates.verdicts(film_result(ratio=1.06))["texture"])
+        self.assertFalse(gates.verdicts(film_result(worst_chroma=0.51))["chroma"])
+        self.assertFalse(gates.verdicts(film_result(worst_chroma=None))["chroma"])
+
     def test_a_1x_network_is_measured_on_the_input_grid(self):
         rng = np.random.default_rng(2)
         frames = np.full((5, 40, 48, 3), 120, np.float32)
