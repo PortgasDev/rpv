@@ -889,12 +889,42 @@ impl Gpu {
         self.safe_mode < 2 && self.decode_context.is_some() && self.quality_float_ok
     }
 
-    pub(super) fn with_pipeline_cache<T>(&self, f: impl FnOnce(vk::PipelineCache) -> T) -> T {
-        let guard = self
-            .pipeline_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        f(*guard)
+    /// Runs pipeline creation against a private temporary `VkPipelineCache` seeded from the
+    /// shared cache so shader compilation never holds `self.pipeline_cache`'s write lock.
+    pub(super) fn with_temp_pipeline_cache<T>(&self, f: impl FnOnce(vk::PipelineCache) -> T) -> T {
+        let seed = {
+            let guard = self
+                .pipeline_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == vk::PipelineCache::null() {
+                None
+            } else {
+                unsafe { self.device.get_pipeline_cache_data(*guard) }.ok()
+            }
+        }
+        .unwrap_or_default();
+        let ci = if seed.is_empty() {
+            vk::PipelineCacheCreateInfo::default()
+        } else {
+            vk::PipelineCacheCreateInfo::default().initial_data(&seed)
+        };
+        let temp = unsafe { self.device.create_pipeline_cache(&ci, None) }
+            .unwrap_or(vk::PipelineCache::null());
+        let out = f(temp);
+        if temp != vk::PipelineCache::null() {
+            {
+                let guard = self
+                    .pipeline_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard != vk::PipelineCache::null() {
+                    let _ = unsafe { self.device.merge_pipeline_caches(*guard, &[temp]) };
+                }
+            }
+            unsafe { self.device.destroy_pipeline_cache(temp, None) };
+        }
+        out
     }
 
     pub(super) fn save_pipeline_cache(&self) {
@@ -906,6 +936,18 @@ impl Gpu {
                 path,
             );
         }
+    }
+
+    pub(super) fn try_save_pipeline_cache(&self) -> bool {
+        let Some(path) = &self.pipeline_cache_path else {
+            return false;
+        };
+        rpv::pipeline_cache::try_save(
+            &self.device,
+            &self.pipeline_cache,
+            self.pipeline_cache_key,
+            path,
+        )
     }
 
     pub fn video_context(&self) -> Option<&std::sync::Arc<rpv_vkvideo::DeviceContext>> {
@@ -2136,10 +2178,7 @@ impl Drop for Gpu {
                 std::mem::forget(self.quality_neural.prepared.take());
                 std::mem::forget(self.quality_neural.slices.take());
                 std::mem::forget(self.profile.take());
-                std::mem::forget(std::mem::replace(
-                    &mut self.quality_neural.camera_rife,
-                    Default::default(),
-                ));
+                std::mem::forget(std::mem::take(&mut self.quality_neural.camera_rife));
                 std::mem::forget(self.quality_neural.nn_bank.take());
                 std::mem::forget(std::mem::take(&mut self.quality_neural.shader_cache));
                 std::mem::forget(self.quality_neural.quality_shader_job.take());

@@ -288,6 +288,43 @@ pub fn save(
     }
 }
 
+fn try_with_cache_handle<T>(
+    cache_lock: &RwLock<vk::PipelineCache>,
+    f: impl FnOnce(vk::PipelineCache) -> T,
+) -> Option<T> {
+    let guard = cache_lock.try_write().ok()?;
+    let handle = *guard;
+    if handle == vk::PipelineCache::null() {
+        return None;
+    }
+    Some(f(handle))
+}
+
+/// Non-blocking variant of [`save`] for bounded fast-exit paths: skips immediately if another
+/// thread currently holds `cache_lock`.
+pub fn try_save(
+    device: &ash::Device,
+    cache_lock: &RwLock<vk::PipelineCache>,
+    key: CacheKey,
+    path: &Path,
+) -> bool {
+    let Some(data) = try_with_cache_handle(cache_lock, |handle| unsafe {
+        device.get_pipeline_cache_data(handle)
+    }) else {
+        return false;
+    };
+    match data {
+        Ok(bytes) => match save_preserving_larger(path, key, &bytes) {
+            Ok(saved) => saved,
+            Err(e) => {
+                eprintln!("rpv: pipeline cache save failed ({}): {e}", path.display());
+                false
+            }
+        },
+        Err(_) => false,
+    }
+}
+
 /// Destroys the pipeline cache under a write lock, swapping in `VK_NULL_HANDLE` first.
 pub fn destroy(device: &ash::Device, cache_lock: &RwLock<vk::PipelineCache>) {
     let handle = {
@@ -422,5 +459,22 @@ mod tests {
         assert_eq!(load_bytes(&path, new_driver), small);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_save_returns_false_when_cache_lock_is_contended() {
+        use ash::vk::Handle;
+
+        let null_lock = RwLock::new(vk::PipelineCache::null());
+        assert!(try_with_cache_handle(&null_lock, |h| h).is_none());
+
+        let live_lock = RwLock::new(vk::PipelineCache::from_raw(1));
+        let guard = live_lock.write().unwrap();
+        assert!(try_with_cache_handle(&live_lock, |h| h).is_none());
+        drop(guard);
+        assert_eq!(
+            try_with_cache_handle(&live_lock, |h| h.as_raw()),
+            Some(1)
+        );
     }
 }

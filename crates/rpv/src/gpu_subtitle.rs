@@ -302,11 +302,9 @@ impl Gpu {
             Some(i) => s.spare.swap_remove(i).1,
             None => {
                 let layout = s.layout;
-                let guard = self
-                    .pipeline_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                pipeline(&self.device, *guard, layout, linear, wanted)?
+                self.with_temp_pipeline_cache(|cache| {
+                    pipeline(&self.device, cache, layout, linear, wanted)
+                })?
             }
         };
         let s = self.subtitles.as_mut().unwrap();
@@ -404,7 +402,7 @@ impl Gpu {
             out.sets.copy_from_slice(&allocated);
             // Storage and staging buffers stay unallocated (0 B) until the first subtitle frame
             // arrives, then grow geometrically from 4 MiB up to `LIMIT` (128 MiB).
-            self.with_pipeline_cache(|cache| -> Res<()> {
+            self.with_temp_pipeline_cache(|cache| -> Res<()> {
                 let linear = self.uses_linear_overlay();
                 out.pipeline = pipeline(&self.device, cache, out.layout, linear, out.format)?;
                 // Prebuilt here, before the media clock: turning the 2x network on or off flips the

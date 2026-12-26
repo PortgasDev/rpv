@@ -573,6 +573,7 @@ struct App {
     startup_frames: u8,
     startup_crash_escalation: Option<u8>,
     thumbnail_save: ThumbnailWorker,
+    exit_requested_at: Option<Instant>,
     checkpoint: Checkpoint,
     opened_at: Option<Instant>,
     stable_seek_us: Option<i64>,
@@ -1571,6 +1572,7 @@ fn should_sleep_idle(
 impl App {
     fn fail(&mut self, el: &ActiveEventLoop, e: impl std::fmt::Display) {
         self.error = Some(e.to_string());
+        self.exit_requested_at.get_or_insert_with(Instant::now);
         el.exit();
     }
 
@@ -1919,7 +1921,10 @@ impl App {
                     }
                 }
             }
-            Action::Close => el.exit(),
+            Action::Close => {
+                self.exit_requested_at.get_or_insert_with(Instant::now);
+                el.exit();
+            }
             Action::Section(i) => self.ui.open_section(i),
             Action::UpdateCheck => self.updater.check_now(),
             Action::UpdateApply => self.updater.start_install(),
@@ -2266,6 +2271,7 @@ impl App {
                 None
             }
             KeyAction::Quit => {
+                self.exit_requested_at.get_or_insert_with(Instant::now);
                 el.exit();
                 None
             }
@@ -3899,7 +3905,10 @@ impl App {
                 // The countdown screen stands alone, and Esc goes to it.
                 self.ui.panel = rpv::ui::Panel::None;
             }
-            EndStep::Close => el.exit(),
+            EndStep::Close => {
+                self.exit_requested_at.get_or_insert_with(Instant::now);
+                el.exit();
+            }
         }
     }
     /// Opens the file the countdown names, now.
@@ -5275,6 +5284,7 @@ impl App {
                                     source.identity(),
                                     gpu.neural_counts(),
                                 );
+                                self.exit_requested_at.get_or_insert_with(Instant::now);
                                 el.exit();
                             }
                             Err(e) => return self.fail(el, e),
@@ -5729,6 +5739,7 @@ impl App {
         }
         let started = *self.started.get_or_insert_with(Instant::now);
         if self.opts.duration.is_some_and(|d| started.elapsed() >= d) {
+            self.exit_requested_at.get_or_insert_with(Instant::now);
             el.exit();
         }
     }
@@ -6401,7 +6412,10 @@ impl ApplicationHandler for App {
         // Any event may change what the screen shows: the next frame draws at once.
         self.woken |= !matches!(event, WindowEvent::RedrawRequested);
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => {
+                self.exit_requested_at.get_or_insert_with(Instant::now);
+                el.exit();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32, position.y as f32);
                 let now = Instant::now();
@@ -6889,10 +6903,12 @@ impl ApplicationHandler for App {
                 }
                 rpv::update::Event::ReadyToRelaunch(path) => {
                     self.relaunch_on_exit = Some(path);
+                    self.exit_requested_at.get_or_insert_with(Instant::now);
                     el.exit();
                     return;
                 }
                 rpv::update::Event::ReadyToExit => {
+                    self.exit_requested_at.get_or_insert_with(Instant::now);
                     el.exit();
                     return;
                 }
@@ -7468,6 +7484,7 @@ fn main() -> ExitCode {
         startup_frames: 0,
         startup_crash_escalation: None,
         thumbnail_save: ThumbnailWorker::default(),
+        exit_requested_at: None,
         checkpoint: Checkpoint::default(),
         opened_at,
         stable_seek_us: None,
@@ -7509,6 +7526,8 @@ fn main() -> ExitCode {
     if app.opts.ui_test.is_none() && app.home.is_none() {
         app.save_position();
     }
+    // Wait for any thumbnail worker spawned by `save_position` so fast exit never leaves `.tmp`.
+    app.thumbnail_save.join();
     if app.opts.log_timing.is_some() {
         eprintln!(
             "rpv: selection_reanchors={} pace_reanchors={} pace_late={}",
@@ -7580,11 +7599,33 @@ fn main() -> ExitCode {
             .as_ref()
             .is_some_and(gpu::Gpu::has_compiling_workers);
     let has_error = result.is_err() || app.error.is_some() || flushed.is_err();
-    if should_fast_exit(workers_stuck, app.relaunch_on_exit.is_some(), has_error) {
+    let fast_exit = should_fast_exit(workers_stuck, app.relaunch_on_exit.is_some(), has_error);
+    let log_exit_ms = std::env::var_os("RPV_LOG_EXIT_MS").is_some();
+    let exit_origin = app.exit_requested_at.unwrap_or(exit_started);
+    if fast_exit {
+        let cache_saved = app
+            .gpu
+            .as_ref()
+            .is_some_and(gpu::Gpu::try_save_pipeline_cache);
+        if log_exit_ms {
+            eprintln!(
+                "rpv: exit_ms={:.2} workers_stuck={workers_stuck} fast_exit=true cache_saved={cache_saved}",
+                exit_origin.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
         fast_exit_process(0);
     }
     app.interp.release();
     app.gpu = None; // drain the GPU before the window goes away
+    if log_exit_ms {
+        eprintln!(
+            "rpv: exit_ms={:.2} workers_stuck={workers_stuck} fast_exit=false",
+            exit_origin.elapsed().as_secs_f64() * 1e3
+        );
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+    }
     if let Some(path) = app.relaunch_on_exit.take()
         && let Err(e) = rpv::update::relaunch_appimage(&path)
     {
@@ -7618,6 +7659,7 @@ fn fast_exit_process(code: i32) -> ! {
     }
     #[cfg(windows)]
     unsafe {
+        #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetCurrentProcess() -> isize;
             fn TerminateProcess(handle: isize, exit_code: u32) -> i32;

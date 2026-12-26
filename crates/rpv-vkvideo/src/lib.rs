@@ -562,14 +562,6 @@ impl DeviceContext {
         self
     }
 
-    pub(crate) fn pipeline_cache_write(
-        &self,
-    ) -> Option<std::sync::RwLockWriteGuard<'_, vk::PipelineCache>> {
-        self.pipeline_cache
-            .as_ref()
-            .map(|c| c.write().unwrap_or_else(|e| e.into_inner()))
-    }
-
     pub fn device_name(&self) -> String {
         let props = unsafe { self.instance.get_physical_device_properties(self.pdev) };
         unsafe { CStr::from_ptr(props.device_name.as_ptr()) }

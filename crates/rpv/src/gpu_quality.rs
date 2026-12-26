@@ -927,11 +927,12 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
     let mut device_ok = None;
     if r.check_device {
         let checked = rpv_nn::Plan::probe(&*owner).and_then(|()| {
-            rpv_nn::Plan::self_test(
+            rpv_nn::Plan::self_test_cancellable(
                 owner.clone(),
                 r.queue,
                 r.queue_family,
                 rpv_nn::Precision::Int8,
+                Some(stop),
             )
             .map(|_| ())
         });
@@ -4795,11 +4796,6 @@ impl Gpu {
         let was_enabled = self.quality_enabled;
         let old_neural = self.quality_options.neural;
         let old_edge = self.quality_options.edge_upscale;
-        let old_deband = self.quality_options.deband;
-        let old_clean = self.quality_options.clean;
-        let old_dering = self.quality_options.dering;
-        let old_denoise = self.quality_options.denoise;
-        let old_chroma_guided = self.quality_options.chroma_guided;
 
         if was_enabled && new_enabled && self.quality_neural.paired.is_none() {
             // Presentation and slice slots retain the restoration graphs; the decode and
@@ -4833,17 +4829,10 @@ impl Gpu {
         self.quality_off = new_off;
         self.quality_options = rpv::image_quality::Options { target, ..opts };
 
-        // Preserve the live graph when staying on the float path without changing shader options;
-        // `draw_quality` reuses it if `Settings` match and rebuilds automatically if not.
+        // Preserve the live graph when staying on the float path; runtime preset switches keep
+        // rendering on the current graph while the new shaders compile on the background worker.
         let keep_quality = was_enabled
             && new_enabled
-            && old_neural == opts.neural
-            && old_edge == opts.edge_upscale
-            && old_deband == opts.deband
-            && old_clean == opts.clean
-            && old_dering == opts.dering
-            && old_denoise == opts.denoise
-            && old_chroma_guided == opts.chroma_guided
             && self.quality_neural.paired.is_none()
             && self.quality.is_some();
         if let Some(q) = self.quality.as_mut().filter(|_| keep_quality) {
@@ -5317,7 +5306,11 @@ impl Gpu {
         };
         Ok((key, wanted_net))
     }
-    pub(super) fn can_compile_quality_async(&self, settings: &Settings) -> bool {
+    pub(super) fn can_compile_quality_async(
+        &self,
+        settings: &Settings,
+        has_live_quality: bool,
+    ) -> bool {
         let cached_or_prepared = self
             .quality_neural
             .prepared
@@ -5325,13 +5318,15 @@ impl Gpu {
             .is_some_and(|s| s.settings() == settings)
             || self.quality_neural.has_cached_shaders(settings);
         let failed_same = self.quality_neural.quality_shader_failed.as_ref() == Some(settings);
+        let output_hdr = self.output_hdr()
+            || matches!(
+                self.surface_state.config.target.transfer,
+                rpv_image::OutputTransfer::H273(16 | 18)
+            );
         should_compile_quality_async(
             self.decode_context.is_some(),
-            self.output_hdr()
-                || matches!(
-                    self.surface_state.config.target.transfer,
-                    rpv_image::OutputTransfer::H273(16 | 18)
-                ),
+            output_hdr,
+            has_live_quality,
             cached_or_prepared,
             failed_same,
             self.quality_sync_open || quality_sync_open_forced(),
@@ -5437,7 +5432,7 @@ impl Gpu {
             Frame::Cpu(frame) => image_quality::canonical_len(frame)?,
             Frame::Gpu(_) => 0,
         };
-        if self.can_compile_quality_async(&key.settings) {
+        if self.can_compile_quality_async(&key.settings, false) {
             self.start_quality_shader_job(key.settings.clone());
             let fast = self
                 .quality_neural
@@ -6495,7 +6490,7 @@ impl Gpu {
                 })
                 .map(Frame::Gpu);
             let source = restored.as_ref().unwrap_or(frame);
-            let (mut key, wanted_net, source_ns) = match self.prepare_quality_key(
+            let (mut key, mut wanted_net, source_ns) = match self.prepare_quality_key(
                 source,
                 key_overlay,
                 allow_gentle_cleanup,
@@ -6583,10 +6578,22 @@ impl Gpu {
                     }
                 }
             }
-            let replace = self
+            let mut replace = self
                 .quality
                 .as_ref()
                 .is_none_or(|q| key.requires_pipeline(q.pipeline.settings()));
+            if replace
+                && let Some(active) = self.quality.as_ref().map(|q| q.pipeline.settings().clone())
+                && quality_can_hold_frame(&active, &key.settings)
+                && self.can_compile_quality_async(&key.settings, true)
+            {
+                self.start_quality_shader_job(key.settings.clone());
+                key.settings = active;
+                if !key.settings.neural {
+                    wanted_net = None;
+                }
+                replace = false;
+            }
             let refresh_due = self
                 .quality
                 .as_ref()
@@ -6971,10 +6978,28 @@ impl Gpu {
                         }
                     }
                 }
-                let replace = self.quality.as_ref().is_none_or(|q| {
+                let mut replace = self.quality.as_ref().is_none_or(|q| {
                     base_a.requires_pipeline(q.pipeline.settings())
                         || base_b.requires_pipeline(q.pipeline.settings())
                 });
+                if replace
+                    && let Some(active) =
+                        self.quality.as_ref().map(|q| q.pipeline.settings().clone())
+                    && quality_can_hold_frame(&active, &base_a.settings)
+                    && quality_can_hold_frame(&active, &base_b.settings)
+                {
+                    let want_settings = if base_a.requires_pipeline(&active) {
+                        base_a.settings.clone()
+                    } else {
+                        base_b.settings.clone()
+                    };
+                    if self.can_compile_quality_async(&want_settings, true) {
+                        self.start_quality_shader_job(want_settings);
+                        base_a.settings = active.clone();
+                        base_b.settings = active;
+                        replace = false;
+                    }
+                }
                 if replace {
                     self.wait_pending_restore_finalize();
                     let (mut k, wanted_net, _) = match self.prepare_quality_key(
@@ -7139,14 +7164,31 @@ impl Gpu {
                         .as_ref()
                         .is_some_and(|q| key_m.requires_pipeline(q.pipeline.settings()))
                     {
-                        let upload_len = match Self::frame_upload_len(ep_frame) {
-                            Ok(n) => n,
-                            Err(e) => return self.quality_fallback(e, frame, overlay),
-                        };
-                        if let Err(e) = self.rebuild_quality_for(&mut key_m, wanted_m, upload_len) {
-                            return self.quality_fallback(e, frame, overlay);
+                        if let Some(active) =
+                            self.quality.as_ref().map(|q| q.pipeline.settings().clone())
+                            && quality_can_hold_frame(&active, &key_m.settings)
+                            && self.can_compile_quality_async(&key_m.settings, true)
+                        {
+                            self.start_quality_shader_job(key_m.settings.clone());
+                            key_m.settings = active;
+                        } else {
+                            let upload_len = match Self::frame_upload_len(ep_frame) {
+                                Ok(n) => n,
+                                Err(e) => return self.quality_fallback(e, frame, overlay),
+                            };
+                            if let Err(e) =
+                                self.rebuild_quality_for(&mut key_m, wanted_m, upload_len)
+                            {
+                                return self.quality_fallback(e, frame, overlay);
+                            }
+                            return self.draw_quality(
+                                frame,
+                                None,
+                                overlay,
+                                allow_gentle_cleanup,
+                                hold,
+                            );
                         }
-                        return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
                     }
                     let (ad, uploaded, gpu_wait) = match self.prepare_restore_endpoint(
                         ep_frame,
@@ -7480,10 +7522,29 @@ impl Gpu {
                 }
             }
         }
-        let replace = self.quality.as_ref().is_none_or(|q| {
+        let mut replace = self.quality.as_ref().is_none_or(|q| {
             base_a.requires_pipeline(q.pipeline.settings())
                 || (far && base_b.requires_pipeline(q.pipeline.settings()))
         });
+        if replace
+            && let Some(active) = self.quality.as_ref().map(|q| q.pipeline.settings().clone())
+            && quality_can_hold_frame(&active, &base_a.settings)
+            && (!far || quality_can_hold_frame(&active, &base_b.settings))
+        {
+            let want_settings = if base_a.requires_pipeline(&active) {
+                base_a.settings.clone()
+            } else {
+                base_b.settings.clone()
+            };
+            if self.can_compile_quality_async(&want_settings, true) {
+                self.start_quality_shader_job(want_settings);
+                base_a.settings = active.clone();
+                if far {
+                    base_b.settings = active;
+                }
+                replace = false;
+            }
+        }
         if replace {
             let (mut k, wanted_net, _) = match self.prepare_quality_key(
                 &ep_a_frame,
@@ -7664,15 +7725,23 @@ impl Gpu {
                 .as_ref()
                 .is_some_and(|q| key_m.requires_pipeline(q.pipeline.settings()))
             {
-                // Rebuild edge case (rare mid-pair setting change): fall back to synchronous frame.
-                let upload_len = match Self::frame_upload_len(&ep_frame) {
-                    Ok(n) => n,
-                    Err(e) => return self.quality_fallback(e, frame, overlay),
-                };
-                if let Err(e) = self.rebuild_quality_for(&mut key_m, wanted_m, upload_len) {
-                    return self.quality_fallback(e, frame, overlay);
+                if let Some(active) = self.quality.as_ref().map(|q| q.pipeline.settings().clone())
+                    && quality_can_hold_frame(&active, &key_m.settings)
+                    && self.can_compile_quality_async(&key_m.settings, true)
+                {
+                    self.start_quality_shader_job(key_m.settings.clone());
+                    key_m.settings = active;
+                } else {
+                    // Rebuild edge case (rare mid-pair setting change): fall back to synchronous frame.
+                    let upload_len = match Self::frame_upload_len(&ep_frame) {
+                        Ok(n) => n,
+                        Err(e) => return self.quality_fallback(e, frame, overlay),
+                    };
+                    if let Err(e) = self.rebuild_quality_for(&mut key_m, wanted_m, upload_len) {
+                        return self.quality_fallback(e, frame, overlay);
+                    }
+                    return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
                 }
-                return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
             }
             let (ad, uploaded, gpu_wait) = match self.prepare_restore_endpoint(
                 &ep_frame,
@@ -8071,14 +8140,34 @@ fn quality_sync_open_forced() -> bool {
         || std::env::var_os("RPV_RIFE2X_DUMP").is_some()
 }
 
+/// Whether an already-live `Quality` graph can safely draw `wanted` frames while `wanted`'s
+/// shaders compile in the background (preventing freezes or raw `VideoGpu` flashes on preset
+/// switches).
+pub(super) fn quality_can_hold_frame(active: &Settings, wanted: &Settings) -> bool {
+    active.source == wanted.source
+        && active.output == wanted.output
+        && active.canvas == wanted.canvas
+        && active.target == wanted.target
+        && active.color == wanted.color
+        && active.origin == wanted.origin
+        && active.linear_fp16 == wanted.linear_fp16
+}
+
 fn should_compile_quality_async(
     has_ctx: bool,
-    target_is_hdr: bool,
+    output_hdr: bool,
+    has_live_quality: bool,
     cached_or_prepared: bool,
     failed_same: bool,
     sync_forced: bool,
 ) -> bool {
-    has_ctx && !target_is_hdr && !cached_or_prepared && !failed_same && !sync_forced
+    if !has_ctx || cached_or_prepared || failed_same || sync_forced {
+        return false;
+    }
+    if output_hdr {
+        return has_live_quality;
+    }
+    true
 }
 
 fn next_oom_step(has_paired: bool, has_neural: bool) -> OomStep {
@@ -9218,11 +9307,83 @@ mod progressive_open_tests {
 
     #[test]
     fn progressive_async_compile_gates_hdr_cache_failure_and_sync_override() {
-        assert!(should_compile_quality_async(true, false, false, false, false));
-        assert!(!should_compile_quality_async(false, false, false, false, false));
-        assert!(!should_compile_quality_async(true, true, false, false, false));
-        assert!(!should_compile_quality_async(true, false, true, false, false));
-        assert!(!should_compile_quality_async(true, false, false, true, false));
-        assert!(!should_compile_quality_async(true, false, false, false, true));
+        // SDR cold open and live switch compile asynchronously.
+        assert!(should_compile_quality_async(true, false, false, false, false, false));
+        assert!(should_compile_quality_async(true, false, true, false, false, false));
+        // HDR10 cold open stays synchronous, while live HDR10 preset switch compiles async.
+        assert!(!should_compile_quality_async(true, true, false, false, false, false));
+        assert!(should_compile_quality_async(true, true, true, false, false, false));
+        // Missing context, cached shaders, previous failure, and sync override disable async.
+        assert!(!should_compile_quality_async(false, false, false, false, false, false));
+        assert!(!should_compile_quality_async(true, false, false, true, false, false));
+        assert!(!should_compile_quality_async(true, false, false, false, true, false));
+        assert!(!should_compile_quality_async(true, false, false, false, false, true));
+    }
+
+    #[test]
+    fn quality_can_hold_frame_allows_preset_changes_and_rejects_geometry_or_format_changes() {
+        let base = Settings {
+            source: rpv_image_vk::graph::Source {
+                extent: [1920, 1080],
+                crop: [0, 0],
+                visible: [1920, 1080],
+                subsampling: [1, 1],
+                depth: 8,
+                packing: rpv_image_vk::graph::Packing::Planar,
+            },
+            output: [2560, 1440],
+            canvas: [1920, 1080],
+            origin: [0, 0],
+            color: rpv_image::ColorSpec {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                range: rpv_image::Range::Limited,
+                chroma_location: Some(rpv_image::ChromaLocation::Left),
+                bit_depth: 8,
+            },
+            target: rpv_image::Target::sdr(100.0),
+            source_peak_nits: 100.0,
+            filter: rpv_image::Filter::CatmullRom,
+            tone: rpv_image::ToneMap::Bt2390,
+            tone_domain: rpv_image::ToneDomain::Ipt,
+            antiring: 0.0,
+            dither: true,
+            deband: rpv_image::noise::Deband::default(),
+            deblock: false,
+            clean: false,
+            dering: false,
+            denoise: false,
+            guard: false,
+            edge: false,
+            neural: false,
+            chroma_guided: false,
+            measure_peak: false,
+            linear_fp16: true,
+        };
+        let mut preset = base.clone();
+        preset.deband.enabled = true;
+        preset.clean = true;
+        preset.dering = true;
+        preset.denoise = true;
+        preset.neural = true;
+        preset.edge = true;
+        assert!(quality_can_hold_frame(&base, &preset));
+
+        let mut resized_canvas = base.clone();
+        resized_canvas.canvas = [3840, 2160];
+        assert!(!quality_can_hold_frame(&base, &resized_canvas));
+
+        let mut resized = base.clone();
+        resized.output = [1920, 1080];
+        assert!(!quality_can_hold_frame(&base, &resized));
+
+        let mut new_source = base.clone();
+        new_source.source.extent = [1280, 720];
+        assert!(!quality_can_hold_frame(&base, &new_source));
+
+        let mut fp32 = base.clone();
+        fp32.linear_fp16 = false;
+        assert!(!quality_can_hold_frame(&base, &fp32));
     }
 }

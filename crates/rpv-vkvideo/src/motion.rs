@@ -1020,6 +1020,7 @@ impl Motion {
         probe.collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init(
         ctx: &Arc<DeviceContext>,
         width: u32,

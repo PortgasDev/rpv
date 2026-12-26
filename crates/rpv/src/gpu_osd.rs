@@ -324,7 +324,7 @@ impl Gpu {
         let linear = self.uses_linear_overlay();
         let sc_format = self.sc.format;
         let interface_after_encode = self.interface_after_encode();
-        self.with_pipeline_cache(|cache| {
+        self.with_temp_pipeline_cache(|cache| {
             OsdGpu::new(
                 &self.device,
                 cache,
@@ -351,11 +351,9 @@ impl Gpu {
             Some(i) => osd.spare.swap_remove(i).1,
             None => {
                 let layout = osd.layout;
-                let guard = self
-                    .pipeline_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                pipeline(&self.device, *guard, layout, linear, wanted)?
+                self.with_temp_pipeline_cache(|cache| {
+                    pipeline(&self.device, cache, layout, linear, wanted)
+                })?
             }
         };
         let osd = self.osd.as_mut().unwrap();
@@ -395,7 +393,7 @@ impl Gpu {
                     self.osd.as_mut().unwrap().spare.swap_remove(idx).1
                 } else {
                     let layout = self.osd.as_ref().unwrap().layout;
-                    self.with_pipeline_cache(|cache| {
+                    self.with_temp_pipeline_cache(|cache| {
                         pipeline(&self.device, cache, layout, false, format)
                     })?
                 };

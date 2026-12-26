@@ -152,6 +152,13 @@ impl PipelineBank {
     }
 
     fn gate_pipeline(&self) -> Result<GatePipeline> {
+        self.gate_pipeline_cancellable(None)
+    }
+
+    fn gate_pipeline_cancellable(
+        &self,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<GatePipeline> {
         let mut slot = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(gp) = *slot {
             return Ok(gp);
@@ -186,43 +193,20 @@ impl PipelineBank {
                     return Err(e.into());
                 }
             };
-            let module = match d
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-            {
-                Ok(m) => m,
-                Err(e) => {
-                    d.destroy_pipeline_layout(layout, None);
-                    d.destroy_descriptor_set_layout(set_layout, None);
-                    return Err(e.into());
-                }
-            };
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            let cache_guard = self
-                .owner
-                .pipeline_cache()
-                .map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-            let cache = cache_guard
-                .as_deref()
-                .copied()
-                .unwrap_or(vk::PipelineCache::null());
-            let made = d.create_compute_pipelines(
-                cache,
-                &[vk::ComputePipelineCreateInfo::default()
-                    .layout(layout)
-                    .stage(stage)],
-                None,
-            );
-            drop(cache_guard);
-            d.destroy_shader_module(module, None);
-            let pipeline = match made {
+            let pipeline = match rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+                &*self.owner,
+                &[rpv_image_vk::production::ComputePipelineSpec {
+                    layout,
+                    words: &words,
+                    entry: c"main",
+                    flags: vk::PipelineCreateFlags::empty(),
+                    required_subgroup_size: None,
+                }],
+                false,
+                stop,
+            ) {
                 Ok(v) => v[0],
-                Err((partial, e)) => {
-                    for p in partial {
-                        d.destroy_pipeline(p, None);
-                    }
+                Err(e) => {
                     d.destroy_pipeline_layout(layout, None);
                     d.destroy_descriptor_set_layout(set_layout, None);
                     return Err(e.into());
@@ -345,7 +329,16 @@ impl PipelineBank {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn get_or_create(&self, id: PipelineId) -> Result<vk::Pipeline> {
+        self.get_or_create_cancellable(id, None)
+    }
+
+    fn get_or_create_cancellable(
+        &self,
+        id: PipelineId,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<vk::Pipeline> {
         {
             let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&p) = map.get(&id) {
@@ -369,7 +362,7 @@ impl PipelineBank {
                     required_subgroup_size: req_sg32.then_some(32),
                 }],
                 false,
-                None,
+                stop,
             )?[0]
         };
         let mut map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
@@ -1784,13 +1777,14 @@ impl Plan {
         for (idx, &needed) in base_used.iter().enumerate() {
             if needed {
                 plan.pipelines
-                    .push(plan.bank.get_or_create(PipelineId::Base(idx))?);
+                    .push(plan.bank.get_or_create_cancellable(PipelineId::Base(idx), stop)?);
             } else {
                 plan.pipelines.push(vk::Pipeline::null());
             }
         }
         for &id in &prepared.used {
-            plan.pipelines.push(plan.bank.get_or_create(id)?);
+            plan.pipelines
+                .push(plan.bank.get_or_create_cancellable(id, stop)?);
         }
         let dual_slot = buffer_bindings.iter().any(|p| p[0] != p[1]);
         let slots = if dual_slot { 2usize } else { 1usize };
@@ -2882,6 +2876,19 @@ impl Plan {
         queue_family: u32,
         precision: Precision,
     ) -> Result<f64> {
+        Self::self_test_cancellable(owner, queue, queue_family, precision, None)
+    }
+
+    pub fn self_test_cancellable(
+        owner: Arc<dyn DeviceOwner>,
+        queue: vk::Queue,
+        queue_family: u32,
+        precision: Precision,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<f64> {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
         let (model_bytes, input_bytes, output_bytes, rel, abs, size) = match precision {
             Precision::Fp32 => (
                 &include_bytes!("../selftest/model.rpvnn")[..],
@@ -2913,7 +2920,21 @@ impl Plan {
         let input = floats(input_bytes);
         let want = floats(output_bytes);
         let model = Model::parse(model_bytes, &crate::sha256(model_bytes))?;
-        let mut plan = Plan::new(owner, &model, size, precision, NN_BUDGET)?;
+        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        let mut plan = Plan::new_with_bank_options_cancellable(
+            owner,
+            &model,
+            size,
+            precision,
+            NN_BUDGET,
+            bank,
+            false,
+            false,
+            stop,
+        )?;
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
         let got = plan.run_once(queue, queue_family, &input, false)?;
         if got.len() != want.len() {
             return Err(inv("self test: output size differs"));

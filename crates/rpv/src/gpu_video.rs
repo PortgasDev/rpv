@@ -545,7 +545,7 @@ impl Gpu {
                 return Err(e);
             },
         };
-        self.with_pipeline_cache(|cache| {
+        self.with_temp_pipeline_cache(|cache| {
             create_video_on(&self.device, cache, output, (image, memory), width, height)
         })
     }
@@ -721,14 +721,33 @@ impl Gpu {
         self.black_drawn = false;
         if self.quality_enabled && frame.rotation_degrees() == 0 {
             self.poll_quality_shader_job();
-            let progressive = if self.quality.is_none() {
-                self.inspect_quality_key(frame, 0, allow_gentle_cleanup)
-                    .ok()
-                    .filter(|(key, _)| self.can_compile_quality_async(&key.settings))
-                    .map(|(key, _)| key.settings)
-            } else {
-                None
+            let inspected = self
+                .inspect_quality_key(frame, 0, allow_gentle_cleanup)
+                .ok()
+                .map(|(key, _)| key);
+            let progressive = match (self.quality.as_ref(), inspected.as_ref()) {
+                (None, Some(key)) if self.can_compile_quality_async(&key.settings, false) => {
+                    Some(key.settings.clone())
+                }
+                (Some(q), Some(key))
+                    if key.requires_pipeline(q.pipeline.settings())
+                        && !super::quality::quality_can_hold_frame(
+                            q.pipeline.settings(),
+                            &key.settings,
+                        )
+                        && self.can_compile_quality_async(&key.settings, false) =>
+                {
+                    Some(key.settings.clone())
+                }
+                _ => None,
             };
+            if let (Some(q), Some(key)) = (self.quality.as_ref(), inspected.as_ref())
+                && key.requires_pipeline(q.pipeline.settings())
+                && super::quality::quality_can_hold_frame(q.pipeline.settings(), &key.settings)
+                && self.can_compile_quality_async(&key.settings, true)
+            {
+                self.start_quality_shader_job(key.settings.clone());
+            }
             if let Some(settings) = progressive {
                 self.start_quality_shader_job(settings);
                 let was_linear = self.uses_linear_overlay();

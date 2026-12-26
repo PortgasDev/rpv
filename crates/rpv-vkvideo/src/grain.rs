@@ -101,36 +101,25 @@ unsafe fn compile_pipeline(
 ) -> Result<vk::Pipeline> {
     let words = rpv_image_vk::decompress_spv(bytes)
         .map_err(|e| Error::Invalid(format!("grain shader decompress: {e}")))?;
-    let module = unsafe {
-        ctx.device
-            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-    }
-    .map_err(vk_error)?;
-    let info = vk::ComputePipelineCreateInfo::default()
-        .stage(
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(name),
+    unsafe {
+        rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+            ctx,
+            &[rpv_image_vk::production::ComputePipelineSpec {
+                layout,
+                words: &words,
+                entry: name,
+                flags: vk::PipelineCreateFlags::empty(),
+                required_subgroup_size: None,
+            }],
+            false,
+            None,
         )
-        .layout(layout);
-    let cache_guard = ctx.pipeline_cache_write();
-    let cache = cache_guard
-        .as_deref()
-        .copied()
-        .unwrap_or(vk::PipelineCache::null());
-    let result = unsafe { ctx.device.create_compute_pipelines(cache, &[info], None) };
-    drop(cache_guard);
-    unsafe { ctx.device.destroy_shader_module(module, None) };
-    match result {
-        Ok(v) => Ok(v[0]),
-        Err((v, e)) => {
-            for pipeline in v {
-                unsafe { ctx.device.destroy_pipeline(pipeline, None) };
-            }
-            Err(vk_error(e))
-        }
     }
+    .map(|v| v[0])
+    .map_err(|e| match e {
+        rpv_image_vk::Error::Vulkan(r) => vk_error(r),
+        other => Error::Invalid(format!("grain shader compile: {other}")),
+    })
 }
 
 fn write_u32_buffer(
