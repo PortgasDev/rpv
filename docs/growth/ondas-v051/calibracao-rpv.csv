@@ -1,0 +1,5 @@
+launch_id,date_utc,product,subreddit,wv,wc,account_age_d,comment_karma,cqs,d1,d2,d3,d4,d5,d6,d7,d8,total_0_100,survives_d7,comments_org_d1,visits_firstparty_d7,conversions_d7,geo_score_d30,confounder_flag,notes
+rpv-20261221-ls,2026-12-21T21:32Z,rpv,r/losslessscaling,39220,900,2291,122,high_stale,5,4,3,5,4,4,4,4,81.4,1,19,46,28,0,first_post_post_botbouncer,video_0.77ms_208pts_0.97
+rpv-20261222-oled,2026-12-22T21:52Z,rpv,r/OLED_Gaming,516397,7449,2292,122,high_stale,1,4,4,2,5,3,4,3,63.2,1,0,0,0,0,2nd_post_24h_wrong_fit,gallery_anime_only_1pt_0.60
+rpv-20261223-sd,2026-12-23T22:04Z,rpv,r/StableDiffusion,467777,6754,2293,122,high_stale,3,4,4,2,4,3,3,3,61.0,1,2,0,0,0,3rd_post_48h_tts_backlash,video_tts_criticized_6pts_0.63
+rpv-20261224-hypr,2026-12-24T22:18Z,rpv,r/hyprland,34096,821,2294,122,high_stale,2,4,3,4,3,3,3,3,58.0,1,3,0,0,0,4th_post_72h_ai_backlash_eve,0pts_0.29_op_comment_-3_unanswered
