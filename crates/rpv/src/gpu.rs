@@ -1924,7 +1924,7 @@ impl Gpu {
     /// No picture cost until a warm draw of the current graph was read back, without timestamps,
     /// or while the picture is drawn without the image graph.
     pub fn picture_cost_ns(&self) -> (Option<u64>, Option<u64>, u64) {
-        let chain = rpv::interp::chain_ahead() && !self.paired_engaged();
+        let chain = rpv::interp::chain_ahead();
         let picture = self
             .profile
             .as_ref()
@@ -2412,7 +2412,6 @@ impl Gpu {
         let _ = self.wait_idle();
         let mut freed = false;
         freed |= self.pending_2x.take().is_some();
-        freed |= self.quality_neural.paired.is_some();
         freed |= self.quality_neural.shared_rife.is_some();
         freed |= self.camera_rife_ready();
         self.camera_rife_reset();
@@ -2488,7 +2487,6 @@ impl Drop for Gpu {
                 std::mem::forget(self.pending_2x.take());
                 std::mem::forget(self.quality_neural.plans.take());
                 // RIFE, its passes, the dump copies and the frames it leases.
-                std::mem::forget(self.quality_neural.paired.take());
                 std::mem::forget(self.quality_neural.shared_rife.take());
                 std::mem::forget(self.quality_neural.prepared.take());
                 std::mem::forget(self.quality_neural.slices.take());

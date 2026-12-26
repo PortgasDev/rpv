@@ -1000,15 +1000,32 @@ dst[id.y * hw + id.x] = vec4<f32>(f.x, f.y, 0.0, 0.0);
 /// Radius, in hold texels, of [`close_wgsl`]: a held region's holes up to twice this wide fill in.
 pub const CLOSE_R: u32 = 4;
 
+/// Resolution-scaled close radius in hold texels (32 px per hold texel at internal scale).
+/// Maps 480p -> 2, 720p -> 3, 1080p -> 4, 1440p -> 6, 4K+ -> 8 (max 26,624 B SMEM < 32 KB).
+pub fn close_radius(internal_h: u32) -> u32 {
+    if internal_h <= 540 {
+        2
+    } else if internal_h <= 864 {
+        3
+    } else if internal_h <= 1260 {
+        4
+    } else if internal_h <= 1728 {
+        6
+    } else {
+        8
+    }
+}
+
 /// Close pass (FORMAT, "Close pass"): the hold texels' `(Fa, Fr)` (binding 10, `.xy`) closed per channel, the
 /// largest over the (2R+1)^2 texels around each then the smallest of those around it, over the picture's texels only
 /// (`ceil(W / 32)` by `ceil(H / 32)`; outside ones are 0 to the first, 1 to the second), into `.zw`. A face whose
-/// two warps fit each other inside a held body would otherwise show both pictures through the hole. Each 8x8
-/// texels share the 24x24 around them; the reads (`.x`, `.y`) and writes (`.z`, `.w`) touch separate words.
-/// shortcut: R is in texels, so a 4K source closes holes up to 128 px of a 1080p picture's 256: scale R with the
-/// source height if 4K faces show the same doubling.
+/// two warps fit each other inside a held body would otherwise show both pictures through the hole.
 pub fn close_wgsl() -> String {
-    let r = CLOSE_R;
+    close_wgsl_for(CLOSE_R)
+}
+
+/// Close pass WGSL specialized for an explicit radius `r` in hold texels.
+pub fn close_wgsl_for(r: u32) -> String {
     let t = 8 + 4 * r;
     let d = 8 + 2 * r;
     let k = 2 * r + 1;
@@ -2301,32 +2318,34 @@ fn main(
   wg = (1.0 - td * td * (3.0 - 2.0 * td)) * (1.0 - u_mv * u_mv * (3.0 - 2.0 * u_mv));
  }
  var rgb = base_a * (1.0 - wg) + plain_t * wg;
- let eq = cells(sx, sy);
  var hs = vec2<f32>(0.0);
  if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
- let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv_t5 - 0.5, 0.0, 1.0);
  var fr = 0.0;
- if (lock > 0.0) {
-  let cw = p.pw / 8u;
-  let c1 = (ix + 5u) / 8u;
-  let sh = 2u * ((ix + 5u) % 8u);
-  var n = 0u;
-  for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
-   if (qo == 0u || qo > p.ph / 4u) { continue; }
-   let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
-   var lo = vec4<f32>(0.0);
-   var hi = vec4<f32>(0.0);
-   if (c1 > 0u) { lo = fit[at - 4u]; }
-   if (c1 < cw) { hi = fit[at]; }
-   for (var k = 0u; k < 4u; k++) {
-    let yo = qo * 4u + k;
-    if (yo < iy + 1u || yo > iy + 7u) { continue; }
-    let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
-    n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+ if ((p.flags & 512u) == 0u) {
+  let eq = cells(sx, sy);
+  let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv_t5 - 0.5, 0.0, 1.0);
+  if (lock > 0.0) {
+   let cw = p.pw / 8u;
+   let c1 = (ix + 5u) / 8u;
+   let sh = 2u * ((ix + 5u) % 8u);
+   var n = 0u;
+   for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
+    if (qo == 0u || qo > p.ph / 4u) { continue; }
+    let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
+    var lo = vec4<f32>(0.0);
+    var hi = vec4<f32>(0.0);
+    if (c1 > 0u) { lo = fit[at - 4u]; }
+    if (c1 < cw) { hi = fit[at]; }
+    for (var k = 0u; k < 4u; k++) {
+     let yo = qo * 4u + k;
+     if (yo < iy + 1u || yo > iy + 7u) { continue; }
+     let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
+     n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+    }
    }
+   fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
+   if (fr > 0.0) { rgb = rgb * (1.0 - fr) + plain_t * fr; }
   }
-  fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
-  if (fr > 0.0) { rgb = rgb * (1.0 - fr) + plain_t * fr; }
  }
  let h_pan = max(clamp((hs.x - 0.34) * 10.0, 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
  if (h_pan > 0.0) {
@@ -2677,34 +2696,36 @@ fn main(
   }
   y_out = y_out * (1.0 - wg) + y_plain * wg;
   uv_out = uv_out * (1.0 - wg) + uv_plain * wg;
-  let eq = cells(sx, sy);
   var hs = vec2<f32>(0.0);
   if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
-  let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv_t5 - 0.5, 0.0, 1.0);
   var fr = 0.0;
-  if (lock > 0.0) {
-   let cw = p.pw / 8u;
-   let c1 = (ix + 5u) / 8u;
-   let sh = 2u * ((ix + 5u) % 8u);
-   var n = 0u;
-   for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
-    if (qo == 0u || qo > p.ph / 4u) { continue; }
-    let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
-    var lo = vec4<f32>(0.0);
-    var hi = vec4<f32>(0.0);
-    if (c1 > 0u) { lo = fit[at - 4u]; }
-    if (c1 < cw) { hi = fit[at]; }
-    for (var k = 0u; k < 4u; k++) {
-     let yo = qo * 4u + k;
-     if (yo < iy + 1u || yo > iy + 7u) { continue; }
-     let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
-     n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+  if ((p.flags & 512u) == 0u) {
+   let eq = cells(sx, sy);
+   let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv_t5 - 0.5, 0.0, 1.0);
+   if (lock > 0.0) {
+    let cw = p.pw / 8u;
+    let c1 = (ix + 5u) / 8u;
+    let sh = 2u * ((ix + 5u) % 8u);
+    var n = 0u;
+    for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
+     if (qo == 0u || qo > p.ph / 4u) { continue; }
+     let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
+     var lo = vec4<f32>(0.0);
+     var hi = vec4<f32>(0.0);
+     if (c1 > 0u) { lo = fit[at - 4u]; }
+     if (c1 < cw) { hi = fit[at]; }
+     for (var k = 0u; k < 4u; k++) {
+      let yo = qo * 4u + k;
+      if (yo < iy + 1u || yo > iy + 7u) { continue; }
+      let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
+      n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+     }
     }
-   }
-   fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
-   if (fr > 0.0) {
-    y_out = y_out * (1.0 - fr) + y_plain * fr;
-    uv_out = uv_out * (1.0 - fr) + uv_plain * fr;
+    fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
+    if (fr > 0.0) {
+     y_out = y_out * (1.0 - fr) + y_plain * fr;
+     uv_out = uv_out * (1.0 - fr) + uv_plain * fr;
+    }
    }
   }
   let h_pan = max(clamp((hs.x - 0.34) * 10.0, 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
@@ -2806,7 +2827,7 @@ fn main(
     out
 }
 
-/// All 46 compiled RIFE passes (`rife.rs` includes them by index/name).
+/// All 50 compiled RIFE passes (`rife.rs` includes them by index/name).
 pub fn passes() -> Vec<(String, String)> {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl_mode(i, false))));
@@ -2832,17 +2853,34 @@ pub fn passes() -> Vec<(String, String)> {
     v.push(("final_yuv".into(), final_yuv_wgsl()));
     v.extend((0..5).map(|i| (format!("input{i}_fp16"), input_wgsl_fp16(i))));
     v.extend((0..5).map(|i| (format!("input{i}_tmu_fp16"), input_tmu_wgsl_fp16(i))));
+    v.push(("close_r2".into(), close_wgsl_for(2)));
+    v.push(("close_r3".into(), close_wgsl_for(3)));
+    v.push(("close_r6".into(), close_wgsl_for(6)));
+    v.push(("close_r8".into(), close_wgsl_for(8)));
     v
 }
 
 #[cfg(test)]
 mod tests {
-    use super::coarse_flow_step;
+    use super::{close_radius, coarse_flow_step};
 
     #[test]
     fn coarse_flow_step_matches_expected_resolutions() {
         assert_eq!(coarse_flow_step(1920, 1088), 6);
         assert_eq!(coarse_flow_step(1280, 768), 4);
         assert_eq!(coarse_flow_step(896, 512), 3);
+    }
+
+    #[test]
+    fn close_radius_scales_with_height() {
+        assert_eq!(close_radius(480), 2);
+        assert_eq!(close_radius(540), 2);
+        assert_eq!(close_radius(720), 3);
+        assert_eq!(close_radius(864), 3);
+        assert_eq!(close_radius(1080), 4);
+        assert_eq!(close_radius(1260), 4);
+        assert_eq!(close_radius(1440), 6);
+        assert_eq!(close_radius(1728), 6);
+        assert_eq!(close_radius(2160), 8);
     }
 }

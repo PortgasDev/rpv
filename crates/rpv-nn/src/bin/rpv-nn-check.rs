@@ -2335,6 +2335,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             h_cam,
             sigma_bg,
             var_b_grain: true,
+            ..RifePanParams::default()
         });
         let frame0 = RifeFrameIn {
             planes: [yi0.view, uvi0.view, uvi0.view],
@@ -2424,6 +2425,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             h_cam,
             sigma_bg,
             var_b_grain: false,
+            ..RifePanParams::default()
         });
         dump_target(&mut r, "var_a.f32")?;
         let hold_pct = if let Some((hb, hl)) = r.buffer("hold") {
@@ -3343,6 +3345,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 h_cam: [0.0, 0.0, 4.0, 0.0, 0.0, 2.0],
                 sigma_bg,
                 var_b_grain: true,
+                ..RifePanParams::default()
             });
             for (i, ycc) in [&ycc0, &ycc1].iter().enumerate() {
                 upload(
@@ -3390,6 +3393,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 h_cam: [0.0; 6],
                 sigma_bg: -1.0,
                 var_b_grain: true,
+                ..RifePanParams::default()
             });
             for (i, ycc) in [&ycc_clean, &ycc_cut].iter().enumerate() {
                 upload(
@@ -3726,6 +3730,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 h_cam,
                 sigma_bg,
                 var_b_grain: true,
+                ..RifePanParams::default()
             });
             upload(
                 &*owner,

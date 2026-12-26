@@ -8,7 +8,7 @@ use rpv::{
     neural::{
         self, Choice, Content, ContentLatch, Net, NetOff, NeuralKey, Situation, StrengthLatch,
     },
-    neural_slices::{self, PairedScheduler, PairedStep, Scheduler},
+    neural_slices,
     plan_cost,
     playback::Frame,
 };
@@ -78,12 +78,9 @@ pub(super) struct NeuralState {
     /// Command buffers and fences of the slices, which are submitted on their own after the
     /// refresh's presenting submit; made when the first slice is recorded.
     pub(super) slices: Option<SliceSlots>,
-    /// "rife2x": RIFE with its passes and scheduler, the worker building them, and what was
-    /// decided for this file and frame size.
-    pub(super) paired: Option<Paired>,
-    pub(super) paired_job: Option<PairedJob>,
+    /// Unified `RIFE-Canvas` active state for `Completa` (`Mode::All`).
     pub(super) paired_size: Option<[u32; 2]>,
-    pub(super) paired_tried: bool,
+    pub(super) rife2x_active: bool,
     /// The paired plan is refused for this file and frame size: its typed reason.
     pub(super) paired_refused: Option<rpv::stats::EngineReason>,
     /// The paired plan could not be built: no models directory or no RIFE manifest.
@@ -92,8 +89,6 @@ pub(super) struct NeuralState {
     pub(super) mode_off: Option<rpv::stats::InterpOff>,
     /// This file's `rife2x off` line for a reason of the file (content, HDR, size) was printed.
     pub(super) paired_said: bool,
-    /// This file's `rife2x plan` line was printed.
-    paired_announced: bool,
     /// This file's restoration decision as "rife2x" reads it ([`neural::rife2x_restoration`]): a
     /// network, no network once final for the file, none until then.
     pub(super) restoration: Option<bool>,
@@ -126,16 +121,14 @@ pub(super) struct NeuralState {
     /// Coexistence with restoration was refused for the current file/size (e.g. insufficient draws
     /// or live late fallback): `Completa` falls back to `Câmera` while keeping restoration on.
     pub(super) paired_co_refused: bool,
-    /// Cached RIFE per-step costs read from disk for `size`, so coexistence refusal avoids VRAM alloc.
-    paired_cached_costs: Option<([u32; 2], Option<Vec<f64>>)>,
     /// Last logged unified `(net, size, draws)` configuration to avoid duplicate log lines.
     pub(super) unified_logged: Option<(Net, [u32; 2], Option<u32>)>,
     /// Shared RIFE runner retained across `Câmera ↔ Completa` switches at the same source size.
     pub(super) shared_rife: Option<camera_rife::SharedRife>,
     /// Unified `RIFE-Canvas` Camera-mode state machine, planar cache, and `Target::Video` slots.
     pub(super) camera_rife: camera_rife::CameraRife,
-    /// Background builder for `SharedRife` in `Mode::Camera` (no `measure_steps`).
-    camera_rife_job: Option<CameraRifeJob>,
+    /// Background builder for `SharedRife` in unified `RIFE-Canvas` (no `measure_steps`).
+    pub(super) camera_rife_job: Option<CameraRifeJob>,
     /// Set if `CameraRife` fails to build or execute; triggers classic `Motion` fallback.
     pub(super) camera_rife_failed: Option<rpv::stats::EngineReason>,
     pub(super) camera_rife_size: Option<[u32; 2]>,
@@ -154,240 +147,19 @@ pub(super) struct NeuralState {
     pub(super) quality_shader_failed: Option<Settings>,
 }
 pub enum SynthDraw<'a> {
-    Motion(&'a rpv::interp::CanvasSynth, &'a mut rpv_vkvideo::Motion),
     CameraRife(&'a rpv::interp::CameraRifeSynth, &'a Frame, &'a Frame),
 }
-/// "rife2x": RIFE alone on the file's frames, its two frame passes, its scheduler and the frames
-/// it leases. Built by the plan worker; lives with the GPU state.
-pub(super) struct Paired {
-    scheduler: PairedScheduler,
-    frames: PairFrames<rpv_vkvideo::GpuFrame>,
-    /// Restoration IDs ready (`[held, ready]`) polled before picking an invented frame.
-    restore_ready: Option<[Option<u64>; 2]>,
-    /// The run started last: its file frame (a processor one as its device copy), the frame before
-    /// it, the time its instants count from and the frame before's (none: the run does not pair).
-    run: Option<(rpv_vkvideo::GpuFrame, u64, Option<i64>, Option<i64>)>,
-    /// `RPV_RIFE2X_DUMP`, read when the plan is built.
-    dump: Option<neural_slices::DumpCadence>,
-    /// The cost of every RIFE step, measured when it was built.
-    costs: Vec<f64>,
-    /// The cost entry those costs came from or were stored in: removed if the plan cannot keep
-    /// up, so the next file measures again.
-    cost_entry: Option<std::path::PathBuf>,
-    /// The `rife2x plan` line for this plan.
-    plan_line: String,
-    /// With the dump: the runner's source after each input pass (dropped before the runner).
-    inputs: Option<DumpInputs>,
-    /// "rife2x" is the effective mode: the scheduler runs and slices are submitted. Out of it the
-    /// run state is reset and nothing is submitted; the plan stays for when it comes back.
-    pub(super) engaged: bool,
-    /// Set by `Invented::pick` when an in-flight paired run is abandoned; flushed onto `shared_rife`.
-    pending_abandon: bool,
-}
-/// `RPV_RIFE2X_DUMP`: the runner's source buffer right after each input pass (width x height float
-/// quads), copied in that slice into one of two host buffers tagged with the frame's identity, so a
-/// dumped pair also writes the two inputs exactly as the runner received them.
-struct DumpInputs {
-    device: ash::Device,
-    host: Vec<(vk::Buffer, vk::DeviceMemory)>,
-    ids: [Option<u64>; 2],
-    pub(super) next: usize,
-    bytes: u64,
-}
-impl DumpInputs {
-    fn new(device: &ash::Device, bytes: u64, kind: impl Fn(u32) -> Res<u32>) -> Res<DumpInputs> {
-        let mut out = DumpInputs {
-            device: device.clone(),
-            host: Vec::new(),
-            ids: [None; 2],
-            next: 0,
-            bytes,
-        };
-        for _ in 0..2 {
-            let info = vk::BufferCreateInfo::default()
-                .size(bytes)
-                .usage(vk::BufferUsageFlags::TRANSFER_DST);
-            let buffer = unsafe { device.create_buffer(&info, None) }?;
-            let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-            let memory = kind(req.memory_type_bits).and_then(|kind| {
-                let info = vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(kind);
-                Ok(unsafe { device.allocate_memory(&info, None) }?)
-            });
-            let memory = match memory {
-                Ok(m) => m,
-                Err(e) => {
-                    unsafe { device.destroy_buffer(buffer, None) };
-                    return Err(e);
-                }
-            };
-            out.host.push((buffer, memory));
-            unsafe { device.bind_buffer_memory(buffer, memory, 0) }?;
-        }
-        Ok(out)
-    }
-    /// Records the copy of `source` (just written by the input pass of frame `id`) into the next
-    /// host buffer.
-    unsafe fn record(&mut self, cb: vk::CommandBuffer, source: vk::Buffer, id: u64) {
-        let k = self.next;
-        self.next ^= 1;
-        self.ids[k] = Some(id);
-        let d = &self.device;
-        let before = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
-        // The next input pass rewrites the source after this read; the host reads the copy.
-        let after = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::HOST)
-            .dst_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::HOST_READ)];
-        let region = [vk::BufferCopy::default().size(self.bytes)];
-        unsafe {
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
-            d.cmd_copy_buffer(cb, source, self.host[k].0, &region);
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
-        }
-    }
-    /// The input of frame `id`, if it is one of the last two copied (their slices have completed).
-    fn read(&self, id: u64) -> Res<Option<Vec<u8>>> {
-        let Some(k) = self.ids.iter().position(|&i| i == Some(id)) else {
-            return Ok(None);
-        };
-        let memory = self.host[k].1;
-        let d = &self.device;
-        let at = unsafe { d.map_memory(memory, 0, self.bytes, vk::MemoryMapFlags::empty()) }?;
-        let bytes =
-            unsafe { std::slice::from_raw_parts(at as *const u8, self.bytes as usize) }.to_vec();
-        unsafe { d.unmap_memory(memory) };
-        Ok(Some(bytes))
-    }
-}
-impl Drop for DumpInputs {
-    fn drop(&mut self) {
-        for &(buffer, memory) in &self.host {
-            unsafe {
-                self.device.destroy_buffer(buffer, None);
-                self.device.free_memory(memory, None);
-            }
-        }
-    }
-}
-/// Shared RIFE runner and the measured or cached step costs.
-type PairedParts = (camera_rife::SharedRife, plan_cost::PairedCosts);
 pub(super) struct QualityShaderJob {
     pub(super) settings: Settings,
     pub(super) done: std::sync::mpsc::Receiver<rpv_image_vk::Result<Arc<PreparedShaders>>>,
     pub(super) stop: Arc<std::sync::atomic::AtomicBool>,
     pub(super) thread: std::thread::JoinHandle<()>,
 }
-struct CameraRifeJob {
+pub(super) struct CameraRifeJob {
     size: [u32; 2],
     done: std::sync::mpsc::Receiver<Result<camera_rife::SharedRife, String>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: std::thread::JoinHandle<()>,
-}
-pub(super) struct PairedJob {
-    size: [u32; 2],
-    done: std::sync::mpsc::Receiver<Result<PairedParts, String>>,
-    /// Checked between the build's stages and its measured runs: quit, close and a size change
-    /// do not wait for the whole build.
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: std::thread::JoinHandle<()>,
-}
-/// The frames "rife2x" leases: the pool frame being written for an instant `(before, id,
-/// eighths)` of a pair, the instants ready, and the file frame the last input pass read (held until
-/// its slice completes).
-pub(super) struct PairFrames<T> {
-    pub(super) writing: Option<(u64, u64, u32, T)>,
-    pub(super) ready: std::collections::VecDeque<(u64, u64, u32, T)>,
-    pub(super) input: Option<T>,
-}
-impl<T> Default for PairFrames<T> {
-    fn default() -> Self {
-        Self {
-            writing: None,
-            ready: Default::default(),
-            input: None,
-        }
-    }
-}
-impl<T: Clone> PairFrames<T> {
-    /// Every slice submitted is complete; `ready` is what the scheduler handed out then.
-    pub(super) fn completed(&mut self, ready: Option<neural_slices::Ready>) {
-        self.input = None;
-        let Some(r) = ready else {
-            return;
-        };
-        if let Some((b, i, e, f)) = self.writing.take()
-            && (b, i, e) == (r.before, r.id, r.eighths)
-        {
-            self.ready.push_back((b, i, e, f));
-            // The scheduler remembers eight ready instants.
-            while self.ready.len() > 8 {
-                self.ready.pop_front();
-            }
-        }
-    }
-    /// Releases the ready instants whose pair's first frame is neither on screen nor ahead, and
-    /// returns the frame of the latest instant up to `want` of the pair beside `on_screen`
-    /// ([`neural_slices::shown_pair`]).
-    pub(super) fn shown(
-        &mut self,
-        on_screen: u64,
-        ahead: [Option<u64>; 3],
-        ahead_kind: [Option<neural_slices::PairKind>; 3],
-        want: Option<u32>,
-    ) -> Option<T> {
-        self.ready
-            .retain(|(b, ..)| *b == on_screen || ahead.contains(&Some(*b)));
-        let pair = neural_slices::shown_pair(on_screen, ahead, ahead_kind)?;
-        let want = want?;
-        self.ready
-            .iter()
-            .filter(|&&(b, i, e, _)| (b, i) == pair && e <= want)
-            .max_by_key(|&&(_, _, e, _)| e)
-            .map(|(.., f)| f.clone())
-    }
-}
-impl rpv::interp::Invented for Paired {
-    /// Beside a restoration network every pair gets only its middle instant: the invented picture
-    /// ahead is restored as one frame.
-    fn phased(&self) -> bool {
-        self.restore_ready.is_none()
-    }
-    fn pick(
-        &mut self,
-        on_screen: u64,
-        ahead: [Option<u64>; 3],
-        ahead_kind: [Option<neural_slices::PairKind>; 3],
-        want: Option<u32>,
-        paused: bool,
-    ) -> Option<rpv_vkvideo::GpuFrame> {
-        let frame = self.frames.shown(on_screen, ahead, ahead_kind, want);
-        let restored_ok = match (self.restore_ready, &frame) {
-            (Some(ids), Some(f)) => ids.contains(&Some(f.identity())),
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-        let pick = self.scheduler.frame_kinds_gated(
-            on_screen,
-            ahead,
-            ahead_kind,
-            want,
-            paused,
-            restored_ok,
-        );
-        if pick.abandoned {
-            self.pending_abandon = true;
-            self.frames.writing = None;
-            self.frames.input = None;
-        }
-        frame.filter(|_| pick.adopt == neural_slices::Adopt::Invented)
-    }
 }
 /// The decode of `g` completes before a slice reads its planes.
 pub(super) fn decode_wait(g: &rpv_vkvideo::GpuFrame) -> vk::SemaphoreSubmitInfo<'static> {
@@ -396,88 +168,10 @@ pub(super) fn decode_wait(g: &rpv_vkvideo::GpuFrame) -> vk::SemaphoreSubmitInfo<
         .value(g.ready.1)
         .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
 }
-/// The paired plan, the way the worker makes it: RIFE from the bundle (or an existing `SharedRife`
-/// reused from `Mode::Camera`), its two frame passes, and the cost of each RIFE step.
-#[allow(clippy::too_many_arguments)]
-fn build_paired(
-    owner: Arc<dyn DeviceOwner>,
-    queue: vk::Queue,
-    family: u32,
-    bits: u32,
-    manifest: &std::path::Path,
-    hash: &[u8; 32],
-    size: [u32; 2],
-    costs: Option<(plan_cost::Cache, plan_cost::Key)>,
-    shared_bank: Option<Arc<rpv_nn::PipelineBank>>,
-    existing: Option<camera_rife::SharedRife>,
-    stop: &std::sync::atomic::AtomicBool,
-) -> Result<PairedParts, String> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let e = |e: rpv_nn::Error| e.to_string();
-    let closing = || {
-        stop.load(Relaxed)
-            .then(|| "the player is closing or the size changed".to_string())
-            .map_or(Ok(()), Err)
-    };
-    closing()?;
-    let mut shared = match existing {
-        Some(mut s) if s.size == size => {
-            s.reset();
-            s
-        }
-        _ => camera_rife::build_shared_rife(owner, manifest, hash, size, shared_bank, stop)?,
-    };
-    let steps = shared.rife.steps();
-    let budget = neural_slices::slice_budget_ms(true);
-    let rife = std::cell::RefCell::new(&mut shared.rife);
-    let costs = plan_cost::paired_costs_banded(
-        costs.as_ref(),
-        steps,
-        budget,
-        |counts| {
-            let mut r = rife.borrow_mut();
-            r.split_bands(counts).map_err(e)?;
-            Ok(r.steps())
-        },
-        || {
-            closing()?;
-            let mut r = rife.borrow_mut();
-            r.push(true);
-            for _ in 0..10 {
-                closing()?;
-                r.measure_steps(queue, family, bits, 1, 1).map_err(e)?;
-            }
-            let mut samples = Vec::with_capacity(15);
-            for _ in 0..15 {
-                closing()?;
-                samples.push(r.measure_steps(queue, family, bits, 0, 1).map_err(e)?);
-            }
-            r.reset();
-            let minimum = neural_slices::min_steps(&samples);
-            if tracing() {
-                let total = |v: &[f64]| v.iter().sum::<f64>();
-                let runs: Vec<String> =
-                    samples.iter().map(|s| format!("{:.2}", total(s))).collect();
-                eprintln!(
-                    "rpv: rife2x measure {}x{} min_ms={:.2} median_ms={:.2} runs_ms={}",
-                    size[0],
-                    size[1],
-                    total(&minimum),
-                    total(&neural_slices::median_steps(&samples)),
-                    runs.join(","),
-                );
-            }
-            Ok::<_, String>(minimum)
-        },
-    )?;
-    let _ = rife;
-    Ok((shared, costs))
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SliceOwner {
     Restore,
     RestoreFinalize,
-    Paired,
     CameraRife,
 }
 /// Rotating command buffers and fences for the slice submits.
@@ -582,15 +276,12 @@ impl NeuralState {
             want: None,
             job: None,
             slices: None,
-            paired: None,
-            paired_job: None,
             paired_size: None,
-            paired_tried: false,
+            rife2x_active: false,
             paired_refused: None,
             paired_missing: None,
             mode_off: None,
             paired_said: false,
-            paired_announced: false,
             restoration: None,
             file_drawing: false,
             paired_aside: false,
@@ -604,7 +295,6 @@ impl NeuralState {
             awake_ns: 0,
             new_picture: false,
             paired_co_refused: false,
-            paired_cached_costs: None,
             unified_logged: None,
             shared_rife: None,
             camera_rife: camera_rife::CameraRife::default(),
@@ -620,7 +310,6 @@ impl NeuralState {
     }
     /// Frees the slice command buffers and fences; the device is idle.
     pub(super) fn destroy_slices(&mut self, device: &ash::Device, pool: vk::CommandPool) {
-        self.paired = None;
         self.camera_rife.destroy(device);
         self.shared_rife = None;
         if let Some(slots) = self.slices.take() {
@@ -728,9 +417,6 @@ impl NeuralState {
         if let Some(job) = &self.job {
             job.stop.store(true, Relaxed);
         }
-        if let Some(job) = &self.paired_job {
-            job.stop.store(true, Relaxed);
-        }
         if let Some(job) = &self.camera_rife_job {
             job.stop.store(true, Relaxed);
         }
@@ -741,10 +427,6 @@ impl NeuralState {
             .is_some_and(|j| !j.thread.is_finished())
             || self.stale_shader_jobs.iter().any(|(_, t)| !t.is_finished())
             || self.job.as_ref().is_some_and(|j| !j.thread.is_finished())
-            || self
-                .paired_job
-                .as_ref()
-                .is_some_and(|j| !j.thread.is_finished())
             || self
                 .camera_rife_job
                 .as_ref()
@@ -765,10 +447,6 @@ impl NeuralState {
             job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = job.thread.join();
             drop(job.done);
-        }
-        if let Some(job) = self.paired_job.take() {
-            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = job.thread.join();
         }
         if let Some(job) = self.camera_rife_job.take() {
             job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1038,6 +716,7 @@ impl Gpu {
     }
     /// The unified cut of restoration and "rife2x" (`rife`: RIFE's step costs), every caller's:
     /// none beside a network "rife2x" never shares the screen with ([`neural::rife2x_shares_with`]).
+    #[cfg(test)]
     pub(super) fn co_cut(
         n: &NeuralState,
         rife: &[f64],
@@ -1057,21 +736,7 @@ impl Gpu {
             return None;
         }
         let (draws, interval) = (n.frame_draws?, n.present_ns?);
-        if let Some(p) = &n.paired {
-            return Some(Self::co_cut(n, &p.costs, Some(draws), Some(interval)).is_some());
-        }
-        let room = neural_slices::unified_restore_room(&n.costs, Some(draws), Some(interval))?;
-        if !room {
-            return Some(false);
-        }
-        if let Some(sz) = n.paired_size
-            && let Some((cached_sz, Some(cached))) = &n.paired_cached_costs
-            && *cached_sz == sz
-            && Self::co_cut(n, cached, Some(draws), Some(interval)).is_none()
-        {
-            return Some(false);
-        }
-        Some(true)
+        neural_slices::unified_restore_room(&n.costs, Some(draws), Some(interval))
     }
     fn rife2x_beside_ro(&self) -> neural::Beside {
         let n = &self.quality_neural;
@@ -1080,74 +745,45 @@ impl Gpu {
         }
         neural::rife2x_beside_unified(n.restoration, Self::co_fits_from_state(n))
     }
-    fn rife2x_beside(&mut self, size: Option<[u32; 2]>) -> neural::Beside {
-        if !neural::unified_co_enabled() || self.quality_neural.restoration != Some(true) {
-            return neural::rife2x_beside(self.quality_neural.restoration);
-        }
-        if let Some(sz) = size
-            && self
-                .quality_neural
-                .paired_cached_costs
-                .as_ref()
-                .is_none_or(|(s, _)| *s != sz)
-        {
-            let cached = self
-                .cost_key(neural::rife2x_hash(), sz, true, [0; 32])
-                .and_then(|(c, k)| c.load(&k))
-                .map(|e| e.costs);
-            self.quality_neural.paired_cached_costs = Some((sz, cached));
-        }
-        self.rife2x_beside_ro()
-    }
-    /// Recomputes restoration and paired slice budgets/cuts after unified engagement changes or
+    /// Recomputes restoration slice budgets/cuts after unified engagement changes or
     /// frame draws change, falling back cleanly if they no longer fit together.
     pub(super) fn sync_unified_cuts(&mut self) {
         let plan_current = Self::plan_matches_decided(&self.quality_neural);
         let can_co = neural::unified_co_enabled()
-            && self.paired_engaged()
             && plan_current
-            && self.quality_neural.paired.is_some();
+            && (self.paired_engaged() || self.quality_neural.rife2x_active);
         if can_co {
             let cut = {
                 let n = &self.quality_neural;
-                let p = n.paired.as_ref().unwrap();
-                Self::co_cut(n, &p.costs, n.frame_draws, n.present_ns)
+                neural_slices::unified_restore_cut(&n.costs, n.frame_draws, n.present_ns)
             };
-            if let Some(cut) = cut {
+            if let Some((restore_budget_ms, restore_cuts)) = cut {
                 let n = &mut self.quality_neural;
                 let (net, extent, plan) = n.plans.as_ref().unwrap();
                 let (net, extent, plan) = (*net, *extent, plan.clone());
                 if let Some(q) = self.pending_2x.as_mut().or(self.quality.as_mut())
                     && q.sliced.as_ref().is_some_and(|p| Rc::ptr_eq(p, &plan))
                     && let Some(s) = q.slicer.as_mut()
-                    && n.cuts != cut.restore_cuts
+                    && n.cuts != restore_cuts
                 {
-                    s.recut(cut.restore_cuts.clone());
+                    s.recut(restore_cuts.clone());
                 }
-                n.cuts = cut.restore_cuts.clone();
-                if let Some(p) = n.paired.as_mut() {
-                    p.scheduler
-                        .set_budget(cut.rife_budget_ms, cut.rife_budget_ms);
-                    let log_key = (net, extent, n.frame_draws);
-                    if n.unified_logged != Some(log_key) {
-                        eprintln!(
-                            "rpv: unified plan {net:?}+rife2x {}x{} draws={:?} restore_slices={} ({:.2} ms) rife_slices={} ({:.2} ms) total_ms={:.2}+{:.2}",
-                            extent[0],
-                            extent[1],
-                            n.frame_draws,
-                            n.cuts.len(),
-                            cut.restore_budget_ms,
-                            cut.rife_slices,
-                            cut.rife_budget_ms,
-                            n.costs.iter().sum::<f64>(),
-                            p.costs.iter().sum::<f64>(),
-                        );
-                        n.unified_logged = Some(log_key);
-                    }
+                n.cuts = restore_cuts;
+                let log_key = (net, extent, n.frame_draws);
+                if n.unified_logged != Some(log_key) {
+                    eprintln!(
+                        "rpv: unified plan {net:?}+rife2x {}x{} draws={:?} restore_slices={} ({restore_budget_ms:.2} ms) total_ms={:.2}",
+                        extent[0],
+                        extent[1],
+                        n.frame_draws,
+                        n.cuts.len(),
+                        n.costs.iter().sum::<f64>(),
+                    );
+                    n.unified_logged = Some(log_key);
                 }
                 return;
             }
-            self.paired_event(neural_slices::PairedEvent::Mode { rife2x: false });
+            self.quality_neural.rife2x_active = false;
         }
         if !Self::plan_matches_decided(&self.quality_neural) {
             return;
@@ -1274,18 +910,19 @@ impl Gpu {
     /// Starts the worker for the plan the picture wants, once the pipeline that may hold the
     /// previous plan is gone (its memory goes first). Nothing here waits.
     pub(super) fn neural_pump(&mut self, key: &Key) {
-        // One worker measures on the queue at a time: this one waits for the paired build.
-        if self.quality_neural.job.is_some() || self.quality_neural.paired_job.is_some() {
+        // One worker measures on the queue at a time.
+        if self.quality_neural.job.is_some() {
             return;
         }
         let Some((net, extent)) = self.quality_neural.want.take() else {
             return;
         };
         // Quality beats interpolation: free RIFE VRAM first if free device memory is tight.
-        if self.quality_neural.paired.is_some()
+        if self.quality_neural.shared_rife.is_some()
             && !neural::vram_has_room(self.available_vram_bytes(), 0, 256 << 20)
         {
-            self.paired_drop();
+            self.replace_shared_rife(None);
+            self.quality_neural.camera_rife_size = None;
         }
         let Some(ctx) = self.decode_context.clone() else {
             return;
@@ -1653,17 +1290,15 @@ impl Gpu {
         self.quality_neural.interp_yielded.clear();
         self.quality_neural.strength.reset();
         self.quality_neural.content.reset();
-        self.quality_neural.paired_tried = false;
+        self.quality_neural.rife2x_active = false;
         self.quality_neural.paired_refused = None;
         self.quality_neural.paired_missing = None;
         self.quality_neural.paired_said = false;
-        self.quality_neural.paired_announced = false;
         self.quality_neural.restoration = None;
         self.quality_neural.file_drawing = false;
         self.quality_neural.paired_aside = false;
         self.quality_neural.paired_turned = false;
         self.quality_neural.paired_co_refused = false;
-        self.quality_neural.paired_cached_costs = None;
         self.quality_neural.unified_logged = None;
         self.quality_neural.scan_over = false;
         self.quality_neural.decided = None;
@@ -1672,7 +1307,6 @@ impl Gpu {
         self.quality_progressive_active = false;
         self.quality_rotated = false;
         // A plan of the next file's size is kept; the old file's run state is not.
-        self.paired_event(neural_slices::PairedEvent::Seek);
         self.camera_rife_reset();
     }
     /// Clears latched content/neural decisions so a folder memory change applies live.
@@ -1698,15 +1332,14 @@ impl Gpu {
         self.quality_neural.restoration_net = None;
         self.quality_neural.unified_logged = None;
         self.quality_neural.file_drawing = false;
-        self.quality_neural.paired_tried = false;
+        self.quality_neural.rife2x_active = false;
         self.quality_neural.paired_refused = None;
         self.quality_neural.paired_missing = None;
         self.quality_neural.paired_said = false;
-        self.quality_neural.paired_announced = false;
         self.quality_neural.paired_aside = false;
         self.quality_neural.paired_turned = false;
         self.quality_neural.paired_co_refused = false;
-        self.paired_event(neural_slices::PairedEvent::Seek);
+        self.camera_rife_reset();
         if let Some(q) = self.quality.as_mut() {
             q.cache.invalidate();
             for slot in &mut q.saved {
@@ -1786,31 +1419,11 @@ impl Gpu {
             s.proof_dump(elapsed.as_nanos() as u64);
         }
     }
-    /// Slices in the active restoration network plan (0 without one).
-    pub fn restoration_slice_count(&self) -> usize {
-        self.quality
-            .as_ref()
-            .and_then(|q| q.slicer.as_ref())
-            .map_or(0, Scheduler::slice_count)
-    }
-    /// Decoded pictures whose restored picture is cached pre-OSD on device.
-    pub fn saved_picture_ids(&self) -> [Option<u64>; 2] {
-        self.quality
-            .as_ref()
-            .map_or([None, None], |q| q.kept().map(|k| k.map(|k| k.raw)))
-    }
     /// Decoded pictures cached across all three pre-OSD slots (used by `CameraRife`).
     pub fn saved_picture_ids_all(&self) -> [Option<u64>; 3] {
         self.quality
             .as_ref()
             .map_or([None; 3], Quality::saved_ids_all)
-    }
-    /// Source picture currently held, ready, or sliced in the restoration scheduler.
-    pub fn neural_tracked_id(&self) -> Option<u64> {
-        self.quality
-            .as_ref()
-            .and_then(|q| q.slicer.as_ref())
-            .and_then(Scheduler::tracked_id)
     }
     /// Told at every refresh whether the clock stands still. A card that rested is slow for a while,
     /// and the frames it makes late then say nothing of the network's speed.
@@ -1941,7 +1554,7 @@ impl Gpu {
         self.quality_neural.nn_bank = Some(Arc::clone(&bank));
         Ok(bank)
     }
-    fn finish_slice(&mut self, owner: SliceOwner, seq: u64, when: &str) {
+    fn finish_slice(&mut self, owner: SliceOwner, _seq: u64, _when: &str) {
         match owner {
             SliceOwner::Restore => {
                 if let Some(q) = self.restore_quality_mut() {
@@ -1966,7 +1579,6 @@ impl Gpu {
                     }
                 }
             }
-            SliceOwner::Paired => self.paired_collect_done(seq, when),
             SliceOwner::CameraRife => {
                 if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
                     self.quality_neural.camera_rife.finish_pending_slice(shared);
@@ -1991,9 +1603,6 @@ impl Gpu {
         match was {
             Some((_, SliceOwner::RestoreFinalize)) => {
                 self.finish_slice(SliceOwner::RestoreFinalize, self.present_id, "wait");
-            }
-            Some((_, SliceOwner::Paired)) => {
-                self.finish_slice(SliceOwner::Paired, self.present_id, "wait");
             }
             Some((_, SliceOwner::CameraRife)) => {
                 self.finish_slice(SliceOwner::CameraRife, self.present_id, "wait");
@@ -2137,7 +1746,7 @@ impl Gpu {
     ) -> (rpv::interp::Mode, bool) {
         use rpv::stats::InterpOff;
         if let Some(off) = paired_mode_unavailable_guard(interp_available) {
-            self.paired_drop();
+            self.camera_rife_reset();
             let n = &mut self.quality_neural;
             n.interp = off.0;
             n.mode_off = None;
@@ -2182,36 +1791,36 @@ impl Gpu {
         hdr: bool,
         frame: &Frame,
     ) -> (rpv::interp::Mode, bool) {
-        self.paired_poll_job();
         // This refresh draws a frame of the file: its draws decide the file's restoration.
         self.quality_neural.file_drawing = true;
-        // A processor frame runs on its device copy, of the frame's size.
         let size = Some([frame.width(), frame.height()]);
         if self.quality_neural.paired_size != size {
             self.quality_neural.paired_size = size;
-            self.quality_neural.paired_tried = false;
+            self.quality_neural.rife2x_active = false;
             self.quality_neural.paired_refused = None;
             self.quality_neural.paired_missing = None;
             self.quality_neural.paired_co_refused = false;
-            self.quality_neural.paired_cached_costs = None;
             self.quality_neural.unified_logged = None;
-            // A build for the old size ends at its next check; its result is discarded.
-            self.paired_drop();
+        }
+        if let Some(reason) = self.quality_neural.camera_rife_failed {
+            if reason == rpv::stats::EngineReason::ModelMissing {
+                self.quality_neural.paired_missing = Some(reason);
+            } else {
+                self.quality_neural.paired_refused = Some(reason);
+            }
         }
         let latched = self.quality_neural.content.update(self.quality_content);
         let scanned = self.quality_neural.scan_over;
-        let beside = self.rife2x_beside(size);
+        let beside = self.rife2x_beside_ro();
         let n = &self.quality_neural;
-        let mut scope = neural::Scope {
+        let refused = n.paired_refused.is_some() || n.paired_missing.is_some();
+        let held = setting == rpv::interp::Mode::All && !refused && beside == neural::Beside::Go;
+        let scope = neural::Scope {
             setting,
             content: neural::rife2x_content(latched, self.quality_anime_shelf),
             hdr,
-            // A plan kept from the previous file engages only once this file's restoration
-            // decision leaves room for it.
-            paired: neural::paired_plan(n.paired.is_some(), n.paired_refused.is_some(), beside),
+            paired: neural::paired_plan(held, refused, beside),
         };
-        // Before the scan is over (an answer, an error or no scan at all), an unknown content may
-        // still become anime.
         if neural::RIFE2X_RUNNER
             && !n.paired_said
             && let Some(why) = neural::rife2x_outside(&scope, scanned)
@@ -2219,38 +1828,15 @@ impl Gpu {
             eprintln!("rpv: image-neural: rife2x off, {why}");
             self.quality_neural.paired_said = true;
         }
-        // A plan (or its build, still running) leaves when the user leaves "all" or when a reason
-        // of the file puts it outside "rife2x", freeing its VRAM immediately.
-        let n = &self.quality_neural;
-        let kept = n.paired.is_some()
-            || n.paired_job
-                .as_ref()
-                .is_some_and(|j| !j.stop.load(std::sync::atomic::Ordering::Relaxed));
-        if neural::kept_plan_leaves(kept, &scope, scanned) {
-            if scope.setting != rpv::interp::Mode::All {
-                eprintln!(
-                    "rpv: image-neural: rife2x plan released, interp={:?}",
-                    scope.setting
-                );
-            } else {
-                eprintln!("rpv: image-neural: rife2x plan released, this file is outside rife2x");
-            }
-            self.paired_drop();
-            self.quality_neural.paired_tried = false;
-            self.quality_neural.paired_announced = false;
-            let refused = self.quality_neural.paired_refused.is_some();
-            scope.paired = neural::paired_plan(false, refused, beside);
-        }
-        let n = &self.quality_neural;
-        if neural::rife2x_wanted(neural::RIFE2X_RUNNER, &scope) && n.paired_refused.is_none() {
+        if neural::rife2x_wanted(neural::RIFE2X_RUNNER, &scope) && !refused {
             use neural::BesideStep as B;
-            let mut build = false;
+            let n = &self.quality_neural;
             match neural::beside_step(beside, n.paired_aside, n.paired_turned) {
-                // Before this file's restoration decision is final nothing is built or engaged.
-                B::Wait => {}
-                // A restoration network would compete with RIFE for the slices (decided by the
-                // owner: image quality wins), whether rife2x already ran or not. The plan and a
-                // build go; if that network is refused for the file, rife2x comes back once.
+                B::Wait => {
+                    self.quality_neural.rife2x_active = false;
+                    self.sync_unified_cuts();
+                    return (rpv::interp::Mode::Camera, false);
+                }
                 B::Aside => {
                     if !self.quality_neural.paired_aside {
                         eprintln!(
@@ -2259,316 +1845,40 @@ impl Gpu {
                         let n = &mut self.quality_neural;
                         (n.paired_aside, n.paired_turned) = (true, true);
                     }
-                    self.paired_drop();
+                    self.quality_neural.rife2x_active = false;
+                    self.sync_unified_cuts();
                     return (rpv::interp::Mode::Camera, false);
                 }
-                // A second network after rife2x came back: refused for the file, no more switches.
                 B::Refuse => {
-                    self.paired_refuse("a restoration network runs on this file".into());
+                    if self.quality_neural.paired_refused.is_none() {
+                        eprintln!(
+                            "rpv: image-neural: rife2x off, a restoration network runs on this file"
+                        );
+                        self.quality_neural.paired_refused =
+                            Some(rpv::stats::EngineReason::classify(
+                                "a restoration network runs on this file",
+                            ));
+                    }
+                    self.quality_neural.rife2x_active = false;
+                    self.sync_unified_cuts();
                     return (rpv::interp::Mode::Camera, false);
                 }
                 B::Again => {
                     eprintln!(
                         "rpv: image-neural: rife2x allowed again, this file's restoration network was refused"
                     );
-                    let n = &mut self.quality_neural;
-                    (n.paired_aside, n.paired_tried) = (false, false);
-                    build = true;
+                    self.quality_neural.paired_aside = false;
                 }
-                B::Go => build = true,
-            }
-            let n = &self.quality_neural;
-            // One worker measures on the queue at a time: the paired build waits for the
-            // restoration one.
-            let idle = neural_slices::paired_builds(
-                n.paired.is_some(),
-                n.paired_tried,
-                n.paired_job.is_some() || n.job.is_some(),
-            );
-            if let (Some(size), true, true) = (size, build, idle) {
-                self.paired_build(size);
+                B::Go => {}
             }
         }
         let applied = match neural::applied_mode(neural::RIFE2X_RUNNER, &scope) {
             neural::Effective::Rife2x => (rpv::interp::Mode::All, true),
             neural::Effective::Classic(m) => (m, false),
         };
-        self.paired_event(neural_slices::PairedEvent::Mode { rife2x: applied.1 });
+        self.quality_neural.rife2x_active = applied.1;
         self.sync_unified_cuts();
-        let n = &mut self.quality_neural;
-        if !n.paired_announced
-            && let Some(p) = n.paired.as_ref().filter(|p| p.engaged)
-        {
-            eprintln!("{}", p.plan_line);
-            n.paired_announced = true;
-        }
         applied
-    }
-    /// Applies `event` to the paired plan, if any ([`neural_slices::paired_action`]): every reset and
-    /// drop waits for the slices in flight first.
-    pub(super) fn paired_event(&mut self, event: neural_slices::PairedEvent) {
-        use neural_slices::PairedAction as A;
-        let plan = self.quality_neural.paired.as_ref().map(|p| p.engaged);
-        match neural_slices::paired_event_action(plan, event) {
-            A::Keep => {}
-            A::Engage => {
-                self.paired_drain_abandon();
-                if let Some(p) = self.quality_neural.paired.as_mut() {
-                    p.engaged = true;
-                }
-            }
-            A::Reset { engaged } => {
-                self.paired_reset();
-                if let Some(p) = self.quality_neural.paired.as_mut() {
-                    p.engaged = engaged;
-                }
-            }
-            A::Drop => self.paired_drop(),
-        }
-    }
-    /// Starts the worker for the paired plan. No models directory, no listed hash or no manifest:
-    /// the plan stays missing for this file and the mode is the camera one.
-    fn paired_build(&mut self, size: [u32; 2]) {
-        let Some(ctx) = self.decode_context.clone() else {
-            return;
-        };
-        self.quality_neural.paired_tried = true;
-        let (Some(dir), Some(hash)) = (neural::models_dir(), neural::rife2x_hash()) else {
-            eprintln!("rpv: rife2x off, no models directory");
-            self.quality_neural.paired_missing = Some(rpv::stats::EngineReason::ModelMissing);
-            return;
-        };
-        let manifest = dir.join(neural::RIFE2X_MANIFEST);
-        if !manifest.is_file() {
-            let why = format!("no {} in {}", neural::RIFE2X_MANIFEST, dir.display());
-            eprintln!("rpv: rife2x off, {why}");
-            self.quality_neural.paired_missing = Some(rpv::stats::EngineReason::ModelMissing);
-            return;
-        }
-        let bits = self.timestamp_bits();
-        let costs = self.cost_key(Some(hash), size, true, [0; 32]);
-        let shared_bank = if self.quality_int8 {
-            self.ensure_nn_bank().ok()
-        } else {
-            None
-        };
-        let (
-            fma,
-            int8,
-            coop,
-            coop_k_tile,
-            coop_subgroup,
-            storage16,
-            has_memory_budget,
-            queue,
-            family,
-        ) = (
-            self.quality_fma,
-            self.quality_int8,
-            self.quality_coop,
-            self.quality_coop_k_tile,
-            self.quality_coop_subgroup,
-            self.quality_storage16,
-            self.has_memory_budget,
-            self.queue,
-            self.queue_family,
-        );
-        if let Some(job) = &self.quality_neural.camera_rife_job {
-            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        let existing = if self
-            .quality_neural
-            .shared_rife
-            .as_ref()
-            .is_some_and(|s| s.size == size)
-            && self.quality_neural.camera_rife_job.is_none()
-        {
-            self.wait_slices();
-            self.quality_neural.camera_rife.reset_state(None);
-            self.quality_neural.shared_rife.take()
-        } else {
-            None
-        };
-        let (tx, done) = std::sync::mpsc::channel();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop.clone();
-        match std::thread::Builder::new()
-            .name("rpv-nn-plan".into())
-            .spawn(move || {
-                let owner: Arc<dyn DeviceOwner> = Arc::new(Owner {
-                    ctx,
-                    fma,
-                    int8,
-                    coop,
-                    coop_k_tile,
-                    coop_subgroup,
-                    storage16,
-                    has_memory_budget,
-                });
-                let _ = tx.send(build_paired(
-                    owner,
-                    queue,
-                    family,
-                    bits,
-                    &manifest,
-                    &hash,
-                    size,
-                    costs,
-                    shared_bank,
-                    existing,
-                    &flag,
-                ));
-            }) {
-            Ok(thread) => {
-                self.quality_neural.paired_job = Some(PairedJob {
-                    size,
-                    done,
-                    stop,
-                    thread,
-                });
-            }
-            Err(e) => self.paired_refuse(format!("no thread for its plan: {e}")),
-        }
-    }
-    /// Takes the paired plan from its worker: memory refused, a step above the slice or any error
-    /// refuse it for the file, the one refusal path (the mode is then the camera one).
-    fn paired_poll_job(&mut self) {
-        let Some(job) = self.quality_neural.paired_job.as_ref() else {
-            return;
-        };
-        let got = match job.done.try_recv() {
-            Ok(r) => r,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err("the plan worker failed".into())
-            }
-        };
-        let job = self.quality_neural.paired_job.take().unwrap();
-        let _ = job.thread.join();
-        let stopped = job.stop.load(std::sync::atomic::Ordering::Relaxed);
-        if !neural_slices::paired_result_kept(
-            Some(job.size) == self.quality_neural.paired_size,
-            stopped,
-        ) {
-            return;
-        }
-        let budget = neural_slices::slice_budget_ms(true);
-        let restoring = Self::plan_matches_decided(&self.quality_neural);
-        match got {
-            Err(e) => self.paired_refuse(e),
-            Ok((shared, receipt)) => {
-                let keep_shared = matches!(
-                    self.quality_neural.interp_setting,
-                    rpv::interp::Mode::Camera | rpv::interp::Mode::All
-                );
-                let plan_cost::PairedCosts {
-                    steps: costs,
-                    path: mut entry,
-                    cached,
-                } = receipt;
-                let (full_ms, after_new_ms, co_tag) = if restoring && neural::unified_co_enabled() {
-                    let cut = {
-                        let n = &self.quality_neural;
-                        Self::co_cut(n, &costs, n.frame_draws, n.present_ns)
-                    };
-                    let Some(cut) = cut else {
-                        if keep_shared {
-                            self.replace_shared_rife(Some(shared));
-                            self.quality_neural.camera_rife_size = Some(job.size);
-                        }
-                        self.quality_neural.paired_co_refused = true;
-                        self.paired_refuse("does not fit beside restoration".into());
-                        return;
-                    };
-                    (cut.rife_budget_ms, cut.rife_budget_ms, true)
-                } else {
-                    if let Some(big) = neural_slices::paired_step_above(&costs, budget) {
-                        if keep_shared {
-                            self.replace_shared_rife(Some(shared));
-                            self.quality_neural.camera_rife_size = Some(job.size);
-                        }
-                        // Costs from the cache that refuse the plan (another budget): measured next time.
-                        forget_costs(&mut entry);
-                        let why = format!("a step of {big:.2} ms is above the {budget} ms slice");
-                        self.paired_refuse(why);
-                        return;
-                    }
-                    if neural_slices::paired_out_of_reach(&costs) {
-                        if keep_shared {
-                            self.replace_shared_rife(Some(shared));
-                            self.quality_neural.camera_rife_size = Some(job.size);
-                        }
-                        forget_costs(&mut entry);
-                        let total: f64 = costs.iter().sum();
-                        let why = format!("{total:.1} ms per pair do not fit four slice refreshes");
-                        self.paired_refuse(why);
-                        return;
-                    }
-                    // A plan slower than normal gets larger ordinary slices, so a run still fits
-                    // four slice refreshes (up to the ceiling).
-                    (
-                        neural_slices::paired_slice_ms(&costs),
-                        neural_slices::AFTER_NEW_PICTURE_MS,
-                        false,
-                    )
-                };
-                // Proof dump of the invented pictures, off unless RPV_RIFE2X_DUMP names a directory.
-                let dump = neural_slices::DumpCadence::new(
-                    std::env::var_os("RPV_RIFE2X_DUMP"),
-                    std::env::var("RPV_RIFE2X_DUMP_EVERY").ok().as_deref(),
-                );
-                let inputs = dump.as_ref().and(shared.frame_in.as_ref()).and_then(|fi| {
-                    let host = vk::MemoryPropertyFlags::HOST_VISIBLE
-                        | vk::MemoryPropertyFlags::HOST_COHERENT;
-                    let kind = |bits| {
-                        self.memory_type(bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
-                            .or_else(|_| self.memory_type(bits, host))
-                    };
-                    DumpInputs::new(&self.device, fi.buffer().1, kind)
-                        .map_err(|e| eprintln!("rpv: rife2x dump: no input copies: {e}"))
-                        .ok()
-                });
-                self.replace_shared_rife(Some(shared));
-                self.quality_neural.camera_rife_size = Some(job.size);
-                self.paired_replace(Some(Paired {
-                    scheduler: PairedScheduler::with_budget(full_ms, after_new_ms),
-                    plan_line: format!(
-                        "rpv: rife2x plan {}x{} steps={} cached={cached} budget_ms={budget} total_ms={:.2} slice_ms={full_ms:.2} unified={co_tag}",
-                        job.size[0],
-                        job.size[1],
-                        costs.len(),
-                        costs.iter().sum::<f64>(),
-                    ),
-                    frames: PairFrames::default(),
-                    restore_ready: None,
-                    run: None,
-                    dump,
-                    costs,
-                    // A give-up forgets the costs it was made from, cached or just measured.
-                    cost_entry: entry,
-                    inputs,
-                    // Engaged by the next `paired_mode` when the mode is "rife2x".
-                    engaged: false,
-                    pending_abandon: false,
-                }));
-            }
-        }
-    }
-    pub(super) fn paired_refuse(&mut self, why: String) {
-        // Said at each refusal: every path here runs once per file and frame size (the latch
-        // below, cleared by a new file or size), so the next one that gives up says so too.
-        if self.quality_neural.paired_refused.is_none() {
-            eprintln!("rpv: image-neural: rife2x off, {why}");
-            self.quality_neural.paired_refused = Some(rpv::stats::EngineReason::classify(&why));
-        }
-        if matches!(
-            self.quality_neural.paired_refused,
-            Some(rpv::stats::EngineReason::OutOfMemory)
-        ) {
-            self.replace_shared_rife(None);
-            self.quality_neural.camera_rife_size = None;
-        }
-        self.paired_drop();
     }
     /// Replaces or clears `shared_rife` safely: drains any in-flight neural/RIFE slice first
     /// so no live GPU command buffer can access freed `SharedRife` buffers or descriptors,
@@ -2594,660 +1904,6 @@ impl Gpu {
             self.quality_neural.camera_rife.update_sizes([0, 0], [0, 0]);
         }
         self.quality_neural.shared_rife = next;
-    }
-    /// Drops the paired state once no slice in flight uses it. A build in flight ends at its next
-    /// check and is discarded when it arrives (`paired_poll_job`), never installed.
-    fn paired_drop(&mut self) {
-        if let Some(job) = &self.quality_neural.paired_job {
-            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.paired_replace(None);
-    }
-    /// The one place the paired plan is replaced or dropped on a live device: the slices in flight,
-    /// which use it, complete first.
-    fn paired_replace(&mut self, new: Option<Paired>) {
-        let dropping = new.is_none();
-        let has_rife_pending = self.quality_neural.slices.as_ref().is_some_and(|s| {
-            matches!(
-                s.pending,
-                Some((_, SliceOwner::Paired | SliceOwner::CameraRife))
-            )
-        });
-        if self.quality_neural.paired.is_some() || has_rife_pending {
-            self.wait_slices();
-        }
-        self.quality_neural.paired = new;
-        let mut drop_shared = false;
-        if dropping && let Some(shared) = self.quality_neural.shared_rife.as_mut() {
-            let keep = matches!(
-                self.quality_neural.interp_setting,
-                rpv::interp::Mode::Camera | rpv::interp::Mode::All
-            ) && self.quality_neural.paired_size == Some(shared.size)
-                && !self.quality_neural.camera_rife.engaged;
-            if keep {
-                shared.reset();
-            } else if !self.quality_neural.camera_rife.engaged {
-                drop_shared = true;
-            }
-        }
-        if drop_shared {
-            self.replace_shared_rife(None);
-            self.quality_neural.camera_rife_size = None;
-        }
-    }
-    /// Seek or open: RIFE starts over, and the frames leased go back once no slice uses them.
-    fn paired_reset(&mut self) {
-        if self.quality_neural.paired.is_none() {
-            return;
-        }
-        self.wait_slices();
-        if let Some(p) = self.quality_neural.paired.as_mut() {
-            p.scheduler.reset();
-            p.pending_abandon = false;
-            p.frames = PairFrames::default();
-            p.run = None;
-        }
-        if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
-            shared.reset();
-        }
-    }
-    /// Already-synthesized invented frame ready for `(on_screen, next)`, if any.
-    pub fn paired_ready_for(&self, on_screen: u64, next: u64) -> Option<rpv_vkvideo::GpuFrame> {
-        let p = self.quality_neural.paired.as_ref().filter(|p| p.engaged)?;
-        p.frames
-            .ready
-            .iter()
-            .find(|(b, i, ..)| (*b, *i) == (on_screen, next))
-            .map(|(.., f)| f.clone())
-    }
-    /// Pair currently executing in RIFE `(before, id)`, if any.
-    pub fn paired_running_pair(&self) -> Option<(u64, u64)> {
-        self.quality_neural
-            .paired
-            .as_ref()
-            .filter(|p| p.engaged)
-            .and_then(|p| p.scheduler.running_pair())
-    }
-    /// Applies any pending RIFE abandonment queued by `Paired::pick` before starting or
-    /// advancing a new push so an old abandonment can never poison a newly pushed generation.
-    fn paired_drain_abandon(&mut self) {
-        if let Some(p) = self.quality_neural.paired.as_mut()
-            && let Some(shared) = self.quality_neural.shared_rife.as_mut()
-        {
-            apply_pending_abandon(&mut p.pending_abandon, || shared.rife.abandon());
-        }
-    }
-    /// Before `Interp::frame`: the slice in flight, polled (never waited for: the input pass reads
-    /// only the decoded frame, held until its slice completes, and the passes' own buffers); then
-    /// the paired side, while "rife2x" runs.
-    pub fn paired_source(&mut self) -> Option<&mut dyn rpv::interp::Invented> {
-        self.quality_neural.paired.as_ref().filter(|p| p.engaged)?;
-        self.poll_slices(self.present_id + 1, "pre");
-        let plan_active = Self::plan_matches_decided(&self.quality_neural);
-        if let Some(p) = self
-            .quality_neural
-            .paired
-            .as_mut()
-            .filter(|p| p.scheduler.settled_late())
-        {
-            if plan_active {
-                self.quality_neural.paired_co_refused = true;
-                self.paired_refuse("it could not keep up with the frames".into());
-                self.sync_unified_cuts();
-            } else {
-                // Re-measure at the next open even if this open wrote the entry.
-                forget_costs(&mut p.cost_entry);
-                self.paired_refuse("it could not keep up with the frames".into());
-            }
-        }
-        let restore_ready = self
-            .quality
-            .as_ref()
-            .and_then(|q| q.slicer.as_ref())
-            .map(neural_slices::Scheduler::finished_ids);
-        self.paired_drain_abandon();
-        let p = self.quality_neural.paired.as_mut()?;
-        p.restore_ready = restore_ready;
-        // Alone, the pairs after a drawing held on twos or threes invent three instants.
-        let replays = restore_ready
-            .is_none()
-            .then(|| {
-                self.quality_neural
-                    .shared_rife
-                    .as_ref()
-                    .map(|s| s.rife.pair_steps())
-            })
-            .flatten();
-        p.scheduler.set_replays(replays);
-        Some(p as &mut dyn rpv::interp::Invented)
-    }
-    /// After the refresh's draw, before its slice: the slice of the refresh before has had the
-    /// draw's wait for the screen to complete, so its pair is handed out here and the next run
-    /// begins in this refresh. Polled only at the next refresh's start, a run's last slice cost a
-    /// whole refresh more: 7 refreshes a run where every frame wants its invented picture, against
-    /// 6.9 a frame at 165 Hz, so a scheduler that began one frame behind (an open) never caught up.
-    pub fn paired_after_draw<'a>(
-        &mut self,
-        frames: impl Iterator<Item = &'a Frame>,
-        device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
-    ) {
-        if self
-            .quality_neural
-            .paired
-            .as_ref()
-            .is_some_and(|p| p.engaged)
-        {
-            self.paired_drain_abandon();
-        }
-        if !self
-            .quality_neural
-            .paired
-            .as_ref()
-            .is_some_and(|p| p.engaged)
-        {
-            return;
-        }
-        // The draw of this refresh is presented: `present_id` is this refresh.
-        let seq = self.present_id;
-        self.poll_slices(seq, "post");
-        self.paired_start_at(seq, frames, device);
-    }
-    /// Handles a completed `SliceOwner::Paired` slice once its fence has signaled (`when`:
-    /// "pre" before the refresh's draw, "post" after it, "draw" or "wait" during draw/reset).
-    fn paired_collect_done(&mut self, seq: u64, when: &str) {
-        let mut dump = None;
-        if let Some(p) = self.quality_neural.paired.as_mut() {
-            let ready = p.scheduler.completed();
-            if let Some(r) = &ready {
-                trace_at(
-                    seq,
-                    format_args!("ready {} {} {}/8 {when}", r.before, r.id, r.eighths),
-                );
-            }
-            let pair = ready.and_then(|r| {
-                let writing = p.frames.writing.as_ref()?;
-                let run = p.run.as_ref().filter(|run| run.0.identity() == r.id)?;
-                let before_pts = run.3?;
-                ((writing.0, writing.1, writing.2) == (r.before, r.id, r.eighths))
-                    .then(|| (r.before, run.0.clone(), before_pts, r.eighths))
-            });
-            if pair.is_some() && p.dump.as_mut().is_some_and(|d| d.pair()) {
-                dump = pair;
-            }
-            p.frames.completed(ready);
-        }
-        if let Some((before, run, before_pts, eighths)) = dump
-            && let Err(e) = unsafe { self.paired_dump(before, &run, before_pts, eighths) }
-        {
-            eprintln!("rpv: rife2x dump failed: {e}");
-        }
-    }
-    /// `RPV_RIFE2X_DUMP`: the invented picture of the pair (`before`, `run`), as `FrameOut` wrote it,
-    /// to `<dir>/<pts a>-<pts b>.yuv` (the middle instant, the picture the reference makes) or
-    /// `<pts a>-<pts b>-<eighths>.yuv`, and its line in `<dir>/index.tsv`. Copied to the host in its
-    /// own command after the slice fence, waited for (a dump may cost a late pair).
-    unsafe fn paired_dump(
-        &mut self,
-        before: u64,
-        run: &rpv_vkvideo::GpuFrame,
-        before_pts: i64,
-        eighths: u32,
-    ) -> Res<()> {
-        let Some(ctx) = self.decode_context.clone() else {
-            return Ok(());
-        };
-        let p = self.quality_neural.paired.as_ref().unwrap();
-        let dir = p.dump.as_ref().unwrap().dir.clone();
-        let ten = run.format == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
-        let (uv_offset, total) = rpv_nn::FrameOut::layout([run.width, run.height], ten);
-        let d = &self.device;
-        let host = unsafe {
-            d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(total)
-                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
-                None,
-            )
-        }?;
-        let req = unsafe { d.get_buffer_memory_requirements(host) };
-        let memory = self
-            .memory_type(
-                req.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )
-            .and_then(|kind| {
-                Ok(unsafe {
-                    d.allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(req.size)
-                            .memory_type_index(kind),
-                        None,
-                    )
-                }?)
-            });
-        let memory = match memory {
-            Ok(m) => m,
-            Err(e) => {
-                unsafe { d.destroy_buffer(host, None) };
-                return Err(e);
-            }
-        };
-        let mut in_flight = false;
-        let read = unsafe { self.paired_dump_copy(&ctx, host, memory, total, &mut in_flight) };
-        if !in_flight {
-            unsafe {
-                d.destroy_buffer(host, None);
-                d.free_memory(memory, None);
-            }
-        }
-        let bytes = read?;
-        let bits = if ten { 10 } else { 8 };
-        std::fs::create_dir_all(&dir)?;
-        let middle = eighths == neural_slices::MIDDLE_INSTANT[0];
-        let name = match middle {
-            true => format!("{before_pts}-{}.yuv", run.pts),
-            false => format!("{before_pts}-{}-{eighths}.yuv", run.pts),
-        };
-        std::fs::write(dir.join(name), &bytes)?;
-        use std::io::Write;
-        let mut index = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("index.tsv"))?;
-        writeln!(
-            index,
-            "{before_pts}\t{}\t{before}\t{}\t{}\t{}\t{bits}\t{uv_offset}\t{total}\t{eighths}",
-            run.pts,
-            run.identity(),
-            run.width,
-            run.height,
-        )?;
-        if !middle {
-            return Ok(());
-        }
-        // The two inputs of the pair as the runner received them: float quads, width x height.
-        let inputs = self
-            .quality_neural
-            .paired
-            .as_ref()
-            .and_then(|p| p.inputs.as_ref());
-        for (tag, id) in [("a", before), ("b", run.identity())] {
-            match inputs.map(|i| i.read(id)).transpose()?.flatten() {
-                Some(bytes) => std::fs::write(
-                    dir.join(format!("{before_pts}-{}.in-{tag}.f32", run.pts)),
-                    bytes,
-                )?,
-                None => eprintln!("rpv: rife2x dump: no input of frame {tag} ({id})"),
-            }
-        }
-        Ok(())
-    }
-    /// The dump's copy of `FrameOut`'s buffer into `host` (bound here to `memory`), submitted and
-    /// waited for; its bytes.
-    unsafe fn paired_dump_copy(
-        &self,
-        ctx: &Arc<rpv_vkvideo::DeviceContext>,
-        host: vk::Buffer,
-        memory: vk::DeviceMemory,
-        total: u64,
-        in_flight: &mut bool,
-    ) -> Res<Vec<u8>> {
-        let d = &self.device;
-        let _p = self.quality_neural.paired.as_ref().unwrap();
-        unsafe { d.bind_buffer_memory(host, memory, 0) }?;
-        let cb = unsafe {
-            d.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-        }?[0];
-        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }?;
-        let done = (|| -> Res<()> {
-            unsafe {
-                d.begin_command_buffer(
-                    cb,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )?;
-                let before_copy = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
-                d.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().memory_barriers(&before_copy),
-                );
-                let region = [vk::BufferCopy::default().size(total)];
-                let shared = self.quality_neural.shared_rife.as_ref().unwrap();
-                let out_buf = shared
-                    .frame_out
-                    .as_ref()
-                    .map_or_else(|| shared.rife.output().0, |fo| fo.buffer().0);
-                d.cmd_copy_buffer(cb, out_buf, host, &region);
-                let to_host = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                    .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-                d.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().memory_barriers(&to_host),
-                );
-                d.end_command_buffer(cb)?;
-                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-                {
-                    let _lock = ctx.lock_queue(self.queue);
-                    d.queue_submit2(
-                        self.queue,
-                        &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
-                        fence,
-                    )?;
-                }
-                *in_flight = true;
-                d.wait_for_fences(&[fence], true, 2_000_000_000)?;
-                *in_flight = false;
-            }
-            Ok(())
-        })();
-        if !*in_flight {
-            unsafe {
-                d.destroy_fence(fence, None);
-                d.free_command_buffers(self.pool, &[cb]);
-            }
-        }
-        done?;
-        let bytes = unsafe {
-            let at = d.map_memory(memory, 0, total, vk::MemoryMapFlags::empty())?;
-            let bytes = std::slice::from_raw_parts(at as *const u8, total as usize).to_vec();
-            d.unmap_memory(memory);
-            bytes
-        };
-        Ok(bytes)
-    }
-    /// After `Interp::frame`: the run the scheduler wants, on one of the `frames` (the one on
-    /// screen first); `device` gives the device frame a run reads (a processor frame's copy,
-    /// uploaded on this refresh at the latest; `None`: no run this refresh).
-    pub fn paired_start<'a>(
-        &mut self,
-        frames: impl Iterator<Item = &'a Frame>,
-        device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
-    ) {
-        self.paired_start_at(self.present_id + 1, frames, device);
-    }
-    fn paired_start_at<'a>(
-        &mut self,
-        seq: u64,
-        frames: impl Iterator<Item = &'a Frame>,
-        mut device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
-    ) {
-        if !self
-            .quality_neural
-            .paired
-            .as_ref()
-            .is_some_and(|p| p.engaged)
-        {
-            return;
-        }
-        self.paired_drain_abandon();
-        let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) else {
-            return;
-        };
-        let Some(start) = p.scheduler.wants() else {
-            return;
-        };
-        let (run, before_pts, from_pts) =
-            find_paired_frames(frames, [start.id, start.before, start.from], |f| {
-                (f.identity(), f.pts())
-            });
-        let Some(run) = run.and_then(&mut device) else {
-            trace(seq, format_args!("nostart {} device", start.id));
-            return;
-        };
-        let Some(p) = self.quality_neural.paired.as_mut() else {
-            return;
-        };
-        // A frame whose decode (or upload: its own `ready`) has not completed waits for a later
-        // refresh, as `start_ahead`.
-        let decoded = unsafe { self.device.get_semaphore_counter_value(run.ready.0) }
-            .is_ok_and(|v| v >= run.ready.1);
-        if !decoded {
-            trace(seq, format_args!("nostart {} decode", start.id));
-            return;
-        }
-        // Without the earlier frame's time there is no instant for the pair: the run only loads
-        // its frame (a cut), never a picture stamped with the run frame's own time.
-        let (start, pts) = neural_slices::timed_start(start, before_pts, from_pts);
-        let depth = if run.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
-            8
-        } else {
-            10
-        };
-        let resolved = run
-            .metadata()
-            .resolve_for(depth, run.height)
-            .metadata
-            .color
-            .value;
-        let Some(shared) = self.quality_neural.shared_rife.as_mut() else {
-            return;
-        };
-        shared.rife.set_color(
-            rpv_nn::ColorMatrix::from_h273(resolved.matrix),
-            resolved.range == rpv_core::video_metadata::Range::Full,
-        );
-        let (generation, steps) = shared.rife.push(start.cut);
-        let pair = steps.end == shared.rife.steps();
-        trace(
-            seq,
-            format_args!(
-                "begin {} before {} from {} instants {:?} cut {} steps {:?} pair {pair}",
-                start.id, start.before, start.from, start.instants, start.cut, steps
-            ),
-        );
-        p.scheduler.begin(start, generation, &p.costs, steps, pair);
-        p.run = Some((run, start.before, pts, before_pts));
-    }
-    /// After the refresh's draw: unified arbiter when restoration and RIFE are both active
-    /// (priority 1: restoration slice; priority 2: RIFE slice, never on `new_picture` and never
-    /// overlapping fences), or solo RIFE submission when restoration slicing is inactive.
-    pub fn paired_submit(&mut self, motion: Option<&mut rpv_vkvideo::Motion>, motion_failed: bool) {
-        // A stopped build is collected and discarded here too: after quality falls back nothing
-        // calls `paired_mode`, and its result would hold its memory until exit.
-        if self
-            .quality_neural
-            .paired_job
-            .as_ref()
-            .is_some_and(|j| j.stop.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            self.paired_poll_job();
-        }
-        let new_picture = std::mem::take(&mut self.quality_neural.new_picture);
-        let seq = self.present_id;
-        let pending = self
-            .quality_neural
-            .slices
-            .as_ref()
-            .is_some_and(|s| s.pending.is_some());
-        match paired_submit_gate(motion_failed, pending) {
-            PairedSubmitGate::ReleaseMotionFailed => {
-                if self.quality_neural.paired.is_some() || self.quality_neural.paired_job.is_some()
-                {
-                    self.paired_refuse("motion engine unavailable".into());
-                }
-                return;
-            }
-            PairedSubmitGate::WaitPending => {
-                if let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) {
-                    p.scheduler.note_refresh(new_picture);
-                }
-                return;
-            }
-            PairedSubmitGate::Proceed => {}
-        }
-        let restoring = self
-            .restore_quality()
-            .and_then(|q| q.slicer.as_ref())
-            .is_some();
-        if restoring && self.paired_engaged() {
-            if new_picture {
-                if let Some(p) = self.quality_neural.paired.as_mut() {
-                    p.scheduler.note_refresh(true);
-                }
-                return;
-            }
-            self.start_ahead();
-            if self
-                .restore_quality()
-                .and_then(|q| q.slicer.as_ref())
-                .is_some_and(neural_slices::Scheduler::has_step)
-            {
-                if let Some(p) = self.quality_neural.paired.as_mut() {
-                    p.scheduler.note_refresh(false);
-                }
-                unsafe { self.submit_slice_checked() };
-                return;
-            }
-        }
-        // The plan can be ready before the motion engine (cold shader cache): no RIFE slice until
-        // it is in, so the pair is not refused for the file.
-        if neural_slices::paired_waits_for_motion(motion.is_some(), motion_failed) {
-            if self.paired_engaged() {
-                trace(seq, format_args!("nomotion new {new_picture}"));
-            }
-            return;
-        }
-        if !self
-            .quality_neural
-            .paired
-            .as_ref()
-            .is_some_and(|p| p.engaged)
-        {
-            return;
-        }
-        self.paired_drain_abandon();
-        let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) else {
-            return;
-        };
-        let Some(step) = p.scheduler.step(new_picture) else {
-            if self
-                .quality_neural
-                .paired
-                .as_ref()
-                .is_some_and(|p| p.engaged)
-            {
-                trace(seq, format_args!("noslice new {new_picture}"));
-            }
-            return;
-        };
-        trace_at(
-            seq,
-            format_args!(
-                "slice {:?} first {} last {} new {new_picture}",
-                step.rife, step.first, step.last
-            ),
-        );
-        if let Err(e) = unsafe { self.paired_record(step, motion) } {
-            // Whatever was recorded into the slice never runs (its command buffer is reset unsubmitted
-            // at the slot's next use): the runner forgets it before the plan is dropped.
-            if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
-                shared.rife.abandon();
-            }
-            self.paired_refuse(format!("a slice could not be submitted: {e}"));
-        }
-    }
-    unsafe fn paired_record(
-        &mut self,
-        step: PairedStep,
-        motion: Option<&mut rpv_vkvideo::Motion>,
-    ) -> Res<()> {
-        let Some((run, before, from_pts, _)) = self
-            .quality_neural
-            .paired
-            .as_ref()
-            .and_then(|p| p.run.clone())
-        else {
-            return Err("a slice without its run".into());
-        };
-        let (slot, cb, fence) = unsafe { self.slice_begin() }?;
-        let p = self.quality_neural.paired.as_mut().unwrap();
-        let shared = self
-            .quality_neural
-            .shared_rife
-            .as_mut()
-            .ok_or("paired slice without shared rife")?;
-        let ten = run.format == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
-        let mut waits = vec![];
-        unsafe {
-            if step.first {
-                if let Some(frame_in) = shared.frame_in.as_mut() {
-                    frame_in.record(
-                        cb,
-                        run.luma,
-                        run.chroma,
-                        run.extent(),
-                        vk::ImageLayout::GENERAL,
-                        ten,
-                        run.crop,
-                    )?;
-                    if let Some(inputs) = p.inputs.as_mut() {
-                        inputs.record(cb, frame_in.buffer().0, run.identity());
-                    }
-                } else {
-                    shared.rife.set_frame_in(
-                        run.luma,
-                        run.chroma,
-                        run.extent(),
-                        vk::ImageLayout::GENERAL,
-                        ten,
-                        run.crop,
-                    )?;
-                }
-                waits.push(decode_wait(&run));
-                p.frames.input = Some(run.clone());
-            }
-            if step.last && shared.frame_out.is_none() {
-                shared.rife.set_output_ten(ten);
-            }
-            shared.rife.set_timestep(step.eighths)?;
-            if step.replay {
-                shared.rife.replay(step.generation, cb, step.rife.clone())?;
-            } else {
-                shared
-                    .rife
-                    .record(step.generation, cb, step.rife.clone(), None)?;
-            }
-            if step.last {
-                let out_buf = if let Some(frame_out) = shared.frame_out.as_mut() {
-                    frame_out.record(cb, ten)?;
-                    frame_out.buffer().0
-                } else {
-                    shared.rife.output().0
-                };
-                let motion = motion.ok_or("no motion engine for the invented frame")?;
-                let from =
-                    from_pts.ok_or("an invented picture without the earlier frame's time")?;
-                let pts = neural_slices::instant_pts(from, run.pts, step.eighths);
-                let made = motion.frame_from_buffer(cb, out_buf, &run, pts)?;
-                p.frames.writing = Some((before, run.identity(), step.eighths, made));
-            }
-        }
-        let generation = step.generation;
-        unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::Paired) }?;
-        // Submitted: the picture whose features copy it carries is stored, and the pool image the
-        // invented picture is copied into has a known layout from now on.
-        if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
-            shared.rife.confirm(generation);
-        }
-        if let Some(p) = self.quality_neural.paired.as_mut()
-            && step.last
-            && let Some((.., made)) = &p.frames.writing
-        {
-            rpv_vkvideo::Motion::buffer_frame_submitted(made);
-        }
-        Ok(())
     }
     /// The largest network slice this pipeline sends after a present, from its plan's step costs;
     /// none without a network attached.
@@ -3281,7 +1937,6 @@ impl Gpu {
                 .is_none_or(|s| s.idle(next))
             && n.slices.as_ref().is_none_or(|s| s.pending.is_none())
             && n.job.is_none()
-            && n.paired_job.is_none()
             && n.camera_rife_job.is_none()
             && n.quality_shader_job.is_none()
             && !self.quality_progressive_active
@@ -3290,10 +1945,8 @@ impl Gpu {
             && !self.neural_wants_own()
     }
     pub(super) fn paired_engaged(&self) -> bool {
-        self.quality_neural
-            .paired
-            .as_ref()
-            .is_some_and(|p| p.engaged)
+        self.quality_neural.camera_rife.engaged
+            && self.quality_neural.camera_rife.run_mode == camera_rife::RifeRunMode::All
     }
 
     pub fn camera_rife_ready(&self) -> bool {
@@ -3355,6 +2008,50 @@ impl Gpu {
 
     pub fn camera_rife_engaged(&self) -> bool {
         self.quality_neural.camera_rife.engaged
+    }
+
+    pub fn camera_rife_failure(&self) -> Option<rpv::stats::EngineReason> {
+        self.quality_neural.camera_rife_failed
+    }
+
+    pub fn take_camera_rife_detections(&mut self) -> Vec<rpv::interp::RifeDetection> {
+        self.quality_neural
+            .camera_rife
+            .completed_detections
+            .drain(..)
+            .map(|r| rpv::interp::RifeDetection {
+                a_id: r.a_id,
+                b_id: r.b_id,
+                a_ns: r.a_ns,
+                b_ns: r.b_ns,
+                global_xy: r.global_xy,
+                is_cut: r.is_cut,
+                is_dup: r.is_dup,
+            })
+            .collect()
+    }
+
+    /// Tracks consecutive late pairs for `Completa` beside an active restoration network;
+    /// after 3 in a row, releases coexistence so `Completa` falls back to `Câmera` while
+    /// keeping restoration running.
+    pub fn note_completa_late(&mut self, late: bool) {
+        let cr = &mut self.quality_neural.camera_rife;
+        if cr.run_mode != camera_rife::RifeRunMode::All
+            || self.quality_neural.restoration != Some(true)
+        {
+            cr.co_late_streak = 0;
+            return;
+        }
+        if late {
+            cr.co_late_streak = cr.co_late_streak.saturating_add(1);
+            if cr.co_late_streak >= 3 {
+                cr.co_late_streak = 0;
+                self.quality_neural.paired_co_refused = true;
+                self.sync_unified_cuts();
+            }
+        } else {
+            cr.co_late_streak = 0;
+        }
     }
 
     pub fn camera_rife_preparing(&self) -> bool {
@@ -3657,51 +2354,65 @@ impl Gpu {
         }
     }
 
-    /// Pre-draw hook for `Mode::Camera`: manages `SharedRife` lifecycle (reusing across
-    /// `Câmera ↔ Completa` at the same source size) and polls completed slices.
+    /// Pre-draw hook for unified `RIFE-Canvas`: selects the active `RifeRunMode`
+    /// (`Off`, `LockOnly`, `Steady`, `Camera`, `All`), retains `SharedRife` across mode
+    /// switches at the same source size, and polls completed slices.
     pub fn camera_rife_pre_draw(
         &mut self,
         setting: rpv::interp::Mode,
         effective: rpv::interp::Mode,
         rife2x: bool,
+        lock_on: bool,
         frame: &Frame,
-    ) -> bool {
+    ) -> camera_rife::RifeRunMode {
+        use camera_rife::RifeRunMode;
         self.quality_neural.interp_setting = setting;
         self.camera_rife_poll_job();
         self.poll_slices(self.present_id + 1, "pre");
 
-        if effective != rpv::interp::Mode::Camera || rife2x {
+        let want_mode = if rife2x || effective == rpv::interp::Mode::All {
+            RifeRunMode::All
+        } else if effective == rpv::interp::Mode::Camera {
+            RifeRunMode::Camera
+        } else if effective == rpv::interp::Mode::Steady {
+            RifeRunMode::Steady
+        } else if effective == rpv::interp::Mode::Off && lock_on {
+            RifeRunMode::LockOnly
+        } else {
+            RifeRunMode::Off
+        };
+
+        let content = neural::rife2x_content(
+            self.quality_neural.content.update(self.quality_content),
+            self.quality_anime_shelf,
+        );
+        self.quality_neural.camera_rife.content = content;
+
+        if want_mode == RifeRunMode::Off {
             if self.quality_neural.camera_rife.engaged {
                 if let Some(job) = &self.quality_neural.camera_rife_job {
                     job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.quality_neural.camera_rife.engaged = false;
-                if self.paired_engaged() || rife2x || setting == rpv::interp::Mode::All {
-                    // Retain `shared_rife` for `Completa` when same size.
-                    let has_pending =
-                        self.quality_neural.slices.as_ref().is_some_and(|s| {
-                            matches!(s.pending, Some((_, SliceOwner::CameraRife)))
-                        });
-                    if has_pending {
-                        self.wait_slices();
-                    }
-                    let shared = self.quality_neural.shared_rife.as_mut();
-                    self.quality_neural.camera_rife.reset_state(shared);
-                } else {
-                    self.camera_rife_reset();
-                    self.replace_shared_rife(None);
-                    self.quality_neural.camera_rife_size = None;
-                }
+                self.quality_neural.camera_rife.run_mode = RifeRunMode::Off;
+                self.camera_rife_reset();
+                self.replace_shared_rife(None);
+                self.quality_neural.camera_rife_size = None;
             }
-            return false;
+            return RifeRunMode::Off;
         }
 
         if !camera_rife::camera_rife_supported(self.quality_int8) {
-            return false;
+            self.quality_neural.camera_rife.engaged = false;
+            self.quality_neural.camera_rife.run_mode = RifeRunMode::Off;
+            self.quality_neural.camera_rife_failed = Some(rpv::stats::EngineReason::Unsupported);
+            return RifeRunMode::Off;
         }
 
         let size = [frame.width(), frame.height()];
-        if self.quality_neural.camera_rife_size != Some(size) {
+        let size_changed = self.quality_neural.camera_rife_size != Some(size);
+        let prev_mode = self.quality_neural.camera_rife.run_mode;
+        if size_changed {
             if let Some(job) = &self.quality_neural.camera_rife_job {
                 job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3716,33 +2427,47 @@ impl Gpu {
             {
                 self.replace_shared_rife(None);
             }
+        } else if prev_mode != want_mode {
+            // Retain `SharedRife` across mode switches at the same source size.
+            let has_pending = self
+                .quality_neural
+                .slices
+                .as_ref()
+                .is_some_and(|s| matches!(s.pending, Some((_, SliceOwner::CameraRife))));
+            if has_pending {
+                self.wait_slices();
+            }
+            let shared = self.quality_neural.shared_rife.as_mut();
+            self.quality_neural.camera_rife.reset_state(shared);
         }
-        self.quality_neural.camera_rife.engaged = true;
         if self.quality_neural.camera_rife_failed.is_some() {
-            return false;
+            self.quality_neural.camera_rife.engaged = false;
+            self.quality_neural.camera_rife.run_mode = RifeRunMode::Off;
+            return RifeRunMode::Off;
         }
+        self.quality_neural.camera_rife.run_mode = want_mode;
+        self.quality_neural.camera_rife.engaged = true;
         if let Some(shared) = self.quality_neural.shared_rife.as_ref()
             && shared.size == size
         {
-            return true;
+            return want_mode;
         }
         if self.quality_neural.camera_rife_job.is_some()
-            || self.quality_neural.paired_job.is_some()
             || self.quality_neural.job.is_some()
         {
-            return true;
+            return want_mode;
         }
         let Some(ctx) = self.decode_context.clone() else {
-            return true;
+            return want_mode;
         };
         let (Some(dir), Some(hash)) = (neural::models_dir(), neural::rife2x_hash()) else {
             self.quality_neural.camera_rife_failed = Some(rpv::stats::EngineReason::ModelMissing);
-            return false;
+            return RifeRunMode::Off;
         };
         let manifest = dir.join(neural::RIFE2X_MANIFEST);
         if !manifest.is_file() {
             self.quality_neural.camera_rife_failed = Some(rpv::stats::EngineReason::ModelMissing);
-            return false;
+            return RifeRunMode::Off;
         }
         let shared_bank = if self.quality_int8 {
             self.ensure_nn_bank().ok()
@@ -3795,10 +2520,218 @@ impl Gpu {
                 eprintln!("rpv: camera-rife off, no builder thread: {e}");
                 self.quality_neural.camera_rife_failed =
                     Some(rpv::stats::EngineReason::classify(&e.to_string()));
-                return false;
+                return RifeRunMode::Off;
             }
         }
-        true
+        want_mode
+    }
+
+    /// Post-present lookahead for `LockOnly` and `Steady`: runs `PrimeA -> Detect` only (no
+    /// `FinishAnchor`, no `InstantHalf1`), feeding `completed_detections` for `CameraPath`.
+    pub fn camera_rife_submit_detect_only<'a>(
+        &mut self,
+        current: &'a Frame,
+        upcoming: impl Iterator<Item = &'a Frame>,
+        time_base: rpv_core::Rational,
+    ) {
+        let _new_picture = std::mem::take(&mut self.quality_neural.new_picture);
+        let seq = self.present_id;
+        self.poll_slices(seq, "post");
+        if self
+            .quality_neural
+            .slices
+            .as_ref()
+            .is_some_and(|s| s.pending.is_some())
+        {
+            return;
+        }
+        let restoring = self
+            .restore_quality()
+            .and_then(|q| q.slicer.as_ref())
+            .is_some();
+        if restoring && self.quality_neural.camera_rife.engaged {
+            self.start_ahead();
+            if self
+                .restore_quality()
+                .and_then(|q| q.slicer.as_ref())
+                .is_some_and(neural_slices::Scheduler::has_step)
+            {
+                unsafe { self.submit_slice_checked() };
+                return;
+            }
+        }
+        if !self.quality_neural.camera_rife.engaged || !self.camera_rife_ready() {
+            return;
+        }
+        let to_ns = |f: &Frame| (rpv::playback::seconds(f.pts(), time_base) * 1e9).round() as i64;
+        let frames: Vec<&Frame> = std::iter::once(current).chain(upcoming.take(6)).collect();
+        let fed = self.quality_neural.camera_rife.detect_fed_ns;
+        let pair = frames.windows(2).find(|w| {
+            let b_ns = to_ns(w[1]);
+            fed.is_none_or(|f_ns| b_ns > f_ns)
+        });
+        let Some(pair) = pair else {
+            return;
+        };
+        let (target_a, target_b) = (pair[0], pair[1]);
+        let (a_ns, b_ns) = (to_ns(target_a), to_ns(target_b));
+        let need_prime = self.quality_neural.camera_rife.primed_id != Some(target_a.identity());
+        let check_frames: &[&Frame] = if need_prime {
+            &[target_a]
+        } else {
+            &[target_a, target_b]
+        };
+        for f in check_frames {
+            if let Frame::Gpu(g) = f {
+                let done = unsafe { self.device.get_semaphore_counter_value(g.ready.0) }
+                    .is_ok_and(|v| v >= g.ready.1);
+                if !done {
+                    return;
+                }
+            }
+        }
+        let res: Res<Option<(camera_rife::PendingSliceKind, u64)>> = (|| {
+            let (slot, cb, fence) = unsafe { self.slice_begin() }?;
+            let device = self.device.clone();
+            let mem_props = unsafe {
+                self.instance
+                    .get_physical_device_memory_properties(self.pdev)
+            };
+            let mem_type = move |bits: u32, flags: vk::MemoryPropertyFlags| -> Res<u32> {
+                mem_props
+                    .memory_types
+                    .iter()
+                    .enumerate()
+                    .take(mem_props.memory_type_count as usize)
+                    .find(|(i, mt)| (bits & (1 << i)) != 0 && mt.property_flags.contains(flags))
+                    .map(|(i, _)| i as u32)
+                    .ok_or_else(|| "no matching memory type".into())
+            };
+            let mut waits = Vec::new();
+            let (kind, generation) = {
+                let shared = self
+                    .quality_neural
+                    .shared_rife
+                    .as_mut()
+                    .ok_or("missing shared rife")?;
+                let cr = &mut self.quality_neural.camera_rife;
+                let protect = cr.protect_ids();
+                let ep_a = unsafe {
+                    camera_rife::resolve_pair_ep(
+                        &device,
+                        cb,
+                        &mut cr.planar,
+                        protect,
+                        target_a,
+                        mem_type,
+                    )?
+                };
+                if need_prime {
+                    if let Some(g) = &ep_a.gpu {
+                        waits.push(decode_wait(g));
+                        cr.retained_gpu.push(g.clone());
+                    }
+                    shared
+                        .rife
+                        .set_color(ep_a.spec.matrix, ep_a.spec.full_range);
+                    camera_rife::bind_rife_frame_in(
+                        &mut shared.rife,
+                        ep_a.views,
+                        ep_a.layout,
+                        ep_a.spec,
+                        ep_a.is_cpu,
+                    )?;
+                    let (run_gen, steps) = shared.rife.push(true);
+                    let push_end = steps.start + shared.rife.pair_steps().start;
+                    unsafe {
+                        shared
+                            .rife
+                            .record(run_gen, cb, steps.start..push_end, None)?;
+                    }
+                    cr.generation = run_gen;
+                    cr.pair_a = Some(ep_a.clone());
+                    cr.pair_b = None;
+                    cr.pair_a_ns = Some(a_ns);
+                    cr.pair_b_ns = None;
+                    cr.stage = camera_rife::PairStage::Idle;
+                    (
+                        camera_rife::PendingSliceKind::PrimeA { a_id: ep_a.id },
+                        run_gen,
+                    )
+                } else {
+                    let ep_b = unsafe {
+                        camera_rife::resolve_pair_ep(
+                            &device,
+                            cb,
+                            &mut cr.planar,
+                            [Some(ep_a.id), Some(target_b.identity())],
+                            target_b,
+                            mem_type,
+                        )?
+                    };
+                    if let Some(g) = &ep_b.gpu {
+                        waits.push(decode_wait(g));
+                        cr.retained_gpu.push(g.clone());
+                    }
+                    cr.ensure_coarse_buffer(&device, &shared.rife, mem_type)?;
+                    cr.active_coarse_size = shared.rife.coarse_flow_size();
+                    let src_size = self
+                        .quality_neural
+                        .camera_rife_size
+                        .unwrap_or(ep_b.spec.extent);
+                    cr.update_sizes(src_size, shared.rife.internal_size());
+                    shared
+                        .rife
+                        .set_color(ep_b.spec.matrix, ep_b.spec.full_range);
+                    camera_rife::bind_rife_frame_in(
+                        &mut shared.rife,
+                        ep_b.views,
+                        ep_b.layout,
+                        ep_b.spec,
+                        ep_b.is_cpu,
+                    )?;
+                    let (run_gen, _) = shared.rife.push(false);
+                    unsafe {
+                        shared.rife.record_detect(run_gen, cb)?;
+                        cr.record_coarse_copy(&device, cb, &shared.rife)?;
+                    }
+                    cr.generation = run_gen;
+                    cr.pair_a = Some(ep_a.clone());
+                    cr.pair_b = Some(ep_b.clone());
+                    cr.pair_a_ns = Some(a_ns);
+                    cr.pair_b_ns = Some(b_ns);
+                    cr.detect_fed_ns = Some(b_ns);
+                    cr.stage = camera_rife::PairStage::Detecting;
+                    (
+                        camera_rife::PendingSliceKind::Detect {
+                            pair: (ep_a.id, ep_b.id),
+                            bundled_anchor: false,
+                        },
+                        run_gen,
+                    )
+                }
+            };
+            unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::CameraRife)? };
+            Ok(Some((kind, generation)))
+        })();
+        match res {
+            Ok(Some((kind, generation))) => {
+                if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+                    shared.rife.confirm(generation);
+                }
+                self.quality_neural.camera_rife.pending_slice = Some(kind);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+                    shared.rife.abandon();
+                }
+                self.quality_neural.camera_rife.planar.invalidate_all();
+                eprintln!("rpv: camera-rife detect-only failed: {e}");
+                self.quality_neural.camera_rife_failed =
+                    Some(rpv::stats::EngineReason::classify(&e.to_string()));
+            }
+        }
     }
 
     /// Post-present arbiter for `Mode::Camera` (`RIFE-Canvas`): Priority 1 is `Restore`,
@@ -3902,11 +2835,15 @@ impl Gpu {
             let handover_urgent = next_pair_frames.is_some_and(|(na, nb)| {
                 let np = (na.identity(), nb.identity());
                 let cr = &self.quality_neural.camera_rife;
+                let keep_active = match cr.run_mode {
+                    camera_rife::RifeRunMode::All => !cr.last_est.is_cut && !cr.last_est.is_dup,
+                    _ => cr.last_est.is_pan,
+                };
                 cr.checked_non_pan_b != Some(np.1)
                     && !(cr.matches_active_pair(np) && cr.stage == camera_rife::PairStage::Ready)
                     && cr.matches_active_pair(cur_pair)
                     && camera_rife::should_handover(
-                        cr.last_est.is_pan,
+                        keep_active,
                         t_ns,
                         interval_ns,
                         b_ns,
@@ -3953,7 +2890,13 @@ impl Gpu {
             .camera_rife
             .matches_active_pair(cur_pair)
             && camera_rife::should_handover(
-                self.quality_neural.camera_rife.last_est.is_pan,
+                match self.quality_neural.camera_rife.run_mode {
+                    camera_rife::RifeRunMode::All => {
+                        !self.quality_neural.camera_rife.last_est.is_cut
+                            && !self.quality_neural.camera_rife.last_est.is_dup
+                    }
+                    _ => self.quality_neural.camera_rife.last_est.is_pan,
+                },
                 t_ns,
                 interval_ns,
                 b_ns,
@@ -4132,12 +3075,19 @@ impl Gpu {
                         let last_before_switch = target_pair == cur_pair
                             || t_ns.saturating_add(interval_ns as i64) >= switch_ns;
                         let bundle = !camera_rife::no_coop_mode(self.quality_coop)
-                            && cr.last_est.is_pan
+                            && (cr.run_mode == camera_rife::RifeRunMode::All
+                                || cr.last_est.is_pan)
                             && (stride == 1 || last_before_switch);
                         unsafe {
                             shared.rife.record_detect(run_gen, cb)?;
                             cr.record_coarse_copy(&device, cb, &shared.rife)?;
                             if bundle {
+                                let lock_enabled = match cr.run_mode {
+                                    camera_rife::RifeRunMode::All => {
+                                        cr.content != neural::Content::Film
+                                    }
+                                    _ => true,
+                                };
                                 shared.rife.set_pan_params(rpv_nn::RifePanParams {
                                     h_cam: if cr.last_est.is_pan {
                                         cr.last_est.h_cam
@@ -4150,6 +3100,8 @@ impl Gpu {
                                         -1.0
                                     },
                                     var_b_grain: cr.var_b_grain,
+                                    hold_enabled: rpv_nn::rife_hold(),
+                                    lock_enabled,
                                 });
                                 shared.rife.set_timestep_f32(0.5)?;
                                 shared.rife.record_finish_anchor(run_gen, cb)?;
@@ -4158,6 +3110,7 @@ impl Gpu {
                         cr.generation = run_gen;
                         cr.pair_a = Some(ep_a);
                         cr.pair_b = Some(ep_b);
+                        cr.pair_b_ns = Some(b_ns);
                         if target_pair != cur_pair {
                             cr.pair_a_ns = Some(b_ns);
                         }
@@ -4265,16 +3218,45 @@ impl Gpu {
             return Ok((views, ten, camera_rife::frame_spec(frame_a)));
         }
         let pair = (frame_a.identity(), frame_b.identity());
-        if !cr.matches_active_pair(pair) {
-            return Err("camera-rife pair mismatch".into());
-        }
-        let ep_a = cr.pair_a.as_ref().ok_or("missing pair_a")?.clone();
-        let ep_b = cr.pair_b.as_ref().ok_or("missing pair_b")?.clone();
+        let has_b = cs.shift.is_none();
+        let (ep_a, ep_b) = if has_b {
+            if !cr.matches_active_pair(pair) {
+                return Err("camera-rife pair mismatch".into());
+            }
+            let ep_a = cr.pair_a.as_ref().ok_or("missing pair_a")?.clone();
+            let ep_b = cr.pair_b.as_ref().ok_or("missing pair_b")?.clone();
+            (ep_a, Some(ep_b))
+        } else {
+            if !camera_rife::can_use_final_yuv(shared.size) {
+                return Err("steady target video requires final_yuv".into());
+            }
+            let ep_a = unsafe {
+                camera_rife::resolve_pair_ep(
+                    &device,
+                    cb,
+                    &mut cr.planar,
+                    [Some(frame_a.identity()), None],
+                    frame_a,
+                    mem_type,
+                )?
+            };
+            if let Some(g) = &ep_a.gpu {
+                cr.in_flight_video[self.frame].push(g.clone());
+            }
+            (ep_a, None)
+        };
         let dst_ten = ep_a.spec.bit_depth >= 10;
         let spec = ep_a.spec;
         let run_gen = cr.generation;
         unsafe {
-            if let Some((p, t_pred)) = cr.half1_done.take()
+            if let Some(shift) = cs.shift {
+                let s = shared.rife.internal_scale().max(1) as f32;
+                let mut params = shared.rife.pan_params();
+                params.h_cam = [0.0, 0.0, shift[0] / s, 0.0, 0.0, shift[1] / s];
+                params.hold_enabled = false;
+                params.lock_enabled = false;
+                shared.rife.set_pan_params(params);
+            } else if let Some((p, t_pred)) = cr.half1_done.take()
                 && cr.matches_active_pair(p)
                 && (t_pred - cs.t).abs() <= 0.03
             {
@@ -4291,7 +3273,7 @@ impl Gpu {
             }
         }
         let out_buf = if camera_rife::can_use_final_yuv(shared.size) {
-            let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, Some(&ep_b), dst_ten);
+            let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, ep_b.as_ref(), dst_ten);
             unsafe {
                 shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
             }
@@ -4415,13 +3397,18 @@ impl Gpu {
     pub(super) fn release_paired_for_oom(&mut self) {
         eprintln!("rpv: VRAM OOM — releasing RIFE (Completa -> Câmera) to keep image restoration");
         self.wait_slices();
-        self.paired_event(neural_slices::PairedEvent::QualityOff);
-        if let Some(job) = self.quality_neural.paired_job.take() {
+        if let Some(job) = self.quality_neural.camera_rife_job.take() {
             job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = job.thread.join();
         }
+        self.camera_rife_reset();
+        self.replace_shared_rife(None);
+        self.quality_neural.camera_rife.engaged = false;
+        self.quality_neural.camera_rife.run_mode = camera_rife::RifeRunMode::Off;
+        self.quality_neural.camera_rife_failed = Some(rpv::stats::EngineReason::OutOfMemory);
         self.quality_neural.paired_refused = Some(rpv::stats::EngineReason::OutOfMemory);
         self.quality_neural.paired_co_refused = true;
+        self.quality_neural.rife2x_active = false;
     }
 
     pub(super) fn release_neural_for_oom(&mut self, wanted: Option<Net>, extent: [u32; 2], canvas: [u32; 2]) {
@@ -4606,23 +3593,7 @@ pub(super) fn paired_mode_unavailable_guard(interp_available: bool) -> Option<(r
     (!interp_available).then_some((rpv::interp::Mode::Off, false))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PairedSubmitGate {
-    ReleaseMotionFailed,
-    WaitPending,
-    Proceed,
-}
-
-pub(super) fn paired_submit_gate(motion_failed: bool, pending: bool) -> PairedSubmitGate {
-    if motion_failed {
-        PairedSubmitGate::ReleaseMotionFailed
-    } else if pending {
-        PairedSubmitGate::WaitPending
-    } else {
-        PairedSubmitGate::Proceed
-    }
-}
-
+#[cfg(test)]
 pub(super) fn apply_pending_abandon(pending_abandon: &mut bool, abandon: impl FnOnce()) {
     if std::mem::take(pending_abandon) {
         abandon();
@@ -4674,6 +3645,7 @@ pub(super) fn peek_active_net(
 
 /// Among `frames`, the run's frame `id` and the times of the frames `before` and `from`
 /// (`[id, before, from]`).
+#[cfg(test)]
 pub(super) fn find_paired_frames<'a, T>(
     frames: impl Iterator<Item = &'a T>,
     [id, before, from]: [u64; 3],

@@ -72,11 +72,6 @@ struct Opts {
     help: bool,
     version: bool,
     gpu: Option<String>,
-    bench_interp: bool,
-    bench_interp_out: Option<std::path::PathBuf>,
-    bench_native_only: bool,
-    bench_with_cold: bool,
-    bench_compare: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl Opts {
@@ -206,11 +201,6 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         help: false,
         version: false,
         gpu: None,
-        bench_interp: false,
-        bench_interp_out: None,
-        bench_native_only: false,
-        bench_with_cold: false,
-        bench_compare: None,
     };
     let mut args = args.peekable();
     while let Some(a) = args.next() {
@@ -226,25 +216,6 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             }
             "--fullscreen" => opts.fullscreen = true,
             "--new-window" => opts.new_window = true,
-            "--bench-interp" => {
-                opts.bench_interp = true;
-                if let Some(next) = args.peek()
-                    && !next.starts_with('-')
-                {
-                    opts.bench_interp_out = Some(args.next().unwrap().into());
-                }
-            }
-            "--bench-native-only" => opts.bench_native_only = true,
-            "--bench-with-cold" => opts.bench_with_cold = true,
-            "--bench-compare" => {
-                let a = args
-                    .next()
-                    .ok_or("--bench-compare requires <before.json> <after.json>")?;
-                let b = args
-                    .next()
-                    .ok_or("--bench-compare requires <before.json> <after.json>")?;
-                opts.bench_compare = Some((a.into(), b.into()));
-            }
             "--hdr" => {
                 opts.hdr = true;
                 opts.hdr_output = Some(true);
@@ -5374,20 +5345,13 @@ impl App {
             }
             'draw_media: {
                 let interp_start = Instant::now();
-                let interp_ctx = gpu.video_context().cloned();
                 let interp_period = gpu.refresh_period_ns();
                 let active = interp_target.filter(|_| normal_speed && deint_request_data.is_none());
-                let (between, canvas_synth, cr_synth, kind) = if let (Some(source), Some(output)) =
+                let (cr_synth, kind, post_run_mode) = if let (Some(source), Some(output)) =
                     (source, active)
                 {
+                    let _ = output;
                     // Rotated pictures bypass the image graph even when filters are enabled.
-                    let output = if self.settings.interp == rpv::interp::Mode::Camera
-                        && source.rotation_degrees() != 0
-                    {
-                        rpv::interp::Target::Video
-                    } else {
-                        output
-                    };
                     let (mode, rife2x) = if rpv::neural::RIFE2X_RUNNER {
                         let metadata = source
                             .metadata()
@@ -5404,180 +5368,220 @@ impl App {
                     } else {
                         (self.settings.interp, false)
                     };
-                    let camera_rife =
-                        gpu.camera_rife_pre_draw(self.settings.interp, mode, rife2x, source);
-                    if (mode, rife2x, camera_rife)
+                    let run_mode = gpu.camera_rife_pre_draw(
+                        self.settings.interp,
+                        mode,
+                        rife2x,
+                        rpv::motion_path::lock_on(),
+                        source,
+                    );
+                    self.interp.unavailable = gpu.camera_rife_failure();
+                    let camera_rife = matches!(
+                        run_mode,
+                        rpv::interp::RifeRunMode::Camera | rpv::interp::RifeRunMode::All
+                    );
+                    if (mode, rife2x, camera_rife, run_mode)
                         != (
                             self.interp.mode,
                             self.interp.rife2x,
                             self.interp.camera_rife,
+                            self.interp.run_mode,
                         )
                     {
                         self.interp.mode = mode;
                         self.interp.rife2x = rife2x;
                         self.interp.camera_rife = camera_rife;
+                        self.interp.run_mode = run_mode;
                         self.interp.reset();
                     }
                     let (picture, synth, slice) = gpu.picture_cost_ns();
                     self.interp.set_picture_cost(picture, synth, slice);
-                    if camera_rife {
-                        self.interp
-                            .set_camera_rife_half1_ns(gpu.camera_rife_half1_est_ns());
-                        let to_ns = |f: &rpv::playback::Frame| {
-                            (rpv::playback::seconds(f.pts(), media.time_base) * 1e9).round() as i64
-                        };
-                        let dist_ids = gpu
-                            .camera_rife_resolve_distinct_pair(source, media.upcoming())
-                            .map(|(fa, fb)| {
-                                let raw_pair = (fa.identity(), fb.identity());
-                                let a_ns = gpu.camera_rife_canonical_a_ns(raw_pair, to_ns(fa));
-                                (fa.identity(), fb.identity(), a_ns, to_ns(fb))
-                            });
-                        let pair_ids = dist_ids.map(|(a, b, _, _)| (a, b));
-                        let canon_pair_a = pair_ids.map(|p| gpu.camera_rife_canonical_pair(p).0);
-                        let cur_rep = pair_ids.and_then(|p| gpu.camera_rife_pan_report_for(p));
-                        if let Some(p) = pair_ids
-                            && !self.interp.will_reuse_camera_rife(
-                                canon_pair_a.unwrap_or(p.0),
-                                cur_rep.is_some(),
-                                cur_rep.is_some_and(|r| r.is_pan),
-                                cur_rep.is_some_and(|r| r.is_cut),
-                                cur_rep.is_some_and(|r| r.is_dup),
-                            )
-                        {
-                            gpu.camera_rife_wait_pending_pair(p);
+                    match run_mode {
+                        rpv::interp::RifeRunMode::Off => {
+                            self.interp.lock_shift = None;
+                            (None, rpv::interp::Kind::HoldOff, run_mode)
                         }
-                        let rep = pair_ids.and_then(|p| gpu.camera_rife_pan_report_for(p));
-                        let span = dist_ids.map(|(_, _, a_ns, b_ns)| (a_ns, b_ns));
-                        let pair_ready = pair_ids.is_some_and(|p| gpu.camera_rife_can_synth(p));
-                        if let (Some((a_id, b_id, a_ns, b_ns)), Some(r)) = (dist_ids, rep)
-                            && r.is_pan
-                            && pair_ready
-                            && self.interp.want_camera_rife_dump(a_ns, b_ns)
-                        {
-                            let find_f = |id| {
-                                media
-                                    .current
-                                    .iter()
-                                    .chain(media.upcoming())
-                                    .find(|f| f.identity() == id)
+                        rpv::interp::RifeRunMode::LockOnly => {
+                            let reports = gpu.take_camera_rife_detections();
+                            if !reports.is_empty() {
+                                self.interp.ingest_rife_detections(&reports);
+                            }
+                            self.interp.hold_lock_only(media);
+                            (None, rpv::interp::Kind::HoldOff, run_mode)
+                        }
+                        rpv::interp::RifeRunMode::Steady => {
+                            let reports = gpu.take_camera_rife_detections();
+                            if !reports.is_empty() {
+                                self.interp.ingest_rife_detections(&reports);
+                            }
+                            let (cs, kind) = self
+                                .interp
+                                .poll_and_pick_steady(media, shown_at, interp_period, held);
+                            (cs, kind, run_mode)
+                        }
+                        rpv::interp::RifeRunMode::Camera
+                        | rpv::interp::RifeRunMode::All => {
+                            let all_motion = run_mode == rpv::interp::RifeRunMode::All;
+                            self.interp
+                                .set_camera_rife_half1_ns(gpu.camera_rife_half1_est_ns());
+                            let to_ns = |f: &rpv::playback::Frame| {
+                                (rpv::playback::seconds(f.pts(), media.time_base) * 1e9).round()
+                                    as i64
                             };
-                            if let (Some(fa), Some(fb)) = (find_f(a_id), find_f(b_id)) {
-                                let mut do_dump = || {
-                                    let (ayuv, aw, ah) = gpu::frame_to_yuv420_bytes(fa);
-                                    let (byuv, bw, bh) = gpu::frame_to_yuv420_bytes(fb);
-                                    if let Some(d) = self.interp.debug_mut() {
-                                        d.save_yuv420_bytes(
-                                            &format!("{a_ns}-a"),
-                                            &ayuv,
-                                            a_ns,
-                                            b_ns,
-                                            -1,
-                                            [0.0, 0.0],
-                                            aw,
-                                            ah,
-                                        );
-                                        d.save_yuv420_bytes(
-                                            &format!("{a_ns}-b"),
-                                            &byuv,
-                                            a_ns,
-                                            b_ns,
-                                            4097,
-                                            [0.0, 0.0],
-                                            bw,
-                                            bh,
-                                        );
-                                    }
-                                    for &alpha in &rpv::interp_debug::DUMP_ALPHAS {
-                                        if let Ok((yuv, w, h)) =
-                                            gpu.camera_rife_dump_pair(fa, fb, alpha)
-                                            && let Some(d) = self.interp.debug_mut()
-                                        {
-                                            let q12 = (alpha * 4096.0).round() as i64;
-                                            let name = format!("{a_ns}-{q12}");
+                            let dist_ids = gpu
+                                .camera_rife_resolve_distinct_pair(source, media.upcoming())
+                                .map(|(fa, fb)| {
+                                    let raw_pair = (fa.identity(), fb.identity());
+                                    let a_ns = gpu.camera_rife_canonical_a_ns(raw_pair, to_ns(fa));
+                                    (fa.identity(), fb.identity(), a_ns, to_ns(fb))
+                                });
+                            let pair_ids = dist_ids.map(|(a, b, _, _)| (a, b));
+                            let canon_pair_a =
+                                pair_ids.map(|p| gpu.camera_rife_canonical_pair(p).0);
+                            let cur_rep = pair_ids.and_then(|p| gpu.camera_rife_pan_report_for(p));
+                            let cur_admitted = cur_rep.is_some_and(|r| {
+                                if all_motion {
+                                    !r.is_cut && !r.is_dup
+                                } else {
+                                    r.is_pan
+                                }
+                            });
+                            if let Some(p) = pair_ids
+                                && !self.interp.will_reuse_camera_rife(
+                                    canon_pair_a.unwrap_or(p.0),
+                                    cur_rep.is_some(),
+                                    cur_admitted,
+                                    cur_rep.is_some_and(|r| r.is_cut),
+                                    cur_rep.is_some_and(|r| r.is_dup),
+                                )
+                            {
+                                gpu.camera_rife_wait_pending_pair(p);
+                            }
+                            let rep = pair_ids.and_then(|p| gpu.camera_rife_pan_report_for(p));
+                            let span = dist_ids.map(|(_, _, a_ns, b_ns)| (a_ns, b_ns));
+                            let pair_ready = pair_ids.is_some_and(|p| gpu.camera_rife_can_synth(p));
+                            if let (Some((a_id, b_id, a_ns, b_ns)), Some(r)) = (dist_ids, rep)
+                                && (all_motion || r.is_pan)
+                                && !r.is_cut
+                                && !r.is_dup
+                                && pair_ready
+                                && self.interp.want_camera_rife_dump(a_ns, b_ns)
+                            {
+                                let find_f = |id| {
+                                    media
+                                        .current
+                                        .iter()
+                                        .chain(media.upcoming())
+                                        .find(|f| f.identity() == id)
+                                };
+                                if let (Some(fa), Some(fb)) = (find_f(a_id), find_f(b_id)) {
+                                    let mut do_dump = || {
+                                        let (ayuv, aw, ah) = gpu::frame_to_yuv420_bytes(fa);
+                                        let (byuv, bw, bh) = gpu::frame_to_yuv420_bytes(fb);
+                                        if let Some(d) = self.interp.debug_mut() {
                                             d.save_yuv420_bytes(
-                                                &name,
-                                                &yuv,
+                                                &format!("{a_ns}-a"),
+                                                &ayuv,
                                                 a_ns,
                                                 b_ns,
-                                                q12,
-                                                [r.h_cam[2], r.h_cam[5]],
-                                                w,
-                                                h,
+                                                -1,
+                                                [0.0, 0.0],
+                                                aw,
+                                                ah,
+                                            );
+                                            d.save_yuv420_bytes(
+                                                &format!("{a_ns}-b"),
+                                                &byuv,
+                                                a_ns,
+                                                b_ns,
+                                                4097,
+                                                [0.0, 0.0],
+                                                bw,
+                                                bh,
                                             );
                                         }
+                                        for &alpha in &rpv::interp_debug::DUMP_ALPHAS {
+                                            if let Ok((yuv, w, h)) =
+                                                gpu.camera_rife_dump_pair(fa, fb, alpha)
+                                                && let Some(d) = self.interp.debug_mut()
+                                            {
+                                                let q12 = (alpha * 4096.0).round() as i64;
+                                                let name = format!("{a_ns}-{q12}");
+                                                d.save_yuv420_bytes(
+                                                    &name,
+                                                    &yuv,
+                                                    a_ns,
+                                                    b_ns,
+                                                    q12,
+                                                    [r.h_cam[2], r.h_cam[5]],
+                                                    w,
+                                                    h,
+                                                );
+                                            }
+                                        }
+                                    };
+                                    if std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some() {
+                                        let paused = media.audio.proof_dump(do_dump);
+                                        if let Some(start) = &mut self.started {
+                                            *start += paused;
+                                        }
+                                        gpu.proof_dump(paused);
+                                    } else {
+                                        do_dump();
                                     }
-                                };
-                                if std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some() {
-                                    let paused = media.audio.proof_dump(do_dump);
-                                    if let Some(start) = &mut self.started {
-                                        *start += paused;
-                                    }
-                                    gpu.proof_dump(paused);
-                                } else {
-                                    do_dump();
                                 }
                             }
-                        }
-                        let rep_matches = rep;
-                        let in_flight_pan = rep_matches.is_none()
-                            && gpu.camera_rife_pan_report().is_some_and(|r| r.is_pan)
-                            && pair_ids.is_some_and(|p| gpu.camera_rife_in_flight_pair(p));
-                        let input = rpv::interp::CameraRifeInput {
-                            pan_pair: pair_ids,
-                            is_pan: rep_matches.is_some_and(|r| r.is_pan) || in_flight_pan,
-                            is_dup: rep_matches.is_some_and(|r| r.is_dup),
-                            is_cut: rep_matches.is_some_and(|r| r.is_cut),
-                            run: rep_matches
-                                .or_else(|| gpu.camera_rife_pan_report())
-                                .map_or(0, |r| r.run),
-                            m_cam: rep_matches.map_or(0.0, |r| r.m_cam),
-                            sigma_bg: rep_matches.map_or(0.0, |r| r.sigma_bg),
-                            h_cam_xy: rep_matches.map_or([0.0, 0.0], |r| [r.h_cam[2], r.h_cam[5]]),
-                            rep_ready: rep_matches.is_some(),
-                            no_coop: gpu.camera_rife_no_coop(),
-                            last_was_sliced: gpu.camera_rife_last_was_sliced(),
-                            pair_ready,
-                            span,
-                            canon_pair_a,
-                        };
-                        let (cs, kind) = self.interp.poll_and_pick_camera_rife(
-                            media,
-                            shown_at,
-                            interp_period,
-                            held,
-                            input,
-                        );
-                        (None, None, cs, kind)
-                    } else {
-                        let invented = gpu.paired_source();
-                        let (between, canvas_synth, kind) = self.interp.poll_and_pick(
-                            interp_ctx.as_ref(),
-                            media,
-                            shown_at,
-                            interp_period,
-                            held,
-                            invented,
-                            output,
-                        );
-                        if !self.interp.proof_pause.is_zero() {
-                            if let Some(start) = &mut self.started {
-                                *start += self.interp.proof_pause;
+                            let rep_matches = rep;
+                            let canon_pair_a = rep_matches
+                                .and_then(|r| r.pair.map(|p| p.0))
+                                .or(canon_pair_a);
+                            let in_flight_pan = rep_matches.is_none()
+                                && gpu.camera_rife_pan_report().is_some_and(|r| r.is_pan)
+                                && pair_ids.is_some_and(|p| gpu.camera_rife_in_flight_pair(p));
+                            let input = rpv::interp::CameraRifeInput {
+                                pan_pair: pair_ids,
+                                is_pan: rep_matches.is_some_and(|r| r.is_pan) || in_flight_pan,
+                                is_dup: rep_matches.is_some_and(|r| r.is_dup),
+                                is_cut: rep_matches.is_some_and(|r| r.is_cut),
+                                run: rep_matches
+                                    .or_else(|| gpu.camera_rife_pan_report())
+                                    .map_or(0, |r| r.run),
+                                m_cam: rep_matches.map_or(0.0, |r| r.m_cam),
+                                sigma_bg: rep_matches.map_or(0.0, |r| r.sigma_bg),
+                                h_cam_xy: rep_matches
+                                    .map_or([0.0, 0.0], |r| [r.h_cam[2], r.h_cam[5]]),
+                                rep_ready: rep_matches.is_some(),
+                                no_coop: gpu.camera_rife_no_coop(),
+                                last_was_sliced: gpu.camera_rife_last_was_sliced(),
+                                pair_ready,
+                                span,
+                                canon_pair_a,
+                                all_motion,
+                            };
+                            let (cs, kind) = self.interp.poll_and_pick_camera_rife(
+                                media,
+                                shown_at,
+                                interp_period,
+                                held,
+                                input,
+                            );
+                            if all_motion && !held {
+                                gpu.note_completa_late(kind == rpv::interp::Kind::LatePair);
                             }
-                            gpu.proof_dump(self.interp.proof_pause);
+                            (cs, kind, run_mode)
                         }
-                        gpu.paired_start(media.current.iter().chain(media.upcoming()), |f| {
-                            self.interp.device_frame(f)
-                        });
-                        (between, canvas_synth, None, kind)
                     }
                 } else {
                     if has_current {
-                        self.interp.hold_before_draw(interp_ctx.as_ref(), media);
+                        let reports = gpu.take_camera_rife_detections();
+                        if !reports.is_empty() {
+                            self.interp.ingest_rife_detections(&reports);
+                        }
+                        self.interp.hold_lock_only(media);
                     }
-                    (None, None, None, rpv::interp::Kind::HoldOff)
+                    (None, rpv::interp::Kind::HoldOff, rpv::interp::RifeRunMode::Off)
                 };
-                let frame = between.as_ref().or(source);
+                let frame = source;
                 let (mut source_pts_us, raw_subtitle_ms) = frame_times(
                     frame.map(rpv::playback::Frame::pts),
                     media.time_base,
@@ -6387,24 +6391,8 @@ impl App {
                     }
                     break 'draw_media result;
                 };
-                // The chain ahead restores the picture that enters the screen next, invented or as
-                // decoded.
-                let interpolating = self.interp.mode != rpv::interp::Mode::Off
-                    && self.interp.unavailable.is_none()
-                    && !self.interp.rife2x
-                    && !self.interp.camera_rife;
-                let next_ahead = if interpolating && gpu.image_quality_enabled() {
-                    self.interp.next_ahead_frame(
-                        media,
-                        shown_at,
-                        gpu.refresh_period_ns(),
-                        held,
-                        kind,
-                        gpu.restoration_slice_count(),
-                        gpu.saved_picture_ids(),
-                        gpu.neural_tracked_id(),
-                    )
-                } else if self.interp.camera_rife && gpu.image_quality_enabled() {
+                // The chain ahead restores the picture that enters the screen next.
+                let next_ahead = if self.interp.camera_rife && gpu.image_quality_enabled() {
                     let saved_ids = gpu.saved_picture_ids_all();
                     let fb_id = gpu
                         .camera_rife_resolve_distinct_pair(source, media.upcoming())
@@ -6444,38 +6432,11 @@ impl App {
                     next_id
                         .and_then(|id| media.upcoming().find(|f| f.identity() == id))
                         .map(rpv::interp::NextAhead::Borrowed)
-                } else if self.interp.rife2x && gpu.image_quality_enabled() {
-                    let upcoming = media.upcoming().next();
-                    let next_id = upcoming.map(rpv::playback::Frame::identity);
-                    let running_this_pair = !held
-                        && kind == rpv::interp::Kind::Source
-                        && next_id.is_some_and(|n| {
-                            gpu.paired_running_pair() == Some((source.identity(), n))
-                        });
-                    if !held
-                        && kind == rpv::interp::Kind::Source
-                        && let Some(next_id) = next_id
-                        && let Some(inv) = gpu.paired_ready_for(source.identity(), next_id)
-                    {
-                        Some(rpv::interp::NextAhead::OwnedGpu {
-                            raw: inv.identity(),
-                            frame: rpv::playback::Frame::Gpu(inv),
-                        })
-                    } else if running_this_pair {
-                        None
-                    } else {
-                        upcoming.map(rpv::interp::NextAhead::Borrowed)
-                    }
                 } else {
                     media
                         .upcoming()
                         .next()
                         .map(rpv::interp::NextAhead::Borrowed)
-                };
-                let next_ahead = if gpu.restoration_slice_count() > 0 {
-                    self.interp.ahead_on_device(next_ahead)
-                } else {
-                    next_ahead
                 };
                 let ab_active = gpu.ab_mode() != gpu::AbMode::Off;
                 gpu.set_next_frame(
@@ -6484,7 +6445,7 @@ impl App {
                     } else {
                         next_ahead.as_ref().map(|n| (n.as_frame(), n.raw()))
                     },
-                    interpolating && !ab_active && deint_request_data.is_none(),
+                    false,
                 );
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
@@ -6579,8 +6540,13 @@ impl App {
                     let synth_ref = if ab_active {
                         None
                     } else if let Some(cs) = cr_synth.as_ref() {
-                        find_frame(cs.pair.0)
-                            .zip(find_frame(cs.pair.1))
+                        let fa = find_frame(cs.pair.0);
+                        let fb = if cs.shift.is_some() {
+                            fa
+                        } else {
+                            find_frame(cs.pair.1)
+                        };
+                        fa.zip(fb)
                             .or_else(|| {
                                 gpu.camera_rife_has_cached_synth(cs.id).then(|| {
                                     (
@@ -6591,11 +6557,7 @@ impl App {
                             })
                             .map(|(fa, fb)| gpu::SynthDraw::CameraRife(cs, fa, fb))
                     } else {
-                        canvas_synth.as_ref().and_then(|s| {
-                            self.interp
-                                .motion_mut()
-                                .map(|m| gpu::SynthDraw::Motion(s, m))
-                        })
+                        None
                     };
                     let deint_req =
                         deint_request_data.map(|(parity, is_first_field, picture_id, _)| {
@@ -6678,86 +6640,98 @@ impl App {
                         }
                     }
                 }
-                if self.interp.camera_rife && result.is_ok() {
-                    if let Some(cur) = media.current.as_ref() {
-                        let to_ns = |f: &rpv::playback::Frame| {
-                            (rpv::playback::seconds(f.pts(), media.time_base) * 1e9).round() as i64
-                        };
-                        let dist = gpu
-                            .camera_rife_resolve_distinct_pair(cur, media.upcoming())
-                            .map(|(fa, fb)| (fa.identity(), fb.identity()));
-                        let find_frame = |id: u64| {
-                            media
-                                .current
-                                .iter()
-                                .chain(media.upcoming())
-                                .find(|f| f.identity() == id)
-                        };
-                        if let Some((a_id, b_id)) = dist
-                            && let (Some(fa), Some(fb)) = (find_frame(a_id), find_frame(b_id))
-                        {
-                            let mut after = media
-                                .upcoming()
-                                .skip_while(|f| f.identity() != b_id)
-                                .skip(1);
-                            let next_pair = gpu
-                                .camera_rife_resolve_distinct_pair(fb, &mut after)
-                                .map(|(na, nb)| (na.identity(), nb.identity()));
-                            let (na, nb) = next_pair
-                                .and_then(|(na_id, nb_id)| find_frame(na_id).zip(find_frame(nb_id)))
-                                .unzip();
-                            let b_ns = to_ns(fb);
-                            let t_ns = (shown_at * 1e9).round() as i64;
-                            let next_t_ns = t_ns.saturating_add(interp_period as i64);
-                            let a_ns = gpu.camera_rife_canonical_a_ns((a_id, b_id), to_ns(fa));
-                            let stride = self.interp.stride().min(255) as u8;
-                            let next_t = (stride >= 2
-                                && self.interp.next_refresh_will_synth()
-                                && next_t_ns < b_ns)
-                                .then(|| {
-                                    ((next_t_ns - a_ns) as f64 / (b_ns - a_ns).max(1) as f64)
-                                        .clamp(1.0 / 128.0, 127.0 / 128.0)
-                                        as f32
-                                });
-                            let is_cut = kind == rpv::interp::Kind::HoldCut;
-                            let built_ago = self.interp.built_ago();
-                            let nearest = false;
-                            let next_b_ns = nb.map(to_ns);
-                            gpu.camera_rife_submit(
-                                fa,
-                                fb,
-                                b_ns,
-                                t_ns,
-                                interp_period,
-                                next_t,
-                                stride,
-                                built_ago,
-                                nearest,
-                                is_cut,
-                                na,
-                                nb,
-                                self.settings.interp == rpv::interp::Mode::Off,
-                                next_b_ns,
-                            );
-                        } else {
+                if result.is_ok() {
+                    match post_run_mode {
+                        rpv::interp::RifeRunMode::Camera
+                        | rpv::interp::RifeRunMode::All => {
+                            if let Some(cur) = media.current.as_ref() {
+                                let to_ns = |f: &rpv::playback::Frame| {
+                                    (rpv::playback::seconds(f.pts(), media.time_base) * 1e9).round()
+                                        as i64
+                                };
+                                let dist = gpu
+                                    .camera_rife_resolve_distinct_pair(cur, media.upcoming())
+                                    .map(|(fa, fb)| (fa.identity(), fb.identity()));
+                                let find_frame = |id: u64| {
+                                    media
+                                        .current
+                                        .iter()
+                                        .chain(media.upcoming())
+                                        .find(|f| f.identity() == id)
+                                };
+                                if let Some((a_id, b_id)) = dist
+                                    && let (Some(fa), Some(fb)) =
+                                        (find_frame(a_id), find_frame(b_id))
+                                {
+                                    let mut after = media
+                                        .upcoming()
+                                        .skip_while(|f| f.identity() != b_id)
+                                        .skip(1);
+                                    let next_pair = gpu
+                                        .camera_rife_resolve_distinct_pair(fb, &mut after)
+                                        .map(|(na, nb)| (na.identity(), nb.identity()));
+                                    let (na, nb) = next_pair
+                                        .and_then(|(na_id, nb_id)| {
+                                            find_frame(na_id).zip(find_frame(nb_id))
+                                        })
+                                        .unzip();
+                                    let b_ns = to_ns(fb);
+                                    let t_ns = (shown_at * 1e9).round() as i64;
+                                    let next_t_ns = t_ns.saturating_add(interp_period as i64);
+                                    let a_ns =
+                                        gpu.camera_rife_canonical_a_ns((a_id, b_id), to_ns(fa));
+                                    let stride = self.interp.stride().min(255) as u8;
+                                    let next_t = (stride >= 2
+                                        && self.interp.next_refresh_will_synth()
+                                        && next_t_ns < b_ns)
+                                        .then(|| {
+                                            ((next_t_ns - a_ns) as f64
+                                                / (b_ns - a_ns).max(1) as f64)
+                                                .clamp(1.0 / 128.0, 127.0 / 128.0)
+                                                as f32
+                                        });
+                                    let is_cut = kind == rpv::interp::Kind::HoldCut;
+                                    let built_ago = self.interp.built_ago();
+                                    let nearest = false;
+                                    let next_b_ns = nb.map(to_ns);
+                                    gpu.camera_rife_submit(
+                                        fa,
+                                        fb,
+                                        b_ns,
+                                        t_ns,
+                                        interp_period,
+                                        next_t,
+                                        stride,
+                                        built_ago,
+                                        nearest,
+                                        is_cut,
+                                        na,
+                                        nb,
+                                        self.settings.interp == rpv::interp::Mode::Off,
+                                        next_b_ns,
+                                    );
+                                } else {
+                                    gpu.camera_rife_pump_restore();
+                                }
+                            } else {
+                                gpu.camera_rife_pump_restore();
+                            }
+                        }
+                        rpv::interp::RifeRunMode::LockOnly
+                        | rpv::interp::RifeRunMode::Steady => {
+                            if let Some(cur) = media.current.as_ref() {
+                                gpu.camera_rife_submit_detect_only(
+                                    cur,
+                                    media.upcoming(),
+                                    media.time_base,
+                                );
+                            } else {
+                                gpu.camera_rife_pump_restore();
+                            }
+                        }
+                        rpv::interp::RifeRunMode::Off => {
                             gpu.camera_rife_pump_restore();
                         }
-                    } else {
-                        gpu.camera_rife_pump_restore();
-                    }
-                } else {
-                    // "rife2x": a slice that completed during the draw hands out its pair and the next
-                    // run begins now, not a refresh later; then the refresh's slice goes after its draw.
-                    gpu.paired_after_draw(media.current.iter().chain(media.upcoming()), |f| {
-                        self.interp.device_frame(f)
-                    });
-                    let failed = self.interp.unavailable.is_some();
-                    gpu.paired_submit(self.interp.motion_mut(), failed);
-                    // A hold without a camera lock just released the engine. Do not rebuild it.
-                    if interp_target.is_some() && (normal_speed || self.interp.lock_shift.is_some())
-                    {
-                        self.interp
-                            .pump_after_draw(interp_ctx.as_ref(), media, interp_period);
                     }
                 }
                 result
@@ -7679,7 +7653,7 @@ fn fill_stats(
     };
     stats.interp_off = off;
     stats.interp_preparing =
-        interp.preparing() || (setting == rpv::interp::Mode::Camera && gpu.camera_rife_preparing());
+        setting != rpv::interp::Mode::Off && gpu.camera_rife_preparing();
     gpu.fill_stats(stats);
     if !said
         .as_ref()
@@ -8864,9 +8838,7 @@ Options:
       --duration <SECS>     Stop after SECS seconds
       --log-timing <PATH>   Write frame timing CSV
       --dump-frame <PATH>   Dump frame image
-      --test-pattern        Render test pattern
-      --bench-interp [OUT]  Run interpolation benchmark
-      --bench-compare <BEFORE.json> <AFTER.json>",
+      --test-pattern        Render test pattern",
         rpv::update::current_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
     );
 }
@@ -8884,7 +8856,7 @@ fn attach_parent_console_for_cli() {
     let has_cli_flag = std::env::args().skip(1).any(|a| {
         matches!(
             a.as_str(),
-            "-h" | "--help" | "-V" | "--version" | "--bench-interp" | "--bench-compare"
+            "-h" | "--help" | "-V" | "--version"
         )
     });
     if !has_cli_flag {
@@ -9003,81 +8975,6 @@ fn log_window_geometry(
     }
 }
 
-fn default_bench_path() -> std::path::PathBuf {
-    #[cfg(windows)]
-    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-        return std::path::PathBuf::from(dir)
-            .join("rpv")
-            .join("bench-interp.json");
-    }
-    std::path::PathBuf::from("bench-interp.json")
-}
-
-fn run_bench_cli(opts: &Opts) -> ExitCode {
-    use rpv_vkvideo::bench::{
-        BenchConfig, compare_reports, format_summary, from_json, run_benchmark, to_json,
-    };
-    if let Some((before_path, after_path)) = &opts.bench_compare {
-        let Ok(before_str) = std::fs::read_to_string(before_path) else {
-            eprintln!("rpv: lendo {}", before_path.display());
-            return ExitCode::FAILURE;
-        };
-        let Ok(after_str) = std::fs::read_to_string(after_path) else {
-            eprintln!("rpv: lendo {}", after_path.display());
-            return ExitCode::FAILURE;
-        };
-        let (Ok(before), Ok(after)) = (from_json(&before_str), from_json(&after_str)) else {
-            eprintln!("rpv: JSON inválido em --bench-compare");
-            return ExitCode::FAILURE;
-        };
-        let cmp = compare_reports(&before, &after);
-        println!("{}", cmp.summary);
-        eprintln!("{}", cmp.summary);
-        return if cmp.passed {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    let cfg = BenchConfig {
-        native_only: opts.bench_native_only,
-        quick: false,
-        with_cold: opts.bench_with_cold,
-    };
-    let report = match run_benchmark(&cfg) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("rpv: --bench-interp: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let summary = format_summary(&report);
-    let json_path = opts
-        .bench_interp_out
-        .clone()
-        .unwrap_or_else(default_bench_path);
-    if let Some(parent) = json_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let txt_path = json_path.with_extension("txt");
-    if let Err(e) = std::fs::write(&json_path, to_json(&report)) {
-        eprintln!("rpv: gravando {}: {e}", json_path.display());
-        return ExitCode::FAILURE;
-    }
-    let _ = std::fs::write(&txt_path, &summary);
-    println!("{summary}");
-    println!("Saved JSON: {}", json_path.display());
-    println!("Saved TXT:  {}", txt_path.display());
-    eprintln!(
-        "rpv: --bench-interp salvo em {} e {}",
-        json_path.display(),
-        txt_path.display()
-    );
-    ExitCode::SUCCESS
-}
-
 fn main() -> ExitCode {
     let opened_at = std::env::var_os("RPV_TRACE_OPEN").map(|_| Instant::now());
     #[cfg(windows)]
@@ -9113,9 +9010,6 @@ fn main() -> ExitCode {
             rpv::update::current_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
         println!("rpv {ver}");
         return ExitCode::SUCCESS;
-    }
-    if opts.bench_interp || opts.bench_compare.is_some() {
-        return run_bench_cli(&opts);
     }
     let mut raw_inputs = Vec::new();
     if let Some(f) = opts.file.clone() {

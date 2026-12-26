@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) struct SharedRife {
     pub(super) size: [u32; 2],
     pub(super) rife: rpv_nn::Rife,
+    /// Owns the non-fused `FrameIn` buffer bound to `rife` when `RPV_RIFE2X_DUMP` is set.
+    #[allow(dead_code)]
     pub(super) frame_in: Option<rpv_nn::FrameIn>,
     pub(super) frame_out: Option<rpv_nn::FrameOut>,
 }
@@ -906,6 +908,21 @@ fn create_synth_yuv_slot(
     })
 }
 
+/// Active unified `RIFE-Canvas` operating mode.
+pub use rpv::interp::RifeRunMode;
+
+/// Completed `Detect`-only report forwarded to `Interp::ingest_rife_detections` for `LockOnly` / `Steady`.
+#[derive(Clone, Copy, Debug)]
+pub struct DetectReport {
+    pub a_id: u64,
+    pub b_id: u64,
+    pub a_ns: i64,
+    pub b_ns: i64,
+    pub global_xy: [f32; 2],
+    pub is_cut: bool,
+    pub is_dup: bool,
+}
+
 /// Summary of the most recent completed pan detection pair, handed back to `Interp`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PanReport {
@@ -1034,11 +1051,19 @@ pub(super) struct CameraRife {
     pub(super) synth_yuv: SynthYuvSlots,
     pub(super) coarse: Option<CoarseReadback>,
     pub(super) var_b_grain: bool,
+    pub(super) run_mode: RifeRunMode,
+    pub(super) content: rpv::neural::Content,
+    pub(super) completed_detections: VecDeque<DetectReport>,
+    pub(super) detect_fed_ns: Option<i64>,
     pub(super) primed_id: Option<u64>,
     pub(super) pair_a: Option<PairEp>,
     pub(super) pair_b: Option<PairEp>,
     /// PTS (ns) of the start of the active held run (`pair_a`), kept across 2s/3s duplicates.
     pub(super) pair_a_ns: Option<i64>,
+    /// PTS (ns) of `pair_b` when submitted for `Detect`.
+    pub(super) pair_b_ns: Option<i64>,
+    /// Consecutive late pairs observed under `RifeRunMode::All` beside restoration.
+    pub(super) co_late_streak: u32,
     pub(super) generation: u64,
     pub(super) stage: PairStage,
     pub(super) pending_slice: Option<PendingSliceKind>,
@@ -1084,10 +1109,16 @@ impl Default for CameraRife {
             synth_yuv: SynthYuvSlots::default(),
             coarse: None,
             var_b_grain,
+            run_mode: RifeRunMode::Off,
+            content: rpv::neural::Content::Unknown,
+            completed_detections: VecDeque::new(),
+            detect_fed_ns: None,
             primed_id: None,
             pair_a: None,
             pair_b: None,
             pair_a_ns: None,
+            pair_b_ns: None,
+            co_late_streak: 0,
             generation: 0,
             stage: PairStage::Idle,
             pending_slice: None,
@@ -1171,6 +1202,10 @@ impl CameraRife {
         self.pair_a = None;
         self.pair_b = None;
         self.pair_a_ns = None;
+        self.pair_b_ns = None;
+        self.completed_detections.clear();
+        self.detect_fed_ns = None;
+        self.co_late_streak = 0;
         self.generation = 0;
         self.stage = PairStage::Idle;
         self.pending_slice = None;
@@ -1340,6 +1375,27 @@ impl CameraRife {
                         sigma_bg: est.sigma_bg,
                         h_cam: est.h_cam,
                     });
+                    if matches!(self.run_mode, RifeRunMode::LockOnly | RifeRunMode::Steady)
+                        && let (Some(a_ns), Some(b_ns)) = (self.pair_a_ns, self.pair_b_ns)
+                    {
+                        self.completed_detections.push_back(DetectReport {
+                            a_id: pair.0,
+                            b_id: pair.1,
+                            a_ns,
+                            b_ns,
+                            global_xy: est.global_xy,
+                            is_cut: est.is_cut,
+                            is_dup: est.is_dup,
+                        });
+                        while self.completed_detections.len() > 16 {
+                            self.completed_detections.pop_front();
+                        }
+                    }
+                    let hold_enabled = self.run_mode != RifeRunMode::Off && rpv_nn::rife_hold();
+                    let lock_enabled = match self.run_mode {
+                        RifeRunMode::All => self.content != rpv::neural::Content::Film,
+                        _ => true,
+                    };
                     shared.rife.set_pan_params(RifePanParams {
                         h_cam: if est.is_pan { est.h_cam } else { [0.0; 6] },
                         sigma_bg: if est.is_pan && est.sigma_bg > 0.0 {
@@ -1348,6 +1404,8 @@ impl CameraRife {
                             -1.0
                         },
                         var_b_grain: self.var_b_grain,
+                        hold_enabled,
+                        lock_enabled,
                     });
                     if est.is_dup {
                         self.record_dup(pair.1);
@@ -1359,7 +1417,12 @@ impl CameraRife {
                         self.half1_gen = self.half1_gen.wrapping_add(1);
                     } else {
                         self.primed_id = Some(pair.1);
-                        if est.is_pan {
+                        let admit = match self.run_mode {
+                            RifeRunMode::All => !est.is_cut && !est.is_dup,
+                            RifeRunMode::Camera => est.is_pan,
+                            _ => false,
+                        };
+                        if admit {
                             self.checked_non_pan_b = None;
                             self.stage = if bundled_anchor {
                                 PairStage::Ready
@@ -1399,7 +1462,12 @@ impl CameraRife {
     }
 
     pub(super) fn can_synth_pair(&self, pair: (u64, u64)) -> bool {
-        self.matches_active_pair(pair) && self.last_est.is_pan && self.stage == PairStage::Ready
+        let admitted = match self.run_mode {
+            RifeRunMode::All => !self.last_est.is_cut && !self.last_est.is_dup,
+            RifeRunMode::Camera => self.last_est.is_pan,
+            _ => false,
+        };
+        self.matches_active_pair(pair) && admitted && self.stage == PairStage::Ready
     }
 
     /// Ensures `coarse` host buffer matches `rife.coarse_flow_buffer()`.
@@ -1739,6 +1807,7 @@ mod tests {
             gpu: None,
         };
         let mut cr = CameraRife {
+            run_mode: RifeRunMode::Camera,
             pair_a: Some(dummy_ep(10)),
             pair_b: Some(dummy_ep(20)),
             ..CameraRife::default()

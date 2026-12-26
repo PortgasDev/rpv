@@ -459,18 +459,14 @@ pub enum Effective {
     Rife2x,
 }
 
-/// The one decision of the effective mode: "all" on anime is "rife2x" in its scope and the camera
-/// mode outside it (HDR, the paired plan missing or refused: a card that cannot keep up at this size); every other
-/// setting and content is unchanged.
+/// The one decision of the effective mode: "all" runs as "rife2x" across anime and film, SDR and
+/// HDR whenever the paired plan is ready; every other setting and content is unchanged.
 pub fn effective_mode(s: &Scope) -> Effective {
     use crate::interp::Mode;
     if s.setting != Mode::All {
         return Effective::Classic(s.setting);
     }
-    if s.content != Content::Anime {
-        return Effective::Classic(Mode::Camera);
-    }
-    if !s.hdr && s.paired == PairedPlan::Ready {
+    if s.paired == PairedPlan::Ready {
         Effective::Rife2x
     } else {
         Effective::Classic(Mode::Camera)
@@ -496,23 +492,18 @@ pub enum FullOff {
 /// `refused` and `missing`: the paired plan's refusal for this file and why it was not built.
 pub fn full_off(
     setting: crate::interp::Mode,
-    content: Content,
-    hdr: bool,
+    _content: Content,
+    _hdr: bool,
     applied: Effective,
     beside: Beside,
     refused: Option<crate::stats::EngineReason>,
     missing: Option<crate::stats::EngineReason>,
 ) -> Option<FullOff> {
     use crate::interp::Mode;
-    if setting != Mode::All
-        || content != Content::Anime
-        || applied != Effective::Classic(Mode::Camera)
-    {
+    if setting != Mode::All || applied != Effective::Classic(Mode::Camera) {
         return None;
     }
-    Some(if hdr {
-        FullOff::Hdr
-    } else if beside == Beside::Off {
+    Some(if beside == Beside::Off {
         FullOff::Restoration
     } else if let Some(why) = refused {
         FullOff::Refused(why)
@@ -535,18 +526,9 @@ pub fn rife2x_content(latched: Content, anime_shelf: bool) -> Content {
 /// over: `scanned` false; a scan that failed or never started is over) or when the setting is not
 /// "all". The plan's own refusals (no
 /// models, memory, a step above the slice, late) say theirs where they happen.
-pub fn rife2x_outside(s: &Scope, scanned: bool) -> Option<String> {
-    if s.setting != crate::interp::Mode::All {
-        return None;
-    }
-    match s.content {
-        // On an anime shelf the scope's content is anime whatever the scan says (`rife2x_content`).
-        Content::Film => Some("the scan calls this file film".into()),
-        Content::Unknown if scanned => Some("the scan did not call this file anime".into()),
-        Content::Unknown => None,
-        Content::Anime if s.hdr => Some("the file is HDR".into()),
-        Content::Anime => None,
-    }
+/// Unified `RIFE-Canvas` unlocks `Mode::All` for anime, film, unknown content, SDR, and HDR.
+pub fn rife2x_outside(_s: &Scope, _scanned: bool) -> Option<String> {
+    None
 }
 
 /// What "rife2x" does beside the file's restoration decision (decided by the owner on 19/11: image
@@ -1272,10 +1254,10 @@ mod tests {
             gpu(c, auto, Some(Content::Film), true, true, all),
             Effective::Classic(Mode::Camera)
         );
-        // No shelf + scan film: camera mode (never legacy "all"), with its line.
+        // Unified RIFE-Canvas unlocks All for film, unknown content, and HDR.
         let c = rife2x_content(Content::Film, false);
-        assert_eq!(effective_mode(&scope(c)), Effective::Classic(Mode::Camera));
-        assert!(rife2x_outside(&scope(c), true).unwrap().contains("film"));
+        assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
+        assert!(rife2x_outside(&scope(c), true).is_none());
         assert_eq!(
             restoration(Content::Film, false),
             Choice::Restore1x(Content::Film)
@@ -1417,9 +1399,24 @@ mod tests {
             hdr,
             paired: PairedPlan::Missing,
         };
-        // Film, HDR, unknown once the scan is over: it leaves, under any
-        // setting (a kept plan and one built here alike).
-        for setting in [Mode::All, Mode::Camera, Mode::Steady, Mode::Off] {
+        // Unified RIFE-Canvas keeps a paired plan under Mode::All for film, HDR, and unknown;
+        // leaving Mode::All still drops it.
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Film, false),
+            true
+        ));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Anime, true),
+            true
+        ));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Unknown, false),
+            true
+        ));
+        for setting in [Mode::Camera, Mode::Steady, Mode::Off] {
             assert!(kept_plan_leaves(
                 true,
                 &s(setting, Content::Film, false),
@@ -1486,26 +1483,17 @@ mod tests {
             with(&|s| s.content = Content::Film),
             with(&|s| s.content = Content::Unknown),
             with(&|s| s.hdr = true),
+            base,
         ] {
             let ready = Scope {
                 paired: PairedPlan::Ready,
                 ..s
             };
-            assert_ne!(effective_mode(&ready), Effective::Rife2x, "{s:?}");
-            assert!(rife2x_outside(&s, true).is_some(), "{s:?}");
+            assert_eq!(effective_mode(&ready), Effective::Rife2x, "{s:?}");
+            assert!(rife2x_outside(&s, true).is_none(), "{s:?}");
         }
-        assert!(rife2x_outside(&base, true).is_none());
-        assert_eq!(
-            effective_mode(&Scope {
-                paired: PairedPlan::Ready,
-                ..base
-            }),
-            Effective::Rife2x
-        );
-        // The scan has not answered yet: no verdict, no line.
         assert!(rife2x_outside(&with(&|s| s.content = Content::Unknown), false).is_none());
-        assert!(rife2x_outside(&with(&|s| s.content = Content::Film), false).is_some());
-        // Another setting is not a refusal.
+        assert!(rife2x_outside(&with(&|s| s.content = Content::Film), false).is_none());
         assert!(
             rife2x_outside(
                 &with(&|s| {
@@ -1653,7 +1641,7 @@ mod tests {
         };
         assert_eq!(
             off(&film, effective_mode(&film), Beside::Go, None, None),
-            None
+            Some(FullOff::Preparing)
         );
         // Each reason, in the order the scope reads them.
         use crate::stats::EngineReason;
@@ -1662,11 +1650,11 @@ mod tests {
             off(
                 &hdr,
                 effective_mode(&hdr),
-                Beside::Off,
-                Some(EngineReason::Failed),
+                Beside::Go,
+                None,
                 None
             ),
-            Some(FullOff::Hdr)
+            Some(FullOff::Preparing)
         );
         assert_eq!(
             off(
@@ -2178,8 +2166,8 @@ mod effective_tests {
             assert_eq!(applied_mode(true, &s), Effective::Classic(Mode::Camera));
             assert!(rife2x_wanted(true, &s));
         }
-        assert!(!rife2x_wanted(true, &Scope { hdr: true, ..s }));
-        assert!(!rife2x_wanted(
+        assert!(rife2x_wanted(true, &Scope { hdr: true, ..s }));
+        assert!(rife2x_wanted(
             true,
             &Scope {
                 content: Content::Film,
@@ -2210,8 +2198,11 @@ mod effective_tests {
     #[test]
     fn all_on_anime_outside_the_scope_is_the_camera_mode() {
         let base = anime();
+        assert_eq!(
+            effective_mode(&Scope { hdr: true, ..base }),
+            Effective::Rife2x
+        );
         for s in [
-            Scope { hdr: true, ..base },
             Scope {
                 paired: PairedPlan::Missing,
                 ..base
@@ -2232,18 +2223,22 @@ mod effective_tests {
     #[test]
     fn all_on_film_or_unknown_content_falls_back_to_camera() {
         for content in [Content::Film, Content::Unknown] {
-            for paired in [PairedPlan::Ready, PairedPlan::Missing] {
-                let s = Scope {
+            assert_eq!(
+                effective_mode(&Scope {
                     content,
-                    paired,
+                    paired: PairedPlan::Ready,
                     ..anime()
-                };
-                assert_eq!(
-                    effective_mode(&s),
-                    Effective::Classic(Mode::Camera),
-                    "{s:?}"
-                );
-            }
+                }),
+                Effective::Rife2x
+            );
+            assert_eq!(
+                effective_mode(&Scope {
+                    content,
+                    paired: PairedPlan::Missing,
+                    ..anime()
+                }),
+                Effective::Classic(Mode::Camera)
+            );
         }
     }
 

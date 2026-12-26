@@ -658,7 +658,7 @@ impl DeviceContext {
     }
 
     /// Creates a windowless compute context without requiring Vulkan Video decode queues,
-    /// prioritizing discrete GPUs (used by `--bench-interp` on cards like RTX 2070 or iGPU+dGPU laptops).
+    /// prioritizing discrete GPUs.
     pub fn headless_compute() -> Result<Self> {
         Self::headless_compute_with_flow(true)
     }
@@ -1222,13 +1222,8 @@ mod hevc_validate;
 mod video_session;
 
 mod av1_decoder;
-pub mod bench;
 mod grain;
-mod motion;
 pub mod pan_detect;
-pub use motion::{
-    AnalysisDetail, BenchTimings, CanvasHold, CanvasTarget, Motion, Pair, PairStats, PairVerdict,
-};
 
 mod vp9_validate;
 

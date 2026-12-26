@@ -2736,7 +2736,7 @@ fn parse_header_only_matches_full_parse_and_rejects_corrupted_weights() {
 #[test]
 fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
     let passes = super::rife_wgsl::passes();
-    assert_eq!(passes.len(), 46);
+    assert_eq!(passes.len(), 50);
     for (name, src) in &passes {
         let m = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name} wgsl parse: {}", e.emit_to_string(src)));

@@ -23,8 +23,9 @@ use std::{ops::Range, path::Path, sync::Arc};
 /// The compiled passes in pipeline order (`rife_wgsl::passes`):
 /// 0..17 legacy (`colour`, `input0..4`, `final`, `fit`, `hold`, `close`, `colour_yuv`, `final_420`,
 /// `input1..4_p32`, `colour_yuv_head0`), 17..36 Wave 1 TMU/general/canvas/yuv passes,
-/// 36..46 Wave 3 FP16 input passes (`input0..4_fp16`, `input0..4_tmu_fp16`).
-static PASSES: [&[u8]; 46] = [
+/// 36..46 Wave 3 FP16 input passes (`input0..4_fp16`, `input0..4_tmu_fp16`),
+/// 46..50 resolution-scaled close passes (`close_r2`, `close_r3`, `close_r6`, `close_r8`).
+static PASSES: [&[u8]; 50] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
@@ -77,6 +78,10 @@ static PASSES: [&[u8]; 46] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input2_tmu_fp16.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input3_tmu_fp16.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input4_tmu_fp16.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close_r2.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close_r3.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close_r6.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close_r8.spv.z")),
 ];
 const PASS_COLOUR_TMU: usize = 17;
 const PASS_COLOUR_YUV_TMU: usize = 18;
@@ -92,6 +97,10 @@ const PASS_FINAL_CANVAS_FP16: usize = 34;
 const PASS_FINAL_YUV: usize = 35;
 const PASS_INPUT0_FP16: usize = 36;
 const PASS_INPUT0_TMU_FP16: usize = 41;
+const PASS_CLOSE_R2: usize = 46;
+const PASS_CLOSE_R3: usize = 47;
+const PASS_CLOSE_R6: usize = 48;
+const PASS_CLOSE_R8: usize = 49;
 
 const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, `ten` and `uv` for
@@ -158,6 +167,10 @@ pub struct RifePanParams {
     pub sigma_bg: f32,
     /// Enable Wave-0 winning `var_b` C1 continuous variance-preserving grain residual (`false` = `var_a`).
     pub var_b_grain: bool,
+    /// Enable pan-hold (`hold`/`close`) passes and blending for this pair when `hold_built` is true.
+    pub hold_enabled: bool,
+    /// Enable cell-lock (`fit`) blend-back for anime/2D pairs (`false` disables lock for film/live-action).
+    pub lock_enabled: bool,
 }
 
 impl Default for RifePanParams {
@@ -166,6 +179,8 @@ impl Default for RifePanParams {
             h_cam: [0.0; 6],
             sigma_bg: 0.0,
             var_b_grain: true,
+            hold_enabled: true,
+            lock_enabled: true,
         }
     }
 }
@@ -1002,6 +1017,7 @@ pub struct Rife {
     head_start: usize,
     fused_frame_out: bool,
     canvas_only: bool,
+    hold_built: bool,
     internal_scale: u32,
     source_size: [u32; 2],
     ten: bool,
@@ -1637,6 +1653,7 @@ impl Rife {
             head_start,
             fused_frame_out,
             canvas_only: options.canvas_only,
+            hold_built: options.hold,
             internal_scale,
             source_size,
             ten: false,
@@ -1699,6 +1716,7 @@ impl Rife {
             }
             let mut aux_jobs: Vec<(AuxSlot, vk::PipelineLayout, Vec<u32>)> = Vec::new();
             let mut selected_std = [false; 10];
+            let close_r = rife_wgsl::close_radius(internal_size[1]);
             for (pass, &code) in PASSES.iter().enumerate().take(10usize) {
                 let selected = match pass {
                     0 if options.fused_frame_in || options.tmu_input => None,
@@ -1708,6 +1726,13 @@ impl Rife {
                     6 if options.canvas_only => None,
                     6 if fused_frame_out => Some(PASSES[11]),
                     8 | 9 if !options.hold => None,
+                    9 => Some(match close_r {
+                        2 => PASSES[PASS_CLOSE_R2],
+                        3 => PASSES[PASS_CLOSE_R3],
+                        6 => PASSES[PASS_CLOSE_R6],
+                        8 => PASSES[PASS_CLOSE_R8],
+                        _ => PASSES[9],
+                    }),
                     _ => Some(code),
                 };
                 if let Some(spv) = selected {
@@ -2694,6 +2719,10 @@ impl Rife {
         self.source_size
     }
 
+    pub fn close_radius(&self) -> u32 {
+        rife_wgsl::close_radius(self.size[1])
+    }
+
     pub fn tmu_input(&self) -> bool {
         self.tmu.is_some()
     }
@@ -3251,7 +3280,7 @@ impl Rife {
         cb: vk::CommandBuffer,
         target: &RifeCanvasTarget,
     ) -> Result<()> {
-        if generation != self.cache.generation || !self.cache.admitted() {
+        if target.has_b && (generation != self.cache.generation || !self.cache.admitted()) {
             return Err(inv("record_final_canvas: invalid push generation"));
         }
         if target.canvas.contains(&0) || target.output.contains(&0) {
@@ -3283,9 +3312,19 @@ impl Rife {
         let [iw, ih] = self.size;
         let (pw, ph) = (iw.div_ceil(64) * 64, ih.div_ceil(64) * 64);
         let base_hold = u32::from_le_bytes(self.push[20..24].try_into().unwrap());
-        let flags =
-            base_hold | (u32::from(self.pan.var_b_grain) << 2) | (u32::from(target.has_b) << 3);
-        let t_bits = u32::from_le_bytes(self.push[40..44].try_into().unwrap());
+        let eff_hold = self.hold_built && self.pan.hold_enabled;
+        let do_grain = self.pan.var_b_grain && target.has_b;
+        let no_lock = !self.pan.lock_enabled;
+        let flags = (base_hold & !1u32)
+            | u32::from(eff_hold)
+            | (u32::from(do_grain) << 2)
+            | (u32::from(target.has_b) << 3)
+            | (u32::from(no_lock) << 9);
+        let t_bits = if target.has_b {
+            u32::from_le_bytes(self.push[40..44].try_into().unwrap())
+        } else {
+            1.0f32.to_bits()
+        };
         let peak_nits = if target.peak_nits > 0.0 {
             target.peak_nits
         } else {
@@ -3374,7 +3413,7 @@ impl Rife {
         cb: vk::CommandBuffer,
         target: &RifeYuvTarget,
     ) -> Result<()> {
-        if generation != self.cache.generation || !self.cache.admitted() {
+        if target.has_b && (generation != self.cache.generation || !self.cache.admitted()) {
             return Err(inv("record_final_yuv: invalid push generation"));
         }
         if self.canvas_only {
@@ -3486,15 +3525,24 @@ impl Rife {
         );
         let is_gbr = matches!(target.chroma, ChromaLayout::Gbr);
         let base_hold = u32::from_le_bytes(self.push[20..24].try_into().unwrap());
-        let flags = base_hold
-            | (u32::from(self.pan.var_b_grain) << 2)
+        let eff_hold = self.hold_built && self.pan.hold_enabled;
+        let do_grain = self.pan.var_b_grain && target.has_b;
+        let no_lock = !self.pan.lock_enabled;
+        let flags = (base_hold & !1u32)
+            | u32::from(eff_hold)
+            | (u32::from(do_grain) << 2)
             | (u32::from(target.has_b) << 3)
             | (u32::from(semiplanar) << 4)
             | (u32::from(target.dst_ten) << 5)
             | (u32::from(full_cx) << 6)
             | (u32::from(full_cy) << 7)
-            | (u32::from(is_gbr) << 8);
-        let t_bits = u32::from_le_bytes(self.push[40..44].try_into().unwrap());
+            | (u32::from(is_gbr) << 8)
+            | (u32::from(no_lock) << 9);
+        let t_bits = if target.has_b {
+            u32::from_le_bytes(self.push[40..44].try_into().unwrap())
+        } else {
+            1.0f32.to_bits()
+        };
         let words = [
             iw,
             ih,
@@ -3557,6 +3605,8 @@ impl Rife {
         let k = self.cache.newest;
         let head_last = self.head.steps().saturating_sub(1);
         let has_tmu = self.tmu.is_some();
+        let eff_hold = self.hold_built && self.pan.hold_enabled;
+        let need_fit = self.pan.lock_enabled || eff_hold;
         unsafe {
             if let Some((pool, first)) = queries {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, first);
@@ -3571,7 +3621,8 @@ impl Rife {
                 }
                 let mut end = at + 1;
                 match self.steps[at] {
-                    Step::Pass(7..=9) if replay => {}
+                    Step::Pass(7) if replay || !need_fit => {}
+                    Step::Pass(8..=9) if replay || !eff_hold => {}
                     Step::Pass(0)
                         if self
                             .ext

@@ -845,14 +845,19 @@ impl Gpu {
         }
         // A seek or an open on the classic path: "rife2x" starts over, as on the quality one.
         if self.video_pts.is_none() {
-            self.paired_event(rpv::neural_slices::PairedEvent::Seek);
             self.camera_rife_reset();
         }
         self.overlay_dirty |= self.subtitle_dirty;
         self.prepare_subtitles();
         let cr_synth = match synth {
             Some(SynthDraw::CameraRife(cs, frame_a, frame_b))
-                if self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()))
+                if (cs.shift.is_some()
+                    && self
+                        .quality_neural
+                        .shared_rife
+                        .as_ref()
+                        .is_some_and(|s| camera_rife::can_use_final_yuv(s.size)))
+                    || self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()))
                     || self
                         .quality_neural
                         .camera_rife

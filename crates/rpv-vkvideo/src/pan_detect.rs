@@ -140,6 +140,9 @@ pub struct PanEstimate {
     pub sim4: [f32; 4],
     /// `(h0, h1, h2, h3, h4, h5)` in internal pixel coordinates matching `RifePanParams::h_cam`.
     pub h_cam: [f32; 6],
+    /// Global source-pixel translation `[tx, ty]` for `Steady` / `LockOnly` camera-path tracking
+    /// when `!is_cut && !is_dup && n_tex >= 12` with spatial consensus (including `dup_mad <= mad < min_mad`).
+    pub global_xy: [f32; 2],
     /// Estimated shot noise floor in 8-bit levels (`[0.0, 20.0]`).
     pub sigma_bg: f32,
 }
@@ -474,6 +477,10 @@ impl PanDetector {
         let n_tex = self.tex_buf.len();
         out.valid_textured = n_tex as u32;
         if mad < self.cfg.min_mad || n_tex < 12 {
+            if n_tex >= 12 {
+                let fit_g = self.fit_sim_and_metrics(false, cx0, cy0, inv_hx, inv_hy, flow_scale);
+                out.global_xy = global_xy_from(&fit_g, mad, self.cfg.mmad_max);
+            }
             self.reset();
             out.sigma_bg = estimate_sigma_bg(&self.sigma_buf, &mut self.wdiff_scratch, None);
             return out;
@@ -615,6 +622,18 @@ impl PanDetector {
             }
         }
         out.pair_pan = pair_pan;
+        out.global_xy = global_xy_from(
+            &FitMetrics {
+                sim4: out.sim4,
+                m_cam: out.m_cam,
+                inlier_frac_25: out.inlier_frac_25,
+                a_still_bg: out.a_still_bg,
+                quad_ok_25: out.quad_ok_25,
+                ..FitMetrics::default()
+            },
+            out.mad,
+            self.cfg.mmad_max,
+        );
 
         // Invariant 4: 4D isometric temporal coherence with bounded 1-pair exit hysteresis.
         let [atx, aty, as_, ar] = adopted_sim;
@@ -1184,6 +1203,18 @@ fn estimate_sigma_bg(
         return 0.0;
     }
     median_f32(scratch).clamp(0.0, 20.0)
+}
+
+fn global_xy_from(fit: &FitMetrics, mad: f32, mmad_max: f32) -> [f32; 2] {
+    if fit.inlier_frac_25 >= 0.45
+        && fit.quad_ok_25 >= 3
+        && fit.a_still_bg <= 0.25
+        && (fit.m_cam / mad.max(0.25)) <= mmad_max
+    {
+        [fit.sim4[0], fit.sim4[1]]
+    } else {
+        [0.0, 0.0]
+    }
 }
 
 #[cfg(test)]
@@ -1818,5 +1849,49 @@ mod tests {
         let _ = det.detect_pair(&static_cu, gw, gh, iw, ih);
         let es = det.detect_pair(&static_cu, gw, gh, iw, ih);
         assert!(!es.pair_pan && !es.is_pan, "static closeup must fail: {es:?}");
+    }
+
+    #[test]
+    fn global_xy_tracks_subpixel_float_and_internal_scale_and_zeroes_cut_dup() {
+        let (iw, ih) = (640u32, 384u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+        let mut det = PanDetector::new(PanConfig::default());
+
+        // Sub-pixel 0.25 px float below min_mad (0.50) still reports global_xy without touching is_pan.
+        let subpx = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(0.25, -0.10, 0.0, 0.0, xn, yn, 0.40, 0.20)
+        });
+        let es = det.detect_pair(&subpx, gw, gh, iw, ih);
+        assert!(!es.is_pan && !es.pair_pan, "sub-pixel float must stay non-pan");
+        assert!(
+            (es.global_xy[0] - 0.25).abs() < 0.05 && (es.global_xy[1] + 0.10).abs() < 0.05,
+            "unexpected sub-pixel global_xy: {:?}",
+            es.global_xy
+        );
+
+        // internal_scale=2 converts 2.0 internal px -> 4.0 source px in global_xy.
+        det.reset();
+        let scaled = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(2.0, 0.0, 0.0, 0.0, xn, yn, 4.0, 0.5)
+        });
+        let ec = det.detect_pair_scaled(&scaled, gw, gh, iw, ih, 2);
+        assert!(
+            (ec.global_xy[0] - 4.0).abs() < 0.1 && ec.global_xy[1].abs() < 0.1,
+            "unexpected scaled global_xy: {:?}",
+            ec.global_xy
+        );
+
+        // Cut and duplicate must emit [0.0, 0.0].
+        let dup = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(4.0, 0.0, 0.0, 0.0, xn, yn, 0.10, 0.10)
+        });
+        let ed = det.detect_pair(&dup, gw, gh, iw, ih);
+        assert!(ed.is_dup && ed.global_xy == [0.0, 0.0], "ed={ed:?}");
+
+        let cut = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(4.0, 0.0, 0.0, 0.0, xn, yn, 50.0, 40.0)
+        });
+        let ex = det.detect_pair(&cut, gw, gh, iw, ih);
+        assert!(ex.is_cut && ex.global_xy == [0.0, 0.0], "ex={ex:?}");
     }
 }

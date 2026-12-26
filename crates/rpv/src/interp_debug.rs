@@ -9,7 +9,7 @@
 //! else `RPV_INTERP_DUMP_EVERY=<n>` (0, the default, dumps nothing; 1, every pair) the pair holding
 //! each multiple of n/24 s. Downloads wait for the card: a run with dumps proves pictures, never
 //! timing. With RPV_TEST_AUDIO_CLOCK, proof readback pauses the simulated playback clock.
-use rpv_vkvideo::{GpuFrame, PairStats};
+use rpv_vkvideo::GpuFrame;
 use std::{fs::File, io::Write, path::PathBuf};
 
 pub struct Debug {
@@ -57,18 +57,30 @@ impl Debug {
             dir,
         })
     }
-    pub fn pair(&mut self, b_ns: i64, s: &PairStats) {
-        let _ = writeln!(
-            self.pairs,
-            "{b_ns},{:?},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},0,0,0,0,1",
-            s.verdict(),
-            s.global[0],
-            s.global[1],
-            s.consistent,
-            s.camera,
-            s.diff_mean,
-            s.diff_max
-        );
+    #[cfg(test)]
+    pub fn open_dir(dir: PathBuf) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let file = |name: &str, head: &str| -> std::io::Result<File> {
+            let mut f = File::create(dir.join(name))?;
+            writeln!(f, "{head}")?;
+            Ok(f)
+        };
+        Ok(Self {
+            pairs: file(
+                "pairs.csv",
+                "b_ns,verdict,gx,gy,consistent,camera,diff_mean,diff_max,is_pan,run,m_cam,sigma_bg,stride",
+            )?,
+            blends: file("blends.csv", "ns,result,taps")?,
+            dumps: file(
+                "dumps.csv",
+                "a_ns,b_ns,q12,shift_x,shift_y,taps_a,taps_b,w,h",
+            )?,
+            every: 0,
+            pts: Vec::new(),
+            last_a: None,
+            skipped: None,
+            dir,
+        })
     }
     #[allow(clippy::too_many_arguments)]
     pub fn pair_camera_rife(

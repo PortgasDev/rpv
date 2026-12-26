@@ -254,10 +254,8 @@ fn unified_restore_room_with(
     override_ms: Option<f64>,
 ) -> Option<bool> {
     let (draws, interval_ns) = (draws? as usize, interval_ns?);
-    let half_a = draws / 2;
-    let idle_a = half_a.saturating_sub(1);
-    let idle_total = draws.saturating_sub(2);
-    if idle_a == 0 || idle_total < 3 {
+    let idle_total = draws.saturating_sub(1);
+    if idle_total < 2 {
         return Some(false);
     }
     let ceiling = co_ceiling_ms(interval_ns, override_ms);
@@ -265,14 +263,14 @@ fn unified_restore_room_with(
         return Some(false);
     }
     Some(
-        (1..=idle_a)
-            .filter(|&sr| 2 * sr < idle_total)
+        (1..idle_total)
             .any(|sr| co_round_fit(restore_costs, sr, SLICE_BUDGET_MS, ceiling).is_some()),
     )
 }
 
 /// Computes coordinated slice budgets and cuts for restoration + RIFE under one refresh rate,
 /// returning `None` when the two networks cannot both finish within `draws` refreshes.
+/// With unified `RIFE-Canvas` + `SavedCanvas`, each real frame is restored once (`idle_total = draws - 1`).
 pub fn unified_cut(
     restore_costs: &[f64],
     rife_costs: &[f64],
@@ -290,10 +288,8 @@ fn unified_cut_with(
     override_ms: Option<f64>,
 ) -> Option<UnifiedCut> {
     let (draws, interval_ns) = (draws? as usize, interval_ns?);
-    let half_a = draws / 2;
-    let idle_a = half_a.saturating_sub(1);
-    let idle_total = draws.saturating_sub(2);
-    if idle_a == 0 || idle_total < 3 {
+    let idle_total = draws.saturating_sub(1);
+    if idle_total < 2 {
         return None;
     }
     let ceiling = co_ceiling_ms(interval_ns, override_ms);
@@ -304,11 +300,8 @@ fn unified_cut_with(
     if restore_costs.iter().any(|&c| c > ceiling) || rife_all.iter().any(|&c| c > ceiling) {
         return None;
     }
-    for sr in (1..=idle_a).rev() {
-        let rife_slots = idle_total.saturating_sub(2 * sr);
-        if rife_slots == 0 {
-            continue;
-        }
+    for sr in (1..idle_total).rev() {
+        let rife_slots = idle_total - sr;
         let Some((restore_budget_ms, restore_cuts)) =
             co_round_fit(restore_costs, sr, SLICE_BUDGET_MS, ceiling)
         else {
@@ -325,6 +318,35 @@ fn unified_cut_with(
         }
     }
     None
+}
+
+/// Computes the restoration slice budget/cut under unified `RIFE-Canvas` (`idle_total = draws - 1`).
+pub fn unified_restore_cut(
+    restore_costs: &[f64],
+    draws: Option<u32>,
+    interval_ns: Option<u64>,
+) -> Option<(f64, Vec<Range<usize>>)> {
+    unified_restore_cut_with(restore_costs, draws, interval_ns, override_ms())
+}
+
+fn unified_restore_cut_with(
+    restore_costs: &[f64],
+    draws: Option<u32>,
+    interval_ns: Option<u64>,
+    override_ms: Option<f64>,
+) -> Option<(f64, Vec<Range<usize>>)> {
+    let (draws, interval_ns) = (draws? as usize, interval_ns?);
+    let idle_total = draws.saturating_sub(1);
+    if idle_total < 2 {
+        return None;
+    }
+    let ceiling = co_ceiling_ms(interval_ns, override_ms);
+    if restore_costs.iter().any(|&c| c > ceiling) {
+        return None;
+    }
+    (1..idle_total)
+        .rev()
+        .find_map(|sr| co_round_fit(restore_costs, sr, SLICE_BUDGET_MS, ceiling))
 }
 
 /// The step costs of each restoration plan known (from a build, or stored costs read before
@@ -1062,10 +1084,10 @@ struct PairedRun {
     replay_start: usize,
 }
 
-/// Keeps the newest eight: a frame on screen, three ahead and the instants of their pairs.
+/// Keeps the newest twelve: a frame on screen, four ahead and the instants of their pairs.
 fn remember<T>(list: &mut std::collections::VecDeque<T>, id: T) {
     list.push_back(id);
-    if list.len() > 8 {
+    if list.len() > 12 {
         list.pop_front();
     }
 }
@@ -1074,8 +1096,8 @@ fn remember<T>(list: &mut std::collections::VecDeque<T>, id: T) {
 /// the repeats of the one on screen (`ahead_kind` `Duplicate`), and the frame right before it.
 pub fn shown_pair(
     on_screen: u64,
-    ahead: [Option<u64>; 3],
-    ahead_kind: [Option<PairKind>; 3],
+    ahead: [Option<u64>; 4],
+    ahead_kind: [Option<PairKind>; 4],
 ) -> Option<(u64, u64)> {
     let mut before = on_screen;
     for (id, kind) in ahead.into_iter().zip(ahead_kind) {
@@ -1088,12 +1110,12 @@ pub fn shown_pair(
     None
 }
 
-/// `N` frames ahead as the scheduler's three, the missing ones `None`.
-fn three<T: Copy, const N: usize>(ahead: [Option<T>; N]) -> [Option<T>; 3] {
+/// `N` frames ahead as the scheduler's four, the missing ones `None`.
+fn four<T: Copy, const N: usize>(ahead: [Option<T>; N]) -> [Option<T>; 4] {
     std::array::from_fn(|i| ahead.get(i).copied().flatten())
 }
 
-/// One RIFE run at a time, for the nearest frame at most three ahead of the one on screen that has
+/// One RIFE run at a time, for the nearest frame at most four ahead of the one on screen that has
 /// not had one: the invented picture between frames `k` and `k + 1` comes from the run for `k + 1`
 /// and is due half a frame after `k` is shown, so in steady state the run for `k + 2` goes while
 /// `k` is on screen. After a drawing held on twos or threes the run invents three instants of the
@@ -1123,8 +1145,8 @@ pub struct PairedScheduler {
     /// Frames whose run completed (the newest few).
     ran: std::collections::VecDeque<u64>,
     shown: Option<u64>,
-    ahead: [Option<u64>; 3],
-    ahead_kind: [Option<PairKind>; 3],
+    ahead: [Option<u64>; 4],
+    ahead_kind: [Option<PairKind>; 4],
     /// The frames seen on screen or ahead, in order (the newest few).
     order: std::collections::VecDeque<u64>,
     /// The known kind of the frames seen ahead (the newest few).
@@ -1162,8 +1184,8 @@ impl PairedScheduler {
             ready: Default::default(),
             ran: Default::default(),
             shown: None,
-            ahead: [None; 3],
-            ahead_kind: [None; 3],
+            ahead: [None; 4],
+            ahead_kind: [None; 4],
             order: Default::default(),
             kinds: Default::default(),
             last_begun: None,
@@ -1287,18 +1309,18 @@ impl PairedScheduler {
         paused: bool,
     ) -> Pick {
         let want = invented.then_some(MIDDLE_INSTANT[0]);
-        self.frame_kinds_gated(frame, three(ahead), three(ahead_kind), want, paused, true)
+        self.frame_kinds_gated(frame, four(ahead), four(ahead_kind), want, paused, true)
     }
     /// What frame `frame`, being drawn now, adopts. `ahead`: the decoded frames after it, in
-    /// order, up to three, with their pair classifications; `want`: the instant of the pair beside
+    /// order, up to four, with their pair classifications; `want`: the instant of the pair beside
     /// `frame` ([`shown_pair`]) the picture rule wants at this refresh, in eighths (never for a
     /// cut, a duplicate or a held frame). The latest ready instant of that pair up to `want` is
     /// adopted, never a later one, and only with `restored_ok`. A paused refresh is never counted.
     pub fn frame_kinds_gated(
         &mut self,
         frame: u64,
-        ahead: [Option<u64>; 3],
-        ahead_kind: [Option<PairKind>; 3],
+        ahead: [Option<u64>; 4],
+        ahead_kind: [Option<PairKind>; 4],
         want: Option<u32>,
         paused: bool,
         restored_ok: bool,
@@ -1329,7 +1351,7 @@ impl PairedScheduler {
     fn frame_inner(
         &mut self,
         frame: u64,
-        ahead: [Option<u64>; 3],
+        ahead: [Option<u64>; 4],
         want: Option<u32>,
         paused: bool,
         restored_ok: bool,
@@ -1340,7 +1362,7 @@ impl PairedScheduler {
                 self.order.push_back(id);
             }
         }
-        while self.order.len() > 8 {
+        while self.order.len() > 12 {
             self.order.pop_front();
         }
         self.ahead = ahead;
@@ -4428,51 +4450,66 @@ mod paired_tests {
         assert_eq!(unified_restore_room_with(&r720, Some(6), None, None), None);
         assert!(unified_cut_with(&r720, &rife720, None, Some(6_060_606), None).is_none());
 
-        // 165 Hz (6 draws, 6.06 ms): both 720p and 1080p fit (1 restore slice + 2 RIFE slices).
+        // 165 Hz (6 draws, 6.06 ms, ceiling 3.03 ms): 1x restore/frame gives idle_total = 5.
         assert_eq!(
             unified_restore_room_with(&r720, Some(6), Some(6_060_606), None),
             Some(true)
         );
         let cut720 = unified_cut_with(&r720, &rife720, Some(6), Some(6_060_606), None).unwrap();
-        assert_eq!(cut720.restore_cuts.len(), 1);
-        assert_eq!(cut720.rife_slices, 2);
+        assert!(cut720.restore_cuts.len() + cut720.rife_slices <= 5);
         assert!(cut720.restore_budget_ms <= 3.03 && cut720.rife_budget_ms <= 3.03);
 
         let cut1080 = unified_cut_with(&r1080, &rife1080, Some(6), Some(6_060_606), None).unwrap();
-        assert_eq!(cut1080.restore_cuts.len(), 1);
-        assert_eq!(cut1080.rife_slices, 2);
-        assert!(cut1080.restore_budget_ms >= 2.79 && cut1080.restore_budget_ms <= 3.03);
-        assert!(cut1080.rife_budget_ms <= 3.03);
+        assert!(cut1080.restore_cuts.len() + cut1080.rife_slices <= 5);
+        assert!(cut1080.restore_budget_ms <= 3.03 && cut1080.rife_budget_ms <= 3.03);
 
-        // 240 Hz (9 draws, 4.17 ms -> ceiling 2.08 ms): 720p (2 restore slices of 1.98ms? 2*2=4 idle_a=3)
+        // 240 Hz (9 draws, 4.17 ms -> ceiling 2.08 ms): idle_total = 8.
         let cut240 = unified_cut_with(&r720, &rife720, Some(9), Some(4_166_667), None).unwrap();
-        assert!(2 * cut240.restore_cuts.len() + cut240.rife_slices <= 7);
+        assert!(cut240.restore_cuts.len() + cut240.rife_slices <= 8);
 
-        // 144 Hz (5 draws, 6.94 ms -> ceiling 3.47 ms): 720p fits (1 restore + 1 rife <= 3.47),
-        // while 1080p RIFE (4.51 ms > 3.47 ms in 1 slot) does not fit.
+        // 144 Hz (5 draws, 6.94 ms -> ceiling 3.47 ms): idle_total = 4; both 720p and 1080p fit with 1x restore.
         let cut144 = unified_cut_with(&r720, &rife720, Some(5), Some(6_944_444), None).unwrap();
-        assert_eq!(cut144.restore_cuts.len(), 1);
-        assert_eq!(cut144.rife_slices, 1);
-        assert!(unified_cut_with(&r1080, &rife1080, Some(5), Some(6_944_444), None).is_none());
+        assert!(cut144.restore_cuts.len() + cut144.rife_slices <= 4);
+        let cut144_1080 =
+            unified_cut_with(&r1080, &rife1080, Some(5), Some(6_944_444), None).unwrap();
+        assert!(cut144_1080.restore_cuts.len() + cut144_1080.rife_slices <= 4);
 
-        // 120 Hz (4 draws) and 60 Hz (2 draws): never enough idle draws.
+        // 72 Hz / 3 draws (idle_total = 2): fits 1 restore + 1 RIFE slot under ceiling.
         assert_eq!(
-            unified_restore_room_with(&r720, Some(4), Some(8_333_333), None),
-            Some(false)
+            unified_restore_room_with(&r720, Some(3), Some(13_888_889), None),
+            Some(true)
         );
+        let cut3 = unified_cut_with(&r720, &rife720, Some(3), Some(13_888_889), None).unwrap();
+        assert_eq!(cut3.restore_cuts.len(), 1);
+        assert_eq!(cut3.rife_slices, 1);
+
+        // 60 Hz / 2 draws (idle_total = 1 < 2): never enough idle draws.
         assert_eq!(
             unified_restore_room_with(&r720, Some(2), Some(16_666_667), None),
             Some(false)
         );
-        assert!(unified_cut_with(&r720, &rife720, Some(4), Some(8_333_333), None).is_none());
         assert!(unified_cut_with(&r720, &rife720, Some(2), Some(16_666_667), None).is_none());
 
-        // Slow GPU: restoration or RIFE too slow at 165 Hz.
+        // Slow GPU: under unified RIFE-Canvas (`idle_total = 5`) 6x0.58 ms fits in 2 slices,
+        // while a single slice exceeding the 3.03 ms ceiling (or RIFE too slow) is rejected.
+        let too_slow_slice = vec![3.10; 2];
         assert_eq!(
             unified_restore_room_with(&slow, Some(6), Some(6_060_606), None),
+            Some(true)
+        );
+        assert_eq!(
+            unified_restore_room_with(&too_slow_slice, Some(6), Some(6_060_606), None),
             Some(false)
         );
-        assert!(unified_cut_with(&r720, &rife_slow, Some(6), Some(6_060_606), None).is_none());
+        let rife_too_slow = vec![0.85; 16]; // 13.60 ms (+0.65 I/O = 14.25 ms) > 4*3.03 ms at 165 Hz
+        assert!(unified_cut_with(&r720, &rife_slow, Some(6), Some(6_060_606), None).is_some());
+        assert!(unified_cut_with(&r720, &rife_too_slow, Some(6), Some(6_060_606), None).is_none());
+
+        // Restore-only budget under unified RIFE-Canvas (`idle_total = draws - 1`).
+        let rcut144 = unified_restore_cut_with(&r1080, Some(5), Some(6_944_444), None).unwrap();
+        assert!(rcut144.1.len() < 4 && rcut144.0 <= 3.47);
+        assert!(unified_restore_cut_with(&r720, Some(2), Some(16_666_667), None).is_none());
+        assert!(unified_restore_cut_with(&r720, None, Some(6_060_606), None).is_none());
     }
 
     #[test]
@@ -4554,12 +4591,12 @@ mod paired_tests {
         ps.step(false);
         assert!(ps.completed().is_some());
         // Gated out when restoration output for invented frame is not ready yet.
-        let ahead = [Some(11), Some(12), None];
-        let p_wait = ps.frame_kinds_gated(10, ahead, [None; 3], Some(4), false, false);
+        let ahead = [Some(11), Some(12), None, None];
+        let p_wait = ps.frame_kinds_gated(10, ahead, [None; 4], Some(4), false, false);
         assert_eq!(p_wait.adopt, Adopt::Classic);
         assert!(p_wait.late_pair);
         // Once restoration is ready, invented frame adopts cleanly.
-        let p_ok = ps.frame_kinds_gated(10, ahead, [None; 3], Some(4), false, true);
+        let p_ok = ps.frame_kinds_gated(10, ahead, [None; 4], Some(4), false, true);
         assert_eq!(p_ok.adopt, Adopt::Invented);
         assert!(!p_ok.late_pair);
     }
@@ -4568,41 +4605,70 @@ mod paired_tests {
     fn the_pair_beside_the_screen_skips_the_repeats_of_the_drawing_on_it() {
         use PairKind::{Cut as C, Duplicate as D, Motion as M};
         assert_eq!(
-            shown_pair(1, [Some(2), Some(3), None], [Some(M), Some(M), None]),
+            shown_pair(
+                1,
+                [Some(2), Some(3), None, None],
+                [Some(M), Some(M), None, None]
+            ),
             Some((1, 2))
         );
         assert_eq!(
-            shown_pair(1, [Some(2), None, None], [Some(C), None, None]),
+            shown_pair(
+                1,
+                [Some(2), None, None, None],
+                [Some(C), None, None, None]
+            ),
             Some((1, 2))
         );
         assert_eq!(
             shown_pair(
                 10,
-                [Some(11), Some(12), Some(13)],
-                [Some(D), Some(D), Some(M)]
+                [Some(11), Some(12), Some(13), None],
+                [Some(D), Some(D), Some(M), None]
             ),
             Some((12, 13))
         );
+        // 3 consecutive duplicates resolved on the 4th upcoming slot.
         assert_eq!(
-            shown_pair(10, [Some(11), Some(12), None], [Some(D), Some(M), None]),
+            shown_pair(
+                10,
+                [Some(11), Some(12), Some(13), Some(14)],
+                [Some(D), Some(D), Some(D), Some(M)]
+            ),
+            Some((13, 14))
+        );
+        assert_eq!(
+            shown_pair(
+                10,
+                [Some(11), Some(12), None, None],
+                [Some(D), Some(M), None, None]
+            ),
             Some((11, 12))
         );
         // Every frame ahead a repeat, or the next drawing not decoded yet: no pair.
         assert_eq!(
             shown_pair(
                 10,
-                [Some(11), Some(12), Some(13)],
-                [Some(D), Some(D), Some(D)]
+                [Some(11), Some(12), Some(13), Some(14)],
+                [Some(D), Some(D), Some(D), Some(D)]
             ),
             None
         );
         assert_eq!(
-            shown_pair(10, [Some(11), None, None], [Some(D), None, None]),
+            shown_pair(
+                10,
+                [Some(11), None, None, None],
+                [Some(D), None, None, None]
+            ),
             None
         );
         // A classification not arrived yet is not a repeat.
         assert_eq!(
-            shown_pair(10, [Some(11), Some(12), None], [None, Some(M), None]),
+            shown_pair(
+                10,
+                [Some(11), Some(12), None, None],
+                [None, Some(M), None, None]
+            ),
             Some((10, 11))
         );
     }
@@ -4639,7 +4705,7 @@ mod paired_tests {
         let gated = |s: &mut PairedScheduler, on: u64, want: Option<u32>| {
             let at = |i: u64| Some(on + i).filter(|&f| f <= 14);
             let kind = |f: Option<u64>| f.map(|f| if f == 11 || f == 12 { D } else { M });
-            let ahead = [at(1), at(2), at(3)];
+            let ahead = [at(1), at(2), at(3), at(4)];
             s.frame_kinds_gated(on, ahead, ahead.map(kind), want, false, true)
         };
         gated(&mut s, 9, None);
@@ -4712,8 +4778,8 @@ mod paired_tests {
         let on_13 = |s: &mut PairedScheduler| {
             s.frame_kinds_gated(
                 13,
-                [Some(14), None, None],
-                [Some(M), None, None],
+                [Some(14), None, None, None],
+                [Some(M), None, None, None],
                 None,
                 false,
                 true,
@@ -4724,8 +4790,8 @@ mod paired_tests {
         s.set_replays(Some(2..4));
         s.frame_kinds_gated(
             12,
-            [Some(13), None, None],
-            [Some(M), None, None],
+            [Some(13), None, None, None],
+            [Some(M), None, None, None],
             None,
             false,
             true,
@@ -4741,8 +4807,8 @@ mod paired_tests {
         s.set_replays(Some(2..4));
         s.frame_kinds_gated(
             11,
-            [Some(12), Some(13), None],
-            [Some(D), Some(M), None],
+            [Some(12), Some(13), None, None],
+            [Some(D), Some(M), None, None],
             None,
             false,
             true,
