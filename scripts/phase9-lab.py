@@ -218,6 +218,35 @@ class RealEnv:
         return Trainer([str(LAB / 'teacher.py'), *arguments], lock, log, LAB)
 
 
+def resolve_pretrain_path(text, lab_dir=None, main_dir=None):
+    """Rewrite a relative pretrain_network_g path to the main checkout when a worktree lacks it."""
+    lab_dir = LAB if lab_dir is None else Path(lab_dir)
+    main_dir = MAIN if main_dir is None else Path(main_dir)
+
+    def _replace(match):
+        prefix, raw_val, suffix = match.groups()
+        stripped = raw_val.strip()
+        if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
+            rel = stripped[1:-1]
+        else:
+            rel = stripped
+        if not rel or rel in ('~', 'null', 'None') or Path(rel).is_absolute():
+            return match.group(0)
+        if (lab_dir / 'trainer' / rel).exists():
+            return match.group(0)
+        main_candidate = main_dir / 'lab/nn/trainer' / rel
+        if main_candidate.exists():
+            return f'{prefix}{main_candidate.resolve()}{suffix}'
+        return match.group(0)
+
+    return re.sub(
+        r'^([ \t]*pretrain_network_g:[ \t]*)(\S+)([ \t]*(?:#.*)?)$',
+        _replace,
+        text,
+        flags=re.M,
+    )
+
+
 def chunk_config(config):
     """The pinned trainer reseeds the epoch identically on every resume; a seed tied to the resume point
     gives each chunk its own data order."""
@@ -225,6 +254,8 @@ def chunk_config(config):
     experiment = RUNS / re.search(r'^name:\s*(\S+)', text, re.M).group(1)
     resume = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
     seeded = re.sub(r'^manual_seed:.*$', f'manual_seed: {1024 + resume}', text, flags=re.M)
+    seeded = resolve_pretrain_path(seeded)
+    RUNS.mkdir(parents=True, exist_ok=True)
     path = RUNS / f'{experiment.name}.chunk.yml'
     path.write_text(seeded)
     return path

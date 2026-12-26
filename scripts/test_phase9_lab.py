@@ -916,5 +916,50 @@ class SdNet(unittest.TestCase):
         self.assertIn('milestones: [75000, 120000]', text)   # both inside the run, past the 20k pilot point
 
 
+class WorktreePretrainResolution(unittest.TestCase):
+    def test_resolve_pretrain_keeps_local_or_special_values_and_rewrites_worktree_fallback(self):
+        rel = 'experiments/rpv-R2G/models/net_g_ema_150000.safetensors'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt_lab = root / 'wt/lab/nn'
+            main_root = root / 'main'
+            wt_ckpt = wt_lab / 'trainer' / rel
+            main_ckpt = main_root / 'lab/nn/trainer' / rel
+            main_ckpt.parent.mkdir(parents=True)
+            main_ckpt.write_bytes(b'main')
+
+            cfg = f'path:\n  pretrain_network_g: {rel} # keep comment\n'
+            resolved = lab.resolve_pretrain_path(cfg, lab_dir=wt_lab, main_dir=main_root)
+            self.assertEqual(
+                resolved,
+                f'path:\n  pretrain_network_g: {main_ckpt.resolve()} # keep comment\n',
+            )
+
+            wt_ckpt.parent.mkdir(parents=True)
+            wt_ckpt.write_bytes(b'local')
+            self.assertEqual(
+                lab.resolve_pretrain_path(cfg, lab_dir=wt_lab, main_dir=main_root),
+                cfg,
+            )
+
+            for special in ('~', 'null', 'None', str(main_ckpt.resolve())):
+                special_cfg = f'path:\n  pretrain_network_g: {special}\n'
+                self.assertEqual(
+                    lab.resolve_pretrain_path(special_cfg, lab_dir=wt_lab, main_dir=main_root),
+                    special_cfg,
+                )
+
+    def test_r2v3p_and_r2s2p_resolve_to_existing_r2g_checkpoint(self):
+        for name in ('R2V3p.yml', 'R2S2p.yml'):
+            text = (lab.LAB / 'configs' / name).read_text()
+            resolved = lab.resolve_pretrain_path(text)
+            m = re.search(r'^\s*pretrain_network_g:\s*(\S+)', resolved, re.M)
+            self.assertIsNotNone(m, name)
+            target = Path(m.group(1))
+            if not target.is_absolute():
+                target = lab.LAB / 'trainer' / target
+            self.assertTrue(target.is_file(), f'{name} -> {target}')
+
+
 if __name__ == '__main__':
     unittest.main()

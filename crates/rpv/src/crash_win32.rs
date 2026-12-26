@@ -306,6 +306,13 @@ pub fn write_startup_sentinel(version: &str, level: u8) {
     }
 }
 
+/// Resolves whether a graceful event-loop exit should clear `startup-in-progress.txt`.
+/// Native crashes never reach `exiting()`, so only genuine Vulkan/first-frame GPU startup
+/// failures preserve the sentinel for safe-mode escalation on the next launch.
+pub fn should_clear_startup_sentinel_on_exit(startup_gpu_error: bool, automated: bool) -> bool {
+    !startup_gpu_error && !automated
+}
+
 pub fn clear_startup_sentinel() {
     if !sentinel_tracking_enabled() {
         return;
@@ -1071,5 +1078,13 @@ mod tests {
         let m = format_unix_crash_report(&mut tiny, libc::SIGABRT, 0x10, 0);
         assert_eq!(m, 20);
         assert_eq!(std::str::from_utf8(&tiny[..m]).unwrap(), "rpv: FATAL native cr");
+    }
+
+    #[test]
+    fn exiting_clears_startup_sentinel_unless_gpu_startup_failed_or_automated() {
+        assert!(should_clear_startup_sentinel_on_exit(false, false));
+        assert!(!should_clear_startup_sentinel_on_exit(true, false));
+        assert!(!should_clear_startup_sentinel_on_exit(false, true));
+        assert!(!should_clear_startup_sentinel_on_exit(true, true));
     }
 }

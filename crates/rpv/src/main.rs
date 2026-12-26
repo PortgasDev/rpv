@@ -630,6 +630,7 @@ struct App {
     last_media_sync: Instant,
     event_proxy: Option<winit::event_loop::EventLoopProxy<AppEvent>>,
     startup_frames: u8,
+    startup_gpu_error: bool,
     startup_crash_escalation: Option<u8>,
     thumbnail_save: ThumbnailWorker,
     exit_requested_at: Option<Instant>,
@@ -7064,7 +7065,12 @@ impl App {
                     }
                 }
             }
-            Err(e) => return self.fail(el, e),
+            Err(e) => {
+                if self.startup_frames == 0 {
+                    self.startup_gpu_error = true;
+                }
+                return self.fail(el, e);
+            }
         }
         self.fit_refresh(el, playing);
         if self.session.audio_fallback_pending
@@ -7956,6 +7962,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // after the first buffer: a black one, so the first picture is built at that size.
                 rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::PresentBlack);
                 if let Err(e) = g.present_black() {
+                    self.startup_gpu_error = true;
                     return self.fail(el, e);
                 }
                 if start_fullscreen {
@@ -8003,7 +8010,10 @@ impl ApplicationHandler<AppEvent> for App {
                     self.spawn_open(path, start, None, exit_on_error);
                 }
             }
-            Err(e) => return self.fail(el, e),
+            Err(e) => {
+                self.startup_gpu_error = true;
+                return self.fail(el, e);
+            }
         }
         self.window = Some(window);
     }
@@ -8402,7 +8412,12 @@ impl ApplicationHandler<AppEvent> for App {
                         .map(|()| (before, g.present_id))
                 });
                 match resized {
-                    Some(Err(e)) => self.fail(el, e),
+                    Some(Err(e)) => {
+                        if self.startup_frames == 0 {
+                            self.startup_gpu_error = true;
+                        }
+                        self.fail(el, e);
+                    }
                     // The new size's black frame is no picture: preroll waits for one after it.
                     Some(Ok((before, after))) if self.preroll && after != before => {
                         self.preroll_start_id = after + 1;
@@ -8795,7 +8810,10 @@ impl ApplicationHandler<AppEvent> for App {
         self.flush_volume_save();
         self.flush_geometry_save();
         self.thumbnail_save.join();
-        if self.startup_frames >= 1 && self.error.is_none() && !self.opts.automated() {
+        if rpv::crash_win32::should_clear_startup_sentinel_on_exit(
+            self.startup_gpu_error,
+            self.opts.automated(),
+        ) {
             rpv::crash_win32::clear_startup_sentinel();
         }
         self.keep_awake.set(rpv::keep_awake::KeepAwakeLevel::None);
@@ -9284,6 +9302,7 @@ fn main() -> ExitCode {
         last_media_sync: Instant::now(),
         event_proxy: None,
         startup_frames: 0,
+        startup_gpu_error: false,
         startup_crash_escalation: None,
         thumbnail_save: ThumbnailWorker::default(),
         exit_requested_at: None,
