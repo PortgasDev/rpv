@@ -346,19 +346,6 @@ def register() -> None:
                         "DySample (grid_sample) does not support; use network_d.type: ycc_unet_sn "
                         "instead of ycc_dunet."
                     )
-                cri_gan = self.losses.get("l_g_gan")
-                if (
-                    self.net_d is not None
-                    and cri_gan is not None
-                    and getattr(cri_gan, "gan_type", None) == "r3gan"
-                    and (cri_gan.r1_weight > 0.0 or cri_gan.r2_weight > 0.0)
-                    and any(type(m).__name__ == "DySample" for m in self.net_d.modules())
-                ):
-                    raise ValueError(
-                        "r3gan with R1/R2 gradient penalties requires double backward, which "
-                        "DySample (grid_sample) does not support; use network_d.type: ycc_unet_sn "
-                        "instead of ycc_dunet."
-                    )
 
             def feed_data(self, data: Any) -> None:
                 super().feed_data(data)

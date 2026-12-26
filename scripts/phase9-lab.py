@@ -48,7 +48,8 @@ MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and 
           'R2Kf',                                                  # R2K for 150k iterations with the rate falling twice (its 20k checkpoint is the pilot's point)
           'F1P', 'F1G',                                            # film 1x (compact 24x6): pixel+HF+temporal, then R3GAN+ycc_dunet judge stage
           'R2S2p', 'R2S2g',                                        # 480p anime 2x (compact 32x8): fixed bf16/grad_clip/HF/temporal recipe + hinge/ycc_dunet
-          'R2K2p', 'R2K2g')                                        # 480p anime SD (compact 64x16): same fixed recipe for Restore2xAnimeSd
+          'R2K2p', 'R2K2g',                                        # 480p anime SD (compact 64x16): same fixed recipe for Restore2xAnimeSd
+          'R2V3p', 'R2V3g')                                        # 100% FOSS 2x anime v3 (compact 32x8): BSD-3 teacher + R3GAN/ycc_unet_sn/LDL
 
 
 def main_checkout():
@@ -518,11 +519,11 @@ def flops():
 def project(model, rate, iterations_flops):
     """Hours for 100k iterations. Only `model` is measured; the others scale by the forward-FLOPs ratio. A QAT model
     (Dq, Eq) has the FLOPs of its plain network and is estimated only when it is the one measured."""
-    if model.startswith('R'):   # the R models reuse pilot networks on another target: no FLOPs entry, measured only
+    if model.startswith('R') or model in ('F1P', 'F1G'):   # non-pilot models: no FLOPs entry, measured only
         return {model: round(100000 / rate / 3600, 2)}, {model: 'measured'}
     hours, basis = {}, {}
     for other in MODELS:
-        if (other != model and other.endswith('q')) or other[0] not in iterations_flops:
+        if (other != model and other.endswith('q')) or other in ('F1P', 'F1G') or other[0] not in iterations_flops:
             continue
         factor = iterations_flops[model[0]] / iterations_flops[other[0]]
         hours[other] = round(100000 / (rate * factor) / 3600, 2)

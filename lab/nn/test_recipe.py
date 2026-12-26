@@ -29,7 +29,7 @@ from traiNNer.utils.options import yaml_load  # noqa: E402
 from traiNNer.utils.redux_options import DatasetOptions, LogOptions, PathOptions, ReduxOptions, TrainOptions  # noqa: E402
 from traiNNer.utils.registry import ARCH_REGISTRY, DATASET_REGISTRY, LOSS_REGISTRY  # noqa: E402
 
-NEW_CONFIGS = ("F1P.yml", "F1G.yml", "R2S2p.yml", "R2S2g.yml", "R2K2p.yml", "R2K2g.yml")
+NEW_CONFIGS = ("F1P.yml", "F1G.yml", "R2S2p.yml", "R2S2g.yml", "R2K2p.yml", "R2K2g.yml", "R2V3p.yml", "R2V3g.yml")
 
 
 def _register_all() -> None:

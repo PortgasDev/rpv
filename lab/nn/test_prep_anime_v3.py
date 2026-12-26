@@ -1,0 +1,48 @@
+"""CPU unit tests for lab/nn/prep_anime_v3.py."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import prep_anime_v3  # noqa: E402
+import teacher  # noqa: E402
+
+
+class PrepAnimeV3Tests(unittest.TestCase):
+    def test_held_out_isolation_blocks_all_vote_and_gate_series(self):
+        for bad in ("Texhnolyze", "Kino no Tabi", "Geneshaft", "Gilgamesh", ".hack//Sign", "Bokurano", "Kurozuka", "Arslan Senki", "Ashita no Joe", "TO.BE.HERO.X", "GNOSIA"):
+            self.assertTrue(prep_anime_v3.is_held_out(bad), bad)
+        with self.assertRaises(ValueError):
+            prep_anime_v3.assert_split_clean([("Texhnolyze", "/media/x/Texhnolyze.mkv", 1)])
+        sources = prep_anime_v3.discover_train_sources()
+        prep_anime_v3.assert_split_clean(sources)
+
+    def test_bsd3_teacher_2x_runs_on_cpu_and_preserves_shape(self):
+        torch.manual_seed(0)
+        tiny = teacher.SRVGG(nf=8, nc=2, up=4).eval()
+        rng = np.random.default_rng(3)
+        tile = rng.integers(16, 235, (32, 48, 3), dtype=np.uint8)
+        out = prep_anime_v3.run_bsd3_teacher_2x(tiny, tile, device="cpu", retarget_k=0.85)
+        self.assertEqual(out.dtype, np.uint8)
+        self.assertEqual(out.shape, (64, 96, 3))
+
+    def test_manifest_verification_accepts_clean_and_rejects_bad_license(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            man = prep_anime_v3.make_manifest(root, [], [])
+            prep_anime_v3.write_manifest(root, man)
+            self.assertEqual(prep_anime_v3.verify_manifest(root), 0)
+            bad = json.loads((root / "manifest.json").read_text())
+            bad["provenance"]["license"] = "CC BY-NC-SA 4.0"
+            (root / "manifest.json").write_text(json.dumps(bad))
+            self.assertEqual(prep_anime_v3.verify_manifest(root), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

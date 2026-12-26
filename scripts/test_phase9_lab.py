@@ -712,12 +712,14 @@ JUDGED = ('R2J', 'R2Jg', 'R1J', 'R1Jg')   # the AnimeJaNai-target runs: pixel st
 SD = ('R2S', 'R2Sg', 'R2Sp', 'R2Sf')      # the same two stages on the AnimeJaNai SD Compact targets, the second one without the judge, and the full run of the first
 B1X = ('R1JB',)                          # R1L on target B of the 1080p diagnosis plus real 1080-line pairs
 SDNET = ('R2K', 'R2Kf')                  # the larger 2x network for sources up to 576 lines (step 7a) and its full run (7b)
+V25 = ('F1P', 'F1G', 'R2S2p', 'R2S2g', 'R2K2p', 'R2K2g')
+V3 = ('R2V3p', 'R2V3g')
 
 
 class Models(unittest.TestCase):
     def test_the_command_line_accepts_the_judged_models(self):
         for command, called in (('train', 'train'), ('measure', 'measure')):
-            for model in JUDGED + SD + B1X + SDNET:
+            for model in JUDGED + SD + B1X + SDNET + V25 + V3:
                 with self.subTest(command=command, model=model), mock.patch.object(lab.signal, 'signal'), \
                         mock.patch.object(lab, called, return_value=0) as run:
                     self.assertEqual(lab.main([command, model]), 0)
@@ -735,7 +737,7 @@ class Models(unittest.TestCase):
         self.assertIn('R2J: no config yet', [call.args[0] for call in shown.call_args_list])
 
     def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED + SD + B1X + SDNET)
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED + SD + B1X + SDNET + V25 + V3)
         for model in lab.MODELS:
             if model in JUDGED and not (lab.LAB / 'configs' / f'{model}.yml').exists():
                 continue   # accepted by the guard before the config is written

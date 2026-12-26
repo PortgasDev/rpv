@@ -39,11 +39,13 @@ import target_meter as tm  # noqa: E402
 
 DATA = Path("/media/SSD/IA/rpv-nn/anime")
 FILM_DATA = Path("/media/SSD/IA/rpv-nn/film/val")
+V3_DATA = Path("/media/SSD/IA/rpv-nn/anime-v3/val")
 LEVELS = ("light", "medium", "current")
-TARGETS = ("tj", "tjsd", "t1b", "film1x")   # teacher_janai.py's variants hd/sd, t1b (1x anime), film1x (1x film)
+TARGETS = ("tj", "tjsd", "t1b", "film1x", "v3")   # teacher_janai.py variants, t1b (1x anime), film1x (1x film), v3 (2x FOSS anime)
 ONE_X = "t1b"
 FILM_1X = "film1x"
-INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v1.rpvnn"
+V3_TARGET = "v3"
+INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v2.rpvnn"
 INSTALLED_1X = INSTALLED.with_name("rpv-restore1x-anime-v1.rpvnn")
 PINS = ROOT / "crates/rpv-nn/models.sha256"
 FRAMES = ROOT / "target/phase9/pilot/gates-frames"
@@ -201,22 +203,27 @@ def flicker_shot(apply, shot, zoom, folder):
                 source=round(source.value, 4), output=round(output.value, 4))
 
 
-def target_folder(level, targets=TARGETS[0]):
+def target_folder(level, targets=TARGETS[0], data_root=None):
     if targets not in TARGETS:
         raise SystemExit(f"targets must be one of {' '.join(TARGETS)}, not {targets}")
     if targets == FILM_1X:
-        return FILM_DATA / "hr"
-    return DATA / "full-janai" / (ONE_X if targets == ONE_X else f"{targets}-{level}")
+        return (Path(data_root) if data_root else FILM_DATA) / "hr"
+    if targets == V3_TARGET:
+        return (Path(data_root) if data_root else V3_DATA) / f"target-{level}"
+    base = Path(data_root) if data_root else DATA
+    return base / "full-janai" / (ONE_X if targets == ONE_X else f"{targets}-{level}")
 
 
-def tiles(apply, level, targets=TARGETS[0]):
+def tiles(apply, level, targets=TARGETS[0], data_root=None):
     if targets == FILM_1X:
-        lq = FILM_DATA / "lq1x"
+        lq = (Path(data_root) if data_root else FILM_DATA) / "lq1x"
+    elif targets == V3_TARGET:
+        lq = (Path(data_root) if data_root else V3_DATA) / f"lq2x-{level}"
     elif targets == ONE_X:
-        lq = DATA / "lq1x"
+        lq = (Path(data_root) if data_root else DATA) / "lq1x"
     else:
-        lq = DATA / "full-r1lchar" / f"lq2x-{level}"
-    target = target_folder(level, targets)
+        lq = (Path(data_root) if data_root else DATA) / "full-r1lchar" / f"lq2x-{level}"
+    target = target_folder(level, targets, data_root=data_root)
     names = tm.tile_names(target)
     result = tm.measure(names, lambda n: (tm.load(target / n), apply(np.asarray(tm.load(lq / n), np.uint8))
                                           .astype(np.float32)))
@@ -243,21 +250,28 @@ def structure(model):
 
 def installed_model(path=INSTALLED):
     import rpvnn
-    pin = next(line.split()[0] for line in PINS.read_text().splitlines() if line.endswith(path.name))
-    if hashlib.sha256(path.read_bytes()).hexdigest() != pin:
-        raise SystemExit(f"{path} is not the file pinned in {PINS}")
-    return rpvnn.read(path)
+    candidate = Path(path)
+    if not candidate.exists():
+        fallback = ROOT / "packaging/models" / candidate.name
+        if fallback.exists():
+            candidate = fallback
+    pin = next(line.split()[0] for line in PINS.read_text().splitlines() if line.endswith(candidate.name))
+    if hashlib.sha256(candidate.read_bytes()).hexdigest() != pin:
+        raise SystemExit(f"{candidate} is not the file pinned in {PINS}")
+    return rpvnn.read(candidate)
 
 
 def verdicts(result):
     t, f, c = result["tiles"], result["flicker"], result["cost"]
-    is_film = result.get("targets") == FILM_1X
+    targets = result.get("targets")
+    is_film = targets == FILM_1X
+    check_chroma = targets in (FILM_1X, V3_TARGET)
     tex_bounds = FILM_TEXTURE if is_film else TEXTURE
     out = dict(texture=all(within(v["ratio"], *tex_bounds) for v in t.values()),
                level=all(within(v["worst_band"], 0, LEVEL_CODES) for v in t.values()),
                flicker=flicker_verdict(f["shots"], f["baseline"]),
                cost=c["same_structure"] and c["parameters"] == c["installed_parameters"])
-    if is_film:
+    if check_chroma:
         out["chroma"] = all(within(v.get("worst_chroma"), 0, CHROMA_CODES) for v in t.values())
     return out
 
@@ -285,6 +299,7 @@ def main(argv):
     ap.add_argument("model")
     ap.add_argument("--targets", choices=TARGETS, default=TARGETS[0],
                     help="the texture and level gates' target set (default tj)")
+    ap.add_argument("--data-root", type=Path, default=None, help="override dataset root for --targets")
     ap.add_argument("--baseline", help="gates JSON of the installed network (flicker reference)")
     ap.add_argument("--json")
     a = ap.parse_args(argv)
@@ -310,7 +325,7 @@ def main(argv):
         shots = flicker(tiled(apply, 320, 48, scale=2), resume=resume)
     baseline = json.loads(Path(a.baseline).read_text())["flicker"]["shots"] if a.baseline else None
     result = dict(model=str(a.model), sha256=sha, targets=a.targets,
-                  tiles={level: resume.get(f"tiles {a.targets} {level}", lambda: tiles(apply, level, a.targets))
+                  tiles={level: resume.get(f"tiles {a.targets} {level}", lambda: tiles(apply, level, a.targets, data_root=a.data_root))
                          for level in ((a.targets,) if one else LEVELS)},
                   flicker=dict(shots=shots, baseline=baseline),
                   cost=dict(parameters=mine["parameters"], installed_parameters=v1["parameters"],

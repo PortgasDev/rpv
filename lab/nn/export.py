@@ -5,6 +5,7 @@
 Inference form: re-parameterised convolutions merged into one (Conv3XC.eval_conv), weights as stored in the
 checkpoint (pass the EMA one). Rewrites that keep every op inside the allowed list are exact; see FORMAT.md.
 """
+import argparse
 import hashlib
 import json
 import random
@@ -138,11 +139,13 @@ def pack_net(net, config, manifest_sha=None, int8=None):
                       int8=int8)
 
 
-def calibration_tiles(scale, count=32):
+def calibration_tiles(scale, count=32, manifest=None, dataset=None):
     """The 32 training tiles (seed 7) of the degraded side matching `scale`, as (3, H, W) tensors in [0, 1]."""
     import cv2
-    names = sorted(t for c in json.loads(MANIFEST.read_text())["clips"] for t in c["tiles"])
-    folder = DATASET / ("lq1x" if scale == 1 else "lq2x")
+    man_path = Path(manifest) if manifest is not None else MANIFEST
+    ds_path = Path(dataset) if dataset is not None else DATASET
+    names = sorted(t for c in json.loads(man_path.read_text())["clips"] for t in c["tiles"])
+    folder = ds_path / ("lq1x" if scale == 1 else "lq2x")
     tiles = []
     for name in random.Random(7).sample(names, count):
         img = cv2.imread(str(folder / name))[..., ::-1]
@@ -150,23 +153,31 @@ def calibration_tiles(scale, count=32):
     return tiles
 
 
-def calibrate(model, scale, device):
+def calibrate(model, scale, device, manifest=None, dataset=None, count=32):
     """The `int8` header object of `model`: input scales calibrated on `calibration_tiles`."""
     record = {}
     with torch.no_grad():
-        for tile in calibration_tiles(scale):
+        for tile in calibration_tiles(scale, count=count, manifest=manifest, dataset=dataset):
             rpvnn.run(model, tile[None].to(device), record=record)
     return rpvnn.int8_scales(model, record)
 
 
-def pack_calibrated(net, config, device="cpu", manifest_sha=None):
+def pack_calibrated(net, config, device="cpu", manifest_sha=None, manifest=None, dataset=None, calib_count=32):
     """`pack_net` with the calibrated `int8` object in the header."""
+    if manifest_sha is None:
+        manifest_sha = manifest_hash(manifest)
     model = rpvnn.parse(pack_net(net, config, manifest_sha))
-    return pack_net(net, config, manifest_sha, calibrate(model, config["scale"], device))
+    return pack_net(
+        net,
+        config,
+        manifest_sha,
+        calibrate(model, config["scale"], device, manifest=manifest, dataset=dataset, count=calib_count),
+    )
 
 
-def manifest_hash():
-    return hashlib.sha256(MANIFEST.read_bytes()).hexdigest() if MANIFEST.exists() else "0" * 64
+def manifest_hash(manifest=None):
+    man_path = Path(manifest) if manifest is not None else MANIFEST
+    return hashlib.sha256(man_path.read_bytes()).hexdigest() if man_path.exists() else "0" * 64
 
 
 def load_config(path):
@@ -179,23 +190,25 @@ def load_checkpoint(net, path):
     return net.eval()
 
 
-def real_tile(scale):
+def real_tile(scale, dataset=None):
     """One real training tile (the degraded side matching `scale`) as a (1, 3, H, W) tensor in [0, 1]."""
     import cv2
-    folder = DATASET / ("lq1x" if scale == 1 else "lq2x")
+    ds_path = Path(dataset) if dataset is not None else DATASET
+    folder = ds_path / ("lq1x" if scale == 1 else "lq2x")
     name = sorted(p.name for p in folder.glob("*.png"))[0]
     img = cv2.imread(str(folder / name))[..., ::-1]
     return torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1)[None].float() / 255
 
 
-def prove(net, data, tolerance=1e-5):
+def prove(net, data, tolerance=1e-5, dataset=None):
     """Interpreter output of the serialised bytes against the trainer's forward: max abs difference per input."""
     model = rpvnn.parse(data)
     scale = model.header["scale"]
+    ds_path = Path(dataset) if dataset is not None else DATASET
     gen = torch.Generator().manual_seed(7)
     inputs = {"random 37x53": torch.rand(1, 3, 37, 53, generator=gen)}
-    if DATASET.exists():
-        inputs["real tile"] = real_tile(scale)
+    if (ds_path / ("lq1x" if scale == 1 else "lq2x")).exists():
+        inputs["real tile"] = real_tile(scale, dataset=ds_path)
     worst = {}
     for label, x in inputs.items():
         with torch.no_grad():
@@ -204,17 +217,34 @@ def prove(net, data, tolerance=1e-5):
 
 
 def main(argv):
-    if len(argv) != 3:
-        raise SystemExit(__doc__)
-    checkpoint, config_path, out = argv
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("checkpoint")
+    ap.add_argument("config")
+    ap.add_argument("out")
+    ap.add_argument("--manifest", type=Path, default=None)
+    ap.add_argument("--dataset", type=Path, default=None)
+    ap.add_argument("--provenance-out", type=Path, default=None)
+    ap.add_argument("--calib-count", type=int, default=32)
+    args = ap.parse_args(argv)
     torch.set_num_threads(4)
-    config = load_config(config_path)
-    net = load_checkpoint(build_net(config), checkpoint)
-    data = pack_calibrated(net, config)
-    Path(out).write_bytes(data)
-    worst, ok = prove(net, Path(out).read_bytes())
+    config = load_config(args.config)
+    net = load_checkpoint(build_net(config), args.checkpoint)
+    data = pack_calibrated(
+        net,
+        config,
+        manifest=args.manifest,
+        dataset=args.dataset,
+        calib_count=args.calib_count,
+    )
+    out_path = Path(args.out)
+    out_path.write_bytes(data)
+    worst, ok = prove(net, out_path.read_bytes(), dataset=args.dataset)
+    if args.provenance_out is not None:
+        man_path = args.manifest if args.manifest is not None else MANIFEST
+        import provenance  # noqa: E402
+        provenance.write_sidecar(out_path, args.config, man_path, args.provenance_out)
     print(f"max abs difference against the trainer: {worst}")
-    print(f"sha256 {hashlib.sha256(data).hexdigest()}  {out}")
+    print(f"sha256 {hashlib.sha256(data).hexdigest()}  {out_path}")
     return 0 if ok else 1
 
 
