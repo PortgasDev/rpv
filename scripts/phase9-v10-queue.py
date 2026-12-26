@@ -156,6 +156,8 @@ def cpu_cmd(*args: str) -> list[str]:
         PYTHON_SYS,
         str(ROOT / "scripts/cpu-proof-guard.py"),
         "--heavy",
+        "--lock-root",
+        str(MAIN / "target/cpu-proof-arbitration"),
         "--",
         "env",
         "CUDA_VISIBLE_DEVICES=",

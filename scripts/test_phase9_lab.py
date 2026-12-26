@@ -1044,6 +1044,13 @@ class TeacherV3AndQueueTests(unittest.TestCase):
             self.assertTrue((vote_film / 'index.html').is_file())
             self.assertTrue(any('vote_film.py' in s for s in seen))
 
+            cmd = q.cpu_cmd('echo')
+            self.assertIn('--lock-root', cmd)
+            self.assertEqual(
+                cmd[cmd.index('--lock-root') + 1],
+                str(q.MAIN / 'target/cpu-proof-arbitration'),
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
