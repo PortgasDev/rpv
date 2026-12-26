@@ -32,9 +32,9 @@ O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes,
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/pt-BR/">Comparador interativo antes e depois em 1440p</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">Vídeo demo no YouTube</a> · <a href="https://pedronalis.github.io/rpv/pt-BR/guia/anime-480p-em-monitor-1440p.html">Guia: 480p em monitor 1440p</a> · Capturas diretas da saída 1440p do rpv para demonstração.</p>
 
-<p align="center"><img alt="Comparação em 60 fps: Original 24 fps vs RIFE 4.26 borrando mão a 12 fps vs modo Câmera do rpv" src="site/assets/vs-motion-camera.png" width="900"></p>
+<p align="center"><img alt="Comparação em 60 fps: Original 24 fps vs RIFE 4.26 borrando traço a 12 fps vs modo Câmera RIFE-Canvas do rpv" src="site/assets/vs-motion-camera.png" width="900"></p>
 
-<p align="center"><sub>Quadros intermediários (t = 0,5) do motor do rpv v0.3.0: o RIFE 4.26 completo duplica e borra os dedos numa troca de pose a 12 fps, enquanto o modo Câmera mantém o traço limpo e avança a panorâmica diagonal de 7,1 px/quadro sem engasgo. A partir da v0.5.0, o modo Câmera usa o RIFE-Canvas unificado (RIFE 4.26, 1,63 ms aquecido por instante interpolado em 1080p).</sub></p>
+<p align="center"><sub>Quadros intermediários (t = 0,5) do motor em 1080p Orb EP1 (RIFE-Canvas sobre RIFE 4.26, 1,63 ms aquecido por instante interpolado): o RIFE 4.26 completo borra o desenho de boca a 12 fps, enquanto o modo Câmera mantém o traço limpo e avança a panorâmica diagonal de 8,0 px/quadro sem engasgo (guias verticais tracejadas marcam o deslocamento).</sub></p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -59,7 +59,7 @@ O rpv toca qualquer vídeo do seu computador e confere sozinho se o arquivo é a
 
 ## rpv, mpv + Anime4K, SVP e madVR: qual a diferença
 
-O rpv é um player completo, com restauração 2x e interpolação de quadros embutidas. O Anime4K é um conjunto de shaders GLSL que você carrega no mpv. O SVP acrescenta interpolação de quadros a um player que você já tem, e o madVR é um renderizador DirectShow que roda dentro do MPC-HC ou de outro player compatível. Abaixo estão capturas alinhadas em 1440p feitas em 17/12/2026 comparando Original, `mpv 0.41` + Anime4K v4 Mode A (HQ) e `rpv v0.3.0`, além de quadros intermediários em 60 fps comparando Original 24 fps, interpolação Completa (RIFE 4.26) e modo Câmera do rpv (`CamFlow v1`). Para SVP e madVR não rodamos capturas comparativas, então essas colunas ficam no que cada projeto documenta (lido em 14/12/2026).
+O rpv é um player completo, com restauração 2x e interpolação de quadros embutidas. O Anime4K é um conjunto de shaders GLSL que você carrega no mpv. O SVP acrescenta interpolação de quadros a um player que você já tem, e o madVR é um renderizador DirectShow que roda dentro do MPC-HC ou de outro player compatível. Abaixo estão capturas alinhadas em 1440p feitas em 17/12/2026 comparando Original, `mpv 0.41` + Anime4K v4 Mode A (HQ) e `rpv v0.3.0`, além de quadros intermediários em 60 fps comparando Original 24 fps, interpolação Completa (RIFE 4.26) e modo Câmera do rpv (`RIFE-Canvas` sobre RIFE 4.26). Para SVP e madVR não rodamos capturas comparativas, então essas colunas ficam no que cada projeto documenta (lido em 14/12/2026).
 
 <p align="center"><img alt="Comparação em 1440p de anime 720p e 480p: Original vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redesenhada 2x" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
 
@@ -83,7 +83,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 
 ## O que ele faz
 
-- **Toca arquivos de vídeo locais sem FFmpeg.** Demuxers e decodificadores próprios em Rust lidam com formatos e trilhas atuais ou antigos sem depender do FFmpeg. Música também toca, com a capa do álbum.
+- **Toca arquivos de vídeo locais sem FFmpeg.** Demuxers e decodificadores próprios em Rust lidam com 41 extensões reproduzíveis (17 de vídeo e 24 de áudio) sem depender do FFmpeg. Música também toca, com a capa do álbum.
 - **Decodifica na placa de vídeo.** Usa decodificação em hardware via Vulkan Video quando disponível, passando automaticamente para os decodificadores próprios quando necessário.
 - **Limpa qualquer vídeo.** Os shaders reduzem blocos, faixas e halos e mantêm o grão, seja filme, série ou anime.
 - **Restaura anime.** Redes neurais próprias reduzem blocos, faixas e halos de episódios comprimidos, mantêm o grão e podem redesenhar a imagem no dobro do tamanho. Uma passada 2x leva 4,3 ms numa RTX 3080 Ti, e a abertura a quente fica entre 0,6 e 1,0 s.
@@ -165,6 +165,7 @@ Explicações detalhadas com capturas da interface em **[docs/guide/](docs/guide
 - **[Legendas e estilos](docs/guide/subtitles.md#português)** · Painel de faixas (`Tab`), fontes e cópia de estilos ASS.
 - **[Atalhos, `rpv.conf` e auto-update](docs/guide/shortcuts-and-config.md#português)** · Teclas, janela e atualizações.
 - **[Painel `I` e diagnóstico](docs/guide/troubleshooting.md#português)** · Avisos de estado e onde achar os logs.
+- **[Player externo no Kodi (arquivos locais)](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · Receita pronta de `playercorefactory.xml` (em inglês) passando `"{1}" --fullscreen` para as 17 extensões de vídeo.
 
 ## Próximos passos
 
@@ -184,16 +185,17 @@ O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se 
 ## Créditos
 
 - O modo de movimento Completa roda os pesos do [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) no código de placa do próprio rpv.
-- A interface usa a fonte [Newsreader](https://github.com/productiontype/Newsreader) (SIL Open Font License).
+- Os pesos de `rpv-restore2x-anime-v2` foram treinados internamente; a destilação offline usou [AnimeJaNai](https://github.com/the-database/mpv-upscale-2x_animejanai) (CC BY-NC-SA 4.0) e [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause) como modelos professores. Nem o código nem os pesos desses professores são distribuídos com o rpv.
+- A interface usa a fonte [Newsreader](https://github.com/productiontype/Newsreader) (SIL Open Font License 1.1).
 - O instalador do Windows é compilado com o [Inno Setup](https://jrsoftware.org/isinfo.php) (Inno Setup License).
 - mpv, Anime4K, SVP, madVR, MPC-HC, VLC e IINA são marcas ou projetos dos respectivos donos e aparecem aqui só para comparação.
 
 ## Licença e contribuições
 
-O `rpv` (incluindo o motor em Rust, os shaders WGSL e os pesos dos modelos próprios de restauração distribuídos nos lançamentos) é software livre e de código aberto sob a licença **GNU General Public License v3.0 ou posterior** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Os componentes de terceiros listados em Créditos seguem suas respectivas licenças (`RIFE 4.26` sob MIT, fonte `Newsreader` sob SIL Open Font License 1.1). Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).
+O motor em Rust, os shaders WGSL e a documentação do `rpv` são software livre e de código aberto sob a licença **GNU General Public License v3.0 ou posterior** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Os pesos de modelo e componentes de terceiros seguem proveniência distinta documentada em [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): `RIFE 4.26` é MIT, `Newsreader` é SIL OFL 1.1 e `rpv-restore2x-anime-v2` foi treinado offline com saídas de professores sob CC BY-NC-SA 4.0 / BSD-3-Clause. Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).
 
 A política de assinatura do Windows (quem aprova cada versão, como os arquivos são montados e o que o rpv acessa na rede) está em [Code signing policy](README.md#code-signing-policy).
 
 ## Desenvolvimento com IA
 
-Boa parte do código em Rust, dos shaders WGSL e dos testes do rpv foi escrita com agentes de IA, com revisão e direção humanas. Antes de sair, cada versão passa pelas camadas de validação do Vulkan (`VK_LAYER_KHRONOS_validation`), pelas suítes automáticas de teste na CPU e na placa, pela checagem de ritmo de quadros num compositor Wayland isolado e por uma comparação visual às cegas em duas etapas (recortes de traço ampliados 3x e quadros inteiros em 1440p). Todo o código, os shaders e os pesos de restauração deste repositório estão sob GPL-3.0-or-later e não trazem código nem modelo de restauração de terceiros, fora os pesos do RIFE 4.26 (MIT) citados nos créditos.
+Boa parte do código em Rust, dos shaders WGSL e dos testes do rpv foi escrita com agentes de IA, com revisão e direção humanas. Antes de sair, cada versão passa pelas camadas de validação do Vulkan (`VK_LAYER_KHRONOS_validation`), pelas suítes automáticas de teste na CPU e na placa, pela checagem de ritmo de quadros num compositor Wayland isolado e por uma comparação visual às cegas em duas etapas (recortes de traço ampliados 3x e quadros inteiros em 1440p). Todo o código e os shaders WGSL distribuídos são próprios em Rust/WGSL sob GPL-3.0-or-later; a proveniência dos pesos de modelo e do treino offline está em [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
