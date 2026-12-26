@@ -138,6 +138,42 @@ impl Key {
         self.settings != *current
     }
 }
+/// Adjusts a `Key` so the quality graph reads deinterlaced native planar views (`R8_UNORM` /
+/// `R16_UNORM`, low-aligned, `crop = [0, 0]`, `extent = visible`) under a field-distinct identity.
+pub fn apply_deinterlaced_source(key: &mut Key, frame: &Frame, picture_id: u64) {
+    let visible = [frame.width(), frame.height()];
+    let (packing, subsampling, depth) = match frame {
+        Frame::Cpu(f) => {
+            let (p, sub, d) = layout(f.format);
+            (
+                if p == Packing::Gbr {
+                    Packing::Gbr
+                } else {
+                    Packing::Planar
+                },
+                sub,
+                d,
+            )
+        }
+        Frame::Gpu(f) => {
+            let d = if f.format == ash::vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                8
+            } else {
+                10
+            };
+            (Packing::Planar, [1, 1], d)
+        }
+    };
+    key.picture = picture_id;
+    key.settings.source = Source {
+        extent: visible,
+        crop: [0, 0],
+        visible,
+        subsampling,
+        packing,
+        depth,
+    };
+}
 #[derive(Default)]
 pub struct Cache {
     accepted: Option<Key>,

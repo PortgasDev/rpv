@@ -103,6 +103,85 @@ pub fn x264_build(nal: &[u8]) -> Option<u32> {
     build
 }
 
+/// Reads `pic_struct` (4 bits) from an H.264 `pic_timing` SEI payload (`kind == 1`).
+/// Returns `None` when `pic_struct_present_flag` is zero or the payload is malformed.
+pub fn pic_struct(nal: &[u8], sps: &crate::syntax::Sps) -> Option<u8> {
+    let vui = sps.vui.as_ref()?;
+    if !vui.pic_struct {
+        return None;
+    }
+    if nal.first().is_none_or(|b| b & 0x9f != 6) || nal.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = unescape(&nal[1..]);
+    let mut at = 0;
+    let mut found = None;
+    let number = |at: &mut usize| -> Option<usize> {
+        let mut value = 0usize;
+        loop {
+            let b = *bytes.get(*at)?;
+            *at += 1;
+            value = value.checked_add(b as usize)?;
+            if b != 255 {
+                return Some(value);
+            }
+        }
+    };
+    while at < bytes.len() && !(bytes[at] == 0x80 && bytes[at + 1..].iter().all(|&b| b == 0)) {
+        let kind = number(&mut at)?;
+        let size = number(&mut at)?;
+        let end = at.checked_add(size).filter(|&end| end <= bytes.len())?;
+        if kind == 1 {
+            let mut r = BitReader::new(&bytes[at..end]);
+            if let Some(hrd) = vui.nal_hrd.as_ref().or(vui.vcl_hrd.as_ref()) {
+                let cpb_bits = hrd.cpb_removal_delay_length_minus1 + 1;
+                let dpb_bits = hrd.dpb_output_delay_length_minus1 + 1;
+                r.u(cpb_bits).ok()?;
+                r.u(dpb_bits).ok()?;
+            }
+            found = Some(r.u(4).ok()? as u8);
+        }
+        at = end;
+    }
+    found
+}
+
+/// Returns `true` if `nal` is an H.264 SEI containing a `pic_timing` (`kind == 1`) payload.
+pub(crate) fn has_pic_timing(nal: &[u8]) -> bool {
+    if nal.first().is_none_or(|b| b & 0x9f != 6) || nal.len() > 64 * 1024 * 1024 {
+        return false;
+    }
+    let bytes = unescape(&nal[1..]);
+    let mut at = 0;
+    let number = |at: &mut usize| -> Option<usize> {
+        let mut value = 0usize;
+        loop {
+            let b = *bytes.get(*at)?;
+            *at += 1;
+            value = value.checked_add(b as usize)?;
+            if b != 255 {
+                return Some(value);
+            }
+        }
+    };
+    while at < bytes.len() && !(bytes[at] == 0x80 && bytes[at + 1..].iter().all(|&b| b == 0)) {
+        let Some(kind) = number(&mut at) else {
+            return false;
+        };
+        let Some(size) = number(&mut at) else {
+            return false;
+        };
+        let Some(end) = at.checked_add(size).filter(|&end| end <= bytes.len()) else {
+            return false;
+        };
+        if kind == 1 {
+            return true;
+        }
+        at = end;
+    }
+    false
+}
+
 /// `sscanf(text, "x264 - core %d")`: each format space skips any white
 /// space, the literals must match and `%d` reads an optionally signed
 /// decimal after white space (saturating where C leaves it undefined).
@@ -197,5 +276,93 @@ mod tests {
         );
         assert!(recovery_point(&[6, 6, 2, 0xc4]).is_err());
         assert_eq!(recovery_point(&[6, 5, 2, 0, 0, 0x80]).unwrap(), None);
+    }
+    #[test]
+    fn pic_struct_reads_with_and_without_hrd_and_rejects_malformed() {
+        let mut sps = crate::syntax::Sps {
+            id: 0,
+            profile: 100,
+            constraints: 0,
+            level: 40,
+            chroma: 1,
+            separate_plane: false,
+            depth_luma: 8,
+            depth_chroma: 8,
+            qp_bypass: false,
+            scaling_present: false,
+            scaling: ash::vk::native::StdVideoH264ScalingLists {
+                scaling_list_present_mask: 0,
+                use_default_scaling_matrix_mask: 0,
+                ScalingList4x4: [[16; 16]; 6],
+                ScalingList8x8: [[16; 64]; 6],
+            },
+            log2_frame_num: 4,
+            poc_type: 0,
+            log2_poc: 4,
+            delta_always_zero: false,
+            offset_non_ref: 0,
+            offset_top_bottom: 0,
+            offsets: Vec::new(),
+            max_refs: 2,
+            gaps_allowed: false,
+            width_mbs: 4,
+            height_map_units: 4,
+            frame_only: true,
+            mbaff: false,
+            direct_8x8: true,
+            crop: [0; 4],
+            width: 64,
+            height: 64,
+            vui: Some(crate::syntax::Vui {
+                aspect: 0,
+                sar: [1, 1],
+                overscan: None,
+                video_format: 5,
+                video_signal: false,
+                color: rpv_core::ColorInfo {
+                    matrix: 2,
+                    primaries: 2,
+                    transfer: 2,
+                    full_range: false,
+                },
+                colour_description: false,
+                chroma_loc: None,
+                timing: None,
+                nal_hrd: None,
+                vcl_hrd: None,
+                low_delay_hrd: false,
+                pic_struct: false,
+                restriction: false,
+                motion_over_boundaries: true,
+                reorder: 0,
+                max_dpb: 4,
+            }),
+        };
+        // Without pic_struct_present_flag -> None
+        assert_eq!(pic_struct(&[6, 1, 1, 0x30, 0x80], &sps), None);
+        // With pic_struct_present_flag and no HRD: top 4 bits = 3 (TFF)
+        sps.vui.as_mut().unwrap().pic_struct = true;
+        assert_eq!(pic_struct(&[6, 1, 1, 0x30, 0x80], &sps), Some(3));
+        assert!(has_pic_timing(&[6, 1, 1, 0x30, 0x80]));
+        assert!(!has_pic_timing(&[6, 6, 1, 0xc4, 0x80]));
+        // With HRD: cpb_removal_delay=4 bits, dpb_output_delay=4 bits, then pic_struct=4 (BFF)
+        let hrd = ash::vk::native::StdVideoH264HrdParameters {
+            cpb_cnt_minus1: 0,
+            bit_rate_scale: 0,
+            cpb_size_scale: 0,
+            reserved1: 0,
+            bit_rate_value_minus1: [0; 32],
+            cpb_size_value_minus1: [0; 32],
+            cbr_flag: [0; 32],
+            initial_cpb_removal_delay_length_minus1: 0,
+            cpb_removal_delay_length_minus1: 3,
+            dpb_output_delay_length_minus1: 3,
+            time_offset_length: 0,
+        };
+        sps.vui.as_mut().unwrap().nal_hrd = Some(hrd);
+        assert_eq!(pic_struct(&[6, 1, 2, 0xab, 0x40, 0x80], &sps), Some(4));
+        // Malformed / truncated -> None
+        assert_eq!(pic_struct(&[6, 1, 1, 0xab, 0x80], &sps), None);
+        assert_eq!(pic_struct(&[6, 1, 5, 0x00], &sps), None);
     }
 }

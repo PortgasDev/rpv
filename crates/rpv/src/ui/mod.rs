@@ -334,6 +334,7 @@ impl Screen {
                     // The engine refuses "Completa" and runs the camera mode.
                     interp: crate::interp::Mode::All,
                     cadence_dedup: true,
+                    deinterlace: true,
                     ui_lang: Some(lang),
                     sub_style: if self == Screen::Copia {
                         "Bokurano".into()

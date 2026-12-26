@@ -1,5 +1,8 @@
 #[path = "camera_rife.rs"]
 mod camera_rife;
+#[path = "gpu_deinterlace.rs"]
+mod deinterlace;
+pub use deinterlace::DeintRequest;
 #[path = "gpu_osd.rs"]
 mod osd;
 #[path = "gpu_output.rs"]
@@ -124,6 +127,8 @@ pub struct Gpu {
     quality_requested: bool,
     quality_enabled: bool,
     quality_rotated: bool,
+    deinterlacer: Option<deinterlace::Deinterlacer>,
+    last_comb_result: Option<rpv::deinterlace::CombScore>,
     /// True while cold-cache `Quality` shaders compile in the background and `VideoGpu` presents frames.
     quality_progressive_active: bool,
     /// Forces synchronous `Quality` shader compilation on cold open (e.g. `--dump-frame`).
@@ -775,6 +780,8 @@ impl Gpu {
             quality_requested,
             quality_enabled,
             quality_rotated: false,
+            deinterlacer: None,
+            last_comb_result: None,
             quality_progressive_active: false,
             quality_sync_open: false,
             quality_float_ok: float_ok,
@@ -2325,10 +2332,50 @@ impl Gpu {
         freed |= self.quality_neural.prepared.take().is_some();
         freed |= self.quality_neural.nn_bank.take().is_some();
         freed |= self.quality.take().is_some();
+        if let Some(mut d) = self.deinterlacer.take() {
+            d.destroy(&self.device);
+            freed = true;
+        }
+        self.last_comb_result = None;
         if freed {
             self.overlay_dirty = true;
         }
         freed
+    }
+
+    pub fn reset_deinterlacer(&mut self) {
+        if let Some(d) = self.deinterlacer.as_mut() {
+            d.cancel_pending_comb();
+        }
+        self.last_comb_result = None;
+    }
+
+    pub fn take_comb_result(&mut self) -> Option<rpv::deinterlace::CombScore> {
+        self.last_comb_result.take()
+    }
+
+    pub(super) fn collect_deint_slot(&mut self, slot: usize) {
+        if let Some(d) = self.deinterlacer.as_mut() {
+            d.clear_retained(slot);
+            if let Some(score) = d.collect_comb(slot) {
+                self.last_comb_result = Some(score);
+            }
+        }
+    }
+
+    fn ensure_deinterlacer(&mut self) -> Res<&mut deinterlace::Deinterlacer> {
+        if self.deinterlacer.is_none() {
+            let cache = self
+                .pipeline_cache
+                .read()
+                .map(|c| *c)
+                .unwrap_or(vk::PipelineCache::null());
+            let d = deinterlace::Deinterlacer::new(&self.device, cache, &|bits, flags| {
+                self.memory_type(bits, flags)
+            })?;
+            self.deinterlacer = Some(d);
+        }
+        Ok(self.deinterlacer.as_mut().unwrap())
     }
 }
 
@@ -2347,6 +2394,7 @@ impl Drop for Gpu {
                 std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.quality.take());
+                std::mem::forget(self.deinterlacer.take());
                 std::mem::forget(self.pending_2x.take());
                 std::mem::forget(self.quality_neural.plans.take());
                 // RIFE, its passes, the dump copies and the frames it leases.
@@ -2370,6 +2418,9 @@ impl Drop for Gpu {
             }
             self.destroy_video();
             self.quality.take();
+            if let Some(mut d) = self.deinterlacer.take() {
+                d.destroy(&self.device);
+            }
             self.pending_2x.take();
             self.quality_neural.prepared.take();
             self.quality_neural.plans.take();

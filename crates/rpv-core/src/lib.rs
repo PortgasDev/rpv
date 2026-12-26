@@ -9,7 +9,7 @@ pub mod pool;
 pub mod simd;
 pub mod video_metadata;
 pub use rpv_image::restore::level::{Codec as QuantizerCodec, Quantizer};
-pub use video_metadata::{BlockQpMap, VideoMetadata};
+pub use video_metadata::{BlockQpMap, ScanMode, VideoMetadata};
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -346,6 +346,12 @@ impl VideoFrame {
     }
     pub fn set_rotation(&mut self, degrees: u16) {
         self.metadata.rotation = degrees;
+    }
+    pub fn set_scan_mode(&mut self, mode: ScanMode) {
+        self.metadata.scan_mode = mode;
+    }
+    pub fn scan_mode(&self) -> ScanMode {
+        self.metadata.scan_mode
     }
 }
 

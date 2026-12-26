@@ -483,14 +483,22 @@ impl Frame {
             }
             planes.push(Plane { stride, data });
         }
-        Ok(VideoFrame::new(rpv_core::VideoFrameParts {
+        let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
             pts,
             width: header.width as u32,
             height: header.height as u32,
             format,
             color: header.color,
             planes,
-        }))
+        });
+        vf.set_scan_mode(if !header.interlaced {
+            rpv_core::ScanMode::Progressive
+        } else if header.parity == 0 {
+            rpv_core::ScanMode::InterlacedTff
+        } else {
+            rpv_core::ScanMode::InterlacedBff
+        });
+        Ok(vf)
     }
 }
 
@@ -1300,7 +1308,7 @@ fn decode_progressive_parallel(
         }
     }
     let [py, pu, pv] = plane_data;
-    Ok(VideoFrame::new(rpv_core::VideoFrameParts {
+    let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
         pts,
         width: header.width as u32,
         height: header.height as u32,
@@ -1320,7 +1328,15 @@ fn decode_progressive_parallel(
                 data: pv,
             },
         ],
-    }))
+    });
+    vf.set_scan_mode(if !header.interlaced {
+        rpv_core::ScanMode::Progressive
+    } else if header.parity == 0 {
+        rpv_core::ScanMode::InterlacedTff
+    } else {
+        rpv_core::ScanMode::InterlacedBff
+    });
+    Ok(vf)
 }
 
 fn decode_packet(decoder: &mut Decoder, packet: &Packet) -> Result<VideoFrame> {

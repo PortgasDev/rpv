@@ -19,6 +19,12 @@ trait Native: VideoDecoder {
 }
 struct Mjpeg(Option<VideoFrame>);
 impl Native for Mjpeg {}
+fn mark_progressive(mut f: VideoFrame) -> VideoFrame {
+    if f.scan_mode() == ScanMode::Unknown {
+        f.set_scan_mode(ScanMode::Progressive);
+    }
+    f
+}
 impl VideoDecoder for Mjpeg {
     fn send(&mut self, packet: &Packet) -> Result<()> {
         if !packet.data.starts_with(&[0xff, 0xd8]) {
@@ -30,7 +36,7 @@ impl VideoDecoder for Mjpeg {
         Ok(())
     }
     fn receive(&mut self) -> Result<Option<VideoFrame>> {
-        Ok(self.0.take())
+        Ok(self.0.take().map(mark_progressive))
     }
     fn flush(&mut self) {
         self.0 = None
@@ -285,6 +291,7 @@ pub(super) struct Software {
     inner: Inner,
     initialization: Option<Packet>,
     needs_initialization: bool,
+    progressive: bool,
 }
 impl Software {
     /// Checks whether a heavy native codec can initialize without allocating worker thread pools
@@ -312,6 +319,10 @@ impl Software {
         Ok(supported)
     }
     pub fn new(info: &StreamInfo) -> Result<Self> {
+        let progressive = matches!(
+            &info.codec,
+            Codec::Vp8 | Codec::Theora | Codec::Av1 | Codec::Vp9
+        ) || matches!(&info.codec, Codec::Other(codec) if codec == "mjpeg");
         let decoder: Box<dyn Native> = match &info.codec {
             Codec::Other(codec) if codec == "mjpeg" => Box::new(Mjpeg(None)),
             Codec::Vp8 => Box::new(rpv_vp8::Decoder::new()),
@@ -395,6 +406,7 @@ impl Software {
             inner: Inner::Native(decoder),
             initialization,
             needs_initialization: true,
+            progressive,
         })
     }
     /// The bridge after the native decoder refused `info` for `reason`.
@@ -406,6 +418,7 @@ impl Software {
             inner: Inner::Bridge(BridgeVideoDecoder::new(info)?),
             initialization: None,
             needs_initialization: false,
+            progressive: false,
         })
     }
     /// The real FFmpeg decoder the tests compare with.
@@ -415,6 +428,7 @@ impl Software {
             inner: Inner::Oracle(rpv_bridge::BridgeVideoDecoder::new(info)?),
             initialization: None,
             needs_initialization: false,
+            progressive: false,
         })
     }
     pub fn is_native(&self) -> bool {
@@ -447,7 +461,14 @@ impl Software {
     }
     pub fn receive(&mut self) -> Result<Option<VideoFrame>> {
         match &mut self.inner {
-            Inner::Native(d) => d.receive(),
+            Inner::Native(d) => {
+                let frame = d.receive()?;
+                Ok(if self.progressive {
+                    frame.map(mark_progressive)
+                } else {
+                    frame
+                })
+            }
             Inner::Bridge(d) => d.receive(),
             #[cfg(test)]
             Inner::Oracle(d) => d.receive(),
@@ -584,6 +605,7 @@ mod tests {
                 })),
                 initialization: None,
                 needs_initialization: false,
+                progressive: false,
             });
             let mut got = Vec::new();
             for packet in &packets {
@@ -630,6 +652,7 @@ mod tests {
                 })),
                 initialization: None,
                 needs_initialization: false,
+                progressive: false,
             });
             let mut got = Vec::new();
             for packet in &packets {

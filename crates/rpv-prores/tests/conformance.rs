@@ -85,3 +85,19 @@ fn conformance_interlaced_parity() {
     }
     assert_eq!(equal, 2);
 }
+
+#[test]
+fn scan_mode_interlaced_parity() {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    for (name, expected) in [
+        ("interlaced-tff.mov", rpv_core::ScanMode::InterlacedTff),
+        ("interlaced-bff.mov", rpv_core::ScanMode::InterlacedBff),
+    ] {
+        let (frames, error) = support::decode(&corpus.join(name));
+        assert!(error.is_none(), "{name}: {error:?}");
+        assert!(!frames.is_empty(), "{name}: expected decoded frames");
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.scan_mode(), expected, "{name} frame {i}");
+        }
+    }
+}

@@ -64,13 +64,14 @@ struct RingSlot {
 }
 
 /// Right-sizes the DPB image array to the stream's actual reference depth plus downstream
-/// headroom (`sync_channel(6)` + `pending(6)` + `current` + `FRAMES_IN_FLIGHT = 2` + decode target),
-/// avoiding 64-layer (~1.6 GiB at 4K 10-bit) allocations without starving playback leases.
+/// headroom (`sync_channel(6)`, `pending(6)`, `previous`, `current`, `FRAMES_IN_FLIGHT = 2`,
+/// decode target, and 1 spare), avoiding 64-layer (~1.6 GiB at 4K 10-bit) allocations without
+/// starving playback leases when 3-field BWDIF retains the previous frame.
 pub(crate) fn dpb_pool_layers(codec: Codec, sps_dpb: Option<u32>) -> u32 {
     match codec {
-        Codec::H264 | Codec::Hevc => sps_dpb.unwrap_or(16).saturating_add(16).clamp(20, 32),
-        Codec::Av1 | Codec::Vp9 => 22,
-        _ => 20,
+        Codec::H264 | Codec::Hevc => sps_dpb.unwrap_or(16).saturating_add(18).clamp(22, 34),
+        Codec::Av1 | Codec::Vp9 => 24,
+        _ => 22,
     }
 }
 
@@ -773,13 +774,13 @@ mod tests {
 
     #[test]
     fn dpb_pool_layers_right_sizes_by_codec_and_sps_depth() {
-        assert_eq!(dpb_pool_layers(Codec::H264, Some(1)), 20);
-        assert_eq!(dpb_pool_layers(Codec::H264, Some(4)), 20);
-        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(8)), 24);
-        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(12)), 28);
-        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(16)), 32);
-        assert_eq!(dpb_pool_layers(Codec::H264, Some(20)), 32);
-        assert_eq!(dpb_pool_layers(Codec::Av1, None), 22);
-        assert_eq!(dpb_pool_layers(Codec::Vp9, None), 22);
+        assert_eq!(dpb_pool_layers(Codec::H264, Some(1)), 22);
+        assert_eq!(dpb_pool_layers(Codec::H264, Some(4)), 22);
+        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(8)), 26);
+        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(12)), 30);
+        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(16)), 34);
+        assert_eq!(dpb_pool_layers(Codec::H264, Some(20)), 34);
+        assert_eq!(dpb_pool_layers(Codec::Av1, None), 24);
+        assert_eq!(dpb_pool_layers(Codec::Vp9, None), 24);
     }
 }

@@ -79,6 +79,16 @@ impl Frame {
     pub fn rotation_degrees(&self) -> u16 {
         self.metadata().rotation
     }
+    pub fn set_scan_mode(&mut self, mode: ScanMode) {
+        match self {
+            Self::Cpu(f) => f.set_scan_mode(mode),
+            Self::Gpu(f) => f.set_scan_mode(mode),
+        }
+    }
+    /// Declared scan order / field dominance when signaled by the decoder.
+    pub fn scan_mode(&self) -> ScanMode {
+        self.metadata().scan_mode
+    }
     pub fn pts(&self) -> i64 {
         match self {
             Self::Cpu(f) => f.pts,
@@ -405,6 +415,7 @@ pub(super) struct Decoder {
     pub video_index: u32,
     pub time_base: Rational,
     pub current: Option<Frame>,
+    pub previous: Option<Frame>,
     pending: VecDeque<Frame>,
     deferred_video: VecDeque<Packet>,
     deferred_bytes: usize,
@@ -614,6 +625,7 @@ impl Decoder {
             still_due: still.is_some(),
             still,
             current: None,
+            previous: None,
             pending: VecDeque::new(),
             deferred_video: VecDeque::new(),
             deferred_bytes: 0,
@@ -951,7 +963,10 @@ impl Decoder {
                         || seconds(f.pts(), self.time_base) <= time
                 })
             {
-                self.current = self.pending.pop_front();
+                let next = self.pending.pop_front();
+                if let Some(prev) = self.current.replace(next.unwrap()) {
+                    self.previous = Some(prev);
+                }
             }
             let full = self.pending.len() >= limit
                 || present
@@ -1259,6 +1274,10 @@ impl Decoder {
         let Some(cadence) = &mut self.cadence else {
             return self.emit_video(frame);
         };
+        if frame.scan_mode().is_interlaced() {
+            self.flush_cadence();
+            return self.emit_video(frame);
+        }
         let out = cadence.push(frame.pts(), frame, |frame| match frame {
             Frame::Cpu(f) => crate::cadence::reduce(f),
             Frame::Gpu(_) => None,
@@ -1409,6 +1428,7 @@ impl Decoder {
             };
         self.pending.clear();
         self.current = None;
+        self.previous = None;
         self.eof = false;
         self.decoded_end = 0.0;
         self.decoded_audio_end = 0.0;

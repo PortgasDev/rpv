@@ -3,6 +3,7 @@ pub mod cadence;
 pub mod controls;
 pub mod crash_win32;
 pub mod dbus;
+pub mod deinterlace;
 pub mod display_shape;
 pub mod ed25519;
 mod ffmpeg;

@@ -63,6 +63,8 @@ struct Opts {
     interp: Option<rpv::interp::Mode>,
     /// `--cadence-dedup auto|off`, over `rpv.conf`'s `cadence-dedup=`.
     cadence_dedup: Option<bool>,
+    /// `--deinterlace auto|off`, over `rpv.conf`'s `deinterlace=`.
+    deinterlace: Option<bool>,
     /// `--fullscreen`: open in fullscreen rather than windowed.
     fullscreen: bool,
     help: bool,
@@ -131,6 +133,9 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
     if let Some(on) = opts.cadence_dedup {
         settings.cadence_dedup = on;
     }
+    if let Some(on) = opts.deinterlace {
+        settings.deinterlace = on;
+    }
     if let Some(on) = opts.image_quality {
         settings.image_quality = on;
         settings.image_deband = opts.image_deband.unwrap_or(false);
@@ -181,6 +186,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         pacing: None,
         interp: None,
         cadence_dedup: None,
+        deinterlace: None,
         fullscreen: false,
         help: false,
         version: false,
@@ -301,6 +307,14 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                         .as_deref()
                         .and_then(rpv::settings::auto)
                         .ok_or("--cadence-dedup requires auto or off")?,
+                )
+            }
+            "--deinterlace" => {
+                opts.deinterlace = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::settings::auto)
+                        .ok_or("--deinterlace requires auto or off")?,
                 )
             }
             "--pacing" => {
@@ -439,6 +453,12 @@ struct App {
     /// The open file's nominal frame step, from its first packets (none: a still image).
     frame_step_ns: Option<u64>,
     interp: rpv::interp::Interp,
+    comb_tracker: rpv::deinterlace::CombTracker,
+    deint_second_field: bool,
+    deint_was_bob: bool,
+    deint_last_frame_id: Option<u64>,
+    deint_gpu_probe_seq: u64,
+    deint_env_override: Option<rpv::deinterlace::BobMode>,
     /// The first video's fit of the settings to the card, until it ends (see [`rpv::fit`]).
     fit: Option<rpv::fit::Fit>,
     profiles: Option<rpv::fit::Profiles>,
@@ -1877,6 +1897,16 @@ impl App {
             self.ui.notice = None;
         }
     }
+    fn reset_deinterlace(&mut self) {
+        self.comb_tracker.reset();
+        self.deint_second_field = false;
+        self.deint_was_bob = false;
+        self.deint_last_frame_id = None;
+        self.deint_gpu_probe_seq = 0;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.reset_deinterlacer();
+        }
+    }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
         self.seek_to_inner(el, time, false);
     }
@@ -1888,6 +1918,7 @@ impl App {
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
+        self.reset_deinterlace();
         self.info_panel = None;
         self.seek_resume_pending = false;
         self.fit_return_generation = None;
@@ -2559,6 +2590,7 @@ impl App {
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
+        self.reset_deinterlace();
         self.log_tracks();
         Ok(())
     }
@@ -3003,6 +3035,7 @@ impl App {
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
+        self.reset_deinterlace();
         if let Some(p) = &mut self.playback {
             p.audio.set_speed(s);
         }
@@ -3369,6 +3402,7 @@ impl App {
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
+        self.reset_deinterlace();
         eprintln!("rpv: aberto {}", path.display());
         if dv_profile == Some(5) && !is_still {
             eprintln!("rpv: aviso: Dolby Vision Profile 5 (IPT-PQ-C2) não suportado");
@@ -3580,6 +3614,7 @@ impl App {
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
+        self.reset_deinterlace();
         eprintln!("rpv: aberto {}", path.display());
         if dv_profile == Some(5) && !is_still {
             eprintln!("rpv: aviso: Dolby Vision Profile 5 (IPT-PQ-C2) não suportado");
@@ -3764,6 +3799,13 @@ impl App {
             }
             // Read once, when the file opens.
             Key::Hwdec | Key::CadenceDedup => Some(false),
+            Key::Deinterlace => {
+                self.reset_deinterlace();
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.video_pts = None;
+                }
+                return Ok(());
+            }
             Key::Interp => {
                 self.interp.mode = self.settings.interp;
                 if let Some(gpu) = &mut self.gpu {
@@ -4721,9 +4763,28 @@ impl App {
             let (target, position, audio_at, select_at, shown_at) = if let Some(min) = exact {
                 let now = rpv_core::clock::monotonic_ns();
                 let to_ns = |seconds: f64| (seconds * 1e9).round() as i64;
-                let frame = media.current.as_ref().map(|f| rpv::pacing::Span {
-                    pts_ns: to_ns(rpv::playback::seconds(f.pts(), media.time_base)),
-                    next_ns: media.next_pts().map(to_ns),
+                let frame = media.current.as_ref().map(|f| {
+                    let pts_ns = to_ns(rpv::playback::seconds(f.pts(), media.time_base));
+                    let next_ns = media.next_pts().map(to_ns);
+                    if self.deint_was_bob
+                        && let Some(nx) = next_ns
+                        && (25_000_000..=100_000_000).contains(&(nx - pts_ns))
+                    {
+                        let mid = pts_ns + (nx - pts_ns) / 2;
+                        if self.deint_second_field {
+                            rpv::pacing::Span {
+                                pts_ns: mid,
+                                next_ns: Some(nx),
+                            }
+                        } else {
+                            rpv::pacing::Span {
+                                pts_ns,
+                                next_ns: Some(mid),
+                            }
+                        }
+                    } else {
+                        rpv::pacing::Span { pts_ns, next_ns }
+                    }
                 });
                 // Under VRR the screen has no grid: a present misses only when its time has
                 // passed, not when the one before it landed a little late.
@@ -4816,6 +4877,12 @@ impl App {
                 self.selection_clock.reset();
                 self.pace.reset();
                 self.interp.reset();
+                self.comb_tracker.reset();
+                self.deint_second_field = false;
+                self.deint_was_bob = false;
+                self.deint_last_frame_id = None;
+                self.deint_gpu_probe_seq = 0;
+                gpu.reset_deinterlacer();
                 gpu.video_pts = None;
                 if jump == rpv::playback::Jump::Landed {
                     if self.preroll {
@@ -4883,11 +4950,85 @@ impl App {
                 }
             }
             let source = media.current.as_ref();
+            let mut deint_comb_probe: Option<Option<&rpv::playback::Frame>> = None;
+            let mut deint_request_data: Option<(u8, bool, u64, i64)> = None;
+            if let Some(score) = gpu.take_comb_result() {
+                self.comb_tracker.observe(score);
+            }
+            if let Some(cur) = source {
+                let cur_id = cur.identity();
+                if self.deint_last_frame_id != Some(cur_id) {
+                    self.deint_last_frame_id = Some(cur_id);
+                    self.deint_second_field = false;
+                    if cur.scan_mode() == rpv_core::ScanMode::Unknown && self.settings.deinterlace {
+                        match cur {
+                            rpv::playback::Frame::Cpu(fc) => {
+                                let prev_cpu = media.previous.as_ref().and_then(|pf| match pf {
+                                    rpv::playback::Frame::Cpu(p) => Some(p),
+                                    rpv::playback::Frame::Gpu(_) => None,
+                                });
+                                let score = rpv::deinterlace::comb_metric_cpu(fc, prev_cpu);
+                                self.comb_tracker.observe(score);
+                            }
+                            rpv::playback::Frame::Gpu(_) => {
+                                if self
+                                    .comb_tracker
+                                    .should_probe_gpu(self.deint_gpu_probe_seq)
+                                {
+                                    deint_comb_probe = Some(media.previous.as_ref());
+                                }
+                                self.deint_gpu_probe_seq =
+                                    self.deint_gpu_probe_seq.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                let effective_scan = self
+                    .comb_tracker
+                    .resolve_scan_mode(cur.scan_mode(), self.settings.deinterlace);
+                let cur_pts_s = rpv::playback::seconds(cur.pts(), media.time_base);
+                let frame_dur_s = media
+                    .next_pts()
+                    .map(|nx| (nx - cur_pts_s).max(0.0))
+                    .filter(|&d| d > 0.001 && d < 1.0)
+                    .or_else(|| self.frame_step_ns.map(|ns| ns as f64 / 1e9))
+                    .unwrap_or(1.0 / 30.0);
+                let bob_mode = rpv::deinterlace::BobPolicy::select(
+                    effective_scan,
+                    frame_dur_s,
+                    self.session.speed,
+                    0.0,
+                    self.deint_env_override,
+                );
+                let is_bob = bob_mode == rpv::deinterlace::BobMode::Bob2x;
+                self.deint_was_bob = is_bob;
+                if is_bob && !held {
+                    let half = cur_pts_s + frame_dur_s * 0.45;
+                    if shown_at >= half {
+                        self.deint_second_field = true;
+                    }
+                }
+                if let Some(scan) = effective_scan {
+                    let (parity, is_first_field) =
+                        rpv::deinterlace::field_params(scan, is_bob && self.deint_second_field);
+                    let pic_id = rpv::deinterlace::deinterlaced_picture_id(cur_id, parity);
+                    let pts_shift_us = if is_bob && self.deint_second_field {
+                        (frame_dur_s * 0.5e6).round() as i64
+                    } else {
+                        0
+                    };
+                    deint_request_data = Some((parity, is_first_field, pic_id, pts_shift_us));
+                }
+            } else {
+                self.deint_was_bob = false;
+                self.deint_second_field = false;
+            }
             'draw_media: {
                 let interp_start = Instant::now();
                 let interp_ctx = gpu.video_context().cloned();
                 let interp_period = gpu.refresh_period_ns();
-                let active = interp_target.filter(|_| normal_speed);
+                let active = interp_target
+                    .filter(|_| normal_speed && deint_request_data.is_none());
                 let (between, canvas_synth, cr_synth, kind) = if let (Some(source), Some(output)) =
                     (source, active)
                 {
@@ -5123,6 +5264,9 @@ impl App {
                         && let Some(ns) = self.interp.last_instant_ns
                     {
                         source_pts_us = ns / 1000;
+                    }
+                    if let Some((_, _, _, pts_shift_us)) = deint_request_data {
+                        source_pts_us = source_pts_us.saturating_add(pts_shift_us);
                     }
                     if let Some(proof) = self.proof_dump.as_mut()
                         && !self.preroll
@@ -5837,8 +5981,12 @@ impl App {
                 };
                 let ab_active = gpu.ab_mode() != gpu::AbMode::Off;
                 gpu.set_next_frame(
-                    next_ahead.as_ref().map(|n| (n.as_frame(), n.raw())),
-                    interpolating && !ab_active,
+                    if deint_request_data.is_some() {
+                        None
+                    } else {
+                        next_ahead.as_ref().map(|n| (n.as_frame(), n.raw()))
+                    },
+                    interpolating && !ab_active && deint_request_data.is_none(),
                 );
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
@@ -5944,9 +6092,20 @@ impl App {
                                 .map(|m| gpu::SynthDraw::Motion(s, m))
                         })
                     };
-                    gpu.draw_video_with_synth(
+                    let deint_req = deint_request_data.map(|(parity, is_first_field, picture_id, _)| {
+                        gpu::DeintRequest {
+                            prev: media.previous.as_ref(),
+                            next: media.upcoming().next(),
+                            parity,
+                            is_first_field,
+                            picture_id,
+                        }
+                    });
+                    gpu.draw_video_with_synth_and_deint(
                         frame,
                         synth_ref,
+                        deint_req,
+                        deint_comb_probe,
                         overlay_slice,
                         self.settings.interp == rpv::interp::Mode::Off,
                     )
@@ -8133,6 +8292,7 @@ Options:
       --interp <off|steady|camera|all>
       --pacing <auto|nearest|exact>
       --cadence-dedup <auto|off>
+      --deinterlace <auto|off>
       --hdr                 Enable HDR test/pipeline mode
       --ui-lang <pt|en|zh|ja>
       --monitor <NAME>      Target monitor output
@@ -8603,6 +8763,12 @@ fn main() -> ExitCode {
         frame_step_ns: None,
         pace_caps: None,
         interp: rpv::interp::Interp::new(interp_mode),
+        comb_tracker: rpv::deinterlace::CombTracker::new(),
+        deint_second_field: false,
+        deint_was_bob: false,
+        deint_last_frame_id: None,
+        deint_gpu_probe_seq: 0,
+        deint_env_override: rpv::deinterlace::BobPolicy::env_override(),
         #[cfg(unix)]
         vrr_watch: rpv::hypr_vrr::VrrWatch::start(),
         stats: Default::default(),
@@ -9161,6 +9327,16 @@ mod subtitle_clock_tests {
         assert!(run_settings(file.clone(), &args(&["m.mkv"])).cadence_dedup);
         assert!(!run_settings(file, &args(&["--cadence-dedup", "off", "m.mkv"])).cadence_dedup);
         assert!(parse_args_from(["--cadence-dedup", "x"].map(str::to_owned).into_iter()).is_err());
+    }
+    #[test]
+    fn deinterlace_cli_defaults_auto_and_overrides_file() {
+        let args = |a: &[&str]| parse_args_from(a.iter().map(|s| s.to_string())).unwrap();
+        assert!(run_settings(Default::default(), &args(&["--duration", "1", "m.mkv"])).deinterlace);
+        let file = rpv::settings::Settings::parse("deinterlace=off");
+        assert!(!run_settings(file.clone(), &args(&["m.mkv"])).deinterlace);
+        assert!(run_settings(file.clone(), &args(&["--deinterlace", "auto", "m.mkv"])).deinterlace);
+        assert!(!run_settings(Default::default(), &args(&["--deinterlace", "off", "m.mkv"])).deinterlace);
+        assert!(parse_args_from(["--deinterlace", "x"].map(str::to_owned).into_iter()).is_err());
     }
     #[test]
     fn dering_cli_enables_quality_and_is_off_in_automated_runs_without_the_flag() {

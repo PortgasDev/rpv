@@ -31,6 +31,8 @@ struct Entry {
     pending: bool,
     fields: [bool; 2],
     field: bool,
+    /// For PAFF field pairs, whether the chronologically first field was bottom.
+    first_field_bottom: Option<bool>,
     missing: bool,
 }
 impl Entry {
@@ -57,6 +59,7 @@ struct Pending {
     keyframe: bool,
     recovery: Option<crate::sei::RecoveryPoint>,
     x264_build: Option<u32>,
+    pic_timing_nal: Option<Vec<u8>>,
     params: Params,
     bytes: Vec<u8>,
     offsets: Vec<u32>,
@@ -87,6 +90,7 @@ pub struct Parser {
     generation: u64,
     pending: Option<Pending>,
     recovery: Option<crate::sei::RecoveryPoint>,
+    pic_timing_nal: Option<Vec<u8>>,
     /// Output timestamps of pictures without pts.
     best_effort: rpv_core::best_effort::BestEffort,
     /// Most pictures seen waiting to be output ahead of a later-decoded one:
@@ -123,6 +127,7 @@ impl Parser {
             generation: 0,
             pending: None,
             recovery: None,
+            pic_timing_nal: None,
             best_effort: Default::default(),
             seen_reorder: 0,
             x264_build: None,
@@ -323,6 +328,7 @@ impl Parser {
                         hdr: self.hdr,
                         recovery: self.recovery.take(),
                         x264_build: self.x264_build,
+                        pic_timing_nal: self.pic_timing_nal.take(),
                         slices: Vec::new(),
                         slice: slice.clone(),
                         params: Params { sps, pps },
@@ -354,6 +360,9 @@ impl Parser {
                     if let Some(build) = crate::sei::x264_build(nal) {
                         self.x264_build = Some(build);
                     }
+                    if crate::sei::has_pic_timing(nal) && nal.len() <= 4096 {
+                        self.pic_timing_nal = Some(nal.to_vec());
+                    }
                 }
                 9..=11 => {
                     self.finish_pending(&mut out)?;
@@ -383,10 +392,11 @@ impl Parser {
             keyframe,
             recovery,
             x264_build,
+            pic_timing_nal,
             hdr,
         } = pending;
         let sps = &p.sps;
-        let complementary = self
+        let complementary_entry = self
             .dpb
             .iter()
             .find(|e| {
@@ -395,7 +405,8 @@ impl Parser {
                     && e.fields[usize::from(!s.bottom)]
                     && !e.fields[usize::from(s.bottom)]
             })
-            .map(|e| e.slot);
+            .map(|e| (e.slot, e.first_field_bottom));
+        let complementary = complementary_entry.map(|(slot, _)| slot);
         // A second field completes a frame already counted.
         if complementary.is_none() {
             self.best_effort.decoded(dts);
@@ -444,6 +455,7 @@ impl Parser {
                         pending: false,
                         fields: [true; 2],
                         field: false,
+                        first_field_bottom: None,
                         missing: true,
                     };
                     let header = picture_header(&inferred, sps.id, p.pps.id, poc);
@@ -461,6 +473,8 @@ impl Parser {
                         keyframe: false,
                         recovery: None,
                         x264_build,
+                        pic_struct: None,
+                        scan_mode: rpv_core::ScanMode::Unknown,
                     }));
                     self.dpb.push(e);
                     frame = (frame + 1) % max;
@@ -500,6 +514,38 @@ impl Parser {
             .set_complementary_field_pair(complementary.is_some() as u32);
         // Where a seek can resume: the decoder drops what comes before such a picture.
         let resumable = s.idr || all_intra && (keyframe || recovery.is_some());
+        let pic_struct = pic_timing_nal
+            .as_deref()
+            .and_then(|nal| crate::sei::pic_struct(nal, sps));
+        let scan_mode = if s.field {
+            let first_bottom = match complementary_entry {
+                Some((_, Some(b))) => b,
+                Some((_, None)) => !s.bottom,
+                None => s.bottom,
+            };
+            if first_bottom {
+                rpv_core::ScanMode::InterlacedBff
+            } else {
+                rpv_core::ScanMode::InterlacedTff
+            }
+        } else if let Some(ps) = pic_struct {
+            match ps {
+                0 | 7 | 8 => rpv_core::ScanMode::Progressive,
+                1 | 3 | 5 => rpv_core::ScanMode::InterlacedTff,
+                2 | 4 | 6 => rpv_core::ScanMode::InterlacedBff,
+                _ => rpv_core::ScanMode::Unknown,
+            }
+        } else if !sps.frame_only {
+            if raw_poc[0] < raw_poc[1] {
+                rpv_core::ScanMode::InterlacedTff
+            } else if raw_poc[1] < raw_poc[0] {
+                rpv_core::ScanMode::InterlacedBff
+            } else {
+                rpv_core::ScanMode::Unknown
+            }
+        } else {
+            rpv_core::ScanMode::Unknown
+        };
         out.push(Event::Decode(Picture {
             hdr,
             header,
@@ -514,6 +560,8 @@ impl Parser {
             keyframe: all_intra && keyframe,
             recovery: if all_intra { recovery } else { None },
             x264_build,
+            pic_struct,
+            scan_mode,
         }));
         if has_mmco5 {
             self.output_all(out);
@@ -563,6 +611,7 @@ impl Parser {
                 field_ref,
                 pending: true,
                 field: s.field,
+                first_field_bottom: s.field.then_some(s.bottom),
                 fields: if s.field {
                     if s.bottom {
                         [false, true]
@@ -923,6 +972,7 @@ impl Parser {
     pub fn reset(&mut self) {
         self.hdr = self.initial_hdr;
         self.recovery = None;
+        self.pic_timing_nal = None;
         self.pending = None;
         self.dpb.clear();
         self.poc = Poc::default();
@@ -1119,6 +1169,7 @@ mod field_tests {
             pending: false,
             fields: [true; 2],
             field: true,
+            first_field_bottom: Some(false),
             missing: false,
         });
         let mut out = Vec::new();
@@ -1191,6 +1242,7 @@ mod field_tests {
             pending: true,
             fields: [true, false],
             field: true,
+            first_field_bottom: Some(false),
             missing: false,
         });
         let s = field_slice(1, true, 3, false);

@@ -72,6 +72,23 @@ impl BlockQpMap {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScanMode {
+    #[default]
+    Unknown,
+    Progressive,
+    InterlacedTff,
+    InterlacedBff,
+}
+impl ScanMode {
+    pub fn is_interlaced(self) -> bool {
+        matches!(self, Self::InterlacedTff | Self::InterlacedBff)
+    }
+    pub fn top_field_first(self) -> bool {
+        !matches!(self, Self::InterlacedBff)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoMetadata {
     pub decoded: FrameMetadata,
@@ -87,6 +104,8 @@ pub struct VideoMetadata {
     pub display_shape: Option<[u32; 2]>,
     /// Clockwise display rotation in degrees (0, 90, 180, or 270).
     pub rotation: u16,
+    /// Declared scan order / field dominance when signaled by the decoder.
+    pub scan_mode: ScanMode,
 }
 impl VideoMetadata {
     pub fn decoded(color: ColorInfo, depth: u8) -> Self {
@@ -112,6 +131,7 @@ impl VideoMetadata {
             stream_grain: false,
             display_shape: None,
             rotation: 0,
+            scan_mode: ScanMode::Unknown,
         }
     }
     /// Preserve legacy raw codes without claiming that defaults were signaled.

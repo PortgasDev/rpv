@@ -250,6 +250,7 @@ pub struct Playback {
     leading_audio: bool,
     startup_picture: Option<StartupPicture>,
     pub current: Option<Frame>,
+    pub previous: Option<Frame>,
     pending: VecDeque<Frame>,
     pub time_base: Rational,
     pub eof: bool,
@@ -396,6 +397,7 @@ impl Playback {
             leading_audio: media.leading_audio,
             startup_picture: None,
             current: media.current.take(),
+            previous: None,
             pending: VecDeque::new(),
             time_base: media.time_base,
             eof: media.eof,
@@ -592,6 +594,7 @@ impl Playback {
             self.cues_version != state.cues_version || self.cues.len() != state.cues.len();
         self.subtitle_switching = false;
         self.current = state.current;
+        self.previous = None;
         self.leading_audio = state.leading_audio;
         self.duration = state.duration;
         self.eof = state.eof;
@@ -634,6 +637,7 @@ impl Playback {
                 if generation == self.generation && self.seeking.is_some() =>
             {
                 self.current = Some(frame);
+                self.previous = None;
                 self.jump.get_or_insert(Jump::Preview);
             }
             // Replies and previews of a generation a newer command replaced.
@@ -689,7 +693,10 @@ impl Playback {
             (self.current.is_none() && !self.leading_audio)
                 || seconds(f.pts(), self.time_base) <= time
         }) {
-            self.current = self.pending.pop_front();
+            let next = self.pending.pop_front();
+            if let Some(prev) = self.current.replace(next.unwrap()) {
+                self.previous = Some(prev);
+            }
         }
     }
     /// The audio buffer is full before the first picture. Start sound against the same clock
@@ -851,6 +858,7 @@ impl Playback {
         self.startup_picture = None;
         self.pending.clear();
         self.current = None;
+        self.previous = None;
         // A seek this replaces never lands: the window still settles its clock and pacing.
         self.jump = self.seeking.take().map(|_| Jump::Landed);
         self.generation = self.generation.wrapping_add(1);
@@ -988,6 +996,7 @@ impl Playback {
             return false;
         }
         self.pending.clear();
+        self.previous = None;
         self.restore_fit_mute(was_muted);
         true
     }
@@ -1037,6 +1046,7 @@ impl Playback {
         self.subtitle_generation = 0;
         self.subtitle_switching = false;
         self.pending.clear();
+        self.previous = None;
         self.eof = false;
         self.seeking = Some(time);
         self.jump = None;

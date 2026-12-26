@@ -30,6 +30,15 @@ pub(super) fn snapshot(f: &av::AVFrame, depth: u8) -> VideoMetadata {
         depth,
     );
     m.decoded.presence.range = f.color_range != av::AVColorRange::AVCOL_RANGE_UNSPECIFIED;
+    m.scan_mode = if f.flags & av::AV_FRAME_FLAG_INTERLACED != 0 {
+        if f.flags & av::AV_FRAME_FLAG_TOP_FIELD_FIRST != 0 {
+            rpv_core::ScanMode::InterlacedTff
+        } else {
+            rpv_core::ScanMode::InterlacedBff
+        }
+    } else {
+        rpv_core::ScanMode::Unknown
+    };
     m.decoded.color.value.chroma_location = match f.chroma_location as u32 {
         0 => None,
         1 => Some(ChromaLocation::Left),

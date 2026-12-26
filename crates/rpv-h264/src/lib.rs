@@ -86,6 +86,10 @@ pub struct Picture {
     pub recovery: Option<sei::RecoveryPoint>,
     /// The x264 build named by the last SEI before this picture started (FFmpeg's `x264_build`).
     pub x264_build: Option<u32>,
+    /// `pic_struct` from `pic_timing` SEI when present and permitted by VUI.
+    pub pic_struct: Option<u8>,
+    /// Derived scan order / field dominance for this picture.
+    pub scan_mode: rpv_core::ScanMode,
 }
 #[derive(Clone, Debug)]
 pub enum Event {

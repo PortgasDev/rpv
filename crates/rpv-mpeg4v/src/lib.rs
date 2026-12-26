@@ -132,6 +132,7 @@ pub(crate) struct Frame {
     pub ac_pred: Vec<bool>,
     /// Motion vectors in half-pel units, one per 8x8 block.
     pub mv: Vec<[i16; 2]>,
+    pub scan_mode: rpv_core::ScanMode,
 }
 
 impl Frame {
@@ -166,6 +167,7 @@ impl Frame {
             cbp: vec![0; mb_count],
             ac_pred: vec![false; mb_count],
             mv: vec![[0, 0]; (seq.mb_width * 2) * (seq.mb_height * 2)],
+            scan_mode: rpv_core::ScanMode::Progressive,
         })
     }
 
@@ -345,7 +347,15 @@ impl Decoder {
         } else {
             picture.decode(&header, &mut br, forward, backward)?;
         }
-        let frame = Arc::new(picture.finish());
+        let mut finished = picture.finish();
+        finished.scan_mode = if seq.progressive {
+            rpv_core::ScanMode::Progressive
+        } else if header.top_field_first {
+            rpv_core::ScanMode::InterlacedTff
+        } else {
+            rpv_core::ScanMode::InterlacedBff
+        };
+        let frame = Arc::new(finished);
         self.queue_frame(frame.clone())?;
         if header.pict_type != 3 {
             // Keep the two-reference pipeline: the previous future reference
@@ -512,7 +522,7 @@ impl Decoder {
             u.extend_from_slice(&frame.u[row * cstride..row * cstride + cwidth]);
             v.extend_from_slice(&frame.v[row * cstride..row * cstride + cwidth]);
         }
-        Some(VideoFrame::new(rpv_core::VideoFrameParts {
+        let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
             pts: frame.pts.unwrap_or(frame.time),
             width: width as u32,
             height: height as u32,
@@ -537,7 +547,9 @@ impl Decoder {
                     data: v,
                 },
             ],
-        }))
+        });
+        vf.set_scan_mode(frame.scan_mode);
+        Some(vf)
     }
 }
 

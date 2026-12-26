@@ -1262,8 +1262,8 @@ fn h264_untimed_corrupt_packet_keeps_the_pending_pictures() {
 #[cfg(not(feature = "ffmpeg"))]
 #[test]
 fn without_ffmpeg_out_of_scope_pictures_end_in_an_error_naming_the_codec() {
-    // Interlaced field pictures: the own H.264 decoder refuses them while decoding.
-    let (info, packets) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
+    // FMO slice groups remain outside rpv-h264sw (PAFF/MBAFF field pictures are now in scope).
+    let (info, packets) = inputs("../test-data/conformance/h264/fate/FM1_BT_B.h264");
     let mut video = Video::new(&info, None).unwrap();
     assert_eq!(video.backend(), "native");
     let mut error = None;
@@ -1282,7 +1282,7 @@ fn without_ffmpeg_out_of_scope_pictures_end_in_an_error_naming_the_codec() {
         Some(Error::Unsupported(message)) => assert!(
             message.starts_with(crate::ffmpeg::WITHOUT_FFMPEG)
                 && message.contains("h264")
-                && message.contains("field pictures"),
+                && message.contains("FMO"),
             "{message}"
         ),
         other => panic!("{other:?}"),

@@ -247,7 +247,19 @@ impl Session {
                 }),
             p.hdr,
         );
-        let metadata = crate::compression::hevc(metadata, &self.params, p);
+        let mut metadata = crate::compression::hevc(metadata, &self.params, p);
+        let ptl = &a.profile.flags;
+        metadata.scan_mode = if ptl.general_interlaced_source_flag() != 0
+            && ptl.general_progressive_source_flag() == 0
+        {
+            rpv_core::ScanMode::InterlacedTff
+        } else if ptl.general_progressive_source_flag() != 0
+            && ptl.general_interlaced_source_flag() == 0
+        {
+            rpv_core::ScanMode::Progressive
+        } else {
+            rpv_core::ScanMode::Unknown
+        };
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(

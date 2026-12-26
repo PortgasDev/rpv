@@ -188,7 +188,8 @@ impl Session {
             )
         })?;
         let (color, metadata) = vp9_color_metadata(&p.header.color);
-        let metadata = crate::compression::vp9(metadata, p);
+        let mut metadata = crate::compression::vp9(metadata, p);
+        metadata.scan_mode = rpv_core::ScanMode::Progressive;
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(

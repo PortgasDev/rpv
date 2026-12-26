@@ -228,8 +228,13 @@ impl Decoder {
         }
         Ok(())
     }
-    fn frame(&self, planes: &intra::Planes, pts: Option<i64>) -> VideoFrame {
-        VideoFrame::new(VideoFrameParts {
+    fn frame(
+        &self,
+        planes: &intra::Planes,
+        pts: Option<i64>,
+        scan_mode: rpv_core::ScanMode,
+    ) -> VideoFrame {
+        let mut vf = VideoFrame::new(VideoFrameParts {
             pts: pts.unwrap_or(i64::MIN),
             width: planes.width as u32,
             height: planes.height as u32,
@@ -254,7 +259,9 @@ impl Decoder {
                     data: planes.v.clone(),
                 },
             ],
-        })
+        });
+        vf.set_scan_mode(scan_mode);
+        vf
     }
     fn emit(&mut self, mut frame: VideoFrame) -> Result<()> {
         let size = bytes(&frame);
@@ -385,11 +392,19 @@ impl Decoder {
                     coded_height,
                 )?;
                 self.rnd = header.rnd;
-                return Ok(Some((self.frame(&crop(&planes), packet.pts), kind, true)));
+                return Ok(Some((
+                    self.frame(&crop(&planes), packet.pts, rpv_core::ScanMode::Progressive),
+                    kind,
+                    true,
+                )));
             }
             _ => return Err(Error::Unsupported("VC-1 Simple/Main picture type".into())),
         };
-        let frame = self.frame(&crop(&picture.planes), packet.pts);
+        let frame = self.frame(
+            &crop(&picture.planes),
+            packet.pts,
+            rpv_core::ScanMode::Progressive,
+        );
         self.previous = self.next.take();
         if kind == PictureType::P
             && header.mv_mode == simple::MvMode::IntensityComp
@@ -488,7 +503,14 @@ impl Decoder {
                 &header,
                 &slices,
             )?;
-            let frame = self.frame(&anchor.planes, packet.pts);
+            let scan_mode = if header.fcm == advanced::FCM_PROGRESSIVE || sequence.psf {
+                rpv_core::ScanMode::Progressive
+            } else if header.tff {
+                rpv_core::ScanMode::InterlacedTff
+            } else {
+                rpv_core::ScanMode::InterlacedBff
+            };
+            let frame = self.frame(&anchor.planes, packet.pts, scan_mode);
             if !matches!(kind, PictureType::B | PictureType::Bi) {
                 self.previous = self.next.take();
                 self.next = Some(Anchor::Advanced(Box::new(anchor)));

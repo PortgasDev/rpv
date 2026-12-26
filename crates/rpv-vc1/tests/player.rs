@@ -357,3 +357,34 @@ fn a_main_p_intra_macroblock_reads_luma_with_the_picture_ac_table() {
     };
     rpv_vc1::simple::decode_p_frame(payload, &sequence, &header, &flat, width, height).unwrap();
 }
+
+#[test]
+fn scan_mode_flags_field_interlaced_vc1() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/field-480i.mkv");
+    let mut demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut decoder = Decoder::new(&info).unwrap();
+    let mut modes = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        if packet.stream == info.index {
+            decoder.send(&packet).unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                modes.push(frame.scan_mode());
+            }
+        }
+    }
+    decoder.drain().unwrap();
+    while let Some(frame) = decoder.receive().unwrap() {
+        modes.push(frame.scan_mode());
+    }
+    assert!(!modes.is_empty(), "field-480i.mkv: expected frames");
+    assert!(
+        modes.iter().all(|m| m.is_interlaced()),
+        "field-480i.mkv: expected interlaced scan modes, got {modes:?}"
+    );
+}

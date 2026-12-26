@@ -786,7 +786,8 @@ fn prepare(
         ));
     }
     if pic.missing {
-        let metadata = metadata_of(sps, pic.hdr);
+        let mut metadata = metadata_of(sps, pic.hdr);
+        metadata.scan_mode = pic.scan_mode;
         return Ok((
             Arc::new(Decoded::gray(sps, metadata, pic.slices.len())),
             None,
@@ -801,6 +802,7 @@ fn prepare(
     };
     let mut metadata = metadata_of(sps, pic.hdr);
     metadata.quantizer = pic.quantizer(pps);
+    metadata.scan_mode = pic.scan_mode;
     let shape = Decoded::new(
         sps,
         metadata,
@@ -2920,6 +2922,8 @@ pub(crate) mod tests {
             keyframe: false,
             recovery: None,
             x264_build: None,
+            pic_struct: None,
+            scan_mode: rpv_core::ScanMode::Unknown,
         }
     }
 

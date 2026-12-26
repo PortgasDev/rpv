@@ -5800,7 +5800,28 @@ impl Gpu {
         reset_peak: bool,
         allow_slicer_show: bool,
     ) -> ImageResult<(Option<u64>, u64, Option<rpv_vkvideo::GpuFrame>)> {
-        let is_cpu = !same_picture && matches!(frame, Frame::Cpu(_));
+        self.prepare_restore_endpoint_with_views(
+            frame,
+            key,
+            same_picture,
+            source_ns,
+            reset_peak,
+            allow_slicer_show,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_restore_endpoint_with_views(
+        &mut self,
+        frame: &Frame,
+        key: &Key,
+        same_picture: bool,
+        source_ns: Option<i64>,
+        reset_peak: bool,
+        allow_slicer_show: bool,
+        deint_views: Option<[vk::ImageView; 3]>,
+    ) -> ImageResult<(Option<u64>, u64, Option<rpv_vkvideo::GpuFrame>)> {
+        let is_cpu = deint_views.is_none() && !same_picture && matches!(frame, Frame::Cpu(_));
         if self
             .quality
             .as_ref()
@@ -5809,7 +5830,8 @@ impl Gpu {
             self.wait_all_fences()
                 .map_err(rpv_image_vk::Error::Vulkan)?;
         }
-        let need_cpu_upload = matches!(frame, Frame::Cpu(_))
+        let need_cpu_upload = deint_views.is_none()
+            && matches!(frame, Frame::Cpu(_))
             && (!same_picture
                 || self
                     .quality
@@ -5843,7 +5865,12 @@ impl Gpu {
             .get(&(self.present_id + 1))
             .is_some_and(|m| m.3);
         let q = self.quality.as_mut().unwrap();
-        let input = if let Some((len, mapped)) = cpu_upload_len {
+        let input = if let Some(views) = deint_views {
+            Input::Gpu(SourceViews {
+                views,
+                layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            })
+        } else if let Some((len, mapped)) = cpu_upload_len {
             if mapped {
                 Input::CpuMapped(len)
             } else {
@@ -6324,10 +6351,33 @@ impl Gpu {
         allow_gentle_cleanup: bool,
         hold: bool,
     ) -> Res<Vec<Row>> {
+        self.draw_quality_with_deint(
+            frame,
+            synth,
+            None,
+            None,
+            overlay,
+            allow_gentle_cleanup,
+            hold,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_quality_with_deint(
+        &mut self,
+        frame: &Frame,
+        synth: Option<SynthDraw<'_>>,
+        deint: Option<DeintRequest<'_>>,
+        comb_probe: Option<Option<&Frame>>,
+        overlay: Option<&[u32]>,
+        allow_gentle_cleanup: bool,
+        hold: bool,
+    ) -> Res<Vec<Row>> {
         rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFrameQualityDraw);
         self.quality_rotated = false;
         let f = self.frame;
         self.wait_slot_fence(f)?;
+        self.collect_deint_slot(f);
         if let Some(q) = self.quality.as_mut() {
             q.synth_hold[f] = None;
             q.in_flight_gpu[f].clear();
@@ -6360,7 +6410,8 @@ impl Gpu {
             self.interface_after_encode() && overlay.is_some_and(super::osd::has_interface_items);
         let overlay_token = self.quality_overlay_epoch.wrapping_mul(2) | u64::from(linear_overlay);
         let ab_active = self.ab_mode != AbMode::Off;
-        let ahead = rpv::interp::chain_ahead() && !self.paired_engaged() && !ab_active;
+        let ahead =
+            rpv::interp::chain_ahead() && !self.paired_engaged() && !ab_active && deint.is_none();
         let source_ns = self
             .metadata
             .get(&(self.present_id + 1))
@@ -6596,8 +6647,55 @@ impl Gpu {
                 Ok(v) => v,
                 Err(e) => return self.quality_fallback(e, frame, overlay),
             };
+            let mut prepared_deint = None;
+            let mut prepared_comb = None;
+            if let Some(req) = deint.as_ref() {
+                let run_comb = comb_probe.is_some();
+                if self.ensure_deinterlacer().is_ok() {
+                    let props = unsafe {
+                        self.instance
+                            .get_physical_device_memory_properties(self.pdev)
+                    };
+                    let mem_fn = |bits: u32, flags: vk::MemoryPropertyFlags| -> Res<u32> {
+                        (0..props.memory_type_count)
+                            .find(|&i| {
+                                bits & (1 << i) != 0
+                                    && props.memory_types[i as usize]
+                                        .property_flags
+                                        .contains(flags)
+                            })
+                            .ok_or_else(|| "no compatible Vulkan memory".into())
+                    };
+                    let d = self.deinterlacer.as_mut().unwrap();
+                    match d.prepare_deinterlace(&self.device, &mem_fn, f, source, req, run_comb) {
+                        Ok(p) => {
+                            image_quality::apply_deinterlaced_source(
+                                &mut key,
+                                source,
+                                req.picture_id,
+                            );
+                            prepared_deint = Some(p);
+                        }
+                        Err(e) => eprintln!("rpv: quality deinterlace prepare: {e}"),
+                    }
+                }
+            } else if let Some(probe_prev) = comb_probe
+                && let Frame::Gpu(g_cur) = source
+                && self.ensure_deinterlacer().is_ok()
+            {
+                let prev_gpu = probe_prev.and_then(|pf| match pf {
+                    Frame::Gpu(g) => Some(g),
+                    Frame::Cpu(_) => None,
+                });
+                let d = self.deinterlacer.as_mut().unwrap();
+                if let Ok(pc) = d.prepare_comb_probe(f, g_cur, prev_gpu) {
+                    prepared_comb = Some(pc);
+                }
+            }
+            let deint_views = prepared_deint.as_ref().map(|p| p.views);
             if let Some(ref p) = self.pending_2x {
                 let valid = !reset_peak
+                    && deint.is_none()
                     && !key.requires_pipeline(p.pipeline.settings())
                     && self
                         .quality_neural
@@ -6629,6 +6727,7 @@ impl Gpu {
                 }
             }
             if self.pending_2x.is_none()
+                && deint.is_none()
                 && let Some(old) = self.quality.as_ref()
                 && key.requires_pipeline(old.pipeline.settings())
                 && !old.pipeline.settings().neural
@@ -6739,26 +6838,28 @@ impl Gpu {
                 if let Some(q) = self.quality.as_mut() {
                     q.last_synth_id = None;
                 }
-                let upload_len = if !same_picture && let Frame::Cpu(f) = source {
-                    match image_quality::canonical_len(f) {
-                        Ok(len) => len,
-                        Err(e) => return self.quality_fallback(e, frame, overlay),
-                    }
-                } else {
-                    0
-                };
+                let upload_len =
+                    if deint_views.is_none() && !same_picture && let Frame::Cpu(f) = source {
+                        match image_quality::canonical_len(f) {
+                            Ok(len) => len,
+                            Err(e) => return self.quality_fallback(e, frame, overlay),
+                        }
+                    } else {
+                        0
+                    };
                 if replace
                     && let Err(e) = self.rebuild_quality_for(&mut key, wanted_net, upload_len)
                 {
                     return self.quality_fallback(e, frame, overlay);
                 }
-                let (ad, uploaded, _) = match self.prepare_restore_endpoint(
+                let (ad, uploaded, _) = match self.prepare_restore_endpoint_with_views(
                     source,
                     &key,
                     same_picture,
                     source_ns,
                     reset_peak,
                     true,
+                    deint_views,
                 ) {
                     Ok(v) => v,
                     Err(e) => return self.quality_fallback(e, frame, overlay),
@@ -6807,7 +6908,13 @@ impl Gpu {
                         || b.overlay_token != Some(overlay_token);
                     if ab_base_dirty {
                         b.pipeline.set_slot(self.frame);
-                        let input = match source {
+                        let input = if let Some(views) = deint_views {
+                            Some(Input::Gpu(SourceViews {
+                                views,
+                                layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            }))
+                        } else {
+                            match source {
                             Frame::Cpu(f) => {
                                 if let Ok(len) = image_quality::canonical_len(f) {
                                     if let Some(dst) =
@@ -6836,6 +6943,7 @@ impl Gpu {
                                 views: [g.luma, g.chroma, g.chroma],
                                 layout: vk::ImageLayout::GENERAL,
                             })),
+                        }
                         };
                         if let Some(input) = input {
                             let res = (|| -> ImageResult<()> {
@@ -6904,6 +7012,15 @@ impl Gpu {
                             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                     )?;
                     self.record_subtitle_uploads(cb);
+                    if (redraw || ab_base_dirty) && let Some(pd) = prepared_deint.as_ref() {
+                        if let Some(d) = self.deinterlacer.as_mut() {
+                            d.record_deinterlace(&self.device, cb, pd);
+                        }
+                    } else if let Some(pc) = prepared_comb.as_ref()
+                        && let Some(d) = self.deinterlacer.as_mut()
+                    {
+                        d.record_comb_probe(&self.device, cb, pc);
+                    }
                     let direct_encode = redraw
                         && !ab_active
                         && save_slot.is_none()
@@ -7008,13 +7125,46 @@ impl Gpu {
                             .semaphore(self.acquired[f])
                             .stage_mask(vk::PipelineStageFlags2::TRANSFER),
                     ];
-                    if (redraw || ab_base_dirty) && let Frame::Gpu(src) = source {
-                        waits.push(
-                            vk::SemaphoreSubmitInfo::default()
-                                .semaphore(src.ready.0)
-                                .value(src.ready.1)
-                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                        );
+                    if let Some(pd) = prepared_deint.as_ref()
+                        && (redraw || ab_base_dirty)
+                    {
+                        for &(sem, val) in &pd.wait_sems {
+                            if let Some(existing) = waits.iter_mut().find(|w| w.semaphore == sem) {
+                                existing.value = existing.value.max(val);
+                            } else {
+                                waits.push(
+                                    vk::SemaphoreSubmitInfo::default()
+                                        .semaphore(sem)
+                                        .value(val)
+                                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                                );
+                            }
+                        }
+                    } else {
+                        if (redraw || ab_base_dirty) && let Frame::Gpu(src) = source {
+                            waits.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(src.ready.0)
+                                    .value(src.ready.1)
+                                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                            );
+                        }
+                        if let Some(pc) = prepared_comb.as_ref() {
+                            for &(sem, val) in &pc.wait_sems {
+                                if let Some(existing) =
+                                    waits.iter_mut().find(|w| w.semaphore == sem)
+                                {
+                                    existing.value = existing.value.max(val);
+                                } else {
+                                    waits.push(
+                                        vk::SemaphoreSubmitInfo::default()
+                                            .semaphore(sem)
+                                            .value(val)
+                                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                                    );
+                                }
+                            }
+                        }
                     }
                     let signals = [vk::SemaphoreSubmitInfo::default()
                         .semaphore(self.sc.render_done[index as usize])

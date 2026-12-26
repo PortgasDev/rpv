@@ -3068,7 +3068,7 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::NightMode => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
-        Key::CadenceDedup => &[Auto, OffMasc],
+        Key::CadenceDedup | Key::Deinterlace => &[Auto, OffMasc],
         Key::SubSize => &[Small, Medium, Large],
         Key::SubPosition => &[Bottom, Top],
         Key::AutoplayNext => &[AutoplayOn, OffMasc],
@@ -4146,7 +4146,7 @@ mod tests {
                 |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
             )
             .count();
-        assert_eq!(rules, 2 + 3 + 12);
+        assert_eq!(rules, 2 + 4 + 12);
         answers(
             &hits,
             &[
@@ -4160,6 +4160,7 @@ mod tests {
                 Action::Setting(Key::Interp, Some(3)),
                 Action::Setting(Key::Pacing, Some(1)),
                 Action::Setting(Key::CadenceDedup, Some(1)),
+                Action::Setting(Key::Deinterlace, Some(1)),
                 Action::Setting(Key::StillLock, Some(0)),
                 Action::Setting(Key::AudioLang, Some(1)),
                 Action::Setting(Key::SubLang, Some(0)),

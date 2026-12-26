@@ -96,6 +96,7 @@ pub(crate) struct Frame {
     pub bottom: bool,
     pub pts: Option<i64>,
     pub dummy: bool,
+    pub scan_mode: rpv_core::ScanMode,
     pub row_offset_mb: usize,
     pub band_mb_end: usize,
 }
@@ -124,6 +125,7 @@ impl Frame {
             bottom: false,
             pts: None,
             dummy: false,
+            scan_mode: rpv_core::ScanMode::Unknown,
             row_offset_mb: 0,
             band_mb_end: seq.mb_height,
         })
@@ -153,6 +155,7 @@ impl Frame {
             bottom: false,
             pts: None,
             dummy: false,
+            scan_mode: rpv_core::ScanMode::Unknown,
             row_offset_mb,
             band_mb_end,
         })
@@ -204,6 +207,7 @@ impl Frame {
             bottom: self.bottom,
             pts: self.pts,
             dummy: self.dummy,
+            scan_mode: self.scan_mode,
             row_offset_mb: self.row_offset_mb,
             band_mb_end: self.band_mb_end,
         }
@@ -562,24 +566,25 @@ impl Decoder {
         self.synthetic_pts = pts.saturating_add(step.round() as i64);
         self.fraction = step - step.round();
         self.output_bytes += bytes;
-        self.output
-            .push_back(VideoFrame::new(rpv_core::VideoFrameParts {
-                pts,
-                width: width as u32,
-                height: height as u32,
-                format: if chroma_format == 1 {
-                    PixelFormat::Yuv420p
-                } else {
-                    PixelFormat::Yuv422p
-                },
-                color: ColorInfo {
-                    matrix: if height > 576 { 1 } else { 5 },
-                    primaries: 5,
-                    transfer: 5,
-                    full_range: false,
-                },
-                planes,
-            }));
+        let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
+            pts,
+            width: width as u32,
+            height: height as u32,
+            format: if chroma_format == 1 {
+                PixelFormat::Yuv420p
+            } else {
+                PixelFormat::Yuv422p
+            },
+            color: ColorInfo {
+                matrix: if height > 576 { 1 } else { 5 },
+                primaries: 5,
+                transfer: 5,
+                full_range: false,
+            },
+            planes,
+        });
+        vf.set_scan_mode(frame.scan_mode);
+        self.output.push_back(vf);
     }
 
     /// Releases the delayed reference frames before a sequence change, so the last
@@ -1212,6 +1217,23 @@ impl Decoder {
             frame.top = true;
         } else {
             frame.bottom = true;
+        }
+        if !second_field {
+            frame.scan_mode = if self.seq.progressive_sequence {
+                rpv_core::ScanMode::Progressive
+            } else if pic.structure == 1 {
+                rpv_core::ScanMode::InterlacedTff
+            } else if pic.structure == 2 {
+                rpv_core::ScanMode::InterlacedBff
+            } else if !pic.progressive_frame {
+                if pic.top_field_first {
+                    rpv_core::ScanMode::InterlacedTff
+                } else {
+                    rpv_core::ScanMode::InterlacedBff
+                }
+            } else {
+                rpv_core::ScanMode::Unknown
+            };
         }
         Decoded {
             frame,

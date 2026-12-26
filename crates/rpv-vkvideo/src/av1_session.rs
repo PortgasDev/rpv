@@ -248,7 +248,8 @@ impl Session {
             10
         };
         let (color, metadata) = av1_color_metadata(&self.params.color, depth, p.hdr);
-        let metadata = crate::compression::av1(metadata, &self.params, p);
+        let mut metadata = crate::compression::av1(metadata, &self.params, p);
+        metadata.scan_mode = rpv_core::ScanMode::Progressive;
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(

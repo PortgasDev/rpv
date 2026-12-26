@@ -36,6 +36,18 @@ fn main() {
             "scaled",
             "video-scaled",
         ),
+        (
+            "deinterlace",
+            naga::ShaderStage::Compute,
+            "bwdif",
+            "deinterlace-bwdif",
+        ),
+        (
+            "deinterlace",
+            naga::ShaderStage::Compute,
+            "comb_metric",
+            "deinterlace-comb",
+        ),
         ("osd", naga::ShaderStage::Vertex, "vertex", "osd-vertex"),
         (
             "osd",
@@ -47,7 +59,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/{file}.wgsl");
         let source = std::fs::read_to_string(format!("src/{file}.wgsl")).unwrap();
         for linear in [false, true] {
-            if linear && file == "video" {
+            if linear && (file == "video" || file == "deinterlace") {
                 continue;
             }
             let source = if linear {

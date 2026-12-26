@@ -37,6 +37,7 @@ pub enum Key {
     Pacing,
     Interp,
     CadenceDedup,
+    Deinterlace,
     StillLock,
     UiLang,
     SubStyle,
@@ -45,7 +46,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 29] = [
+    pub const ALL: [Key; 30] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -70,6 +71,7 @@ impl Key {
         Key::Pacing,
         Key::Interp,
         Key::CadenceDedup,
+        Key::Deinterlace,
         Key::StillLock,
         Key::UiLang,
         Key::SubStyle,
@@ -104,6 +106,7 @@ impl Key {
             Key::Pacing => "pacing",
             Key::Interp => "interp",
             Key::CadenceDedup => "cadence-dedup",
+            Key::Deinterlace => "deinterlace",
             Key::StillLock => "still-lock",
             Key::UiLang => "ui-lang",
             Key::SubStyle => "sub-style",
@@ -197,6 +200,8 @@ pub struct Settings {
     /// `auto`: drop the repeated picture of 24 fps material stored at ~29.97 and re-time the
     /// rest; file only, outside the panel.
     pub cadence_dedup: bool,
+    /// `auto`: deinterlace flagged or detected combed interlaced video on the GPU.
+    pub deinterlace: bool,
     /// The interface language; `None` (`auto`) follows the desktop's.
     pub ui_lang: Option<crate::ui::UiLang>,
     /// The subtitle look by name (see [`crate::sub_style`]); written escaped.
@@ -236,6 +241,7 @@ impl Default for Settings {
             pacing: crate::pacing::Mode::Auto,
             interp: crate::interp::Mode::Steady,
             cadence_dedup: false,
+            deinterlace: true,
             ui_lang: None,
             sub_style: crate::sub_style::DEFAULT.into(),
             sub_style_ass: false,
@@ -374,6 +380,7 @@ impl Settings {
                         crate::interp::Mode::parse(&value.to_ascii_lowercase()).unwrap_or(s.interp)
                 }
                 Key::CadenceDedup => s.cadence_dedup = auto(value).unwrap_or(s.cadence_dedup),
+                Key::Deinterlace => s.deinterlace = auto(value).unwrap_or(s.deinterlace),
                 Key::UiLang => {
                     let value = value.to_ascii_lowercase();
                     if value == "auto" {
@@ -460,6 +467,7 @@ impl Settings {
             .into(),
             Key::Interp => self.interp.name().into(),
             Key::CadenceDedup => if self.cadence_dedup { "auto" } else { "off" }.into(),
+            Key::Deinterlace => if self.deinterlace { "auto" } else { "off" }.into(),
             Key::UiLang => self.ui_lang.map_or("auto", |l| l.code()).into(),
             Key::SubStyle => crate::sub_style::escape(&self.sub_style),
             Key::SubStyleAss => if self.sub_style_ass { "on" } else { "off" }.into(),
@@ -518,6 +526,7 @@ impl Settings {
             Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
             Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
             Key::CadenceDedup => off(self.cadence_dedup),
+            Key::Deinterlace => off(self.deinterlace),
             Key::UiLang => self.ui_lang.unwrap_or_else(crate::ui::UiLang::from_env) as usize,
             Key::SubStyleAss => off(self.sub_style_ass),
             Key::AutoUpdate => off(self.auto_update),
@@ -581,6 +590,7 @@ impl Settings {
             }
             Key::Interp => self.interp = INTERP[index],
             Key::CadenceDedup => self.cadence_dedup = on,
+            Key::Deinterlace => self.deinterlace = on,
             Key::UiLang => self.ui_lang = Some(crate::ui::UiLang::ALL[index]),
             Key::SubStyleAss => self.sub_style_ass = on,
             Key::AutoUpdate => self.auto_update = on,
@@ -944,6 +954,21 @@ mod tests {
             super::Settings::default().value(super::Key::CadenceDedup),
             "off"
         );
+    }
+    #[test]
+    fn deinterlace_defaults_auto_and_round_trips() {
+        let mut s = super::Settings::default();
+        assert!(s.deinterlace);
+        assert_eq!(s.value(super::Key::Deinterlace), "auto");
+        assert_eq!(s.active(super::Key::Deinterlace), 0);
+        s.choose(super::Key::Deinterlace, 1);
+        assert!(!s.deinterlace);
+        assert_eq!(s.value(super::Key::Deinterlace), "off");
+        assert_eq!(s.active(super::Key::Deinterlace), 1);
+        let parsed = super::Settings::parse("deinterlace=off\ndeinterlace=bogus");
+        assert!(!parsed.deinterlace);
+        let parsed_on = super::Settings::parse("deinterlace = auto");
+        assert!(parsed_on.deinterlace);
     }
     #[test]
     fn dering_flag_defaults_off_and_preserves_file_syntax() {

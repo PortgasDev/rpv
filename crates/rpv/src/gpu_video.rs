@@ -716,6 +716,25 @@ impl Gpu {
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
     ) -> Res<Vec<Row>> {
+        self.draw_video_with_synth_and_deint(
+            frame,
+            synth,
+            None,
+            None,
+            overlay,
+            allow_gentle_cleanup,
+        )
+    }
+
+    pub fn draw_video_with_synth_and_deint(
+        &mut self,
+        frame: &Frame,
+        synth: Option<SynthDraw<'_>>,
+        deint: Option<DeintRequest<'_>>,
+        comb_probe: Option<Option<&Frame>>,
+        overlay: Option<&[u32]>,
+        allow_gentle_cleanup: bool,
+    ) -> Res<Vec<Row>> {
         let hold = std::mem::take(&mut self.hold_still);
         self.still = false;
         self.black_drawn = false;
@@ -724,7 +743,16 @@ impl Gpu {
             let inspected = self
                 .inspect_quality_key(frame, 0, allow_gentle_cleanup)
                 .ok()
-                .map(|(key, _)| key);
+                .map(|(mut key, _)| {
+                    if let Some(req) = &deint {
+                        rpv::image_quality::apply_deinterlaced_source(
+                            &mut key,
+                            frame,
+                            req.picture_id,
+                        );
+                    }
+                    key
+                });
             let progressive = match (self.quality.as_ref(), inspected.as_ref()) {
                 (None, Some(key)) if self.can_compile_quality_async(&key.settings, false) => {
                     Some(key.settings.clone())
@@ -779,7 +807,15 @@ impl Gpu {
                     }
                     self.must_present = true;
                 }
-                let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
+                let drawn = self.draw_quality_with_deint(
+                    frame,
+                    synth,
+                    deint,
+                    comb_probe,
+                    overlay,
+                    allow_gentle_cleanup,
+                    hold,
+                );
                 if drawn.is_err()
                     && let Some(q) = self.quality.as_mut()
                 {
@@ -802,6 +838,7 @@ impl Gpu {
         }
         let f = self.frame;
         self.wait_slot_fence(f)?;
+        self.collect_deint_slot(f);
         self.quality_neural.camera_rife.in_flight_video[f].clear();
         if let Some(v) = self.video.as_mut() {
             v.retained[f] = None;
@@ -836,9 +873,11 @@ impl Gpu {
         let [disp_w, disp_h] = rpv::display_shape::rotated_dimensions([width, height], rotation);
         self.prepare_classic_video(frame)?;
         let shape = self.video.as_ref().unwrap().shape;
-        let picture = match cr_synth {
-            Some((cs, _, _)) => (cs.id, true),
-            None => (frame.identity(), matches!(frame, Frame::Gpu(_))),
+        let deint_active = cr_synth.is_none() && deint.is_some();
+        let picture = match (cr_synth, deint.as_ref()) {
+            (Some((cs, _, _)), _) => (cs.id, true),
+            (None, Some(req)) => (req.picture_id, matches!(frame, Frame::Gpu(_))),
+            (None, None) => (frame.identity(), matches!(frame, Frame::Gpu(_))),
         };
         let upload = needs_upload(
             self.video.as_ref().unwrap().picture,
@@ -892,7 +931,7 @@ impl Gpu {
             self.missed.hold(self.present_id + 1);
             return Ok(vec![]);
         }
-        let cpu = if upload && cr_synth.is_none() {
+        let cpu = if upload && cr_synth.is_none() && !deint_active {
             match frame {
                 Frame::Cpu(f_cpu) => Some(rpv::planar::layout_of(f_cpu)?),
                 _ => None,
@@ -932,6 +971,46 @@ impl Gpu {
             let (written_layout, _) = rpv::planar::write_into_slice(f_cpu, dst)?;
             self.uploaded_bytes += written_layout.payload;
         }
+        let mut prepared_deint = None;
+        let mut prepared_comb = None;
+        if deint_active && (upload || (compose && self.lock_shift.is_some())) {
+            let req = deint.as_ref().unwrap();
+            let run_comb = comb_probe.is_some();
+            if self.ensure_deinterlacer().is_ok() {
+                let props = unsafe {
+                    self.instance
+                        .get_physical_device_memory_properties(self.pdev)
+                };
+                let mem_fn = |bits: u32, flags: vk::MemoryPropertyFlags| -> Res<u32> {
+                    (0..props.memory_type_count)
+                        .find(|&i| {
+                            bits & (1 << i) != 0
+                                && props.memory_types[i as usize]
+                                    .property_flags
+                                    .contains(flags)
+                        })
+                        .ok_or_else(|| "no compatible Vulkan memory".into())
+                };
+                let d = self.deinterlacer.as_mut().unwrap();
+                match d.prepare_deinterlace(&self.device, &mem_fn, f, frame, req, run_comb) {
+                    Ok(p) => prepared_deint = Some(p),
+                    Err(e) => eprintln!("rpv: deinterlace prepare: {e}"),
+                }
+            }
+        } else if !deint_active
+            && let Some(probe_prev) = comb_probe
+            && let Frame::Gpu(g_cur) = frame
+            && self.ensure_deinterlacer().is_ok()
+        {
+            let prev_gpu = probe_prev.and_then(|pf| match pf {
+                Frame::Gpu(g) => Some(g),
+                Frame::Cpu(_) => None,
+            });
+            let d = self.deinterlacer.as_mut().unwrap();
+            if let Ok(pc) = d.prepare_comb_probe(f, g_cur, prev_gpu) {
+                prepared_comb = Some(pc);
+            }
+        }
         let cpu = cpu.map(|(u, _)| u);
         let (cw, ch, depth, packed, crop, top, gbr) = if let Some((_, frame_a, _)) = cr_synth {
             let spec = camera_rife::frame_spec(frame_a);
@@ -944,6 +1023,34 @@ impl Gpu {
                 1,
                 spec.is_gbr(),
             )
+        } else if prepared_deint.is_some() || (deint_active && !upload) {
+            match frame {
+                Frame::Cpu(fc) => {
+                    let (pk, sub, d) = rpv::image_quality::layout(fc.format);
+                    (
+                        width.div_ceil(1 << sub[0]),
+                        height.div_ceil(1 << sub[1]),
+                        u32::from(d),
+                        0,
+                        [0, 0],
+                        0,
+                        pk == rpv_image_vk::graph::Packing::Gbr,
+                    )
+                }
+                Frame::Gpu(fg) => (
+                    width.div_ceil(2),
+                    height.div_ceil(2),
+                    if fg.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                        8
+                    } else {
+                        10
+                    },
+                    0,
+                    [0, 0],
+                    0,
+                    false,
+                ),
+            }
         } else {
             match frame {
                 Frame::Cpu(_) => {
@@ -1041,12 +1148,16 @@ impl Gpu {
                 Frame::Gpu(g) => Some(g.clone()),
                 _ => v.latest.clone(),
             };
-            let (views, layout) = match frame {
-                Frame::Gpu(g) => ([g.luma, g.chroma, g.chroma], vk::ImageLayout::GENERAL),
-                Frame::Cpu(_) => (
-                    v.upload.as_ref().unwrap().views,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                ),
+            let (views, layout) = if let Some(pd) = prepared_deint.as_ref() {
+                (pd.views, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            } else {
+                match frame {
+                    Frame::Gpu(g) => ([g.luma, g.chroma, g.chroma], vk::ImageLayout::GENERAL),
+                    Frame::Cpu(_) => (
+                        v.upload.as_ref().unwrap().views,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    ),
+                }
             };
             if v.bound_views[f] != Some((views, layout)) {
                 let infos = views.map(|view| {
@@ -1089,6 +1200,15 @@ impl Gpu {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
                 self.record_subtitle_uploads(cb);
+                if let Some(pd) = prepared_deint.as_ref() {
+                    if let Some(d) = self.deinterlacer.as_mut() {
+                        d.record_deinterlace(&self.device, cb, pd);
+                    }
+                } else if let Some(pc) = prepared_comb.as_ref()
+                    && let Some(d) = self.deinterlacer.as_mut()
+                {
+                    d.record_comb_probe(&self.device, cb, pc);
+                }
                 if let Some(profile) = &mut self.profile {
                     // Its uploads wait at the stage the swapchain wait holds: no picture cost here.
                     profile.begin(
@@ -1443,31 +1563,62 @@ impl Gpu {
                         .semaphore(self.acquired[f])
                         .stage_mask(vk::PipelineStageFlags2::TRANSFER),
                 ];
-                if upload {
-                    if let Some((_, frame_a, frame_b)) = cr_synth {
-                        for ep in [frame_a, frame_b] {
-                            if let Frame::Gpu(g) = ep {
-                                if let Some(existing) =
-                                    waits.iter_mut().find(|w| w.semaphore == g.ready.0)
-                                {
-                                    existing.value = existing.value.max(g.ready.1);
-                                } else {
-                                    waits.push(
-                                        vk::SemaphoreSubmitInfo::default()
-                                            .semaphore(g.ready.0)
-                                            .value(g.ready.1)
-                                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                                    );
+                if let Some(pd) = prepared_deint.as_ref() {
+                    for &(sem, val) in &pd.wait_sems {
+                        if let Some(existing) = waits.iter_mut().find(|w| w.semaphore == sem) {
+                            existing.value = existing.value.max(val);
+                        } else {
+                            waits.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(sem)
+                                    .value(val)
+                                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                            );
+                        }
+                    }
+                } else {
+                    if upload {
+                        if let Some((_, frame_a, frame_b)) = cr_synth {
+                            for ep in [frame_a, frame_b] {
+                                if let Frame::Gpu(g) = ep {
+                                    if let Some(existing) =
+                                        waits.iter_mut().find(|w| w.semaphore == g.ready.0)
+                                    {
+                                        existing.value = existing.value.max(g.ready.1);
+                                    } else {
+                                        waits.push(
+                                            vk::SemaphoreSubmitInfo::default()
+                                                .semaphore(g.ready.0)
+                                                .value(g.ready.1)
+                                                .stage_mask(
+                                                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                                ),
+                                        );
+                                    }
                                 }
                             }
+                        } else if let Frame::Gpu(frame) = frame {
+                            waits.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(frame.ready.0)
+                                    .value(frame.ready.1)
+                                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                            );
                         }
-                    } else if let Frame::Gpu(frame) = frame {
-                        waits.push(
-                            vk::SemaphoreSubmitInfo::default()
-                                .semaphore(frame.ready.0)
-                                .value(frame.ready.1)
-                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                        );
+                    }
+                    if let Some(pc) = prepared_comb.as_ref() {
+                        for &(sem, val) in &pc.wait_sems {
+                            if let Some(existing) = waits.iter_mut().find(|w| w.semaphore == sem) {
+                                existing.value = existing.value.max(val);
+                            } else {
+                                waits.push(
+                                    vk::SemaphoreSubmitInfo::default()
+                                        .semaphore(sem)
+                                        .value(val)
+                                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                                );
+                            }
+                        }
                     }
                 }
                 let signals = [vk::SemaphoreSubmitInfo::default()

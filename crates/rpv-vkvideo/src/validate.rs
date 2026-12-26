@@ -233,6 +233,8 @@ mod tests {
             keyframe: false,
             recovery: None,
             x264_build: None,
+            pic_struct: None,
+            scan_mode: rpv_core::ScanMode::Unknown,
         }
     }
     #[test]

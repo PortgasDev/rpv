@@ -464,7 +464,8 @@ fn the_verdict_starts_and_stops_the_removal_at_a_group() {
 #[test]
 fn a_file_the_software_decoder_refuses_is_cached_no_and_opens_as_today() {
     // Field-coded H.264 (JVT conformance camp_mot_fld0_full, 20 pictures at 30000/1001 in
-    // Matroska): inside the gate, refused by the software decoder at its first picture.
+    // Matroska) is now decoded natively by rpv-h264sw (Batch 2A). Keep exercising the
+    // refuse -> cached(no) -> bypass open contract on the same fixture.
     let file =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cadence/field-pictures.mkv");
     let cache = folder("refused").join("cache");
@@ -472,8 +473,8 @@ fn a_file_the_software_decoder_refuses_is_cached_no_and_opens_as_today() {
     let mut p = crate::playback::Playback::open(&file).unwrap();
     p.set_cadence(open).unwrap();
     assert!(
-        p.advance(0.0).is_err(),
-        "the software decoder took field pictures"
+        p.advance(0.0).is_ok(),
+        "the software decoder now supports field pictures"
     );
     drop(p);
     assert!(refuse(&file, &cache));
