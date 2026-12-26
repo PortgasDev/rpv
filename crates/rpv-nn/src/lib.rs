@@ -231,7 +231,14 @@ impl ModelMeta {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TensorDtype {
+    F32,
+    F16,
+}
+
 struct TensorEntry {
+    dtype: TensorDtype,
     shape: Vec<u64>,
     offset: u64,
     len: u64,
@@ -391,8 +398,17 @@ fn parse_header_metadata(
             .iter()
             .try_fold(1u64, |a, &d| a.checked_mul(d))
             .ok_or_else(|| inv("tensor too large"))?;
+        let dtype = match text(t, "dtype")? {
+            "f32" => TensorDtype::F32,
+            "f16" => TensorDtype::F16,
+            _ => return Err(inv(format!("tensor {name}: dtype or length"))),
+        };
+        let elem_bytes = match dtype {
+            TensorDtype::F32 => 4u64,
+            TensorDtype::F16 => 2u64,
+        };
         let (offset, len) = (uint(t, "offset")?, uint(t, "len")?);
-        if text(t, "dtype")? != "f32" || Some(len) != count.checked_mul(4) {
+        if Some(len) != count.checked_mul(elem_bytes) {
             return Err(inv(format!("tensor {name}: dtype or length")));
         }
         if offset % ALIGN != 0 {
@@ -414,7 +430,12 @@ fn parse_header_metadata(
         {
             return Err(inv(format!("tensor {name}: duplicate")));
         }
-        tensor_entries.push(TensorEntry { shape, offset, len });
+        tensor_entries.push(TensorEntry {
+            dtype,
+            shape,
+            offset,
+            len,
+        });
         end = offset + len;
     }
     if end != total_len {
@@ -630,10 +651,16 @@ fn parse_header_metadata(
             let copy = if k == 1 && n.bias.is_none() {
                 let e = &tensor_entries[n.weight.expect("conv weight")];
                 let raw = read_raw(e.offset, e.len)?;
-                raw.as_chunks::<4>().0.iter().all(|&c| {
-                    let x = f32::from_le_bytes(c);
-                    x == 0.0 || x == 1.0
-                })
+                match e.dtype {
+                    TensorDtype::F32 => raw.as_chunks::<4>().0.iter().all(|&c| {
+                        let x = f32::from_le_bytes(c);
+                        x == 0.0 || x == 1.0
+                    }),
+                    TensorDtype::F16 => raw.as_chunks::<2>().0.iter().all(|&c| {
+                        let x = quant::f16_bits_to_f32(u16::from_le_bytes(c));
+                        x == 0.0 || x == 1.0
+                    }),
+                }
             } else {
                 false
             };
@@ -861,12 +888,20 @@ impl Model {
         let mut consts = Vec::with_capacity(parsed.tensor_entries.len());
         for entry in parsed.tensor_entries {
             let raw = &bytes[entry.offset as usize..(entry.offset + entry.len) as usize];
-            let data = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
+            let data = match entry.dtype {
+                TensorDtype::F32 => raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect(),
+                TensorDtype::F16 => raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| quant::f16_bits_to_f32(u16::from_le_bytes(*c)))
+                    .collect(),
+            };
             consts.push(Tensor {
                 shape: entry.shape,
                 data,

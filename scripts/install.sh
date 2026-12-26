@@ -94,6 +94,11 @@ retired = (
     "cam_block1.rpvnn",
     "cam_block2.rpvnn",
     "cam_block3.rpvnn",
+    "block0.rpvnn",
+    "block1.rpvnn",
+    "block2.rpvnn",
+    "block3.rpvnn",
+    "block4.rpvnn",
 )
 for name in retired:
     stale = dst_dir / name

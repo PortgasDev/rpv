@@ -173,7 +173,63 @@ def timestep_code(scale):
     return int(np.clip(np.round(np.float32(0.5) / np.float32(scale)), -127, 127))
 
 
-def export(pkl, out, gain_mode="pow2"):
+def block_dtypes(tensors, weight_dtype="f16"):
+    """OptA dtype map: keep conv0.0.w and all biases in f32; cast remaining block weights to weight_dtype."""
+    if weight_dtype == "f32":
+        return {k: "f32" for k in tensors}
+    if weight_dtype != "f16":
+        raise ValueError(f"unsupported weight_dtype: {weight_dtype}")
+    return {
+        k: ("f16" if k.endswith(".w") and not k.endswith(".conv0.0.w") else "f32")
+        for k in tensors
+    }
+
+
+def repack_blocks_f16(models_dir):
+    """Repack existing block0..4.rpvnn in `models_dir` to OptA f16 (`block*-f16.rpvnn`) and update rife426.json."""
+    models_dir = Path(models_dir)
+    man_path = models_dir / "rife426.json"
+    man = json.loads(man_path.read_text())
+    report = []
+    for block in man["blocks"]:
+        idx = block["index"]
+        src = models_dir / block["file"]
+        model = rpvnn.read(src)
+        h = model.header
+        dtypes = block_dtypes(model.tensors, "f16")
+        extra = {k: h[k] for k in ("domain", "input_form", "residual_skip") if k in h}
+        dst_name = f"block{idx}-f16.rpvnn"
+        dst = models_dir / dst_name
+        sha = rpvnn.write(
+            dst,
+            h["ops"],
+            model.tensors,
+            h["inputs"],
+            h["outputs"],
+            h["scale"],
+            h["train_manifest_sha256"],
+            crop_to_scale=h.get("crop_to_scale", False),
+            input_channels=h.get("input_channels", 3),
+            int8=h.get("int8"),
+            extra=extra,
+            dtypes=dtypes,
+        )
+        check = rpvnn.read(dst)
+        for name, orig in model.tensors.items():
+            got = check.tensors[name]
+            if dtypes[name] == "f32":
+                assert np.array_equal(got, orig), f"{dst_name}: f32 tensor {name} drifted"
+            else:
+                want = orig.astype(np.float16).astype(np.float32)
+                assert np.array_equal(got, want), f"{dst_name}: f16 tensor {name} roundtrip mismatch"
+        report.append((dst_name, src.stat().st_size, dst.stat().st_size, sha))
+        block["file"] = dst_name
+        block["sha256"] = sha
+    man_path.write_text(json.dumps(man, indent=1))
+    return report
+
+
+def export(pkl, out, gain_mode="pow2", weight_dtype="f16"):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     sd = load(pkl)
@@ -188,10 +244,12 @@ def export(pkl, out, gain_mode="pow2"):
     for i in range(5):
         channels, quads = block_channels(i, cal, gain_mode)
         ops, t, q = block_file(sd, act, i, channels, quads)
-        name = f"block{i}.rpvnn"
+        dtypes = block_dtypes(t, weight_dtype)
+        name = f"block{i}-f16.rpvnn" if weight_dtype == "f16" else f"block{i}.rpvnn"
         sha = rpvnn.write(out / name, ops, t, ["input"], [f"b{i}.last"], 1, NO_MANIFEST, crop_to_scale=False,
                           int8=q, input_channels=len(channels),
-                          extra={"domain": rpvnn.PART, "input_form": "int8-codes", "residual_skip": "int8"})
+                          extra={"domain": rpvnn.PART, "input_form": "int8-codes", "residual_skip": "int8"},
+                          dtypes=dtypes)
         tq = [qd for qd in quads if "timestep" in qd["kinds"]][0]["scale"]
         blocks.append({"index": i, "file": name, "sha256": sha, "s": SCALES[i], "c": WIDTH[i], "cin": len(channels),
                        "channels": channels, "quads": quads, "timestep_code": timestep_code(tq),
@@ -209,9 +267,34 @@ def export(pkl, out, gain_mode="pow2"):
 
 
 if __name__ == "__main__":
-    a = [x for x in sys.argv[1:] if not x.startswith("--")]
-    mode = "1" if "--mask-gain" in sys.argv and sys.argv[sys.argv.index("--mask-gain") + 1] == "1" else "pow2"
-    if len(a) < 2:
+    if "--repack-f16" in sys.argv:
+        idx = sys.argv.index("--repack-f16")
+        rep = repack_blocks_f16(sys.argv[idx + 1])
+        total_old = sum(r[1] for r in rep)
+        total_new = sum(r[2] for r in rep)
+        print(json.dumps({
+            "blocks": [{"file": n, "old_bytes": o, "new_bytes": nw, "sha256": s} for n, o, nw, s in rep],
+            "total_old": total_old,
+            "total_new": total_new,
+            "saved_bytes": total_old - total_new,
+        }, indent=1))
+        raise SystemExit(0)
+    args = sys.argv[1:]
+    mode = "pow2"
+    weight_dtype = "f16"
+    positional = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--mask-gain":
+            mode = "1" if args[i + 1] == "1" else "pow2"
+            i += 2
+        elif args[i] == "--weight-dtype":
+            weight_dtype = args[i + 1]
+            i += 2
+        else:
+            positional.append(args[i])
+            i += 1
+    if len(positional) < 2:
         raise SystemExit(__doc__)
-    m = export(a[0], a[1], mode)
+    m = export(positional[0], positional[1], mode, weight_dtype)
     print(json.dumps({"head": m["head"]["sha256"], **{b["file"]: b["sha256"] for b in m["blocks"]}}, indent=1))

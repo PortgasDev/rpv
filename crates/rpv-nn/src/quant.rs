@@ -127,6 +127,32 @@ pub(crate) fn pack_int8_conv_coop(
     out
 }
 
+/// Converts IEEE-754 binary16 bits to `f32` (exact for all finite values, including subnormals).
+pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = (u32::from(h) & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let mant = u32::from(h & 0x03ff);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut e: u32 = 127 - 14;
+        let mut m = mant;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        return f32::from_bits(sign | (e << 23) | ((m & 0x03ff) << 13));
+    }
+    if exp == 31 {
+        if mant == 0 {
+            return f32::from_bits(sign | 0x7f80_0000);
+        }
+        return f32::from_bits(sign | 0x7fc0_0000 | (mant << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
 /// Converts `f32` to IEEE-754 binary16 bits (round-to-nearest-even, clamped to `[-65504, 65504]`, NaN -> 0).
 pub(crate) fn f32_to_f16_bits(x: f32) -> u16 {
     if !x.is_finite() {
@@ -341,5 +367,39 @@ mod coop_pack_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn f16_bits_to_f32_exhaustive_roundtrip_and_specials() {
+        for h in 0..=u16::MAX {
+            let exp = (h >> 10) & 0x1f;
+            let f = f16_bits_to_f32(h);
+            if exp == 31 {
+                if (h & 0x03ff) == 0 {
+                    assert!(f.is_infinite());
+                    assert_eq!(f.is_sign_negative(), (h & 0x8000) != 0);
+                } else {
+                    assert!(f.is_nan());
+                }
+            } else {
+                assert_eq!(
+                    f32_to_f16_bits(f),
+                    h,
+                    "roundtrip failed for 0x{h:04x} ({f})"
+                );
+            }
+        }
+        assert_eq!(f16_bits_to_f32(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f16_bits_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f16_bits_to_f32(0x0001), 2.0f32.powi(-24));
+        assert_eq!(f16_bits_to_f32(0x03ff), 1023.0 * 2.0f32.powi(-24));
+        assert_eq!(f16_bits_to_f32(0x0400), 2.0f32.powi(-14));
+        assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_bits_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_bits_to_f32(0x7bff), 65504.0);
+        assert_eq!(f16_bits_to_f32(0xfbff), -65504.0);
+        assert_eq!(f16_bits_to_f32(0x7c00), f32::INFINITY);
+        assert_eq!(f16_bits_to_f32(0xfc00), f32::NEG_INFINITY);
+        assert!(f16_bits_to_f32(0x7e00).is_nan());
     }
 }

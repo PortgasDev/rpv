@@ -5,6 +5,8 @@
 
 // The frame dump uses only part of what the window needs.
 #[cfg_attr(not(windows), allow(dead_code))]
+mod backup;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod conf;
 mod paint;
 #[cfg_attr(not(windows), allow(dead_code))]

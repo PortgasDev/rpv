@@ -944,11 +944,27 @@ fn bundle(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let mut tsv =
         String::from("file\tcase\tinput\tmean_abs\tmax_abs\tgeneric_steps\tinput_packed\tpass\n");
     let mut all_ok = true;
-    let files: Vec<String> = std::iter::once("head".to_owned())
-        .chain((0..5).map(|i| format!("block{i}")))
-        .collect();
-    for file in &files {
-        let bytes = std::fs::read(bdir.join(format!("{file}.rpvnn")))?;
+    let manifest_path = bdir.join("rife426.json");
+    let files: Vec<(String, String)> = if manifest_path.is_file() {
+        let man: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        let mut out = vec![(
+            "head".to_owned(),
+            man["head"]["file"].as_str().ok_or("head.file")?.to_owned(),
+        )];
+        for b in man["blocks"].as_array().ok_or("blocks")? {
+            let idx = b["index"].as_u64().ok_or("block index")?;
+            let fname = b["file"].as_str().ok_or("block file")?.to_owned();
+            out.push((format!("block{idx}"), fname));
+        }
+        out
+    } else {
+        std::iter::once("head".to_owned())
+            .chain((0..5).map(|i| format!("block{i}")))
+            .map(|f| (f.clone(), format!("{f}.rpvnn")))
+            .collect()
+    };
+    for (file, filename) in &files {
+        let bytes = std::fs::read(bdir.join(filename))?;
         let model = Model::parse(&bytes, &sha256(&bytes))?;
         for case in index["cases"].as_array().ok_or("index: cases")? {
             let cname = case["name"].as_str().ok_or("case name")?;

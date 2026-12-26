@@ -209,6 +209,9 @@ def check_all(root: Path) -> list[str]:
         errors.append("rpv.iss desktop icon missing `Check: not IsRpvUpdate`")
     if "[InstallDelete]" not in rpv_iss or "rpv-restore2x-anime-v1.rpvnn" not in rpv_iss:
         errors.append("rpv.iss missing [InstallDelete] cleanup for retired rpv-restore2x-anime-v1.rpvnn")
+    for retired_block in (f"block{i}.rpvnn" for i in range(5)):
+        if "[InstallDelete]" not in rpv_iss or f"\\models\\{retired_block}" not in rpv_iss:
+            errors.append(f"rpv.iss missing [InstallDelete] cleanup for retired {retired_block}")
 
     loc_pub = req_match(r"(?m)^Publisher:\s*(.+)$", wg_loc, "winget locale Publisher", errors)
     if loc_pub != PUBLISHER:
@@ -330,6 +333,31 @@ def check_all(root: Path) -> list[str]:
             errors.append(f"hardcoded /home/<user>/ path found in {rel}")
         if "http://github.com" in content or "http://pedronalis.github.io" in content:
             errors.append(f"insecure http:// project URL in {rel}")
+
+    # 8. GitHub Actions workflow uses: SHA pinning
+    wf_dir = root / ".github/workflows"
+    if not wf_dir.is_dir():
+        errors.append("missing .github/workflows directory")
+    else:
+        wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
+        actions_dir = root / ".github/actions"
+        if actions_dir.is_dir():
+            wf_files += sorted(actions_dir.rglob("*.yml")) + sorted(actions_dir.rglob("*.yaml"))
+        uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"#\s]+)['\"]?(?:\s*#.*)?$")
+        sha_pin_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        for wf in wf_files:
+            rel_wf = wf.relative_to(root)
+            for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):
+                m = uses_re.match(line)
+                if not m:
+                    continue
+                target = m.group(1)
+                if target.startswith("./"):
+                    continue
+                if target.startswith("docker://") and "@sha256:" in target:
+                    continue
+                if not sha_pin_re.match(target):
+                    errors.append(f"{rel_wf}:{lineno}: action uses: must be pinned to a 40-char commit SHA: {target}")
 
     return errors
 

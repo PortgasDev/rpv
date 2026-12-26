@@ -55,6 +55,14 @@ Type: files; Name: "{app}\share\rpv\models\cam_block0.rpvnn"
 Type: files; Name: "{app}\share\rpv\models\cam_block1.rpvnn"
 Type: files; Name: "{app}\share\rpv\models\cam_block2.rpvnn"
 Type: files; Name: "{app}\share\rpv\models\cam_block3.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\block0.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\block1.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\block2.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\block3.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\block4.rpvnn"
+
+[UninstallDelete]
+Type: files; Name: "{app}\bin\rpv.exe.prev"
 
 [Icons]
 Name: "{autoprograms}\rpv"; Filename: "{app}\bin\rpv.exe"

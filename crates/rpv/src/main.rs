@@ -9086,6 +9086,8 @@ fn main() -> ExitCode {
         log_without_console();
         rpv::crash_win32::install();
     }
+    #[cfg(unix)]
+    rpv::crash_win32::install();
     // A decoded picture stays resident in the heap of the thread that allocated it after another
     // thread frees it; mapped on its own it goes back to the system, and with few heaps the rest is
     // reused.

@@ -83,7 +83,7 @@ pub fn set_ui_lang(path: &Path, code: &str) -> std::io::Result<()> {
     res
 }
 
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         for attempt in 0..8u32 {
