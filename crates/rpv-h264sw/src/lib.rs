@@ -75,7 +75,8 @@ fn output_bytes(sps: &Sps) -> Result<usize> {
 }
 
 fn picture_storage_budget(sps: &Sps, slices: usize) -> Result<usize> {
-    let mbs = u64::from(sps.width_mbs) * u64::from(sps.height_map_units);
+    let frame_height_mbs = u64::from(sps.height_map_units) * if sps.frame_only { 1 } else { 2 };
+    let mbs = u64::from(sps.width_mbs) * frame_height_mbs;
     if mbs == 0 || mbs > MAX_CODED_PIXELS / 256 || slices > MAX_SLICES {
         return Err(unsupported("coded geometry/slice count exceeds CPU budget"));
     }
@@ -89,7 +90,7 @@ fn picture_storage_budget(sps: &Sps, slices: usize) -> Result<usize> {
         + 16 * std::mem::size_of::<[[u8; 2]; 2]>()
         + std::mem::size_of::<picture::MbState>()
         + std::mem::size_of::<u16>();
-    Ok(mbs as usize * per_mb + slices * (64 + std::mem::size_of::<picture::SliceParams>()))
+    Ok(mbs as usize * per_mb + slices * (128 + std::mem::size_of::<picture::SliceParams>()))
 }
 
 fn prune_obsolete_missing(events: &mut Vec<Event>) {
@@ -133,6 +134,7 @@ struct Band {
     planes: BandPlanes,
     motion: Box<[picture::Motion]>,
     mb_slice: Box<[u16]>,
+    mb_field: Box<[bool]>,
 }
 
 enum WholePlanes {
@@ -145,6 +147,7 @@ struct Whole {
     planes: WholePlanes,
     motion: Vec<picture::Motion>,
     mb_slice: Vec<u16>,
+    mb_field: Vec<bool>,
 }
 
 /// A reconstructed picture, shared between its decoding job and the
@@ -167,9 +170,16 @@ pub(crate) struct Decoded {
     chroma_mb_height: usize,
     /// True when both luma and chroma are 8-bit and stored as packed `u8` in the DPB.
     is_u8: bool,
-    /// Per slice of the picture: the identity (DPB slot, `u16::MAX` for
-    /// none) of its list 0 entries.
-    lists: Vec<[u16; 32]>,
+    /// True when this decoded picture is a single field (PAFF).
+    coded_as_field: bool,
+    /// True when this decoded picture uses MBAFF macroblock pairs.
+    mbaff: bool,
+    /// True when `coded_as_field` is true and this is the bottom field.
+    #[allow(dead_code)]
+    bottom_field: bool,
+    /// Per slice of the picture: the packed `(slot << 2) | parity` identity
+    /// (`u16::MAX` for none) of its list 0 and list 1 entries.
+    lists: [Vec<[u16; 32]>; 2],
     bands: Vec<OnceLock<Band>>,
     /// The complete picture when it was published whole (then `bands` stay
     /// empty).
@@ -190,8 +200,16 @@ pub(crate) struct Decoded {
 }
 
 impl Decoded {
-    fn new(sps: &Sps, metadata: rpv_core::VideoMetadata, lists: Vec<[u16; 32]>) -> Self {
-        let (width_mbs, height_mbs) = (sps.width_mbs as usize, sps.height_map_units as usize);
+    fn new(
+        sps: &Sps,
+        metadata: rpv_core::VideoMetadata,
+        field_pic: bool,
+        bottom_field: bool,
+        lists: [Vec<[u16; 32]>; 2],
+    ) -> Self {
+        let width_mbs = sps.width_mbs as usize;
+        let height_mbs =
+            sps.height_map_units as usize * if sps.frame_only || field_pic { 1 } else { 2 };
         let stride = width_mbs * 16;
         Self {
             metadata,
@@ -201,6 +219,9 @@ impl Decoded {
             height_mbs,
             chroma_mb_height: if sps.chroma == 1 { 8 } else { 16 },
             is_u8: sps.depth_luma == 8 && sps.depth_chroma == 8,
+            coded_as_field: field_pic,
+            mbaff: sps.mbaff && !field_pic,
+            bottom_field,
             lists,
             bands: (0..height_mbs).map(|_| OnceLock::new()).collect(),
             whole: OnceLock::new(),
@@ -214,12 +235,22 @@ impl Decoded {
         }
     }
 
+    pub(crate) fn height_mbs(&self) -> usize {
+        self.height_mbs
+    }
+
     /// Non-existing pictures of frame number gaps: gray fill, matching the
     /// concealment of the software oracle without a prior reference, and
     /// zeroed motion data (every block of the concealed picture seems to
     /// reference index zero).
     fn gray(sps: &Sps, metadata: rpv_core::VideoMetadata, slices: usize) -> Self {
-        let decoded = Self::new(sps, metadata, vec![[u16::MAX; 32]; slices]);
+        let decoded = Self::new(
+            sps,
+            metadata,
+            false,
+            false,
+            [vec![[u16::MAX; 32]; slices], vec![[u16::MAX; 32]; slices]],
+        );
         if decoded.is_u8 {
             let gray = 1u8 << (sps.depth_luma - 1);
             for row in 0..decoded.height_mbs {
@@ -233,6 +264,7 @@ impl Decoded {
                         ]),
                         motion: vec![picture::Motion::default(); decoded.width_mbs * 16].into(),
                         mb_slice: vec![0; decoded.width_mbs].into(),
+                        mb_field: vec![false; decoded.width_mbs].into(),
                     },
                 );
             }
@@ -249,6 +281,7 @@ impl Decoded {
                         ]),
                         motion: vec![picture::Motion::default(); decoded.width_mbs * 16].into(),
                         mb_slice: vec![0; decoded.width_mbs].into(),
+                        mb_field: vec![false; decoded.width_mbs].into(),
                     },
                 );
             }
@@ -259,7 +292,13 @@ impl Decoded {
     /// A complete picture from contiguous planes (tests).
     #[cfg(test)]
     fn from_planes(sps: &Sps, luma: &[u16], cb: &[u16], cr: &[u16]) -> Self {
-        let mut decoded = Self::new(sps, metadata_of(sps, Default::default()), Vec::new());
+        let mut decoded = Self::new(
+            sps,
+            metadata_of(sps, Default::default()),
+            false,
+            false,
+            [Vec::new(), Vec::new()],
+        );
         decoded.is_u8 = decoded.is_u8 && luma.iter().chain(cb).chain(cr).all(|&v| v <= 255);
         let (s, cs, ch, w) = (
             decoded.stride,
@@ -287,6 +326,7 @@ impl Decoded {
                     planes,
                     motion: vec![picture::Motion::default(); w * 16].into(),
                     mb_slice: vec![0; w].into(),
+                    mb_field: vec![false; w].into(),
                 },
             );
         }
@@ -301,7 +341,7 @@ impl Decoded {
             * sample_bytes
             + mbs * 16 * std::mem::size_of::<picture::Motion>()
             + mbs * 2
-            + self.lists.capacity() * 64
+            + (self.lists[0].capacity() + self.lists[1].capacity()) * 64
     }
 
     #[inline(always)]
@@ -401,6 +441,17 @@ impl Decoded {
         })
     }
 
+    /// Whether macroblock `mb` was coded in field mode (for MBAFF colocated reads).
+    pub(crate) fn mb_field(&self, mb: usize) -> bool {
+        if mb >= self.width_mbs * self.height_mbs {
+            return false;
+        }
+        match self.bands[mb / self.width_mbs].get() {
+            Some(band) => band.mb_field[mb % self.width_mbs],
+            None => self.whole().mb_field[mb],
+        }
+    }
+
     /// Blocks until macroblock rows `0..rows` are published; fails when the
     /// picture's decode stopped first.
     #[inline]
@@ -480,6 +531,57 @@ impl Drop for Decoded {
     }
 }
 
+/// Contents of one DPB slot: either a frame-coded picture or a pair of
+/// independently decoded top/bottom fields (never mutated in place so
+/// concurrent worker snapshots stay race-free).
+#[derive(Clone)]
+enum SlotPic {
+    Frame(Arc<Decoded>),
+    Fields {
+        top: Option<Arc<Decoded>>,
+        bottom: Option<Arc<Decoded>>,
+    },
+}
+
+impl SlotPic {
+    fn storage_bytes(&self) -> usize {
+        match self {
+            Self::Frame(d) => d.storage_bytes(),
+            Self::Fields { top, bottom } => {
+                top.as_ref().map_or(0, |d| d.storage_bytes())
+                    + bottom.as_ref().map_or(0, |d| d.storage_bytes())
+            }
+        }
+    }
+
+    fn complete(&self) -> bool {
+        match self {
+            Self::Frame(d) => d.complete(),
+            Self::Fields { top, bottom } => {
+                top.as_ref().is_none_or(|d| d.complete())
+                    && bottom.as_ref().is_none_or(|d| d.complete())
+            }
+        }
+    }
+
+    fn decoded_parts(&self) -> [Option<&Arc<Decoded>>; 2] {
+        match self {
+            Self::Frame(d) => [Some(d), None],
+            Self::Fields { top, bottom } => [top.as_ref(), bottom.as_ref()],
+        }
+    }
+
+    fn primary(&self) -> &Decoded {
+        match self {
+            Self::Frame(d) => d,
+            Self::Fields { top, bottom } => top
+                .as_deref()
+                .or(bottom.as_deref())
+                .expect("non-empty field slot"),
+        }
+    }
+}
+
 fn pack_u8_box(src: &[u16]) -> Box<[u8]> {
     let mut dst = Vec::with_capacity(src.len());
     rpv_core::simd::append_packed_row(src, &mut dst, 1);
@@ -525,6 +627,10 @@ fn band_of(pic: &picture::Picture, r: usize, is_u8: bool) -> Band {
             .iter()
             .map(|m| m.slice as u16)
             .collect(),
+        mb_field: pic.mb[r * w..(r + 1) * w]
+            .iter()
+            .map(|m| m.field_mb)
+            .collect(),
     }
 }
 
@@ -563,12 +669,6 @@ fn check_scope(sps: &Sps, pps: &Pps, pic: &ParserPicture) -> Result<()> {
     }
     if sps.depth_luma != sps.depth_chroma {
         return Err(unsupported("mixed luma/chroma bit depths"));
-    }
-    if !sps.frame_only {
-        return Err(unsupported("field pictures"));
-    }
-    if sps.mbaff {
-        return Err(unsupported("MBAFF frame/field macroblock pairs"));
     }
     if pps.groups > 1 {
         return Err(unsupported("FMO slice groups"));
@@ -615,6 +715,23 @@ impl Drop for Completion {
     }
 }
 
+struct ColInfo {
+    decoded: Arc<Decoded>,
+    field_decoded: Option<[Arc<Decoded>; 2]>,
+    long_term: bool,
+    field_long: [bool; 2],
+    poc: i32,
+    field_poc: [i32; 2],
+}
+
+fn entry_poc(meta: &refs::RefMeta, parity: refs::Parity) -> i32 {
+    match parity {
+        refs::Parity::Top => meta.poc[0],
+        refs::Parity::Bottom => meta.poc[1],
+        refs::Parity::Frame => meta.poc[0].min(meta.poc[1]),
+    }
+}
+
 /// The pixel reconstruction of one picture (clauses 8.3, 8.4 and 8.5) and
 /// its deblocking filter, with every input owned so that it can run on a
 /// worker thread. Everything that can be refused without decoding the
@@ -623,14 +740,16 @@ struct Job {
     sps: Arc<Sps>,
     pps: Arc<Pps>,
     pic: Arc<ParserPicture>,
-    /// Reference pictures, in the order the parser reports them.
-    refs: Vec<Arc<Decoded>>,
+    curr_parity: refs::Parity,
+    curr_poc: i32,
+    /// Reference slots, in the order the parser reports them.
+    refs: Vec<SlotPic>,
     meta: Vec<refs::RefMeta>,
-    /// Per slice: the flattened reference lists, the colocated picture
-    /// (index into `refs`, long-term flag) and the weight table flag.
-    lists0: Vec<Vec<u32>>,
-    lists1: Vec<Vec<u32>>,
-    colocated: Vec<Option<(usize, bool)>>,
+    /// Per slice: the resolved `(meta_idx, parity)` entries, the colocated
+    /// picture (Table 8-5), and the weight table flag.
+    lists0: Vec<Vec<refs::RefEntry>>,
+    lists1: Vec<Vec<refs::RefEntry>>,
+    colocated: Vec<Option<ColInfo>>,
     use_weights: Vec<bool>,
     /// The x264 build named by the last SEI before this picture.
     x264_build: Option<u32>,
@@ -650,7 +769,7 @@ struct Job {
 /// picture and, unless the picture is a gray gap filler that is complete
 /// already, the job that reconstructs it.
 fn prepare(
-    slots: &HashMap<u8, (Arc<Sps>, Arc<Decoded>)>,
+    slots: &HashMap<u8, (Arc<Sps>, SlotPic)>,
     sps: &Arc<Sps>,
     pps: &Arc<Pps>,
     pic: Arc<ParserPicture>,
@@ -659,7 +778,7 @@ fn prepare(
     planes: &Arc<picture::PlanePool>,
 ) -> Result<(Arc<Decoded>, Option<Job>)> {
     check_scope(sps, pps, &pic)?;
-    let retained: usize = slots.values().map(|(_, d)| d.storage_bytes()).sum();
+    let retained: usize = slots.values().map(|(_, s)| s.storage_bytes()).sum();
     let scratch = picture_storage_budget(sps, pic.slices.len())?;
     if scratch > MAX_RECONSTRUCTION_BYTES.saturating_sub(retained) {
         return Err(unsupported(
@@ -673,41 +792,87 @@ fn prepare(
             None,
         ));
     }
+    let field_pic = pic.header.flags.field_pic_flag() != 0;
+    let bottom_field = pic.header.flags.bottom_field_flag() != 0;
+    let curr_parity = if field_pic {
+        refs::Parity::from_bottom(bottom_field)
+    } else {
+        refs::Parity::Frame
+    };
     let mut metadata = metadata_of(sps, pic.hdr);
     metadata.quantizer = pic.quantizer(pps);
-    let shape = Decoded::new(sps, metadata, Vec::new());
+    let shape = Decoded::new(
+        sps,
+        metadata,
+        field_pic,
+        bottom_field,
+        [Vec::new(), Vec::new()],
+    );
     // Reference metadata and pictures of this picture's DPB view, in the
     // order the parser reports the references.
-    let meta: Vec<refs::RefMeta> = pic
-        .references
-        .iter()
-        .map(|(slot, info)| refs::RefMeta {
-            slot: *slot,
-            frame_num: info.FrameNum,
-            long: (info.flags.used_for_long_term_reference() == 1).then_some(info.FrameNum as u32),
-            poc: info.PicOrderCnt[0],
-            missing: info.flags.is_non_existing() == 1,
-        })
-        .collect();
-    let mut ref_pics = Vec::with_capacity(meta.len());
-    for (slot, _) in &pic.references {
-        let (reference_sps, decoded) = slots
-            .get(slot)
+    let meta: Vec<refs::RefMeta> = if !pic.field_refs.is_empty() || pic.references.is_empty() {
+        pic.field_refs
+            .iter()
+            .map(|r| refs::RefMeta {
+                slot: r.slot,
+                frame_num: r.frame_num,
+                field_long: [r.field_ref[0].long_term(), r.field_ref[1].long_term()],
+                field_ref: [r.field_ref[0].is_ref(), r.field_ref[1].is_ref()],
+                poc: r.poc,
+                missing: r.missing,
+            })
+            .collect()
+    } else {
+        // Fallback for synthetic unit tests that populate only `pic.references`.
+        pic.references
+            .iter()
+            .map(|(slot, info)| {
+                let is_long = info.flags.used_for_long_term_reference() == 1;
+                let lt = is_long.then_some(info.FrameNum as u32);
+                refs::RefMeta {
+                    slot: *slot,
+                    frame_num: info.FrameNum,
+                    field_long: [lt, lt],
+                    field_ref: [true, true],
+                    poc: info.PicOrderCnt,
+                    missing: info.flags.is_non_existing() == 1,
+                }
+            })
+            .collect()
+    };
+    let cur_frame_h = sps.height_map_units * if sps.frame_only { 1 } else { 2 };
+    let mut ref_slots = Vec::with_capacity(meta.len());
+    for m in &meta {
+        let (reference_sps, slot_pic) = slots
+            .get(&m.slot)
             .ok_or_else(|| invalid("reference slot not decoded yet"))?;
+        let ref_frame_h =
+            reference_sps.height_map_units * if reference_sps.frame_only { 1 } else { 2 };
         if reference_sps.width_mbs != sps.width_mbs
-            || reference_sps.height_map_units != sps.height_map_units
+            || ref_frame_h != cur_frame_h
             || reference_sps.depth_luma != sps.depth_luma
             || reference_sps.depth_chroma != sps.depth_chroma
             || reference_sps.chroma != sps.chroma
-            || decoded.stride != shape.stride
-            || decoded.chroma_stride != shape.chroma_stride
-            || decoded.width_mbs != shape.width_mbs
-            || decoded.height_mbs != shape.height_mbs
-            || decoded.chroma_mb_height != shape.chroma_mb_height
         {
             return Err(unsupported("incompatible SPS/reference geometry or depth"));
         }
-        ref_pics.push(decoded.clone());
+        for decoded in slot_pic.decoded_parts().into_iter().flatten() {
+            let expected_h = reference_sps.height_map_units as usize
+                * if reference_sps.frame_only || decoded.coded_as_field {
+                    1
+                } else {
+                    2
+                };
+            if decoded.stride != shape.stride
+                || decoded.chroma_stride != shape.chroma_stride
+                || decoded.width_mbs != shape.width_mbs
+                || decoded.chroma_mb_height != shape.chroma_mb_height
+                || decoded.height_mbs != expected_h
+            {
+                return Err(unsupported("incompatible SPS/reference geometry or depth"));
+            }
+        }
+        ref_slots.push(slot_pic.clone());
     }
     let default_weights = PredWeights {
         luma_log2: 0,
@@ -715,26 +880,32 @@ fn prepare(
         luma: [[(1, 0); 32]; 2],
         chroma: [[[(1, 0); 2]; 32]; 2],
     };
-    let curr_poc = pic.header.PicOrderCnt[0];
+    let curr_poc = picture_order(&pic);
     let mut lists0 = Vec::with_capacity(pic.slices.len());
     let mut lists1 = Vec::with_capacity(pic.slices.len());
     let mut colocated = Vec::with_capacity(pic.slices.len());
     let mut use_weights = Vec::with_capacity(pic.slices.len());
-    let mut lists = Vec::with_capacity(pic.slices.len());
+    let mut lists0_ids = Vec::with_capacity(pic.slices.len());
+    let mut lists1_ids = Vec::with_capacity(pic.slices.len());
     for slice in &pic.slices {
         if slice.kind % 5 == 2 {
             lists0.push(Vec::new());
             lists1.push(Vec::new());
             colocated.push(None);
             use_weights.push(false);
-            lists.push([u16::MAX; 32]);
+            lists0_ids.push([u16::MAX; 32]);
+            lists1_ids.push([u16::MAX; 32]);
             continue;
         }
         let (l0, l1) = refs::build_lists(sps, slice, &meta, curr_poc)?;
+        let fallback = refs::RefEntry {
+            meta_idx: 0,
+            parity: curr_parity,
+        };
         // The modification syntax can leave "no picture" entries; the
-        // builder already concealed them, so flatten the picture indices.
-        lists0.push(l0.iter().map(|e| e.unwrap_or(0)).collect::<Vec<u32>>());
-        lists1.push(l1.iter().map(|e| e.unwrap_or(0)).collect::<Vec<u32>>());
+        // builder already concealed them, so flatten the entries.
+        let l0_flat: Vec<refs::RefEntry> = l0.iter().map(|e| e.unwrap_or(fallback)).collect();
+        let l1_flat: Vec<refs::RefEntry> = l1.iter().map(|e| e.unwrap_or(fallback)).collect();
         let weights = slice.weights.as_deref().unwrap_or(&default_weights);
         use_weights.push(slice_active(slice).iter().any(|&(list, n)| {
             (0..n).any(|i| {
@@ -745,34 +916,79 @@ fn prepare(
             })
         }));
         if slice.kind % 5 == 1 {
-            let entry = *lists1
-                .last()
-                .unwrap()
+            let entry = *l1_flat
                 .first()
                 .ok_or_else(|| invalid("B slice without list 1"))?;
-            let entry = entry as usize;
-            if entry >= ref_pics.len() {
+            let idx = entry.meta_idx as usize;
+            if idx >= ref_slots.len() {
                 return Err(invalid("colocated slot not decoded yet"));
             }
-            colocated.push(Some((entry, meta[entry].long.is_some())));
+            let m = &meta[idx];
+            let (col_dec, field_decoded) = match &ref_slots[idx] {
+                SlotPic::Frame(d) => (d.clone(), None),
+                SlotPic::Fields { top, bottom } => {
+                    let t = top
+                        .clone()
+                        .or_else(|| bottom.clone())
+                        .ok_or_else(|| invalid("colocated field not decoded yet"))?;
+                    let b = bottom
+                        .clone()
+                        .or_else(|| top.clone())
+                        .ok_or_else(|| invalid("colocated field not decoded yet"))?;
+                    let primary = match entry.parity {
+                        refs::Parity::Top => t.clone(),
+                        refs::Parity::Bottom => b.clone(),
+                        refs::Parity::Frame => {
+                            // Table 8-5: select top if top is strictly closer to curr_poc.
+                            let pick_top = top.is_some()
+                                && (bottom.is_none()
+                                    || (i64::from(m.poc[0]) - i64::from(curr_poc)).abs()
+                                        < (i64::from(m.poc[1]) - i64::from(curr_poc)).abs());
+                            if pick_top { t.clone() } else { b.clone() }
+                        }
+                    };
+                    (primary, Some([t, b]))
+                }
+            };
+            colocated.push(Some(ColInfo {
+                decoded: col_dec,
+                field_decoded,
+                long_term: m.is_long(entry.parity).is_some(),
+                field_long: [
+                    m.is_long(refs::Parity::Top).is_some(),
+                    m.is_long(refs::Parity::Bottom).is_some(),
+                ],
+                // Clause 8.4.1.2.3: use PicOrderCnt(RefPicList1[0]).
+                poc: entry_poc(m, entry.parity),
+                field_poc: m.poc,
+            }));
         } else {
             colocated.push(None);
         }
-        let mut identity = [u16::MAX; 32];
-        for (i, &e) in lists0.last().unwrap().iter().enumerate() {
-            identity[i] = u16::from(meta[e as usize].slot);
+        let mut id0 = [u16::MAX; 32];
+        for (i, &e) in l0_flat.iter().enumerate().take(32) {
+            id0[i] = inter::pack_refid(meta[e.meta_idx as usize].slot, e.parity);
         }
-        lists.push(identity);
+        let mut id1 = [u16::MAX; 32];
+        for (i, &e) in l1_flat.iter().enumerate().take(32) {
+            id1[i] = inter::pack_refid(meta[e.meta_idx as usize].slot, e.parity);
+        }
+        lists0.push(l0_flat);
+        lists1.push(l1_flat);
+        lists0_ids.push(id0);
+        lists1_ids.push(id1);
     }
     let mut out = shape;
-    out.lists = lists;
+    out.lists = [lists0_ids, lists1_ids];
     out.pool = Some(planes.clone());
     let out = Arc::new(out);
     let job = Job {
         sps: sps.clone(),
         pps: pps.clone(),
         pic,
-        refs: ref_pics,
+        curr_parity,
+        curr_poc,
+        refs: ref_slots,
         meta,
         lists0,
         lists1,
@@ -801,6 +1017,8 @@ impl Job {
             sps,
             pps,
             pic,
+            curr_parity,
+            curr_poc,
             refs,
             meta,
             lists0,
@@ -816,27 +1034,238 @@ impl Job {
         } = self;
         let (sps_arc, pps_arc) = (sps, pps);
         let (sps, pps, out) = (&*sps_arc, &*pps_arc, &*out.0);
-        let chroma_rows = out.height_mbs * out.chroma_mb_height;
-        let ref_pics: Vec<mc::RefPic> = refs
+        fn make_ref_pic<'a>(
+            sps: &Sps,
+            curr_parity: refs::Parity,
+            slot: &'a SlotPic,
+            parity: refs::Parity,
+        ) -> mc::RefPic<'a> {
+            let chroma_mv_y_offset = if sps.chroma == 1 {
+                match (curr_parity, parity) {
+                    (refs::Parity::Top, refs::Parity::Bottom) => -2,
+                    (refs::Parity::Bottom, refs::Parity::Top) => 2,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            match (slot, parity) {
+                (SlotPic::Frame(d), refs::Parity::Frame) => mc::RefPic {
+                    planes: mc::Planes::Banded(d),
+                    view: mc::FieldView::Frame,
+                    stride: d.stride,
+                    chroma_stride: d.chroma_stride,
+                    width: d.stride,
+                    height: d.height_mbs * 16,
+                    chroma_width: d.chroma_stride,
+                    chroma_height: d.height_mbs * d.chroma_mb_height,
+                    chroma_mv_y_offset,
+                    depth: sps.depth_luma as u32,
+                },
+                (SlotPic::Frame(d), refs::Parity::Top | refs::Parity::Bottom) => mc::RefPic {
+                    planes: mc::Planes::Banded(d),
+                    view: if parity == refs::Parity::Bottom {
+                        mc::FieldView::BottomField
+                    } else {
+                        mc::FieldView::TopField
+                    },
+                    stride: d.stride,
+                    chroma_stride: d.chroma_stride,
+                    width: d.stride,
+                    height: d.height_mbs * 8,
+                    chroma_width: d.chroma_stride,
+                    chroma_height: d.height_mbs * d.chroma_mb_height / 2,
+                    chroma_mv_y_offset,
+                    depth: sps.depth_luma as u32,
+                },
+                (SlotPic::Fields { top, bottom }, refs::Parity::Top) => {
+                    let t = top
+                        .as_deref()
+                        .or(bottom.as_deref())
+                        .expect("non-empty field slot");
+                    let b = bottom.as_deref().unwrap_or(t);
+                    mc::RefPic {
+                        planes: mc::Planes::FieldPair { top: t, bottom: b },
+                        view: mc::FieldView::TopField,
+                        stride: t.stride,
+                        chroma_stride: t.chroma_stride,
+                        width: t.stride,
+                        height: t.height_mbs * 16,
+                        chroma_width: t.chroma_stride,
+                        chroma_height: t.height_mbs * t.chroma_mb_height,
+                        chroma_mv_y_offset,
+                        depth: sps.depth_luma as u32,
+                    }
+                }
+                (SlotPic::Fields { top, bottom }, refs::Parity::Bottom) => {
+                    let b = bottom
+                        .as_deref()
+                        .or(top.as_deref())
+                        .expect("non-empty field slot");
+                    let t = top.as_deref().unwrap_or(b);
+                    mc::RefPic {
+                        planes: mc::Planes::FieldPair { top: t, bottom: b },
+                        view: mc::FieldView::BottomField,
+                        stride: b.stride,
+                        chroma_stride: b.chroma_stride,
+                        width: b.stride,
+                        height: b.height_mbs * 16,
+                        chroma_width: b.chroma_stride,
+                        chroma_height: b.height_mbs * b.chroma_mb_height,
+                        chroma_mv_y_offset,
+                        depth: sps.depth_luma as u32,
+                    }
+                }
+                (SlotPic::Fields { top, bottom }, refs::Parity::Frame) => {
+                    let t = top
+                        .as_deref()
+                        .or(bottom.as_deref())
+                        .expect("non-empty field slot");
+                    let b = bottom.as_deref().unwrap_or(t);
+                    mc::RefPic {
+                        planes: mc::Planes::FieldPair { top: t, bottom: b },
+                        view: mc::FieldView::Frame,
+                        stride: t.stride,
+                        chroma_stride: t.chroma_stride,
+                        width: t.stride,
+                        height: t.height_mbs * 32,
+                        chroma_width: t.chroma_stride,
+                        chroma_height: t.height_mbs * t.chroma_mb_height * 2,
+                        chroma_mv_y_offset,
+                        depth: sps.depth_luma as u32,
+                    }
+                }
+            }
+        }
+        let field_pic = pic.header.flags.field_pic_flag() != 0;
+        let is_mbaff = sps.mbaff && !field_pic;
+        // Clause 8.2.4.2.5: for MBAFF field MBs, expand each frame list entry into
+        // `[same_parity, opposite_parity]` for top (0) and bottom (1) field MBs.
+        let expand_mbaff_fields = |lists: &[Vec<refs::RefEntry>]| -> Vec<[Vec<refs::RefEntry>; 2]> {
+            lists
+                .iter()
+                .map(|list| {
+                    if !is_mbaff || list.is_empty() {
+                        return [Vec::new(), Vec::new()];
+                    }
+                    std::array::from_fn(|bottom| {
+                        let same = refs::Parity::from_bottom(bottom == 1);
+                        let opp = refs::Parity::from_bottom(bottom == 0);
+                        let mut out = Vec::with_capacity(list.len() * 2);
+                        for &e in list {
+                            out.push(refs::RefEntry {
+                                meta_idx: e.meta_idx,
+                                parity: same,
+                            });
+                            out.push(refs::RefEntry {
+                                meta_idx: e.meta_idx,
+                                parity: opp,
+                            });
+                        }
+                        out
+                    })
+                })
+                .collect()
+        };
+        let field_lists0 = expand_mbaff_fields(&lists0);
+        let field_lists1 = expand_mbaff_fields(&lists1);
+        let mut ref_pic_table: Vec<Option<mc::RefPic<'_>>> =
+            (0..refs.len() * 9).map(|_| None).collect();
+        let ref_key = |idx: usize, mb_p: refs::Parity, tgt_p: refs::Parity| {
+            (idx * 3 + mb_p as usize) * 3 + tgt_p as usize
+        };
+        let mut ensure_ref = |entry: refs::RefEntry, mb_p: refs::Parity| {
+            let k = ref_key(entry.meta_idx as usize, mb_p, entry.parity);
+            if ref_pic_table[k].is_none() {
+                ref_pic_table[k] = Some(make_ref_pic(
+                    sps,
+                    mb_p,
+                    &refs[entry.meta_idx as usize],
+                    entry.parity,
+                ));
+            }
+        };
+        for list in lists0.iter().chain(lists1.iter()) {
+            for &entry in list {
+                ensure_ref(entry, curr_parity);
+            }
+        }
+        if is_mbaff {
+            for pair in field_lists0.iter().chain(field_lists1.iter()) {
+                for (bottom, list) in pair.iter().enumerate() {
+                    let mb_p = refs::Parity::from_bottom(bottom == 1);
+                    for &entry in list {
+                        ensure_ref(entry, mb_p);
+                    }
+                }
+            }
+        }
+        let resolve_list = |entries: &[refs::RefEntry], mb_p: refs::Parity| -> Vec<inter::ResolvedRef<'_>> {
+            entries
+                .iter()
+                .map(|&entry| {
+                    let idx = entry.meta_idx as usize;
+                    let m = &meta[idx];
+                    let pic = ref_pic_table[ref_key(idx, mb_p, entry.parity)]
+                        .as_ref()
+                        .expect("ref pic populated");
+                    inter::ResolvedRef {
+                        poc: entry_poc(m, entry.parity),
+                        long: m.is_long(entry.parity).is_some(),
+                        slot: m.slot,
+                        parity: entry.parity,
+                        pic,
+                    }
+                })
+                .collect()
+        };
+        let resolved_l0: Vec<Vec<inter::ResolvedRef<'_>>> =
+            lists0.iter().map(|l| resolve_list(l, curr_parity)).collect();
+        let resolved_l1: Vec<Vec<inter::ResolvedRef<'_>>> =
+            lists1.iter().map(|l| resolve_list(l, curr_parity)).collect();
+        let resolved_fl0: Vec<[Vec<inter::ResolvedRef<'_>>; 2]> = field_lists0
             .iter()
-            .map(|decoded| mc::RefPic {
-                planes: mc::Planes::Banded(decoded),
-                stride: decoded.stride,
-                chroma_stride: decoded.chroma_stride,
-                width: decoded.stride,
-                height: decoded.height_mbs * 16,
-                chroma_width: decoded.chroma_stride,
-                chroma_height: chroma_rows,
-                depth: sps.depth_luma as u32,
+            .map(|p| {
+                [
+                    resolve_list(&p[0], refs::Parity::Top),
+                    resolve_list(&p[1], refs::Parity::Bottom),
+                ]
             })
             .collect();
-        let colocateds: Vec<Option<inter::Colocated>> = colocated
+        let resolved_fl1: Vec<[Vec<inter::ResolvedRef<'_>>; 2]> = field_lists1
+            .iter()
+            .map(|p| {
+                [
+                    resolve_list(&p[0], refs::Parity::Top),
+                    resolve_list(&p[1], refs::Parity::Bottom),
+                ]
+            })
+            .collect();
+        let colocateds: Vec<Option<inter::Colocated<'_>>> = colocated
             .iter()
             .map(|c| {
-                c.map(|(entry, long_term)| inter::Colocated {
-                    source: inter::ColSource::Banded(&refs[entry]),
-                    lists: &refs[entry].lists,
-                    long_term,
+                c.as_ref().map(|info| {
+                    let field_source = info.field_decoded.as_ref().map(|[t, b]| {
+                        [inter::ColSource::Banded(t), inter::ColSource::Banded(b)]
+                    });
+                    let field_lists = info.field_decoded.as_ref().map(|[t, b]| {
+                        [
+                            [t.lists[0].as_slice(), t.lists[1].as_slice()],
+                            [b.lists[0].as_slice(), b.lists[1].as_slice()],
+                        ]
+                    });
+                    inter::Colocated {
+                        source: inter::ColSource::Banded(&info.decoded),
+                        field_source,
+                        lists: [&info.decoded.lists[0], &info.decoded.lists[1]],
+                        field_lists,
+                        field_pic: info.decoded.coded_as_field,
+                        mbaff: info.decoded.mbaff,
+                        long_term: info.long_term,
+                        field_long: info.field_long,
+                        poc: info.poc,
+                        field_poc: info.field_poc,
+                    }
                 })
             })
             .collect();
@@ -846,7 +1275,6 @@ impl Job {
             luma: [[(1, 0); 32]; 2],
             chroma: [[[(1, 0); 2]; 32]; 2],
         };
-        let curr_poc = pic.header.PicOrderCnt[0];
         let mut ctxs = Vec::with_capacity(pic.slices.len());
         for (index, slice) in pic.slices.iter().enumerate() {
             if slice.kind % 5 == 2 {
@@ -857,16 +1285,19 @@ impl Job {
                 sps,
                 pps,
                 slice,
-                refs: &ref_pics,
-                meta: &meta,
-                list0: &lists0[index],
-                list1: &lists1[index],
+                list0: &resolved_l0[index],
+                list1: &resolved_l1[index],
+                field_list0: [&resolved_fl0[index][0], &resolved_fl0[index][1]],
+                field_list1: [&resolved_fl1[index][0], &resolved_fl1[index][1]],
                 col: colocateds[index].as_ref(),
                 poc: curr_poc,
+                field_poc: pic.header.PicOrderCnt,
+                curr_parity,
                 use_weight: use_weights[index],
                 weights: slice.weights.as_deref().unwrap_or(&default_weights),
                 weight_mode: inter::WeightMode::Default,
                 implicit: Vec::new(),
+                implicit_field: [Vec::new(), Vec::new()],
             }));
             if let Some(Some(ctx)) = ctxs.last_mut() {
                 ctx.resolve_weights();
@@ -882,13 +1313,25 @@ impl Job {
             if cancel.load(Ordering::Relaxed) {
                 return Err(invalid("picture decode cancelled"));
             }
-            if row >= 1 {
-                deblock::deblock_row(frame, row - 1, offsets);
-            }
-            if row >= 2 && out.wants_rows() {
-                // Catches up on the rows skipped while nothing waited.
-                for r in out.published.load(Ordering::Relaxed)..=row - 2 {
-                    out.publish(r, band_of(frame, r, out.is_u8));
+            if is_mbaff {
+                if row >= 1 {
+                    deblock::deblock_pair_row(frame, row - 1, offsets);
+                }
+                if row >= 2 && out.wants_rows() {
+                    let end = 2 * (row - 2) + 1;
+                    for r in out.published.load(Ordering::Relaxed)..=end {
+                        out.publish(r, band_of(frame, r, out.is_u8));
+                    }
+                }
+            } else {
+                if row >= 1 {
+                    deblock::deblock_row(frame, row - 1, offsets);
+                }
+                if row >= 2 && out.wants_rows() {
+                    // Catches up on the rows skipped while nothing waited.
+                    for r in out.published.load(Ordering::Relaxed)..=row - 2 {
+                        out.publish(r, band_of(frame, r, out.is_u8));
+                    }
                 }
             }
             Ok(())
@@ -915,9 +1358,14 @@ impl Job {
         ) {
             let _ = out.block_qp.set(Arc::new(map));
         }
-        deblock::deblock_row(&mut frame, rows - 1, offsets);
+        if is_mbaff {
+            deblock::deblock_pair_row(&mut frame, rows / 2 - 1, offsets);
+        } else {
+            deblock::deblock_row(&mut frame, rows - 1, offsets);
+        }
         if out.published.load(Ordering::Relaxed) == 0 {
             let mb_slice = frame.mb.iter().map(|m| m.slice as u16).collect();
+            let mb_field = frame.mb.iter().map(|m| m.field_mb).collect();
             planes.put_mb(frame.mb);
             planes.put_mvd(frame.mvd);
             let whole_planes = if out.is_u8 {
@@ -931,6 +1379,7 @@ impl Job {
                 planes: whole_planes,
                 motion: frame.motion,
                 mb_slice,
+                mb_field,
             });
         } else {
             for row in out.published.load(Ordering::Relaxed)..rows {
@@ -948,7 +1397,7 @@ impl Job {
 /// Reconstructs one picture on the calling thread.
 #[cfg(test)]
 fn decode_one(
-    slots: &HashMap<u8, (Arc<Sps>, Arc<Decoded>)>,
+    slots: &HashMap<u8, (Arc<Sps>, SlotPic)>,
     sps: &Sps,
     pps: &Pps,
     pic: &ParserPicture,
@@ -1003,19 +1452,25 @@ fn metadata_of(sps: &Sps, hdr: rpv_core::hdr::HdrState) -> rpv_core::VideoMetada
     )
 }
 
-/// Crops the padded planes into tightly packed `VideoFrame` planes. Above
-/// 8 bit each sample packs into little-endian bytes, the exact byte
-/// sequence `framemd5 -pix_fmt yuv420p10le` hashes.
-fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
+/// Crops the padded planes of a DPB slot into tightly packed `VideoFrame`
+/// planes, interleaving top/bottom rows for field-coded pairs. Above 8 bit
+/// each sample packs into little-endian bytes, the exact byte sequence
+/// `framemd5 -pix_fmt yuv420p10le` hashes.
+fn crop_slot(slot: &SlotPic, sps: &Sps, pts: i64) -> VideoFrame {
     let (w, h) = (sps.width as usize, sps.height as usize);
     let (sx, sy) = chroma_subsampling(sps);
     let (sx, sy) = (sx as usize, sy as usize);
     let (cw, ch) = (w.div_ceil(sx), h.div_ceil(sy));
     let bytes = (sps.depth_luma as usize).div_ceil(8);
     // frame_cropping offsets the output region on every side in units of
-    // CropUnitX/CropUnitY, the chroma subsampling of frames (clause 7.4.2.1.1).
-    let (luma_x, luma_y) = (sx * sps.crop[0] as usize, sy * sps.crop[2] as usize);
-    let (chroma_x, chroma_y) = (sps.crop[0] as usize, sps.crop[2] as usize);
+    // CropUnitX/CropUnitY (clause 7.4.2.1.1): vertical unit doubles when
+    // `frame_mbs_only_flag == 0`.
+    let field_mul = if sps.frame_only { 1 } else { 2 };
+    let (luma_x, luma_y) = (
+        sx * sps.crop[0] as usize,
+        sy * field_mul * sps.crop[2] as usize,
+    );
+    let (chroma_x, chroma_y) = (sps.crop[0] as usize, field_mul * sps.crop[2] as usize);
     let mut planes = Vec::with_capacity(3);
     for (p, width, height, off_x, off_y) in [
         (0, w, h, luma_x, luma_y),
@@ -1023,6 +1478,96 @@ fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
         (2, cw, ch, chroma_x, chroma_y),
     ] {
         // Filled by extension: zeroing first would write every byte twice.
+        let mut data = Vec::with_capacity(width * height * bytes);
+        for row in 0..height {
+            let y = off_y + row;
+            let sample_row = match slot {
+                SlotPic::Frame(decoded) => decoded.row(p, y),
+                SlotPic::Fields { top, bottom } => {
+                    let t = top
+                        .as_deref()
+                        .or(bottom.as_deref())
+                        .expect("non-empty field slot");
+                    let b = bottom
+                        .as_deref()
+                        .or(top.as_deref())
+                        .expect("non-empty field slot");
+                    if y & 1 == 0 {
+                        t.row(p, y >> 1)
+                    } else {
+                        b.row(p, y >> 1)
+                    }
+                }
+            };
+            match sample_row {
+                mc::SampleSlice::U8(src) => {
+                    let src = &src[off_x..off_x + width];
+                    if bytes == 1 {
+                        data.extend_from_slice(src);
+                    } else {
+                        for &s in src {
+                            data.extend_from_slice(&u16::from(s).to_le_bytes());
+                        }
+                    }
+                }
+                mc::SampleSlice::U16(src) => {
+                    let src = &src[off_x..off_x + width];
+                    rpv_core::simd::append_packed_row(src, &mut data, bytes);
+                }
+            }
+        }
+        planes.push(Plane {
+            stride: width * bytes,
+            data,
+        });
+    }
+    let metadata = slot.primary().metadata;
+    let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
+        pts,
+        width: sps.width,
+        height: sps.height,
+        format: match (sps.chroma, bytes) {
+            (2, 1) => PixelFormat::Yuv422p,
+            (2, _) => PixelFormat::Yuv422p10,
+            (3, 1) => PixelFormat::Yuv444p,
+            (3, _) => PixelFormat::Yuv444p10,
+            (_, 1) => PixelFormat::Yuv420p,
+            _ => PixelFormat::Yuv420p10,
+        },
+        color: color_info(sps),
+        planes,
+    })
+    .with_metadata(metadata);
+    if let SlotPic::Frame(decoded) = slot
+        && let Some(map) = decoded
+            .block_qp
+            .get()
+            .and_then(|m| m.crop_luma(luma_x, luma_y, w, h))
+    {
+        vf.set_block_qp(Some(Arc::new(map)));
+    }
+    vf
+}
+
+#[cfg(test)]
+fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
+    let (w, h) = (sps.width as usize, sps.height as usize);
+    let (sx, sy) = chroma_subsampling(sps);
+    let (sx, sy) = (sx as usize, sy as usize);
+    let (cw, ch) = (w.div_ceil(sx), h.div_ceil(sy));
+    let bytes = (sps.depth_luma as usize).div_ceil(8);
+    let field_mul = if sps.frame_only { 1 } else { 2 };
+    let (luma_x, luma_y) = (
+        sx * sps.crop[0] as usize,
+        sy * field_mul * sps.crop[2] as usize,
+    );
+    let (chroma_x, chroma_y) = (sps.crop[0] as usize, field_mul * sps.crop[2] as usize);
+    let mut planes = Vec::with_capacity(3);
+    for (p, width, height, off_x, off_y) in [
+        (0, w, h, luma_x, luma_y),
+        (1, cw, ch, chroma_x, chroma_y),
+        (2, cw, ch, chroma_x, chroma_y),
+    ] {
         let mut data = Vec::with_capacity(width * height * bytes);
         for row in 0..height {
             match decoded.row(p, off_y + row) {
@@ -1073,7 +1618,7 @@ fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
     vf
 }
 
-type HeldPicture = (Arc<Sps>, Arc<Decoded>, i64);
+type HeldPicture = (Arc<Sps>, SlotPic, i64);
 
 enum QueuedFrame {
     Ready(VideoFrame),
@@ -1094,8 +1639,8 @@ impl QueuedFrame {
     fn materialize(self) -> VideoFrame {
         match self {
             Self::Ready(frame) => frame,
-            Self::Pending((sps, decoded, pts)) | Self::Held((sps, decoded, pts)) => {
-                crop(&decoded, &sps, pts)
+            Self::Pending((sps, slot, pts)) | Self::Held((sps, slot, pts)) => {
+                crop_slot(&slot, &sps, pts)
             }
         }
     }
@@ -1164,9 +1709,13 @@ impl SeekResume {
     }
 }
 
-/// Display order of a frame picture, as FFmpeg orders it.
+/// Display order of a frame or field picture, as FFmpeg orders it.
 fn picture_order(pic: &ParserPicture) -> i32 {
-    pic.header.PicOrderCnt[0].min(pic.header.PicOrderCnt[1])
+    if pic.header.flags.field_pic_flag() != 0 {
+        pic.header.PicOrderCnt[usize::from(pic.header.flags.bottom_field_flag() != 0)]
+    } else {
+        pic.header.PicOrderCnt[0].min(pic.header.PicOrderCnt[1])
+    }
 }
 
 /// The decoder state before a batch, restored when one of the batch's
@@ -1175,7 +1724,7 @@ struct Snapshot {
     parser: Parser,
     sps: BTreeMap<u8, Arc<Sps>>,
     pps: BTreeMap<u8, Arc<Pps>>,
-    slots: HashMap<u8, (Arc<Sps>, Arc<Decoded>)>,
+    slots: HashMap<u8, (Arc<Sps>, SlotPic)>,
     checkpoint: Vec<HeldPicture>,
     unoutput: HashSet<u8>,
     recovering: bool,
@@ -1223,7 +1772,7 @@ pub struct Decoder {
     sps: BTreeMap<u8, Arc<Sps>>,
     pps: BTreeMap<u8, Arc<Pps>>,
     /// Decoded pictures per DPB slot, with the SPS needed to crop them.
-    slots: HashMap<u8, (Arc<Sps>, Arc<Decoded>)>,
+    slots: HashMap<u8, (Arc<Sps>, SlotPic)>,
     frames: VecDeque<Queued>,
     checkpoint: Vec<HeldPicture>,
     unoutput: HashSet<u8>,
@@ -1505,12 +2054,16 @@ impl Decoder {
         let retained = self
             .slots
             .values()
-            .map(|(_, d)| d)
-            .chain(self.checkpoint.iter().map(|(_, d, _)| d))
-            .chain(self.frames.iter().filter_map(|f| match &f.frame {
-                QueuedFrame::Held((_, d, _)) => Some(d),
-                _ => None,
-            }));
+            .flat_map(|(_, s)| s.decoded_parts().into_iter().flatten())
+            .chain(
+                self.checkpoint
+                    .iter()
+                    .flat_map(|(_, s, _)| s.decoded_parts().into_iter().flatten()),
+            )
+            .chain(self.frames.iter().flat_map(|f| match &f.frame {
+                QueuedFrame::Held((_, s, _)) => s.decoded_parts(),
+                _ => [None, None],
+            }).flatten());
         retained
             .filter(|d| seen.insert(Arc::as_ptr(d)))
             .map(|d| d.storage_bytes())
@@ -1526,22 +2079,37 @@ impl Decoder {
         let mut seen: HashSet<*const Decoded> = self
             .slots
             .values()
-            .map(|(_, d)| Arc::as_ptr(d))
-            .chain(self.checkpoint.iter().map(|(_, d, _)| Arc::as_ptr(d)))
-            .chain(self.frames.iter().filter_map(|f| match &f.frame {
-                QueuedFrame::Held((_, d, _)) => Some(Arc::as_ptr(d)),
-                _ => None,
-            }))
+            .flat_map(|(_, s)| s.decoded_parts().into_iter().flatten())
+            .chain(
+                self.checkpoint
+                    .iter()
+                    .flat_map(|(_, s, _)| s.decoded_parts().into_iter().flatten()),
+            )
+            .chain(self.frames.iter().flat_map(|f| match &f.frame {
+                QueuedFrame::Held((_, s, _)) => s.decoded_parts(),
+                _ => [None, None],
+            }).flatten())
+            .map(Arc::as_ptr)
             .collect();
-        let pending = self.frames.iter().filter_map(|f| match &f.frame {
-            QueuedFrame::Pending((_, d, _)) => Some(d),
-            _ => None,
-        });
+        let pending = self.frames.iter().flat_map(|f| match &f.frame {
+            QueuedFrame::Pending((_, s, _)) => s.decoded_parts(),
+            _ => [None, None],
+        }).flatten();
         let batches = self.batches.iter().flat_map(|b| {
             b.pictures
                 .iter()
-                .chain(b.snapshot.slots.values().map(|(_, d)| d))
-                .chain(b.snapshot.checkpoint.iter().map(|(_, d, _)| d))
+                .chain(
+                    b.snapshot
+                        .slots
+                        .values()
+                        .flat_map(|(_, s)| s.decoded_parts().into_iter().flatten()),
+                )
+                .chain(
+                    b.snapshot
+                        .checkpoint
+                        .iter()
+                        .flat_map(|(_, s, _)| s.decoded_parts().into_iter().flatten()),
+                )
         });
         let retained: usize = pending
             .chain(batches)
@@ -1573,10 +2141,10 @@ impl Decoder {
             self.batches.pop_front();
         }
         for queued in &mut self.frames {
-            if let QueuedFrame::Pending((sps, decoded, pts)) = &queued.frame
-                && decoded.complete()
+            if let QueuedFrame::Pending((sps, slot, pts)) = &queued.frame
+                && slot.complete()
             {
-                queued.frame = QueuedFrame::Ready(crop(decoded, sps, *pts));
+                queued.frame = QueuedFrame::Ready(crop_slot(slot, sps, *pts));
             }
         }
     }
@@ -1586,6 +2154,9 @@ impl Decoder {
     /// decoded either (it becomes a gray gap filler), as it may reference
     /// pictures from before the seek point.
     fn seek_filter(&mut self, pic: &mut ParserPicture) -> bool {
+        if pic.header.flags.complementary_field_pair() != 0 {
+            return self.suppressed.contains(&pic.slot);
+        }
         let Some(resume) = &mut self.seek_resume else {
             return false;
         };
@@ -1700,7 +2271,19 @@ impl Decoder {
                         return Err(unsupported("packet reconstruction work budget exceeded"));
                     }
                     work += bytes;
-                    if self.slots.contains_key(&pic.slot) {
+                    let is_complementary = pic.header.flags.complementary_field_pair() != 0;
+                    let field_pic = pic.header.flags.field_pic_flag() != 0;
+                    let bottom = pic.header.flags.bottom_field_flag() != 0;
+                    if is_complementary {
+                        let valid_slot = matches!(
+                            self.slots.get(&pic.slot),
+                            Some((_, SlotPic::Fields { top, bottom: bot }))
+                                if if bottom { bot.is_none() } else { top.is_none() }
+                        );
+                        if !valid_slot {
+                            return Err(invalid("complementary field without matching first field"));
+                        }
+                    } else if self.slots.contains_key(&pic.slot) {
                         return Err(invalid("slot reused before it was freed"));
                     }
                     if bytes > MAX_RECONSTRUCTION_BYTES.saturating_sub(self.reconstruction_bytes())
@@ -1716,7 +2299,7 @@ impl Decoder {
                     {
                         self.make_room();
                     }
-                    if !pic.missing {
+                    if !pic.missing && !is_complementary {
                         let pending_bytes: usize = self
                             .unoutput
                             .iter()
@@ -1753,16 +2336,54 @@ impl Decoder {
                             job.run()?;
                         }
                     }
-                    if suppress {
-                        self.suppressed.insert(slot);
-                    } else {
-                        self.suppressed.remove(&slot);
-                        if !missing {
-                            self.unoutput.insert(slot);
+                    if !is_complementary {
+                        if suppress {
+                            self.suppressed.insert(slot);
+                        } else {
+                            self.suppressed.remove(&slot);
+                            if !missing {
+                                self.unoutput.insert(slot);
+                            }
                         }
                     }
-                    if self.slots.insert(slot, (sps, decoded)).is_some() {
-                        return Err(invalid("slot reused before it was freed"));
+                    if is_complementary {
+                        let (_, existing) = self.slots.get(&slot).expect("validated slot");
+                        let merged = match existing {
+                            SlotPic::Fields { top, bottom: bot } => {
+                                if bottom {
+                                    SlotPic::Fields {
+                                        top: top.clone(),
+                                        bottom: Some(decoded),
+                                    }
+                                } else {
+                                    SlotPic::Fields {
+                                        top: Some(decoded),
+                                        bottom: bot.clone(),
+                                    }
+                                }
+                            }
+                            SlotPic::Frame(_) => unreachable!("validated field slot"),
+                        };
+                        self.slots.insert(slot, (sps, merged));
+                    } else {
+                        let entry = if field_pic {
+                            if bottom {
+                                SlotPic::Fields {
+                                    top: None,
+                                    bottom: Some(decoded),
+                                }
+                            } else {
+                                SlotPic::Fields {
+                                    top: Some(decoded),
+                                    bottom: None,
+                                }
+                            }
+                        } else {
+                            SlotPic::Frame(decoded)
+                        };
+                        if self.slots.insert(slot, (sps, entry)).is_some() {
+                            return Err(invalid("slot reused before it was freed"));
+                        }
                     }
                 }
                 Event::Output { slot, .. } if self.suppressed.remove(&slot) => {}
@@ -1770,7 +2391,7 @@ impl Decoder {
                     // The picture stays in the DPB: with output reordering
                     // it can be output while it is still a reference for
                     // later pictures, so only Free releases it.
-                    let (sps, decoded) = self
+                    let (sps, slot_pic) = self
                         .slots
                         .get(&slot)
                         .ok_or_else(|| invalid("output of an unknown slot"))?;
@@ -1784,10 +2405,10 @@ impl Decoder {
                     // A frame before a seek target is converted only if it
                     // is received: a later frame may replace it unseen.
                     let early = self.seek_target.is_some_and(|target| pts < target);
-                    let frame = if decoded.complete() && !early {
-                        QueuedFrame::Ready(crop(decoded, sps, pts))
+                    let frame = if slot_pic.complete() && !early {
+                        QueuedFrame::Ready(crop_slot(slot_pic, sps, pts))
                     } else {
-                        QueuedFrame::Pending((sps.clone(), decoded.clone(), pts))
+                        QueuedFrame::Pending((sps.clone(), slot_pic.clone(), pts))
                     };
                     self.frames.push_back(Queued {
                         batch: self.seq,
@@ -2293,6 +2914,7 @@ pub(crate) mod tests {
             offsets: Vec::new(),
             slot: 0,
             references: Vec::new(),
+            field_refs: Vec::new(),
             pts: 0,
             missing: false,
             keyframe: false,
@@ -2897,17 +3519,33 @@ pub(crate) mod tests {
         let live: usize = dec
             .slots
             .values()
-            .map(|(_, d)| d)
-            .chain(dec.checkpoint.iter().map(|(_, d, _)| d))
-            .chain(dec.frames.iter().filter_map(|f| match &f.frame {
-                QueuedFrame::Held((_, d, _)) | QueuedFrame::Pending((_, d, _)) => Some(d),
-                QueuedFrame::Ready(_) => None,
-            }))
+            .flat_map(|(_, s)| s.decoded_parts().into_iter().flatten())
+            .chain(
+                dec.checkpoint
+                    .iter()
+                    .flat_map(|(_, s, _)| s.decoded_parts().into_iter().flatten()),
+            )
+            .chain(dec.frames.iter().flat_map(|f| match &f.frame {
+                QueuedFrame::Held((_, s, _)) | QueuedFrame::Pending((_, s, _)) => {
+                    s.decoded_parts()
+                }
+                QueuedFrame::Ready(_) => [None, None],
+            }).flatten())
             .chain(dec.batches.iter().flat_map(|b| {
                 b.pictures
                     .iter()
-                    .chain(b.snapshot.slots.values().map(|(_, d)| d))
-                    .chain(b.snapshot.checkpoint.iter().map(|(_, d, _)| d))
+                    .chain(
+                        b.snapshot
+                            .slots
+                            .values()
+                            .flat_map(|(_, s)| s.decoded_parts().into_iter().flatten()),
+                    )
+                    .chain(
+                        b.snapshot
+                            .checkpoint
+                            .iter()
+                            .flat_map(|(_, s, _)| s.decoded_parts().into_iter().flatten()),
+                    )
             }))
             .filter(|d| seen.insert(Arc::as_ptr(d)))
             .map(|d| d.storage_bytes())
@@ -3142,7 +3780,8 @@ pub(crate) mod tests {
         let mut pic = test_picture();
         pic.missing = true;
         let pixels = decode_one(&HashMap::new(), &sps, &test_pps(), &pic).unwrap();
-        dec.slots.insert(0, (Arc::new(sps), Arc::new(pixels)));
+        dec.slots
+            .insert(0, (Arc::new(sps), SlotPic::Frame(Arc::new(pixels))));
         for pts in 0..64 {
             dec.handle(vec![Event::Output { slot: 0, pts }]).unwrap();
         }
@@ -3175,7 +3814,10 @@ pub(crate) mod tests {
         missing.missing = true;
         let decoded = decode_one(&HashMap::new(), &old, &test_pps(), &missing).unwrap();
         let mut slots = HashMap::new();
-        slots.insert(0, (Arc::new(old.clone()), Arc::new(decoded)));
+        slots.insert(
+            0,
+            (Arc::new(old.clone()), SlotPic::Frame(Arc::new(decoded))),
+        );
         let mut current = old;
         current.width_mbs *= 2;
         current.width *= 2;
@@ -3226,10 +3868,12 @@ pub(crate) mod tests {
         sps12.depth_luma = 12;
         sps12.depth_chroma = 12;
         assert!(check_scope(&sps12, &pps, &pic).is_err());
-        // Field pictures are out of scope.
+        // PAFF field pictures and MBAFF frame/field macroblock pairs are in scope.
         let mut field = sps.clone();
         field.frame_only = false;
-        assert!(check_scope(&field, &pps, &pic).is_err());
+        assert!(check_scope(&field, &pps, &pic).is_ok());
+        field.mbaff = true;
+        assert!(check_scope(&field, &pps, &pic).is_ok());
         // 4:2:2 shares the 8/10-bit reconstruction paths.
         let mut c422 = sps.clone();
         c422.chroma = 2;
@@ -3322,7 +3966,13 @@ pub(crate) mod tests {
         let cr: Vec<u16> = chroma.iter().map(|v| v ^ 0x155).collect();
         let banded = Decoded::from_planes(&s, &luma, &chroma, &cr);
         let pool = Arc::new(picture::PlanePool::default());
-        let mut whole = Decoded::new(&s, metadata_of(&s, Default::default()), Vec::new());
+        let mut whole = Decoded::new(
+            &s,
+            metadata_of(&s, Default::default()),
+            false,
+            false,
+            [Vec::new(), Vec::new()],
+        );
         whole.pool = Some(pool.clone());
         let whole = Arc::new(whole);
         let mbs = banded.width_mbs * banded.height_mbs;
@@ -3338,6 +3988,7 @@ pub(crate) mod tests {
             planes: WholePlanes::U16([luma.clone(), chroma.clone(), cr.clone()]),
             motion: vec![picture::Motion::default(); mbs * 16],
             mb_slice: vec![0; mbs],
+            mb_field: vec![false; mbs],
         });
         waiter.join().unwrap().unwrap();
         assert!(whole.complete());
@@ -3450,12 +4101,14 @@ pub(crate) mod tests {
                     let decoded = Decoded::from_planes(&s, &luma, &cb, &cr);
                     let pic = mc::RefPic {
                         planes: mc::Planes::Banded(&decoded),
+                        view: mc::FieldView::Frame,
                         stride: w,
                         chroma_stride: cw,
                         width: w,
                         height: h,
                         chroma_width: cw,
                         chroma_height: ch,
+                        chroma_mv_y_offset: 0,
                         depth: u32::from(depth),
                     };
                     for _ in 0..400 {
@@ -3819,5 +4472,43 @@ pub(crate) mod tests {
                 assert!(got == clean, "{name}: split batch rollback leaked");
             }
         }
+    }
+
+    #[test]
+    fn crop_slot_doubles_vertical_crop_unit_and_interleaves_fields() {
+        let mut s = test_sps();
+        s.frame_only = false;
+        s.width_mbs = 1;
+        s.height_map_units = 1;
+        // Crop 1 unit on top => CropUnitY = SubHeightC(2) * 2 = 4 luma rows, 2 chroma rows.
+        s.crop = [0, 0, 1, 0];
+        s.width = 16;
+        s.height = 32 - 4;
+        let (w, fh) = (16usize, 16usize);
+        let top_luma: Vec<u16> = (0..w * fh).map(|i| (i / w) as u16 * 2).collect();
+        let bot_luma: Vec<u16> = (0..w * fh).map(|i| (i / w) as u16 * 2 + 1).collect();
+        let top_c: Vec<u16> = (0..(w / 2) * (fh / 2))
+            .map(|i| (i / (w / 2)) as u16 * 2)
+            .collect();
+        let bot_c: Vec<u16> = (0..(w / 2) * (fh / 2))
+            .map(|i| (i / (w / 2)) as u16 * 2 + 1)
+            .collect();
+        let mut fs = s.clone();
+        fs.frame_only = true;
+        let top = Arc::new(Decoded::from_planes(&fs, &top_luma, &top_c, &top_c));
+        let bot = Arc::new(Decoded::from_planes(&fs, &bot_luma, &bot_c, &bot_c));
+        let frame = crop_slot(
+            &SlotPic::Fields {
+                top: Some(top),
+                bottom: Some(bot),
+            },
+            &s,
+            0,
+        );
+        assert_eq!(frame.height, 28);
+        assert_eq!(frame.planes[0].data[0], 4);
+        assert_eq!(frame.planes[0].data[w], 5);
+        assert_eq!(frame.planes[1].data[0], 2);
+        assert_eq!(frame.planes[1].data[w / 2], 3);
     }
 }

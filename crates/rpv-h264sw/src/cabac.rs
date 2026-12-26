@@ -419,8 +419,14 @@ impl BlockCat {
     const SIG: [usize; 14] = [
         105, 120, 134, 149, 152, 402, 484, 499, 513, 660, 528, 543, 557, 718,
     ];
+    const SIG_FIELD: [usize; 14] = [
+        277, 292, 306, 321, 324, 436, 776, 791, 805, 675, 820, 835, 849, 733,
+    ];
     const LAST: [usize; 14] = [
         166, 181, 195, 210, 213, 417, 572, 587, 601, 690, 616, 631, 645, 748,
+    ];
+    const LAST_FIELD: [usize; 14] = [
+        338, 353, 367, 382, 385, 451, 864, 879, 893, 699, 908, 923, 937, 757,
     ];
     const ABS: [usize; 14] = [
         227, 237, 247, 257, 266, 426, 952, 962, 972, 708, 982, 992, 1002, 766,
@@ -455,11 +461,23 @@ impl BlockCat {
 }
 
 /// ctxIdxInc of `significant_coeff_flag` per scan position of an 8x8
-/// luma block, progressive (the field variant stays out of scope).
+/// luma block, progressive.
 const SIG8: [usize; 63] = [
     0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
     7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
     13, 11, 14, 10, 12,
+];
+
+/// ctxIdxInc of `significant_coeff_flag` per scan position of an 8x8
+/// luma block, field coded (Table 9-43).
+const SIG8_FIELD: [usize; 63] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5, 6, 9, 10, 10,
+    8, 11, 12, 11, 9, 9, 10, 10,
+    8, 11, 12, 11, 9, 9, 10, 10,
+    8, 11, 12, 11, 9, 9, 10, 10,
+    8, 13, 13, 9, 9, 10, 10,
+    8, 13, 13, 9, 9, 10, 10,
+    14, 14, 14, 14, 14,
 ];
 
 /// ctxIdxInc of `last_significant_coeff_flag` per scan position.
@@ -543,11 +561,7 @@ impl<'a> Cabac<'a> {
     /// The macroblocks to the left and above, available for a context
     /// derivation when inside the picture and in this slice.
     fn neighbours(&self, pic: &Picture, mb: usize) -> (Option<usize>, Option<usize>) {
-        let same = |pic: &Picture, n: usize| pic.mb[n].slice == self.slice_idx;
-        let left = (!mb.is_multiple_of(pic.width_mbs) && same(pic, mb - 1)).then(|| mb - 1);
-        let top =
-            (mb >= pic.width_mbs && same(pic, mb - pic.width_mbs)).then(|| mb - pic.width_mbs);
-        (left, top)
+        pic.mb_neighbours(mb, self.slice_idx)
     }
 
     /// `mb_type` of an intra macroblock of an I, P or B slice
@@ -597,27 +611,22 @@ impl<'a> Cabac<'a> {
 
     /// The ctxIdxInc of `ref_idx_lX`: whether the 4x4 block at (x, y)
     /// references a picture other than index zero, direct blocks
-    /// excluded (clause 9.3.3.1.2).
+    /// excluded (clause 9.3.3.1.2, eq. 9-12).
     fn ref_nb(&self, pic: &Picture, mb: usize, x: i32, y: i32, list: usize) -> usize {
-        let width_mbs = pic.width_mbs as i32;
-        let (tx, ty) = (
-            (mb as i32 % width_mbs) + (x >> 4),
-            (mb as i32 / width_mbs) + (y >> 4),
-        );
-        if tx < 0 || tx >= width_mbs || ty < 0 || ty >= pic.height_mbs as i32 {
+        let Some((target, tx, ty)) = pic.neighbour_block(mb, x, y, 16, 16) else {
             return 0;
-        }
-        let target = (ty * width_mbs + tx) as usize;
+        };
         if pic.mb[target].slice != self.slice_idx {
             return 0;
         }
-        let m = &pic.motion[target * 16 + luma_block_idx((x & 15) as usize, (y & 15) as usize)];
-        usize::from(m.written && m.pred[list] && !m.direct && m.refidx[list] > 0)
+        let m = &pic.motion[target * 16 + luma_block_idx(tx, ty)];
+        let limit = u8::from(pic.mbaff && !pic.mb[mb].field_mb && pic.mb[target].field_mb);
+        usize::from(m.written && m.pred[list] && !m.direct && m.refidx[list] > limit)
     }
 
     /// The ctxIdxInc of `mvd_lX` for one component: the summed decoded
     /// magnitudes of the 4x4 blocks to the left and above (clause
-    /// 9.3.3.1.2), zero for unavailable neighbours.
+    /// 9.3.3.1.2, eq. 9-13), zero for unavailable neighbours.
     fn mvd_neighbour(
         &self,
         pic: &Picture,
@@ -627,20 +636,25 @@ impl<'a> Cabac<'a> {
         list: usize,
         comp: usize,
     ) -> usize {
-        let width_mbs = pic.width_mbs as i32;
-        let (tx, ty) = (
-            (mb as i32 % width_mbs) + (x >> 4),
-            (mb as i32 / width_mbs) + (y >> 4),
-        );
-        if tx < 0 || tx >= width_mbs || ty < 0 || ty >= pic.height_mbs as i32 {
+        let Some((target, tx, ty)) = pic.neighbour_block(mb, x, y, 16, 16) else {
             return 0;
-        }
-        let target = (ty * width_mbs + tx) as usize;
+        };
         if pic.mb[target].slice != self.slice_idx {
             return 0;
         }
-        let block = target * 16 + luma_block_idx((x & 15) as usize, (y & 15) as usize);
-        pic.mvd[block][list][comp] as usize
+        let block = target * 16 + luma_block_idx(tx, ty);
+        let val = pic.mvd[block][list][comp] as usize;
+        if comp == 1 && pic.mbaff {
+            let cur_field = pic.mb[mb].field_mb;
+            let nb_field = pic.mb[target].field_mb;
+            if !cur_field && nb_field {
+                return val * 2;
+            }
+            if cur_field && !nb_field {
+                return val >> 1;
+            }
+        }
+        val
     }
 }
 
@@ -687,6 +701,23 @@ impl Entropy for Cabac<'_> {
 
     fn pcm(&mut self, out: &mut [u8]) -> Result<()> {
         self.engine.pcm(out)
+    }
+
+    fn mb_field_decoding_flag(
+        &mut self,
+        pic: &Picture,
+        top_mb: usize,
+        slice_idx: u32,
+    ) -> Result<bool> {
+        let mb_x = top_mb % pic.width_mbs;
+        let pair_y = (top_mb / pic.width_mbs) >> 1;
+        let left = mb_x > 0
+            && pic.mb[top_mb - 1].slice == slice_idx
+            && pic.mb[top_mb - 1].field_mb;
+        let above = pair_y > 0
+            && pic.mb[top_mb - 2 * pic.width_mbs].slice == slice_idx
+            && pic.mb[top_mb - 2 * pic.width_mbs].field_mb;
+        Ok(self.bin(70 + usize::from(left) + usize::from(above)))
     }
 
     fn mb_type(&mut self, pic: &Picture, mb: usize) -> Result<u32> {
@@ -784,7 +815,7 @@ impl Entropy for Cabac<'_> {
         // 4x4 blocks referencing a picture other than index zero;
         // blocks derived by B_Direct never contribute.
         let mut ctx =
-            self.ref_nb(pic, mb, x - 4, y, list) + 2 * self.ref_nb(pic, mb, x, y - 4, list);
+            self.ref_nb(pic, mb, x - 1, y, list) + 2 * self.ref_nb(pic, mb, x, y - 1, list);
         let mut refidx = 0u8;
         while self.bin(54 + ctx) {
             refidx += 1;
@@ -800,8 +831,8 @@ impl Entropy for Cabac<'_> {
         let mut mvd = [0i32; 2];
         #[allow(clippy::needless_range_loop)]
         for comp in 0..2 {
-            let amvd = self.mvd_neighbour(pic, mb, x - 4, y, list, comp)
-                + self.mvd_neighbour(pic, mb, x, y - 4, list, comp);
+            let amvd = self.mvd_neighbour(pic, mb, x - 1, y, list, comp)
+                + self.mvd_neighbour(pic, mb, x, y - 1, list, comp);
             // Component x uses ctxIdx 40..46 and y 47..53: the first bin
             // at +2 - (amvd < 3) - (amvd < 33), the next three at +3..6
             // and the rest at +6 (clause 9.3.3.1.2).
@@ -881,22 +912,30 @@ impl Entropy for Cabac<'_> {
         // ctxIdxInc) and no chroma pattern (Table 9-39's inference).
         let cbp = |n: Option<usize>| n.map_or(0x0f, |n| pic.mb[n].cbp);
         let (a, b) = (cbp(left), cbp(top));
+        let slice_idx = self.slice_idx;
+        let left_luma_bit = |y: i32| -> usize {
+            match pic.neighbour_block(mb, -1, y, 16, 16) {
+                Some((t, _, ty)) if pic.mb[t].slice == slice_idx => {
+                    let mask = if ty < 8 { 0x02 } else { 0x08 };
+                    usize::from(pic.mb[t].cbp & mask == 0)
+                }
+                _ => 0,
+            }
+        };
+        let (left_top_bit, left_bot_bit) = (left_luma_bit(0), left_luma_bit(8));
         // Luma: the four bins decode the quadrants, each ctxIdxInc from
         // the not-coded state of the neighbour quadrant and of the
         // quadrants decoded before (ctxIdx 73..76).
         let mut cbp_luma = 0u8;
         let bit = |front: &mut Self, ctx: usize| u8::from(front.bin(73 + ctx));
-        cbp_luma |= bit(
-            self,
-            usize::from(a & 0x02 == 0) + 2 * usize::from(b & 0x04 == 0),
-        );
+        cbp_luma |= bit(self, left_top_bit + 2 * usize::from(b & 0x04 == 0));
         cbp_luma |= bit(
             self,
             usize::from(cbp_luma & 0x01 == 0) + 2 * usize::from(b & 0x08 == 0),
         ) << 1;
         cbp_luma |= bit(
             self,
-            usize::from(a & 0x08 == 0) + 2 * usize::from(cbp_luma & 0x01 == 0),
+            left_bot_bit + 2 * usize::from(cbp_luma & 0x01 == 0),
         ) << 2;
         cbp_luma |= bit(
             self,
@@ -980,6 +1019,7 @@ impl Entropy for Cabac<'_> {
         block_nb: BlockNb,
         _seg_ctx: &mut dyn FnMut(usize, [u8; 4]) -> BlockNb,
         cur_intra: bool,
+        field: bool,
     ) -> Result<Levels64> {
         let index = BlockCat::Luma8x8.index(plane);
         let mut out = Levels64 {
@@ -1003,14 +1043,19 @@ impl Entropy for Cabac<'_> {
                 return Ok(out);
             }
         }
-        // Significance map over the 64 scan positions with the 8x8
-        // context increments (clause 9.3.3.3.2, the 8x8 variant), then
-        // the levels with the luma 8x8 abs context base.
-        let (sig, last) = (BlockCat::SIG[index], BlockCat::LAST[index]);
+        let (sig, last, sig_map) = if field {
+            (
+                BlockCat::SIG_FIELD[index],
+                BlockCat::LAST_FIELD[index],
+                &SIG8_FIELD,
+            )
+        } else {
+            (BlockCat::SIG[index], BlockCat::LAST[index], &SIG8)
+        };
         let count = decode_levels::<64>(
             &mut e,
             states,
-            |pos| sig + SIG8[pos],
+            |pos| sig + sig_map[pos],
             |pos| last + LAST8[pos],
             BlockCat::ABS[index],
             9,
@@ -1028,6 +1073,7 @@ impl Entropy for Cabac<'_> {
         plane: usize,
         nb: BlockNb,
         cur_intra: bool,
+        field: bool,
     ) -> Result<Levels> {
         let cat = match kind {
             ResKind::LumaDc => BlockCat::LumaDc,
@@ -1054,11 +1100,12 @@ impl Entropy for Cabac<'_> {
         // the last position of the block is implicitly significant.
         // Chroma DC (ctxBlockCat 3) shares its significance contexts
         // per quarter of the block and caps the level contexts at +8.
-        let (sig, last, abs) = (
-            BlockCat::SIG[index],
-            BlockCat::LAST[index],
-            BlockCat::ABS[index],
-        );
+        let (sig, last) = if field {
+            (BlockCat::SIG_FIELD[index], BlockCat::LAST_FIELD[index])
+        } else {
+            (BlockCat::SIG[index], BlockCat::LAST[index])
+        };
+        let abs = BlockCat::ABS[index];
         let coeff = &mut out.coeff[..cat.max_coeff()];
         let count = match cat {
             BlockCat::ChromaDc => decode_levels::<4>(
@@ -1196,6 +1243,7 @@ mod tests {
                     above: None,
                 },
                 true,
+                false,
             )
             .unwrap();
         assert_eq!(result.total, 1);

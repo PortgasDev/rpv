@@ -227,6 +227,7 @@ mod tests {
             offsets: vec![0],
             slot: 1,
             references: Vec::new(),
+            field_refs: Vec::new(),
             pts: 0,
             missing: false,
             keyframe: false,

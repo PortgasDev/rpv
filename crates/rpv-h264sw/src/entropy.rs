@@ -70,6 +70,13 @@ pub trait Entropy {
     /// I_PCM sample bytes, aligned and read raw; CABAC re-initialises
     /// its engine after them.
     fn pcm(&mut self, out: &mut [u8]) -> Result<()>;
+    /// `mb_field_decoding_flag` for the top macroblock of an MBAFF pair.
+    fn mb_field_decoding_flag(
+        &mut self,
+        pic: &Picture,
+        top_mb: usize,
+        slice_idx: u32,
+    ) -> Result<bool>;
     /// `mb_type` in the CAVLC numbering of Tables 7-11/7-13/7-14,
     /// intra offsets included.
     fn mb_type(&mut self, pic: &Picture, mb: usize) -> Result<u32>;
@@ -114,6 +121,7 @@ pub trait Entropy {
         plane: usize,
         nb: BlockNb,
         cur_intra: bool,
+        field: bool,
     ) -> Result<cavlc::Levels>;
     /// `transform_size_8x8_flag`; `nb_8x8` is how many of the left and
     /// top macroblocks used the 8x8 transform (the CABAC context).
@@ -139,6 +147,7 @@ pub trait Entropy {
         block_nb: BlockNb,
         seg_ctx: &mut dyn FnMut(usize, [u8; 4]) -> BlockNb,
         cur_intra: bool,
+        field: bool,
     ) -> Result<Levels64>;
 }
 
@@ -220,6 +229,15 @@ impl Entropy for CavlcFront<'_> {
             *slot = self.reader.u(8)? as u8;
         }
         Ok(())
+    }
+
+    fn mb_field_decoding_flag(
+        &mut self,
+        _pic: &Picture,
+        _top_mb: usize,
+        _slice_idx: u32,
+    ) -> Result<bool> {
+        self.reader.flag()
     }
 
     fn mb_type(&mut self, _pic: &Picture, _mb: usize) -> Result<u32> {
@@ -322,6 +340,7 @@ impl Entropy for CavlcFront<'_> {
         _plane: usize,
         nb: BlockNb,
         _cur_intra: bool,
+        _field: bool,
     ) -> Result<cavlc::Levels> {
         let (max_coeff, chroma_dc) = match kind {
             ResKind::LumaDc => (16, false),
@@ -370,6 +389,7 @@ impl Entropy for CavlcFront<'_> {
         _block_nb: BlockNb,
         seg_ctx: &mut dyn FnMut(usize, [u8; 4]) -> BlockNb,
         _cur_intra: bool,
+        _field: bool,
     ) -> Result<Levels64> {
         // Four residual_block calls of 16 coefficients each (clause
         // 7.3.5.3.1): segment s covers scan positions 16*s..16*s+16 with
@@ -427,6 +447,18 @@ impl Entropy for Front<'_> {
         match self {
             Self::Cavlc(f) => f.pcm(out),
             Self::Cabac(f) => f.pcm(out),
+        }
+    }
+
+    fn mb_field_decoding_flag(
+        &mut self,
+        pic: &Picture,
+        top_mb: usize,
+        slice_idx: u32,
+    ) -> Result<bool> {
+        match self {
+            Self::Cavlc(f) => f.mb_field_decoding_flag(pic, top_mb, slice_idx),
+            Self::Cabac(f) => f.mb_field_decoding_flag(pic, top_mb, slice_idx),
         }
     }
 
@@ -507,10 +539,11 @@ impl Entropy for Front<'_> {
         plane: usize,
         nb: BlockNb,
         cur_intra: bool,
+        field: bool,
     ) -> Result<cavlc::Levels> {
         match self {
-            Self::Cavlc(f) => f.residual_block(kind, plane, nb, cur_intra),
-            Self::Cabac(f) => f.residual_block(kind, plane, nb, cur_intra),
+            Self::Cavlc(f) => f.residual_block(kind, plane, nb, cur_intra, field),
+            Self::Cabac(f) => f.residual_block(kind, plane, nb, cur_intra, field),
         }
     }
 
@@ -535,10 +568,11 @@ impl Entropy for Front<'_> {
         block_nb: BlockNb,
         seg_ctx: &mut dyn FnMut(usize, [u8; 4]) -> BlockNb,
         cur_intra: bool,
+        field: bool,
     ) -> Result<Levels64> {
         match self {
-            Self::Cavlc(f) => f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra),
-            Self::Cabac(f) => f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra),
+            Self::Cavlc(f) => f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra, field),
+            Self::Cabac(f) => f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra, field),
         }
     }
 }

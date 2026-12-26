@@ -36,7 +36,16 @@ impl<'a> SampleSlice<'a> {
     }
 }
 
+/// Which rows of a reference picture a [`RefPic`] exposes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldView {
+    Frame,
+    TopField,
+    BottomField,
+}
+
 /// Where the samples of a reference picture live.
+#[derive(Clone, Copy)]
 pub enum Planes<'a> {
     /// Contiguous planes (`stride` and `chroma_stride` samples per row).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -48,17 +57,25 @@ pub enum Planes<'a> {
     /// The published macroblock-row bands of a (possibly still decoding)
     /// picture; the caller waits for the rows it reads beforehand.
     Banded(&'a crate::Decoded),
+    /// A pair of field-coded pictures (top and bottom) forming one frame.
+    FieldPair {
+        top: &'a crate::Decoded,
+        bottom: &'a crate::Decoded,
+    },
 }
 
 /// A reference picture: the deblocked planes of a decoded picture.
 pub struct RefPic<'a> {
     pub planes: Planes<'a>,
+    pub view: FieldView,
     pub stride: usize,
     pub chroma_stride: usize,
     pub width: usize,
     pub height: usize,
     pub chroma_width: usize,
     pub chroma_height: usize,
+    /// Table 8-10 chroma vertical phase offset in eighth-samples (4:2:0 only).
+    pub chroma_mv_y_offset: i32,
     /// Bit depth of the reference samples, for the clip to the
     /// representable range of equation 8-238.
     pub depth: u32,
@@ -80,7 +97,7 @@ impl<'a> RefPic<'a> {
         let (mv_y, cy) = if self.chroma_height == self.height {
             (mv[1] * 2, y)
         } else {
-            (mv[1], y >> 1)
+            (mv[1] + self.chroma_mv_y_offset, y >> 1)
         };
         let (fx, fy) = (mv[0] & 7, mv_y & 7);
         let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
@@ -91,25 +108,64 @@ impl<'a> RefPic<'a> {
         (1i32 << self.depth) - 1
     }
 
+    /// Returns the underlying `Decoded` when `y` indexes its rows directly
+    /// (frame view of a frame, or matching field view of a `FieldPair`).
+    #[inline(always)]
+    fn direct_banded(&self) -> Option<&'a crate::Decoded> {
+        match (self.planes, self.view) {
+            (Planes::Banded(d), FieldView::Frame) => Some(d),
+            (Planes::FieldPair { top, .. }, FieldView::TopField) => Some(top),
+            (Planes::FieldPair { bottom, .. }, FieldView::BottomField) => Some(bottom),
+            _ => None,
+        }
+    }
+
+    /// Returns true when `y` indexes contiguous rows of a single plane directly.
+    #[inline(always)]
+    pub(crate) fn is_direct(&self) -> bool {
+        self.direct_banded().is_some()
+            || (matches!(self.planes, Planes::Flat { .. }) && self.view == FieldView::Frame)
+    }
+
     /// Whether this reference stores 8-bit packed `u8` planes.
     #[inline(always)]
     pub(crate) fn is_u8(&self) -> bool {
-        matches!(self.planes, Planes::Banded(d) if d.is_u8())
+        match self.planes {
+            Planes::Banded(d) => d.is_u8(),
+            Planes::FieldPair { top, .. } => top.is_u8(),
+            Planes::Flat { .. } => false,
+        }
     }
 
     /// Row `y` of plane `p` (0 luma, 1 Cb, 2 Cr), starting at column 0.
     #[inline]
     pub fn row(&self, p: usize, y: usize) -> SampleSlice<'a> {
-        match self.planes {
-            Planes::Flat { luma, cb, cr } => {
+        match (self.planes, self.view) {
+            (Planes::Flat { luma, cb, cr }, view) => {
+                let fy = match view {
+                    FieldView::Frame => y,
+                    FieldView::TopField => y * 2,
+                    FieldView::BottomField => y * 2 + 1,
+                };
                 let (data, stride) = match p {
                     0 => (luma, self.stride),
                     1 => (cb, self.chroma_stride),
                     _ => (cr, self.chroma_stride),
                 };
-                SampleSlice::U16(&data[y * stride..])
+                SampleSlice::U16(&data[fy * stride..])
             }
-            Planes::Banded(decoded) => decoded.row(p, y),
+            (Planes::Banded(decoded), FieldView::Frame) => decoded.row(p, y),
+            (Planes::Banded(decoded), FieldView::TopField) => decoded.row(p, y * 2),
+            (Planes::Banded(decoded), FieldView::BottomField) => decoded.row(p, y * 2 + 1),
+            (Planes::FieldPair { top, .. }, FieldView::TopField) => top.row(p, y),
+            (Planes::FieldPair { bottom, .. }, FieldView::BottomField) => bottom.row(p, y),
+            (Planes::FieldPair { top, bottom }, FieldView::Frame) => {
+                if y & 1 == 0 {
+                    top.row(p, y >> 1)
+                } else {
+                    bottom.row(p, y >> 1)
+                }
+            }
         }
     }
 
@@ -117,12 +173,23 @@ impl<'a> RefPic<'a> {
     /// `h` at row `y` with vertical vector `mv_y` reads are final.
     #[inline]
     pub fn wait_luma(&self, y: i32, mv_y: i32, h: usize) -> rpv_core::Result<()> {
-        let Planes::Banded(decoded) = self.planes else {
-            return Ok(());
-        };
         // The six-tap filter reads three rows below the partition.
         let last = (y + (mv_y >> 2) + h as i32 + 3).clamp(0, self.height as i32 - 1) as usize;
-        decoded.wait_rows(last / 16 + 1)
+        match (self.planes, self.view) {
+            (Planes::Flat { .. }, _) => Ok(()),
+            (Planes::Banded(d), FieldView::Frame) => d.wait_rows(last / 16 + 1),
+            (Planes::Banded(d), FieldView::TopField) => d.wait_rows((last * 2) / 16 + 1),
+            (Planes::Banded(d), FieldView::BottomField) => d.wait_rows((last * 2 + 1) / 16 + 1),
+            (Planes::FieldPair { top, .. }, FieldView::TopField) => top.wait_rows(last / 16 + 1),
+            (Planes::FieldPair { bottom, .. }, FieldView::BottomField) => {
+                bottom.wait_rows(last / 16 + 1)
+            }
+            (Planes::FieldPair { top, bottom }, FieldView::Frame) => {
+                let fl = last / 2;
+                top.wait_rows(fl / 16 + 1)?;
+                bottom.wait_rows(fl / 16 + 1)
+            }
+        }
     }
 
     /// Waits until the rows a chroma partition of height `h` (in chroma
@@ -130,18 +197,37 @@ impl<'a> RefPic<'a> {
     /// final; mirrors the geometry of `chroma_block`.
     #[inline]
     pub fn wait_chroma(&self, y: i32, mv_y: i32, h: usize) -> rpv_core::Result<()> {
-        let Planes::Banded(decoded) = self.planes else {
-            return Ok(());
-        };
         let full_height = self.chroma_height == self.height;
         let (mv, cy) = if full_height {
             (mv_y * 2, y)
         } else {
-            (mv_y, y >> 1)
+            (mv_y + self.chroma_mv_y_offset, y >> 1)
         };
         // Bilinear interpolation reads one row below the partition.
         let last = (cy + (mv >> 3) + h as i32).clamp(0, self.chroma_height as i32 - 1) as usize;
-        decoded.wait_rows((last >> decoded.chroma_mb_shift()) + 1)
+        match (self.planes, self.view) {
+            (Planes::Flat { .. }, _) => Ok(()),
+            (Planes::Banded(d), FieldView::Frame) => {
+                d.wait_rows((last >> d.chroma_mb_shift()) + 1)
+            }
+            (Planes::Banded(d), FieldView::TopField) => {
+                d.wait_rows(((last * 2) >> d.chroma_mb_shift()) + 1)
+            }
+            (Planes::Banded(d), FieldView::BottomField) => {
+                d.wait_rows(((last * 2 + 1) >> d.chroma_mb_shift()) + 1)
+            }
+            (Planes::FieldPair { top, .. }, FieldView::TopField) => {
+                top.wait_rows((last >> top.chroma_mb_shift()) + 1)
+            }
+            (Planes::FieldPair { bottom, .. }, FieldView::BottomField) => {
+                bottom.wait_rows((last >> bottom.chroma_mb_shift()) + 1)
+            }
+            (Planes::FieldPair { top, bottom }, FieldView::Frame) => {
+                let fl = last / 2;
+                top.wait_rows((fl >> top.chroma_mb_shift()) + 1)?;
+                bottom.wait_rows((fl >> bottom.chroma_mb_shift()) + 1)
+            }
+        }
     }
 
     /// Points `out[..n]` at rows `ys..ys + n` of plane `p`, clamped to its `height` rows (equations
@@ -157,8 +243,8 @@ impl<'a> RefPic<'a> {
         n: usize,
         out: &mut [&'a [u16]; TILE],
     ) {
-        let (flat, shift, stride, decoded) = match self.planes {
-            Planes::Flat { luma, cb, cr } => {
+        let (flat, shift, stride, decoded) = match (self.planes, self.direct_banded()) {
+            (Planes::Flat { luma, cb, cr }, _) => {
                 let (data, stride) = match p {
                     0 => (luma, self.stride),
                     1 => (cb, self.chroma_stride),
@@ -166,10 +252,11 @@ impl<'a> RefPic<'a> {
                 };
                 (data, usize::BITS - 1, stride, None)
             }
-            Planes::Banded(decoded) => {
+            (_, Some(decoded)) => {
                 let (shift, stride) = decoded.band_geometry(p);
                 (&[][..], shift, stride, Some(decoded))
             }
+            _ => unreachable!("rows_u16 called on interleaved/strided view"),
         };
         fill_plane_rows(
             decoded,
@@ -199,9 +286,9 @@ impl<'a> RefPic<'a> {
         n: usize,
         out: &mut [&'a [u8]; TILE],
     ) {
-        let Planes::Banded(decoded) = self.planes else {
-            unreachable!("rows_u8 called on non-banded picture");
-        };
+        let decoded = self
+            .direct_banded()
+            .expect("rows_u8 called on non-direct banded picture");
         let (shift, stride) = decoded.band_geometry(p);
         fill_plane_rows(
             Some(decoded),
@@ -237,7 +324,8 @@ impl<'a> RefPic<'a> {
         scratch: &mut [[u16; TILE_W]; TILE],
     ) {
         let inside = x >= 0 && x as usize + tw <= width;
-        if inside {
+        let direct = self.is_direct();
+        if inside && direct {
             if self.is_u8() {
                 let mut rows: [&[u8]; TILE] = [&[]; TILE];
                 self.rows_u8(p, height, (x as usize, tw), y, th, &mut rows);
@@ -272,7 +360,7 @@ impl<'a> RefPic<'a> {
         w: usize,
         h: usize,
     ) {
-        let Planes::Banded(decoded) = self.planes else {
+        let Some(decoded) = self.direct_banded() else {
             return;
         };
         let (shift, stride) = decoded.band_geometry(p);
@@ -835,12 +923,14 @@ mod tests {
                     cb: &data,
                     cr: &data,
                 },
+                view: FieldView::Frame,
                 stride: w,
                 chroma_stride: w / 2,
                 width: w,
                 height: h,
                 chroma_width: w / 2,
                 chroma_height: h / 2,
+                chroma_mv_y_offset: 0,
                 depth,
             };
             for (bw, bh) in [(4, 4), (8, 4), (4, 8), (8, 8), (16, 8), (8, 16), (16, 16)] {
@@ -894,12 +984,14 @@ mod tests {
                 cb: &data,
                 cr: &data,
             },
+            view: FieldView::Frame,
             stride: w,
             chroma_stride: w / 2,
             width: w,
             height: h,
             chroma_width: w / 2,
             chroma_height: h / 2,
+            chroma_mv_y_offset: 0,
             depth: 10,
         };
         let mut totals = [0u64; 2];
@@ -951,12 +1043,14 @@ mod tests {
                 cb: buf,
                 cr: buf,
             },
+            view: FieldView::Frame,
             stride: 16,
             chroma_stride: 8,
             width: w,
             height: h,
             chroma_width: w / 2,
             chroma_height: h / 2,
+            chroma_mv_y_offset: 0,
             depth: 8,
         }
     }
@@ -1088,12 +1182,14 @@ mod tests {
                         cb: &cb,
                         cr: &cr,
                     },
+                    view: FieldView::Frame,
                     stride: w,
                     chroma_stride: cw,
                     width: w,
                     height: h,
                     chroma_width: cw,
                     chroma_height: ch,
+                    chroma_mv_y_offset: 0,
                     depth,
                 };
                 let sample = |comp: usize, x: i32, y: i32| {
@@ -1170,5 +1266,26 @@ mod tests {
         // fx=7, fy=0 leans towards the right neighbour: (1*8*64 + 32) >> 6 = 8.
         chroma_block(&pic, 0, 4, 4, [7, 0], 1, 1, &mut out);
         assert_eq!(out[0], 8);
+    }
+
+    #[test]
+    fn field_view_and_chroma_mv_y_offset_match_table_8_10() {
+        let mut buf = vec![0u16; 16 * 8];
+        for y in 0..8 {
+            for x in 0..8 {
+                buf[y * 16 + x] = (y * 10 + x) as u16;
+            }
+        }
+        let mut top_view = refpic(&buf, 8, 4);
+        top_view.view = FieldView::TopField;
+        assert_eq!(top_view.row(0, 1).get(0), 20);
+        let mut bot_view = refpic(&buf, 8, 4);
+        bot_view.view = FieldView::BottomField;
+        assert_eq!(bot_view.row(0, 1).get(0), 30);
+
+        bot_view.chroma_mv_y_offset = -2;
+        let (_sx, sy, weights) = bot_view.chroma_source(0, 0, [0, 0]);
+        assert_eq!(sy, -1);
+        assert_eq!(weights, [16, 0, 48, 0]);
     }
 }

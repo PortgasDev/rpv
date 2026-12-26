@@ -326,3 +326,23 @@ fn chroma444_odd_crop_matches_pinned_oracle() {
         verify_named(name);
     }
 }
+
+#[test]
+fn mbaff_and_paff_matches_pinned_oracle() {
+    verify(
+        "synth-mbaff8-cabac.h264",
+        include_str!("data/synth-mbaff8-cabac.md5"),
+    );
+    verify(
+        "synth-mbaff8-cavlc.h264",
+        include_str!("data/synth-mbaff8-cavlc.md5"),
+    );
+    verify(
+        "paff-CVFI1_SVA_C.264",
+        include_str!("data/paff-CVFI1_SVA_C.md5"),
+    );
+    verify(
+        "paff-mbaff-CAPAMA3_Sand_F.264",
+        include_str!("data/paff-mbaff-CAPAMA3_Sand_F.md5"),
+    );
+}

@@ -930,7 +930,12 @@ fn parse_payload(nal: &[u8], payload: &[u8], sps: &Sps, pps: &Pps) -> Result<Sli
                 if op == 3 {
                     break;
                 }
-                let arg = ue(&mut r, 65535)?;
+                let max_arg = if matches!(op, 0 | 1) {
+                    (1u32 << (sps.log2_frame_num + u8::from(s.field))) - 1
+                } else {
+                    65535
+                };
+                let arg = ue(&mut r, max_arg)?;
                 s.modifications[list].push((op, arg));
             }
         }
@@ -969,8 +974,13 @@ fn parse_payload(nal: &[u8], payload: &[u8], sps: &Sps, pps: &Pps) -> Result<Sli
                     if op == 0 {
                         break;
                     }
+                    let max_a = if matches!(op, 1 | 3) {
+                        (1u32 << (sps.log2_frame_num + u8::from(s.field))) - 1
+                    } else {
+                        65535
+                    };
                     let a = if [1, 2, 3, 4, 6].contains(&op) {
-                        ue(&mut r, 65535)?
+                        ue(&mut r, max_a)?
                     } else {
                         0
                     };
@@ -1019,6 +1029,12 @@ pub struct Poc {
 }
 impl Poc {
     pub fn compute(&mut self, sps: &Sps, s: &Slice) -> Result<[i32; 2]> {
+        let (_raw, stored, _offset) = self.compute_with_mmco5(sps, s)?;
+        Ok(stored)
+    }
+    /// Returns `(raw_poc, stored_poc, mmco5_offset)`. For non-MMCO5 pictures
+    /// `raw_poc == stored_poc` and `mmco5_offset == 0`.
+    pub fn compute_with_mmco5(&mut self, sps: &Sps, s: &Slice) -> Result<([i32; 2], [i32; 2], i32)> {
         if s.idr {
             *self = Self::default();
         }
@@ -1082,12 +1098,18 @@ impl Poc {
             _ => return Err(invalid("invalid POC type")),
         }
         self.prev_frame_num = s.frame_num as i64;
+        let raw = [
+            i32::try_from(fields[0]).map_err(|_| invalid("POC overflow"))?,
+            i32::try_from(fields[1]).map_err(|_| invalid("POC overflow"))?,
+        ];
+        let mut mmco5_offset = 0i32;
         if s.mmco.iter().any(|m| m.0 == 5) {
             let offset = if s.field {
                 fields[usize::from(s.bottom)]
             } else {
                 fields[0].min(fields[1])
             };
+            mmco5_offset = i32::try_from(offset).map_err(|_| invalid("POC overflow"))?;
             fields[0] -= offset;
             fields[1] -= offset;
             self.prev_frame_num = 0;
@@ -1095,9 +1117,10 @@ impl Poc {
             self.prev_msb = 0;
             self.prev_lsb = if s.field && s.bottom { 0 } else { fields[0] };
         }
-        Ok([
+        let stored = [
             i32::try_from(fields[0]).map_err(|_| invalid("POC overflow"))?,
             i32::try_from(fields[1]).map_err(|_| invalid("POC overflow"))?,
-        ])
+        ];
+        Ok((raw, stored, mmco5_offset))
     }
 }
