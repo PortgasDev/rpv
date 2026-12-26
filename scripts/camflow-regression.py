@@ -349,15 +349,18 @@ def decisions(window, ref, cand):
     return per[0], per[1], {'analysis_changed': int(changed), 'display_changed': int(flips)}
 
 
-def roll_motion(rows, roll_gy, roll_end):
-    """validate7.py's motion check over every analysed pair, in-betweens or not, to the end: the roll
+def roll_motion(rows, roll_gy, roll_end, window=None):
+    """validate7.py's motion check over analysed pairs (scoped to window when given): the roll
     must be exactly (0, roll_gy) up to roll_end and still after it."""
     unexpected = late = 0
     for r in rows:
         if r['verdict'] in ('Cut', 'Duplicate'):
             continue
+        b_ns = int(r['b_ns'])
+        if window is not None and not (window[0] <= b_ns <= window[1]):
+            continue
         gx, gy = float(r['gx']), float(r['gy'])
-        if int(r['b_ns']) <= roll_end:
+        if b_ns <= roll_end:
             unexpected += abs(gx) > .1 or abs(gy - roll_gy) > .1
         else:
             late += max(abs(gx), abs(gy)) > .125
@@ -1260,7 +1263,7 @@ def analyze_pairs(item, result, ref, cand):
     if metric == 'credits_roll':
         end = ns(scene['roll_end'])
         for who, side in (('baseline', ref), ('candidate', cand)):
-            totals[who].update(roll_motion(side.ordered, scene['roll_gy'], end),
+            totals[who].update(roll_motion(side.ordered, scene['roll_gy'], end, entry['window']),
                                built_after_end=built_after(side.shown, entry['window'], end))
     if 'source_pairs' in scene and any(extra[k] for k in ('path_differs', 'sh_differs', 'unjudged')):
         return dict(result, verdict='invalid', invalid='unmatched control picture')

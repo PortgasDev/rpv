@@ -336,6 +336,15 @@ class Decisions(unittest.TestCase):
             (1.0, 'Cut', 0, 0), (1.1, 'Motion', 0, -6), (1.2, 'Motion', .3, -6), (1.3, 'Still', 0, -5.5),
             (2.1, 'Still', 0, 0), (2.2, 'Motion', 0, .5), (2.3, 'Duplicate', 9, 9))]
         self.assertEqual(cr.roll_motion(rows, -6, 2_000_000_000), {'motion_unexpected': 2, 'motion_late': 1})
+        rows_with_edges = [
+            {'b_ns': str(int(0.5 * 1e9)), 'verdict': 'Hold', 'gx': '1.0', 'gy': '0.0'},
+            *rows,
+            {'b_ns': str(int(3.0 * 1e9)), 'verdict': 'Motion', 'gx': '1.0', 'gy': '0.0'},
+        ]
+        self.assertEqual(
+            cr.roll_motion(rows_with_edges, -6, 2_000_000_000, [1_000_000_000, 2_250_000_000]),
+            {'motion_unexpected': 2, 'motion_late': 1},
+        )
 
     def test_built_after_the_roll_ends(self):
         shown_pairs = {1_000: 'built', 2_000: 'built', 3_000: 'held', 4_000: 'built', 9_000: 'built'}
