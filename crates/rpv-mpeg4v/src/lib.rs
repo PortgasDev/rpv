@@ -234,12 +234,22 @@ impl TimeState {
 }
 
 #[derive(Clone)]
+struct QueuedFrame {
+    frame: Arc<Frame>,
+    epoch: u64,
+    is_non_b: bool,
+    seq: u64,
+}
+
+#[derive(Clone)]
 pub struct Decoder {
     seq: Option<Seq>,
     time: TimeState,
     ref_a: Option<Arc<Frame>>,
     ref_b: Option<Arc<Frame>>,
-    queue: VecDeque<Arc<Frame>>,
+    queue: VecDeque<QueuedFrame>,
+    non_b_epoch: u64,
+    queue_seq: u64,
     buffer: Vec<u8>,
     buffer_pts: Option<i64>,
     /// Stamp for a picture without a PTS: FFmpeg's best effort, the DTS of the packet
@@ -268,6 +278,8 @@ impl Decoder {
             ref_a: None,
             ref_b: None,
             queue: VecDeque::new(),
+            non_b_epoch: 0,
+            queue_seq: 0,
             buffer: Vec::new(),
             buffer_pts: None,
             output_dts: None,
@@ -356,7 +368,7 @@ impl Decoder {
             rpv_core::ScanMode::InterlacedBff
         };
         let frame = Arc::new(finished);
-        self.queue_frame(frame.clone())?;
+        self.queue_frame(frame.clone(), header.pict_type == 3)?;
         if header.pict_type != 3 {
             // Keep the two-reference pipeline: the previous future reference
             // becomes the past reference, and the new picture is the future
@@ -368,7 +380,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn queue_frame(&mut self, frame: Arc<Frame>) -> Result<()> {
+    fn queue_frame(&mut self, frame: Arc<Frame>, is_b: bool) -> Result<()> {
         let bytes = |f: &Frame| {
             f.y.len()
                 + f.u.len()
@@ -386,11 +398,21 @@ impl Decoder {
                 + std::mem::size_of_val(f.field_mv.as_slice())
                 + std::mem::size_of_val(f.mv.as_slice())
         };
-        let queued: usize = self.queue.iter().map(|f| bytes(f)).sum();
+        let queued: usize = self.queue.iter().map(|q| bytes(&q.frame)).sum();
         if self.queue.len() >= 64 || queued.saturating_add(bytes(&frame)) > MAX_FRAME_BYTES {
             return Err(Error::Invalid("MPEG-4 unconsumed output limit".into()));
         }
-        self.queue.push_back(frame);
+        if !is_b {
+            self.non_b_epoch += 1;
+        }
+        let seq = self.queue_seq;
+        self.queue_seq += 1;
+        self.queue.push_back(QueuedFrame {
+            frame,
+            epoch: self.non_b_epoch,
+            is_non_b: !is_b,
+            seq,
+        });
         Ok(())
     }
 
@@ -494,7 +516,7 @@ impl Decoder {
             return Err(Error::Invalid("truncated Spark picture".into()));
         }
         let frame = Arc::new(picture.finish());
-        self.queue_frame(frame.clone())?;
+        self.queue_frame(frame.clone(), header.pict_type == 3)?;
         if !disposable && header.pict_type != 3 {
             self.ref_a = self.ref_b.take().or(self.ref_a.take());
             self.ref_b = Some(frame);
@@ -603,26 +625,26 @@ impl VideoDecoder for Decoder {
                 self.queue
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, frame)| frame.time)
+                    .min_by_key(|(_, q)| (q.epoch, q.is_non_b, q.seq))
                     .map(|(index, _)| index)
             } else {
-                let limit = self.time.last_non_b_time;
+                let current_epoch = self.non_b_epoch;
                 self.queue
                     .iter()
                     .enumerate()
-                    .filter(|(_, frame)| frame.time < limit)
-                    .min_by_key(|(_, frame)| frame.time)
+                    .filter(|(_, q)| !q.is_non_b || q.epoch < current_epoch)
+                    .min_by_key(|(_, q)| (q.epoch, q.is_non_b, q.seq))
                     .map(|(index, _)| index)
             };
             let Some(index) = index else {
                 return Ok(None);
             };
-            let Some(frame) = self.queue.remove(index) else {
+            let Some(queued) = self.queue.remove(index) else {
                 return Ok(None);
             };
-            if let Some(mut out) = Self::convert(&frame) {
+            if let Some(mut out) = Self::convert(&queued.frame) {
                 if let Some(dts) = self.output_dts {
-                    if frame.pts.is_none() {
+                    if queued.frame.pts.is_none() {
                         out.pts = dts;
                     }
                     self.output_dts = Some(dts.max(out.pts) + self.dts_step);

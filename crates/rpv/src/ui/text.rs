@@ -148,6 +148,8 @@ messages! {
     KindAuto => ["Automática", "Auto", "自动", "自動"],
     Anime => ["Anime", "Anime", "动画", "アニメ"],
     Film => ["Filme", "Film", "电影", "映画"],
+    RememberFolder => ["Lembrar para esta pasta", "Remember for this folder", "记住此文件夹", "このフォルダで記憶"],
+    RememberedFolder => ["Lembrado · {}", "Remembered · {}", "已记住 · {}", "記憶済み · {}"],
     // The motion ladder.
     Light => ["Leve", "Light", "轻度", "軽め"],
     Camera => ["Câmera", "Camera", "运镜", "カメラワーク"],

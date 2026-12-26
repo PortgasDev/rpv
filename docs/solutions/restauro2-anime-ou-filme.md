@@ -182,3 +182,48 @@ measure is about 3 to 8 percent of it. It does not touch playback: it runs on th
 `[line, mid]` per keyframe, scan seconds); run it through `scripts/cpu-proof-guard.py --heavy --`.
 A change of the rule or the thresholds must change the cache version byte (`MAGIC` in
 `grain_scan.rs`): the cache stores the outcome, not the measures.
+
+## 2026-12-26 Wave 2.3 upgrade (540p resampling, chroma features, multi-codec scan, folder memory)
+
+The single-luma prototype above left `23/36` anime unknown and could not scan MPEG-2, MPEG-4 ASP,
+VC-1, VP8, or 4:2:2/4:4:4/12-bit sources. Wave 2.3 Batch 3B upgrades the classifier, scanner, and
+user override path:
+
+- **Canonical-540p resampling (`crates/rpv-image/src/content.rs`):** separable area downsampling
+  to canonical 540 rows; SD sources (`<= 540` rows) are cropped to even dimensions without crushing.
+- **5-feature frame signature (`measure_yuv`, luma-only fallback `measure`):**
+  `Frame { line, mid, mid_s, chroma_step, chroma_flat }`.
+- **Calibrated 5-clause Anime rule (`ANIME_MIN_FRAMES = 3`) + 2-clause Film rule (`FILM_MIN_FRAMES = 2`):**
+  1. `ms <= 0.35 && dl >= 1.0e-4 && cs >= 8.0e-4 && cf >= 0.40` (primary line + cel chroma step + flat chroma; `cf >= 0.40` clears *The Act of Killing* and *THE.LEVELING.OF.SOLO.LEVELING*)
+  2. `ms <= 0.22 && dl >= 0.30e-4 && cs >= 10.0e-4 && cf >= 0.48` (soft-line cel anime; clears *Badly in Love*)
+  3. `ms <= 0.27 && dl >= 1.5e-4` (heavy ink / monochrome / cel-era grainy anime)
+  4. `ms <= 0.22 && dl >= 0.8e-4 && cf >= 0.50` (flat-chroma clean anime)
+  5. `ms <= 0.40 && dl >= 3.0e-4 && cs >= 15.0e-4 && cf >= 0.40` (painted-background anime)
+  - Film (when not Anime): `(dl <= 0.8e-4 && mid >= 0.38 && cf <= 0.45) || (cs == 0.0 && dl <= 1.2e-4 && mid >= 0.42)`.
+  - Cache version bumped to `MAGIC = b"RPVC\x05"` (`.grain5`).
+- **Expanded software scan (`crates/rpv/src/grain_scan.rs`):** H.264, HEVC, AV1, VP9, MPEG-1/2,
+  MPEG-4 ASP, VC-1 (`wmv3`), and VP8 decoders with extradata init, drain, and first-frame fallback,
+  plus all 16 `PixelFormat` variants (4:2:0/4:2:2/4:4:0/4:4:4, 8/10/12-bit, NV12, P010, GBRP10/12).
+  `crates/rpv-mpeg4v/src/lib.rs` also replaced `frame.time < last_non_b_time` with an epoch-based
+  `QueuedFrame` reorder queue, fixing a deadlock on old DivX/Xvid AVI streams with constant
+  `vop_time_increment` (discovered on *La Constellation Jodorowsky (1994)*).
+- **One-click folder override:** `"Remember for this folder"` / `"• Remembered · Anime|Film"`
+  in Settings (`en`/`pt`/`zh`/`ja`) writes `anime|film <dir>` atomically to `series.conf`, resets
+  `ImageNeural` to `Auto`, and syncs GPU content/shelf state immediately.
+
+### Real Rust `content-measure` totals across 207 unique library files (aggregates only)
+
+| Group | Files | Anime | Film | Unknown | Errors |
+|---|---|---|---|---|---|
+| Anime (calibration) | 35 | 28 (80.0%) | 0 | 7 | 0 |
+| Anime (held-out unseen) | 50 | 43 (86.0%) | 0 | 7 | 0 |
+| Anime (combined) | 85 | 71 (83.5%) | 0 | 14 | 0 |
+| Documentary | 29 | 0 | 4 | 25 | 0 |
+| Film (calibration + held-out) | 79 | 0 | 44 | 35 | 0 |
+| Live-action series | 8 | 0 | 2 | 6 | 0 |
+| Other animation | 5 | 2 | 1 | 2 | 0 |
+| Extra MPEG-2 anime (*Kite (1998)*) | 1 | 1 | 0 | 0 | 0 |
+
+- Live-action/documentary/series Anime false positives: **`0/116` (0.0%)**.
+- Anime→Film errors: **`0/85` (0.0%)** (plus extra MPEG-2 *Kite (1998)* → Anime and MPEG-4 *The Mark of Cain (2000)* → Unknown).
+- Scan errors: **`0/207`**.

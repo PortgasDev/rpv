@@ -371,6 +371,7 @@ impl Screen {
                     .map(Into::into)
                     .into(),
                     can_copy: true,
+                    folder_content: Some(data::FolderContentUi::CanRemember),
                 }
             }),
             next: (self == Screen::Proximo).then(|| NextUp {

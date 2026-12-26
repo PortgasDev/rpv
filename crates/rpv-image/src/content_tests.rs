@@ -11,121 +11,289 @@ fn noise(seed: &mut u64) -> f64 {
 const W: usize = 1920;
 const H: usize = 1080;
 
-/// Flat colour areas with inked outlines: dark vertical and horizontal lines two samples wide
-/// (at full size) on bright flat areas.
-fn drawn() -> Vec<f64> {
-    let mut v = vec![180.0; W * H];
-    for y in 0..H {
-        for x in 0..W {
-            let area = if (x / 480 + y / 270) % 2 == 0 {
+/// Flat colour areas with inked outlines: dark vertical and horizontal lines on bright flat areas.
+fn drawn_size(w: usize, h: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut y = vec![180.0; w * h];
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let mut cb = vec![128.0; cw * ch];
+    let mut cr = vec![128.0; cw * ch];
+    for py in 0..h {
+        for px in 0..w {
+            let area = if (px / 240 + py / 135) % 2 == 0 {
                 180.0
             } else {
                 120.0
             };
-            let line = x % 96 < 4 || y % 108 < 4;
-            v[y * W + x] = if line { 40.0 } else { area };
+            let line_w = if h > 540 { 4 } else { 2 };
+            let line = px % 96 < line_w || py % 108 < line_w;
+            y[py * w + px] = if line { 40.0 } else { area };
         }
     }
-    v
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let tile = (cx / 48 + cy / 27) % 2;
+            cb[cy * cw + cx] = if tile == 0 { 160.0 } else { 100.0 };
+            cr[cy * cw + cx] = if tile == 0 { 100.0 } else { 160.0 };
+        }
+    }
+    (y, cb, cr)
 }
 
-/// Smooth shading with heavy grain: no flat area, no lines.
-fn photographed(amount: f64) -> Vec<f64> {
+fn drawn() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    drawn_size(W, H)
+}
+
+/// Smooth shading with heavy grain: no flat area, no ink lines.
+fn photographed(amount: f64, color: bool) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let mut seed = 7;
-    (0..W * H)
+    let y: Vec<f64> = (0..W * H)
         .map(|i| {
-            let (x, y) = ((i % W) as f64, (i / W) as f64);
-            100.0 + 40.0 * (x / 300.0).sin() * (y / 200.0).cos() + amount * noise(&mut seed)
+            let (x, py) = ((i % W) as f64, (i / W) as f64);
+            (110.0 + 40.0 * (x / 300.0).sin() * (py / 200.0).cos() + amount * noise(&mut seed))
+                .clamp(0.0, 255.0)
         })
-        .collect()
+        .collect();
+    let (cw, ch) = (W / 2, H / 2);
+    let mut cb = vec![128.0; cw * ch];
+    let mut cr = vec![128.0; cw * ch];
+    if color {
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let idx = cy * cw + cx;
+                cb[idx] = (128.0 + 28.0 * (cx as f64 / 40.0).sin() + 12.0 * noise(&mut seed))
+                    .clamp(0.0, 255.0);
+                cr[idx] = (128.0 + 28.0 * (cy as f64 / 35.0).cos() + 12.0 * noise(&mut seed))
+                    .clamp(0.0, 255.0);
+            }
+        }
+    }
+    (y, cb, cr)
 }
 
 #[test]
-fn a_drawn_frame_has_lines_and_no_texture() {
-    let f = measure(&drawn(), W, H, 1.0).unwrap();
-    assert!(f.line > 10.0 * FRAME_LINE_MIN, "{f:?}");
-    assert!(f.mid < 0.05, "{f:?}");
-    assert!(looks_drawn(&f));
+fn a_drawn_frame_has_lines_chroma_steps_and_no_texture() {
+    let (y, cb, cr) = drawn();
+    let f_luma = measure(&y, W, H, 1.0).unwrap();
+    assert!(f_luma.line > ANIME_HEAVY_LINE_MIN, "{f_luma:?}");
+    assert!(f_luma.mid < 0.01, "{f_luma:?}");
+    assert!(f_luma.mid_s < 0.10, "{f_luma:?}");
+    assert!(looks_drawn(&f_luma));
+
+    let f_yuv = measure_yuv(&y, &cb, &cr, W, H, 1.0).unwrap();
+    assert!(f_yuv.line > ANIME_LINE_MIN, "{f_yuv:?}");
+    assert!(f_yuv.chroma_step > ANIME_CHROMA_STEP_MIN, "{f_yuv:?}");
+    assert!(f_yuv.chroma_flat > 0.85, "{f_yuv:?}");
+    assert!(looks_drawn(&f_yuv));
 }
 
 #[test]
-fn a_grainy_photograph_has_no_lines_and_a_lot_of_texture() {
-    let f = measure(&photographed(40.0), W, H, 1.0).unwrap();
-    assert!(f.line < FRAME_LINE_MIN, "{f:?}");
-    assert!(!looks_drawn(&f));
+fn color_and_bw_photographs_classify_as_film() {
+    let (yc, cbc, crc) = photographed(40.0, true);
+    let fc = measure_yuv(&yc, &cbc, &crc, W, H, 1.0).unwrap();
+    assert!(fc.line < FILM_LINE_MAX, "{fc:?}");
+    assert!(fc.mid >= FILM_MID_MIN, "{fc:?}");
+    assert!(fc.chroma_flat <= FILM_CHROMA_FLAT_MAX, "{fc:?}");
+    assert!(!looks_drawn(&fc));
+    assert_eq!(classify(&[fc, fc]), Content::Film);
+
+    let (yb, cbb, crb) = photographed(40.0, false);
+    let fb = measure_yuv(&yb, &cbb, &crb, W, H, 1.0).unwrap();
+    assert_eq!(fb.chroma_step, 0.0);
+    assert!(fb.mid >= FILM_BW_MID_MIN, "{fb:?}");
+    assert_eq!(classify(&[fb, fb]), Content::Film);
 }
 
 #[test]
 fn grain_on_a_drawn_frame_does_not_hide_it() {
-    // Cel-era sources carry film grain over the drawing.
+    let (mut y, cb, cr) = drawn();
     let mut seed = 3;
-    let grainy: Vec<f64> = drawn().iter().map(|v| v + 6.0 * noise(&mut seed)).collect();
-    let f = measure(&grainy, W, H, 1.0).unwrap();
+    for v in &mut y {
+        *v = (*v + 6.0 * noise(&mut seed)).clamp(0.0, 255.0);
+    }
+    let f = measure_yuv(&y, &cb, &cr, W, H, 1.0).unwrap();
     assert!(looks_drawn(&f), "{f:?}");
 }
 
 #[test]
-fn ten_bit_samples_are_scaled_and_other_sizes_work() {
-    let eight = measure(&drawn(), W, H, 1.0).unwrap();
-    let ten: Vec<f64> = drawn().iter().map(|v| v * 4.0).collect();
-    let f = measure(&ten, W, H, 4.0).unwrap();
-    assert!((f.line - eight.line).abs() < 1e-9 && (f.mid - eight.mid).abs() < 1e-9);
-    // 720p and an odd width do not read out of bounds.
-    let small: Vec<f64> = (0..1279 * 720)
-        .map(|i| if i % 1279 % 40 < 3 { 40.0 } else { 180.0 })
-        .collect();
-    assert!(measure(&small, 1279, 720, 1.0).is_some());
+fn sd_360p_and_480p_frames_are_not_crushed() {
+    for (w, h) in [(640, 360), (720, 480)] {
+        let (y, cb, cr) = drawn_size(w, h);
+        let f = measure_yuv(&y, &cb, &cr, w, h, 1.0).unwrap();
+        assert!(f.line > ANIME_HEAVY_LINE_MIN, "{w}x{h}: {f:?}");
+        assert!(f.chroma_step > ANIME_CHROMA_STEP_MIN, "{w}x{h}: {f:?}");
+        assert!(looks_drawn(&f), "{w}x{h}: {f:?}");
+    }
 }
 
 #[test]
-fn a_dark_or_tiny_frame_says_nothing() {
+fn ten_and_twelve_bit_samples_match_eight_bit_and_odd_sizes_work() {
+    let (y, cb, cr) = drawn();
+    let eight = measure_yuv(&y, &cb, &cr, W, H, 1.0).unwrap();
+    for scale in [4.0, 16.0] {
+        let ys: Vec<f64> = y.iter().map(|v| v * scale).collect();
+        let cbs: Vec<f64> = cb.iter().map(|v| v * scale).collect();
+        let crs: Vec<f64> = cr.iter().map(|v| v * scale).collect();
+        let got = measure_yuv(&ys, &cbs, &crs, W, H, scale).unwrap();
+        assert!((got.line - eight.line).abs() < 1e-9, "scale {scale}");
+        assert!((got.mid - eight.mid).abs() < 1e-9, "scale {scale}");
+        assert!((got.mid_s - eight.mid_s).abs() < 1e-9, "scale {scale}");
+        assert!(
+            (got.chroma_step - eight.chroma_step).abs() < 1e-9,
+            "scale {scale}"
+        );
+        assert!(
+            (got.chroma_flat - eight.chroma_flat).abs() < 1e-9,
+            "scale {scale}"
+        );
+    }
+    let (yo, cbo, cro) = drawn_size(1279, 720);
+    assert!(measure_yuv(&yo, &cbo, &cro, 1279, 720, 1.0).is_some());
+}
+
+#[test]
+fn a_dark_tiny_or_bad_scale_frame_says_nothing() {
+    let (y, cb, cr) = drawn();
     assert_eq!(measure(&vec![16.0; W * H], W, H, 1.0), None);
     assert_eq!(measure(&vec![100.0; 32 * 32], 32, 32, 1.0), None);
     assert_eq!(measure(&[100.0; 10], W, H, 1.0), None);
+    assert_eq!(measure(&y, W, H, 0.0), None);
+    assert_eq!(measure(&y, W, H, f64::NAN), None);
+    // Mismatched chroma lengths fail cleanly.
+    assert_eq!(measure_yuv(&y, &cb[..10], &cr, W, H, 1.0), None);
     // Half the frame black (letterbox) does not stop the lit half from being judged.
-    let mut v = drawn();
-    v[..W * H / 4].fill(0.0);
-    v[W * H * 3 / 4..].fill(0.0);
-    assert!(looks_drawn(&measure(&v, W, H, 1.0).unwrap()));
+    let mut lb = y;
+    lb[..W * H / 4].fill(0.0);
+    lb[W * H * 3 / 4..].fill(0.0);
+    assert!(looks_drawn(&measure_yuv(&lb, &cb, &cr, W, H, 1.0).unwrap()));
 }
 
-fn frame(line: f64, mid: f64) -> Frame {
-    Frame { line, mid }
+fn frame(line: f64, mid: f64, mid_s: f64, chroma_step: f64, chroma_flat: f64) -> Frame {
+    Frame {
+        line,
+        mid,
+        mid_s,
+        chroma_step,
+        chroma_flat,
+    }
 }
 
 #[test]
-fn the_verdict_goes_to_anime_film_or_unknown_and_doubt_is_unknown() {
-    let drawn = frame(1e-3, 0.2);
-    let lines_but_textured = frame(1e-3, 0.5);
-    let plain = frame(2e-5, 0.6);
-    // Two thirds of the frames look drawn: anime. One less: unknown.
-    assert_eq!(classify(&[drawn; 6]), Content::Anime);
-    let four: Vec<Frame> = [drawn; 4].into_iter().chain([plain; 2]).collect();
-    assert_eq!(classify(&four), Content::Anime);
-    let three: Vec<Frame> = [drawn; 3].into_iter().chain([plain; 3]).collect();
-    assert_eq!(classify(&three), Content::Unknown);
-    assert_eq!(classify(&[drawn, drawn, drawn]), Content::Anime);
-    assert_eq!(classify(&[drawn, drawn]), Content::Unknown);
-    assert_eq!(classify(&[drawn, plain]), Content::Unknown);
-    // Film: no drawn frame, little line art, much texture.
-    assert_eq!(classify(&[plain; 6]), Content::Film);
-    assert_eq!(classify(&[plain; 2]), Content::Film);
-    // Lines with texture, or texture with a drawn-looking frame, stay unknown.
-    assert_eq!(classify(&[lines_but_textured; 6]), Content::Unknown);
-    assert_eq!(
-        classify(&[frame(1e-3, 0.2), plain, plain]),
-        Content::Unknown
+fn classify_covers_all_five_anime_clauses_both_film_clauses_and_frame_minimums() {
+    let c1 = frame(
+        ANIME_LINE_MIN,
+        0.25,
+        ANIME_MID_S_MAX,
+        ANIME_CHROMA_STEP_MIN,
+        ANIME_CHROMA_FLAT_MIN,
     );
-    assert_eq!(classify(&[frame(2e-5, 0.3); 6]), Content::Unknown);
-    // Too few measurable frames, or none.
-    assert_eq!(classify(&[drawn]), Content::Unknown);
-    assert_eq!(classify(&[]), Content::Unknown);
-}
+    let c2 = frame(
+        ANIME_SOFT_LINE_MIN,
+        0.22,
+        ANIME_SOFT_MID_S_MAX,
+        ANIME_SOFT_CHROMA_STEP_MIN,
+        ANIME_SOFT_CHROMA_FLAT_MIN,
+    );
+    let c3 = frame(ANIME_HEAVY_LINE_MIN, 0.30, ANIME_HEAVY_MID_S_MAX, 0.0, 0.0);
+    let c4 = frame(
+        ANIME_FLAT_LINE_MIN,
+        0.20,
+        ANIME_FLAT_MID_S_MAX,
+        0.0,
+        ANIME_FLAT_CHROMA_FLAT_MIN,
+    );
+    let c5 = frame(
+        ANIME_PAINTED_LINE_MIN,
+        0.38,
+        ANIME_PAINTED_MID_S_MAX,
+        ANIME_PAINTED_CHROMA_STEP_MIN,
+        ANIME_PAINTED_CHROMA_FLAT_MIN,
+    );
+    for (name, f) in [("c1", c1), ("c2", c2), ("c3", c3), ("c4", c4), ("c5", c5)] {
+        assert!(looks_drawn(&f), "{name}");
+        assert_eq!(classify(&[f, f, f]), Content::Anime, "{name}");
+        // Only 2 frames: never Anime.
+        assert_eq!(classify(&[f, f]), Content::Unknown, "{name} with 2 frames");
+    }
 
-#[test]
-fn thresholds_keep_their_calibrated_margins() {
-    // A frame just under either bound is not drawn.
-    assert!(!looks_drawn(&frame(FRAME_LINE_MIN * 0.99, 0.1)));
-    assert!(!looks_drawn(&frame(1e-3, FRAME_MID_MAX * 1.01)));
-    assert!(looks_drawn(&frame(FRAME_LINE_MIN, FRAME_MID_MAX)));
+    // Just below each clause stays Unknown (when not satisfying Film).
+    assert!(!looks_drawn(&frame(
+        ANIME_LINE_MIN * 0.99,
+        0.25,
+        0.30,
+        ANIME_CHROMA_STEP_MIN,
+        ANIME_CHROMA_FLAT_MIN
+    )));
+    assert!(!looks_drawn(&frame(
+        ANIME_LINE_MIN,
+        0.25,
+        ANIME_MID_S_MAX * 1.01,
+        ANIME_CHROMA_STEP_MIN,
+        ANIME_CHROMA_FLAT_MIN
+    )));
+    assert!(!looks_drawn(&frame(
+        ANIME_LINE_MIN,
+        0.25,
+        0.30,
+        ANIME_CHROMA_STEP_MIN,
+        ANIME_CHROMA_FLAT_MIN - 0.01
+    )));
+    assert!(!looks_drawn(&frame(
+        ANIME_SOFT_LINE_MIN * 0.99,
+        0.20,
+        0.20,
+        ANIME_SOFT_CHROMA_STEP_MIN,
+        ANIME_SOFT_CHROMA_FLAT_MIN
+    )));
+    assert!(!looks_drawn(&frame(
+        ANIME_HEAVY_LINE_MIN * 0.99,
+        0.20,
+        ANIME_HEAVY_MID_S_MAX,
+        0.0,
+        0.0
+    )));
+    assert!(!looks_drawn(&frame(
+        ANIME_FLAT_LINE_MIN * 0.99,
+        0.20,
+        0.20,
+        0.0,
+        ANIME_FLAT_CHROMA_FLAT_MIN
+    )));
+    assert!(!looks_drawn(&frame(
+        ANIME_PAINTED_LINE_MIN * 0.99,
+        0.38,
+        ANIME_PAINTED_MID_S_MAX,
+        ANIME_PAINTED_CHROMA_STEP_MIN,
+        ANIME_PAINTED_CHROMA_FLAT_MIN
+    )));
+    assert!(!looks_drawn(&frame(
+        ANIME_PAINTED_LINE_MIN,
+        0.38,
+        ANIME_PAINTED_MID_S_MAX + 0.01,
+        ANIME_PAINTED_CHROMA_STEP_MIN,
+        ANIME_PAINTED_CHROMA_FLAT_MIN
+    )));
+
+    // Film clauses: color and B&W.
+    let color_film = frame(
+        FILM_LINE_MAX,
+        FILM_MID_MIN,
+        0.30,
+        1e-3,
+        FILM_CHROMA_FLAT_MAX,
+    );
+    assert_eq!(classify(&[color_film, color_film]), Content::Film);
+    let bw_film = frame(FILM_BW_LINE_MAX, FILM_BW_MID_MIN, 0.45, 0.0, 0.0);
+    assert_eq!(classify(&[bw_film, bw_film]), Content::Film);
+    // Single frame or empty slice is always Unknown.
+    assert_eq!(classify(&[color_film]), Content::Unknown);
+    assert_eq!(classify(&[]), Content::Unknown);
+    // Real live-action / documentary boundary fixtures must never classify as Anime.
+    for (name, f) in [
+        ("The Act of Killing", frame(1.09e-4, 0.331, 0.306, 16.43e-4, 0.292)),
+        ("Badly in Love", frame(0.30e-4, 0.289, 0.267, 55.66e-4, 0.532)),
+        ("Mad Max", frame(0.85e-4, 0.464, 0.330, 9.53e-4, 0.330)),
+    ] {
+        assert!(!looks_drawn(&f), "{name}");
+        assert_ne!(classify(&[f; 6]), Content::Anime, "{name}");
+    }
 }

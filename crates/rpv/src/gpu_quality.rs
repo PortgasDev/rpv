@@ -232,7 +232,10 @@ pub(super) struct NeuralState {
     /// Background cold-cache compiler for `PreparedShaders` so cold opens present via `VideoGpu`.
     pub(super) quality_shader_job: Option<QualityShaderJob>,
     /// Cancelled shader jobs kept until finished so threads holding `DeviceContext` never leak.
-    pub(super) stale_shader_jobs: Vec<(Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>,
+    pub(super) stale_shader_jobs: Vec<(
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    )>,
     /// Settings whose background shader compile returned a non-cancelled error (run sync fallback).
     quality_shader_failed: Option<Settings>,
 }
@@ -822,14 +825,8 @@ impl NeuralState {
         self.quality_shader_job
             .as_ref()
             .is_some_and(|j| !j.thread.is_finished())
-            || self
-                .stale_shader_jobs
-                .iter()
-                .any(|(_, t)| !t.is_finished())
-            || self
-                .job
-                .as_ref()
-                .is_some_and(|j| !j.thread.is_finished())
+            || self.stale_shader_jobs.iter().any(|(_, t)| !t.is_finished())
+            || self.job.as_ref().is_some_and(|j| !j.thread.is_finished())
             || self
                 .paired_job
                 .as_ref()
@@ -2030,6 +2027,50 @@ impl Gpu {
         // A plan of the next file's size is kept; the old file's run state is not.
         self.paired_event(neural_slices::PairedEvent::Seek);
         self.camera_rife_reset();
+    }
+    /// Clears latched content/neural decisions so a folder memory change applies live.
+    pub fn reset_content_override(&mut self) {
+        if self.pending_2x.is_some() {
+            self.wait_slices();
+            self.pending_2x.take();
+        }
+        self.quality_neural.set_next(None);
+        self.quality_neural.next_seen = None;
+        self.quality_neural.discard_prepared();
+        self.quality_neural.content.reset();
+        self.quality_neural.cancel_plan();
+        self.quality_neural.plans = None;
+        self.quality_neural.costs.clear();
+        self.quality_neural.cuts.clear();
+        self.quality_neural.cost_entry = None;
+        self.quality_neural.want = None;
+        self.quality_neural.off = None;
+        self.quality_neural.skipped = None;
+        self.quality_neural.decided = None;
+        self.quality_neural.restoration = None;
+        self.quality_neural.restoration_net = None;
+        self.quality_neural.unified_logged = None;
+        self.quality_neural.file_drawing = false;
+        self.quality_neural.paired_tried = false;
+        self.quality_neural.paired_refused = None;
+        self.quality_neural.paired_missing = None;
+        self.quality_neural.paired_said = false;
+        self.quality_neural.paired_announced = false;
+        self.quality_neural.paired_aside = false;
+        self.quality_neural.paired_turned = false;
+        self.quality_neural.paired_co_refused = false;
+        self.paired_event(neural_slices::PairedEvent::Seek);
+        if let Some(q) = self.quality.as_mut() {
+            q.cache.invalidate();
+            for slot in &mut q.saved {
+                slot.invalidate();
+            }
+            q.saved_overlay = None;
+            q.encoded_id = None;
+            q.last_synth_id = None;
+        }
+        self.video_pts = None;
+        self.must_present = true;
     }
     /// The picture is still being put together: the image graph not built yet, the network still
     /// read or planned, or the content not known before the file's scan ends. A load measured
@@ -6302,7 +6343,9 @@ impl Gpu {
             .quality
             .as_ref()
             .and_then(|q| q.ab_baseline.as_ref())
-            .is_none_or(|b| b.pipeline.settings() != &target_settings || b.upload_capacity < upload);
+            .is_none_or(|b| {
+                b.pipeline.settings() != &target_settings || b.upload_capacity < upload
+            });
         if !needs_new {
             return Ok(());
         }
@@ -6311,9 +6354,7 @@ impl Gpu {
             q.ab_baseline = None;
             q.ab_encoded = None;
         }
-        let prepared = self
-            .quality_neural
-            .take_cached_shaders(&target_settings);
+        let prepared = self.quality_neural.take_cached_shaders(&target_settings);
         let pipeline = Pipeline::with_prepared_shaders(
             Arc::new(Owner {
                 ctx,
@@ -6837,15 +6878,17 @@ impl Gpu {
                 if let Some(q) = self.quality.as_mut() {
                     q.last_synth_id = None;
                 }
-                let upload_len =
-                    if deint_views.is_none() && !same_picture && let Frame::Cpu(f) = source {
-                        match image_quality::canonical_len(f) {
-                            Ok(len) => len,
-                            Err(e) => return self.quality_fallback(e, frame, overlay),
-                        }
-                    } else {
-                        0
-                    };
+                let upload_len = if deint_views.is_none()
+                    && !same_picture
+                    && let Frame::Cpu(f) = source
+                {
+                    match image_quality::canonical_len(f) {
+                        Ok(len) => len,
+                        Err(e) => return self.quality_fallback(e, frame, overlay),
+                    }
+                } else {
+                    0
+                };
                 if replace
                     && let Err(e) = self.rebuild_quality_for(&mut key, wanted_net, upload_len)
                 {
@@ -6891,20 +6934,17 @@ impl Gpu {
             let mut ab_base_dirty = false;
             if ab_active {
                 let ab_upload = Self::frame_upload_len(source).unwrap_or(0);
-                let restored_fp16 = self.quality.as_ref().is_some_and(|q| {
-                    q.pipeline.linear_format() == vk::Format::R16G16B16A16_SFLOAT
-                });
+                let restored_fp16 = self
+                    .quality
+                    .as_ref()
+                    .is_some_and(|q| q.pipeline.linear_format() == vk::Format::R16G16B16A16_SFLOAT);
                 if let Err(e) = self.ensure_ab_baseline(&key.settings, restored_fp16, ab_upload) {
                     eprintln!("rpv: ab baseline: {e}");
                     self.ab_mode = AbMode::Off;
                     ab_active = false;
-                } else if let Some(b) = self
-                    .quality
-                    .as_mut()
-                    .and_then(|q| q.ab_baseline.as_mut())
-                {
-                    ab_base_dirty = b.picture_id != Some(key.picture)
-                        || b.overlay_token != Some(overlay_token);
+                } else if let Some(b) = self.quality.as_mut().and_then(|q| q.ab_baseline.as_mut()) {
+                    ab_base_dirty =
+                        b.picture_id != Some(key.picture) || b.overlay_token != Some(overlay_token);
                     if ab_base_dirty {
                         b.pipeline.set_slot(self.frame);
                         let input = if let Some(views) = deint_views {
@@ -6914,35 +6954,35 @@ impl Gpu {
                             }))
                         } else {
                             match source {
-                            Frame::Cpu(f) => {
-                                if let Ok(len) = image_quality::canonical_len(f) {
-                                    if let Some(dst) =
-                                        b.pipeline.active_upload_slice_mut(len as usize)
-                                    {
-                                        if image_quality::write_canonical_into(f, dst).is_ok() {
-                                            Some(Input::CpuMapped(len as usize))
+                                Frame::Cpu(f) => {
+                                    if let Ok(len) = image_quality::canonical_len(f) {
+                                        if let Some(dst) =
+                                            b.pipeline.active_upload_slice_mut(len as usize)
+                                        {
+                                            if image_quality::write_canonical_into(f, dst).is_ok() {
+                                                Some(Input::CpuMapped(len as usize))
+                                            } else {
+                                                None
+                                            }
+                                        } else if image_quality::canonical_into(
+                                            f,
+                                            &mut self.cpu_upload_scratch,
+                                        )
+                                        .is_ok()
+                                        {
+                                            Some(Input::Cpu(&self.cpu_upload_scratch))
                                         } else {
                                             None
                                         }
-                                    } else if image_quality::canonical_into(
-                                        f,
-                                        &mut self.cpu_upload_scratch,
-                                    )
-                                    .is_ok()
-                                    {
-                                        Some(Input::Cpu(&self.cpu_upload_scratch))
                                     } else {
                                         None
                                     }
-                                } else {
-                                    None
                                 }
+                                Frame::Gpu(g) => Some(Input::Gpu(SourceViews {
+                                    views: [g.luma, g.chroma, g.chroma],
+                                    layout: vk::ImageLayout::GENERAL,
+                                })),
                             }
-                            Frame::Gpu(g) => Some(Input::Gpu(SourceViews {
-                                views: [g.luma, g.chroma, g.chroma],
-                                layout: vk::ImageLayout::GENERAL,
-                            })),
-                        }
                         };
                         if let Some(input) = input {
                             let res = (|| -> ImageResult<()> {
@@ -7011,7 +7051,9 @@ impl Gpu {
                             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                     )?;
                     self.record_subtitle_uploads(cb);
-                    if (redraw || ab_base_dirty) && let Some(pd) = prepared_deint.as_ref() {
+                    if (redraw || ab_base_dirty)
+                        && let Some(pd) = prepared_deint.as_ref()
+                    {
                         if let Some(d) = self.deinterlacer.as_mut() {
                             d.record_deinterlace(&self.device, cb, pd);
                         }
@@ -7108,7 +7150,8 @@ impl Gpu {
                             let r_view = q.pipeline.linear().1;
                             let b_view = q.ab_baseline.as_ref().unwrap().pipeline.linear().1;
                             q.pipeline.record_dither_id(cb, key.picture)?;
-                            q.pipeline.record_encode_ab(cb, r_view, b_view, ab_split_px)?;
+                            q.pipeline
+                                .record_encode_ab(cb, r_view, b_view, ab_split_px)?;
                         }
                     }
                     if let Some(p) = &self.profile {
@@ -7140,7 +7183,9 @@ impl Gpu {
                             }
                         }
                     } else {
-                        if (redraw || ab_base_dirty) && let Frame::Gpu(src) = source {
+                        if (redraw || ab_base_dirty)
+                            && let Frame::Gpu(src) = source
+                        {
                             waits.push(
                                 vk::SemaphoreSubmitInfo::default()
                                     .semaphore(src.ready.0)
@@ -9718,16 +9763,32 @@ mod progressive_open_tests {
     #[test]
     fn progressive_async_compile_gates_hdr_cache_failure_and_sync_override() {
         // SDR cold open and live switch compile asynchronously.
-        assert!(should_compile_quality_async(true, false, false, false, false, false));
-        assert!(should_compile_quality_async(true, false, true, false, false, false));
+        assert!(should_compile_quality_async(
+            true, false, false, false, false, false
+        ));
+        assert!(should_compile_quality_async(
+            true, false, true, false, false, false
+        ));
         // HDR10 cold open stays synchronous, while live HDR10 preset switch compiles async.
-        assert!(!should_compile_quality_async(true, true, false, false, false, false));
-        assert!(should_compile_quality_async(true, true, true, false, false, false));
+        assert!(!should_compile_quality_async(
+            true, true, false, false, false, false
+        ));
+        assert!(should_compile_quality_async(
+            true, true, true, false, false, false
+        ));
         // Missing context, cached shaders, previous failure, and sync override disable async.
-        assert!(!should_compile_quality_async(false, false, false, false, false, false));
-        assert!(!should_compile_quality_async(true, false, false, true, false, false));
-        assert!(!should_compile_quality_async(true, false, false, false, true, false));
-        assert!(!should_compile_quality_async(true, false, false, false, false, true));
+        assert!(!should_compile_quality_async(
+            false, false, false, false, false, false
+        ));
+        assert!(!should_compile_quality_async(
+            true, false, false, true, false, false
+        ));
+        assert!(!should_compile_quality_async(
+            true, false, false, false, true, false
+        ));
+        assert!(!should_compile_quality_async(
+            true, false, false, false, false, true
+        ));
     }
 
     #[test]

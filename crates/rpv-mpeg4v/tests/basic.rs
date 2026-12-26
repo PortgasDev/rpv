@@ -169,3 +169,143 @@ fn spark_escape_widths_reconstruct_the_same_picture_after_flush() {
         assert_eq!(reference.get_or_insert_with(|| y.clone()), y);
     }
 }
+
+#[test]
+fn non_advancing_vop_time_increment_does_not_deadlock_reorder_queue() {
+    struct Bits(Vec<u8>, u8, usize);
+    impl Bits {
+        fn new() -> Self {
+            Self(Vec::new(), 0, 0)
+        }
+        fn push(&mut self, value: u32, count: usize) {
+            for i in (0..count).rev() {
+                self.1 = (self.1 << 1) | (((value >> i) & 1) as u8);
+                self.2 += 1;
+                if self.2 == 8 {
+                    self.0.push(self.1);
+                    self.1 = 0;
+                    self.2 = 0;
+                }
+            }
+        }
+        fn byte_align_mpeg4(&mut self) {
+            self.push(0, 1);
+            while self.2 != 0 {
+                self.push(1, 1);
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            self.byte_align_mpeg4();
+            self.0
+        }
+    }
+
+    // Minimal 16x16 VOL with vo_type=0, vol_control_parameters=0 (low_delay=false),
+    // and vop_time_increment_resolution=2 (1 bit for time_increment).
+    let mut vol = Bits::new();
+    vol.push(0x0000_0120, 32);
+    vol.push(0, 1); // random_accessible_vol
+    vol.push(0, 8); // video_object_type_indication (non-1/17 => low_delay=false)
+    vol.push(0, 1); // is_object_layer_identifier
+    vol.push(1, 4); // aspect_ratio_info (square)
+    vol.push(0, 1); // vol_control_parameters
+    vol.push(0, 2); // vol_shape (rectangular)
+    vol.push(1, 1); // marker
+    vol.push(2, 16); // vop_time_increment_resolution
+    vol.push(1, 1); // marker
+    vol.push(0, 1); // fixed_vop_rate
+    vol.push(1, 1); // marker
+    vol.push(16, 13); // width
+    vol.push(1, 1); // marker
+    vol.push(16, 13); // height
+    vol.push(1, 1); // marker
+    vol.push(0, 1); // interlaced
+    vol.push(1, 1); // obmc_disable
+    vol.push(0, 1); // sprite_enable
+    vol.push(0, 1); // not_8_bit
+    vol.push(0, 1); // quant_type
+    vol.push(1, 1); // complexity_estimation_disable
+    vol.push(1, 1); // resync_marker_disable
+    vol.push(0, 1); // data_partitioned
+    vol.push(0, 1); // scalability
+    let vol_bytes = vol.finish();
+
+    // Every VOP reports time_incr=0 and time_increment=1 (constant clock == 1).
+    let mut i_vop = Bits::new();
+    i_vop.push(0x0000_01b6, 32);
+    i_vop.push(0, 2); // I-VOP
+    i_vop.push(0, 1); // modulo_time_base terminator
+    i_vop.push(1, 1); // marker
+    i_vop.push(1, 1); // vop_time_increment = 1
+    i_vop.push(1, 1); // marker
+    i_vop.push(1, 1); // vop_coded = 1
+    i_vop.push(0, 3); // intra_dc_vlc_thr
+    i_vop.push(8, 5); // vop_quant
+    // One 16x16 intra MB with CBP=0 and zero DC diffs.
+    i_vop.push(0b1, 1); // mcbpc (INTRA, cbpc=0)
+    i_vop.push(0, 1); // ac_pred_flag
+    i_vop.push(0b0011, 4); // cbpy (0)
+    for _ in 0..4 {
+        i_vop.push(0b011, 3); // luma dc_size = 0
+    }
+    for _ in 0..2 {
+        i_vop.push(0b11, 2); // chroma dc_size = 0
+    }
+    let i_bytes = i_vop.finish();
+
+    let mut p_vop = Bits::new();
+    p_vop.push(0x0000_01b6, 32);
+    p_vop.push(1, 2); // P-VOP
+    p_vop.push(0, 1); // modulo_time_base terminator
+    p_vop.push(1, 1); // marker
+    p_vop.push(1, 1); // vop_time_increment = 1
+    p_vop.push(1, 1); // marker
+    p_vop.push(1, 1); // vop_coded = 1
+    p_vop.push(0, 1); // vop_rounding_type
+    p_vop.push(0, 3); // intra_dc_vlc_thr
+    p_vop.push(8, 5); // vop_quant
+    p_vop.push(1, 3); // fcode_forward
+    p_vop.push(1, 1); // not_coded = 1 (skipped MB)
+    let p_bytes = p_vop.finish();
+
+    let mut decoder = rpv_mpeg4v::Decoder::new();
+    let mut emitted = 0usize;
+    let mut first = vol_bytes;
+    first.extend_from_slice(&i_bytes);
+    decoder
+        .send(&Packet {
+            stream: 0,
+            pts: Some(0),
+            dts: Some(0),
+            duration: None,
+            keyframe: true,
+            data: first,
+        })
+        .unwrap();
+    while decoder.receive().unwrap().is_some() {
+        emitted += 1;
+    }
+    assert_eq!(emitted, 0);
+
+    for i in 1..80i64 {
+        decoder
+            .send(&Packet {
+                stream: 0,
+                pts: Some(i),
+                dts: Some(i),
+                duration: None,
+                keyframe: false,
+                data: p_bytes.clone(),
+            })
+            .unwrap();
+        while decoder.receive().unwrap().is_some() {
+            emitted += 1;
+        }
+    }
+    assert_eq!(emitted, 79);
+    decoder.drain().unwrap();
+    while decoder.receive().unwrap().is_some() {
+        emitted += 1;
+    }
+    assert_eq!(emitted, 80);
+}

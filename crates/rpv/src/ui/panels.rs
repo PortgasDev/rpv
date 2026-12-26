@@ -7,13 +7,13 @@
 //! left out whole and the rows near a cut edge fade, row by row.
 
 use super::data::{
-    LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiData, UiState, UpdateUi,
+    FolderContentUi, LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiData, UiState,
+    UpdateUi,
 };
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
     Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TEXT, HitRect,
-    Measure, Page,
-    SOFT, baseline_in, choice_names, fit, wrap_parts,
+    Measure, Page, SOFT, baseline_in, choice_names, fit, wrap_parts,
 };
 use super::text::Msg;
 use crate::settings::Key;
@@ -635,11 +635,12 @@ pub(super) fn settings(
                 let baseline = baseline_in(y, line, cfg.head.size);
                 p.text(cfg.head, title.text(p.lang), x + 2.0 * u, baseline, 0.0);
                 rows.end(p, y, baseline, y + line);
-                y += line + if tight_wide {
-                    p.f(10.0, 4.0)
-                } else {
-                    p.f(18.0, 6.0)
-                };
+                y += line
+                    + if tight_wide {
+                        p.f(10.0, 4.0)
+                    } else {
+                        p.f(18.0, 6.0)
+                    };
             }
             for block in blocks.iter() {
                 y = match *block {
@@ -835,6 +836,57 @@ fn ladder(
             let bottom = bottom + p.f(6.0, 2.0);
             rows.end(p, y, baseline, bottom);
             y = bottom;
+            if let Some(folder_ui) = view.folder_content {
+                let size = cfg.choice.size;
+                let line_h = size.max(FLOOR_TARGET * p.density());
+                let area = p.rect(word_x, y, x + width, y + line_h);
+                let hovered = rows.hovered(state, area);
+                let (label, has_dot, alpha) = match folder_ui {
+                    FolderContentUi::CanRemember => (
+                        Msg::RememberFolder.text(p.lang).to_owned(),
+                        false,
+                        if hovered { SOFT } else { FAINT },
+                    ),
+                    FolderContentUi::Remembered(c) => {
+                        let kind_word = match c {
+                            crate::neural::Content::Anime => Msg::Anime.text(p.lang),
+                            crate::neural::Content::Film => Msg::Film.text(p.lang),
+                            crate::neural::Content::Unknown => Msg::KindAuto.text(p.lang),
+                        };
+                        (Msg::RememberedFolder.fill(p.lang, kind_word), true, 1.0)
+                    }
+                };
+                let style = TextStyle {
+                    color: white(alpha),
+                    ..cfg.choice
+                };
+                let baseline = baseline_in(y, line_h, style.size);
+                let dot_side = 9.0 * size / 27.0;
+                let dot_mark = if has_dot {
+                    2.0 * dot_side + 2.0 * p.density()
+                } else {
+                    0.0
+                };
+                if has_dot {
+                    dot(
+                        p,
+                        word_x + dot_side / 2.0,
+                        baseline - 0.28 * size,
+                        dot_side,
+                        white(1.0),
+                    );
+                }
+                let text_x = word_x + dot_mark;
+                let shown = fit(&label, &style, (x + width - text_x).max(0.0), measure);
+                p.text(style, &shown, text_x, baseline, 0.0);
+                p.hits.push(HitRect {
+                    rect: area,
+                    action: Action::RememberFolderContent,
+                });
+                let row_bottom = y + line_h + p.f(4.0, 2.0);
+                rows.end(p, y, baseline, row_bottom);
+                y = row_bottom;
+            }
         }
     }
     y + p.f(30.0, 8.0)
@@ -1372,7 +1424,12 @@ pub(super) fn tracks_one(
             dot(p, cx, mid, (size - 3.0).max(2.0), rgba(14, 14, 16, 0.92));
         }
         let night_style = p.style_min(38.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
-        let label = fit(Msg::NightMode.text(p.lang), &night_style, right - left, measure);
+        let label = fit(
+            Msg::NightMode.text(p.lang),
+            &night_style,
+            right - left,
+            measure,
+        );
         let baseline = baseline_in(y, night_h, night_style.size);
         p.text(night_style, &label, left, baseline, 0.0);
         p.hits.push(HitRect {
@@ -1470,7 +1527,13 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
 
     let title_x = panel_x + pad_x;
     let title_base = baseline_in(panel_y + pad_y, title_h, title_style.size);
-    p.text(title_style, Msg::HelpTitle.text(p.lang), title_x, title_base, 0.0);
+    p.text(
+        title_style,
+        Msg::HelpTitle.text(p.lang),
+        title_x,
+        title_base,
+        0.0,
+    );
 
     let list_top = panel_y + pad_y + title_h + title_gap;
     let list_bottom = panel_y + panel_h - pad_y;
@@ -1487,7 +1550,13 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
             }
             let hbase = baseline_in(y, head_h, head_style.size);
             p.text(head_style, group.label(p.lang), cx, hbase, 0.0);
-            p.fill(cx, y + head_h - p.f(6.0, 3.0), cx + col_w, y + head_h - p.f(6.0, 3.0) + d, white(0.14));
+            p.fill(
+                cx,
+                y + head_h - p.f(6.0, 3.0),
+                cx + col_w,
+                y + head_h - p.f(6.0, 3.0) + d,
+                white(0.14),
+            );
             rows.end(p, y, hbase, y + head_h);
             y += head_h;
             for sc in SHORTCUTS.iter().filter(|s| s.group == group) {
@@ -1504,9 +1573,18 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
                     (cap_top + key_h - 1.0).max(cap_top + 1.0),
                 );
                 p.shape(Shape::solid(cap_outer, key_r, white(0.18)));
-                p.shape(Shape::solid(cap_inner, (key_r - 1.0).max(0.0), rgba(24, 26, 34, 0.88)));
+                p.shape(Shape::solid(
+                    cap_inner,
+                    (key_r - 1.0).max(0.0),
+                    rgba(24, 26, 34, 0.88),
+                ));
                 let kbase = baseline_in(cap_top, key_h, key_style.size);
-                let ktext = fit(keys, &key_style, (cap_w - 2.0 * key_pad_x).max(0.0), measure);
+                let ktext = fit(
+                    keys,
+                    &key_style,
+                    (cap_w - 2.0 * key_pad_x).max(0.0),
+                    measure,
+                );
                 p.text(key_style, &ktext, cx + key_pad_x, kbase, 0.0);
 
                 let lx = cx + cap_w + p.f(18.0, 10.0);

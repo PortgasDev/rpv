@@ -294,6 +294,13 @@ pub struct LanguageChoice {
     pub ranked: bool,
 }
 
+/// Folder-level content memory state shown beneath the neural kind selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderContentUi {
+    CanRemember,
+    Remembered(crate::neural::Content),
+}
+
 /// What the settings panel shows (mockup 7).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsView {
@@ -309,6 +316,8 @@ pub struct SettingsView {
     pub families: Vec<String>,
     /// A styled subtitle track is on, so its look can be copied.
     pub can_copy: bool,
+    /// Optional 1-click folder memory toggle beneath the neural kind choices.
+    pub folder_content: Option<FolderContentUi>,
 }
 
 /// The languages of `list`, then those of the file's `kind` streams that it lacks.
@@ -362,6 +371,7 @@ impl SettingsView {
             looks: Vec::new(),
             families: Vec::new(),
             can_copy: false,
+            folder_content: None,
         }
     }
     /// The active look and where it is in [`SettingsView::looks`].
@@ -873,7 +883,11 @@ pub fn audio_codec_detail(stream: &rpv_core::StreamInfo, lang: UiLang) -> String
 /// two regions ("Português (Brasil)" beside "Português (Portugal)"); what the title says beyond
 /// that ("Forçada", "SDH", "Original theatrical 4.0") is the detail, codec words left out.
 /// Builds a concise label `(name, detail)` for an external subtitle sidecar file.
-pub fn sidecar_label(path: &std::path::Path, video_stem: &str, lang: UiLang) -> (String, Option<String>) {
+pub fn sidecar_label(
+    path: &std::path::Path,
+    video_stem: &str,
+    lang: UiLang,
+) -> (String, Option<String>) {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -2217,12 +2231,12 @@ mod tests {
             "movie",
             UiLang::Pt,
         );
-        assert_eq!((lbl_name.as_str(), lbl_ext.as_deref()), ("pt-BR", Some(".sup")));
-        let (exact_name, exact_ext) = sidecar_label(
-            std::path::Path::new("/tmp/movie.sup"),
-            "movie",
-            UiLang::Pt,
+        assert_eq!(
+            (lbl_name.as_str(), lbl_ext.as_deref()),
+            ("pt-BR", Some(".sup"))
         );
+        let (exact_name, exact_ext) =
+            sidecar_label(std::path::Path::new("/tmp/movie.sup"), "movie", UiLang::Pt);
         assert_eq!(
             (exact_name.as_str(), exact_ext.as_deref()),
             ("Arquivo externo", Some(".sup"))

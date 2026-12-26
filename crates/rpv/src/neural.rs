@@ -61,6 +61,74 @@ pub fn series_content(rules: &str, media: &Path) -> Option<Content> {
         .map(|row| row.1)
 }
 
+fn parse_series_rule(line: &str) -> Option<(Content, &Path)> {
+    let (name, root) = line.trim().split_once(char::is_whitespace)?;
+    let content = match name {
+        "anime" => Content::Anime,
+        "film" => Content::Film,
+        _ => return None,
+    };
+    let root = Path::new(root.trim());
+    root.is_absolute().then_some((content, root))
+}
+
+/// Returns the rule matching the exact parent folder of `media` (not an inherited ancestor).
+pub fn exact_series_content(rules: &str, media: &Path) -> Option<Content> {
+    if rules.is_empty() {
+        return None;
+    }
+    let path = std::path::absolute(media).ok()?;
+    let folder = path.parent()?;
+    rules
+        .lines()
+        .filter_map(parse_series_rule)
+        .filter(|&(_, root)| root == folder)
+        .map(|(content, _)| content)
+        .next_back()
+}
+
+/// Updates `series.conf` rules for `folder` (`Some(Anime | Film)` sets/replaces, `None` removes),
+/// preserving comments and sibling rules.
+pub fn set_series_content(
+    rules: &str,
+    folder: &Path,
+    content: Option<Content>,
+) -> std::io::Result<String> {
+    let normalized = std::path::absolute(folder)?;
+    let folder_str = normalized.to_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 folder path")
+    })?;
+    if folder_str.contains(['\r', '\n']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "folder path contains newline",
+        ));
+    }
+    let mut lines: Vec<String> = rules
+        .lines()
+        .filter(|line| parse_series_rule(line).is_none_or(|(_, root)| root != normalized.as_path()))
+        .map(ToOwned::to_owned)
+        .collect();
+    if let Some(c) = content {
+        let word = match c {
+            Content::Anime => "anime",
+            Content::Film => "film",
+            Content::Unknown => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cannot remember unknown content",
+                ));
+            }
+        };
+        lines.push(format!("{word} {folder_str}"));
+    }
+    if lines.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{}\n", lines.join("\n")))
+    }
+}
+
 #[test]
 fn folder_preference_uses_component_boundaries_and_the_closest_series() {
     let base = std::env::temp_dir().join("Series folder");
@@ -81,6 +149,51 @@ fn folder_preference_uses_component_boundaries_and_the_closest_series() {
         series_content(&rules, &base.with_file_name("Unrelated").join("01.mkv")),
         None
     );
+}
+
+#[test]
+fn exact_and_set_series_content_preserve_comments_and_reject_newlines() {
+    let base = std::env::temp_dir().join("rpv-series-edit");
+    let sibling = base.join("Other");
+    let target = base.join("Show");
+    let initial = format!(
+        "# comment\nanime {}\nfilm {}\n",
+        base.display(),
+        sibling.display()
+    );
+    // Inherited from `base`, not exact for `target`.
+    assert_eq!(
+        series_content(&initial, &target.join("01.mkv")),
+        Some(Content::Anime)
+    );
+    assert_eq!(exact_series_content(&initial, &target.join("01.mkv")), None);
+    // Insert exact rule for `target`.
+    let added = set_series_content(&initial, &target, Some(Content::Anime)).unwrap();
+    assert_eq!(
+        exact_series_content(&added, &target.join("01.mkv")),
+        Some(Content::Anime)
+    );
+    assert!(added.contains("# comment\n"));
+    assert!(added.contains(&format!("film {}\n", sibling.display())));
+    // Overwrite Anime -> Film.
+    let flipped = set_series_content(&added, &target, Some(Content::Film)).unwrap();
+    assert_eq!(
+        exact_series_content(&flipped, &target.join("01.mkv")),
+        Some(Content::Film)
+    );
+    assert_eq!(flipped.matches(&target.display().to_string()).count(), 1);
+    // Remove exact rule, leaving ancestor, sibling and comment intact.
+    let removed = set_series_content(&flipped, &target, None).unwrap();
+    assert_eq!(exact_series_content(&removed, &target.join("01.mkv")), None);
+    assert_eq!(
+        series_content(&removed, &target.join("01.mkv")),
+        Some(Content::Anime)
+    );
+    assert!(removed.contains("# comment\n"));
+    assert!(removed.contains(&format!("film {}\n", sibling.display())));
+    // Reject newline injection and Unknown.
+    assert!(set_series_content("", Path::new("/tmp/bad\nline"), Some(Content::Anime)).is_err());
+    assert!(set_series_content("", &target, Some(Content::Unknown)).is_err());
 }
 
 /// What the stage does for a picture.
@@ -1523,7 +1636,9 @@ mod tests {
         };
         let camera = Effective::Classic(Mode::Camera);
         let off = |s: &Scope, applied, beside, refused, missing| {
-            full_off(s.setting, s.content, s.hdr, applied, beside, refused, missing)
+            full_off(
+                s.setting, s.content, s.hdr, applied, beside, refused, missing,
+            )
         };
         // Not "all", or "all" as it is: nothing to explain.
         let other = Scope {

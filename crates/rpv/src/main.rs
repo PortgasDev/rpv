@@ -958,10 +958,7 @@ impl Home {
     fn new(positions: Vec<rpv::controls::Position>) -> Self {
         Self::new_with_store(positions, rpv::controls::state_path())
     }
-    fn new_with_store(
-        positions: Vec<rpv::controls::Position>,
-        store: std::path::PathBuf,
-    ) -> Self {
+    fn new_with_store(positions: Vec<rpv::controls::Position>, store: std::path::PathBuf) -> Self {
         let picture = |w, h, rgb: Vec<u8>| rpv::ui::draw::Picture::from_rgb(w, h, &rgb);
         let entries: Vec<(rpv::controls::Position, rpv::ui::Recent)> = positions
             .into_iter()
@@ -990,9 +987,10 @@ impl Home {
             let surviving: Vec<rpv::controls::Position> = if removed > 0 {
                 rpv::controls::recent(&store, 3).unwrap_or_default()
             } else {
-                let existing = shared
-                    .lock()
-                    .map_or_else(|_| Vec::new(), |es| es.iter().map(|(p, _)| p.clone()).collect());
+                let existing = shared.lock().map_or_else(
+                    |_| Vec::new(),
+                    |es| es.iter().map(|(p, _)| p.clone()).collect(),
+                );
                 existing
                     .into_iter()
                     .filter(|p| p.path.is_file())
@@ -1030,8 +1028,7 @@ impl Home {
                     .collect();
             }
             pruned_flag.store(true, std::sync::atomic::Ordering::Release);
-            let paths: Vec<std::path::PathBuf> =
-                surviving.iter().map(|p| p.path.clone()).collect();
+            let paths: Vec<std::path::PathBuf> = surviving.iter().map(|p| p.path.clone()).collect();
             let seconds: Vec<f64> = surviving.iter().map(|p| p.seconds).collect();
             for path in &paths {
                 let total = series_total(path, &rpv::ui::episode::of_path(path));
@@ -2225,7 +2222,8 @@ impl App {
                     let scale = self
                         .window
                         .as_ref()
-                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                        .map_or(1.0, |w| w.scale_factor().max(1.0))
+                        as f32;
                     let chapters = self
                         .ui_file
                         .as_ref()
@@ -2276,7 +2274,8 @@ impl App {
                     }
                     ChipAction::ResetAudioDelay => {
                         self.session.audio_delay_ms = 0;
-                        self.ui.notify(rpv::ui::Notice::AudioDelay(0), Instant::now());
+                        self.ui
+                            .notify(rpv::ui::Notice::AudioDelay(0), Instant::now());
                     }
                     ChipAction::ToggleLoop => {
                         self.session.loop_file = false;
@@ -2284,7 +2283,8 @@ impl App {
                     }
                     ChipAction::ToggleOnTop => {
                         self.set_on_top(false);
-                        self.ui.notify(rpv::ui::Notice::OnTop(false), Instant::now());
+                        self.ui
+                            .notify(rpv::ui::Notice::OnTop(false), Instant::now());
                     }
                     ChipAction::ResetAspect => {
                         self.set_aspect_override(rpv::display_shape::AspectOverride::Auto);
@@ -2306,6 +2306,7 @@ impl App {
             Action::ToggleNightMode => self.toggle_night_mode(),
             Action::Settings => self.toggle_panel(Panel::Settings),
             Action::Setting(key, choice) => self.change_setting(el, key, choice),
+            Action::RememberFolderContent => self.remember_folder_content(el),
             Action::Audio(index) => {
                 if let Err(e) = self.select_audio(index) {
                     eprintln!("rpv: áudio: {e}");
@@ -3042,8 +3043,7 @@ impl App {
                 let res = (|| -> Result<String, String> {
                     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                     let (rgba, w, h) = captured;
-                    let png = rpv_still::encode_png_rgba(w, h, &rgba)
-                        .map_err(|e| e.to_string())?;
+                    let png = rpv_still::encode_png_rgba(w, h, &rgba).map_err(|e| e.to_string())?;
                     let target = dir.join(&name);
                     let tmp = dir.join(format!(".{name}-{shot_seq}.tmp"));
                     std::fs::write(&tmp, &png).map_err(|e| e.to_string())?;
@@ -3450,7 +3450,8 @@ impl App {
             w.set_title(&window_title(&path));
         }
         self.series_content = rpv::neural::series_content(&self.series_rules, &path);
-        if !self.queue.is_empty() && !self.queue.advance_to(&path)
+        if !self.queue.is_empty()
+            && !self.queue.advance_to(&path)
             && let Ok(canon) = path.canonicalize()
         {
             self.queue.advance_to(&canon);
@@ -3662,7 +3663,8 @@ impl App {
             w.set_title(&window_title(&path));
         }
         self.series_content = rpv::neural::series_content(&self.series_rules, &path);
-        if !self.queue.is_empty() && !self.queue.advance_to(&path)
+        if !self.queue.is_empty()
+            && !self.queue.advance_to(&path)
             && let Ok(canon) = path.canonicalize()
         {
             self.queue.advance_to(&canon);
@@ -3886,6 +3888,88 @@ impl App {
             (Some(new_gpu), Some(at)) => self.reopen(new_gpu, at),
             _ => Ok(()),
         }
+    }
+    /// Saves or removes the open file's folder rule in `series.conf` and applies it live.
+    fn remember_folder_content(&mut self, el: &ActiveEventLoop) {
+        use rpv::neural::{Content, NeuralKey};
+        let Some(media_path) = self.opts.file.clone() else {
+            return;
+        };
+        let Some(folder) = media_path.parent().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let (target, switch_to_auto) = match self.settings.image_neural {
+            NeuralKey::Anime => (Some(Content::Anime), true),
+            NeuralKey::Film => (Some(Content::Film), true),
+            NeuralKey::Auto => {
+                if rpv::neural::exact_series_content(&self.series_rules, &media_path).is_some() {
+                    (None, false)
+                } else {
+                    let active = self.series_content.or_else(|| {
+                        self.playback.as_ref().and_then(|media| {
+                            let c = rpv::neural::with_shelf(media.content(), media.anime_shelf());
+                            (c != Content::Unknown).then_some(c)
+                        })
+                    });
+                    let Some(c) = active else {
+                        return;
+                    };
+                    (Some(c), false)
+                }
+            }
+            NeuralKey::Off => return,
+        };
+        if let Err(e) = rpv::neural::set_series_content(&self.series_rules, &folder, target) {
+            eprintln!("rpv: series.conf: {e}");
+            self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
+            return;
+        }
+        let series_path = self.settings_path.with_file_name("series.conf");
+        let mut updated_rules = String::new();
+        let mut edit_err: Option<std::io::Error> = None;
+        let write_res = rpv::settings::replace(&series_path, |orig| {
+            match rpv::neural::set_series_content(orig, &folder, target) {
+                Ok(next) => {
+                    updated_rules = next.clone();
+                    next
+                }
+                Err(e) => {
+                    edit_err = Some(e);
+                    orig.to_owned()
+                }
+            }
+        });
+        if let Some(e) = edit_err.or_else(|| write_res.err()) {
+            eprintln!("rpv: series.conf: {e}");
+            self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
+            return;
+        }
+        self.series_rules = updated_rules;
+        self.series_content = rpv::neural::series_content(&self.series_rules, &media_path);
+        if switch_to_auto {
+            self.change_setting(
+                el,
+                rpv::settings::Key::ImageNeural,
+                Some(NeuralKey::Auto as u8),
+            );
+        }
+        if let Some(gpu) = &mut self.gpu {
+            let previous = gpu.interp_target(self.settings.interp).ok();
+            gpu.reset_content_override();
+            if self.settings.image_neural == NeuralKey::Auto
+                && let Some(content) = self.series_content
+            {
+                gpu.set_content(content);
+                gpu.set_anime_shelf(content == Content::Anime);
+            } else if let Some(media) = &self.playback {
+                gpu.set_content(media.content());
+                gpu.set_anime_shelf(media.anime_shelf());
+            }
+            if previous != gpu.interp_target(self.settings.interp).ok() {
+                self.interp.reset();
+            }
+        }
+        self.info_panel = None;
     }
     /// A click on a setting of the panel: picks choice `choice` (the next one for `None`), or
     /// puts a language first. It is put to work first and written to `rpv.conf` once it
@@ -5022,10 +5106,7 @@ impl App {
                                 self.comb_tracker.observe(score);
                             }
                             rpv::playback::Frame::Gpu(_) => {
-                                if self
-                                    .comb_tracker
-                                    .should_probe_gpu(self.deint_gpu_probe_seq)
-                                {
+                                if self.comb_tracker.should_probe_gpu(self.deint_gpu_probe_seq) {
                                     deint_comb_probe = Some(media.previous.as_ref());
                                 }
                                 self.deint_gpu_probe_seq =
@@ -5078,8 +5159,7 @@ impl App {
                 let interp_start = Instant::now();
                 let interp_ctx = gpu.video_context().cloned();
                 let interp_period = gpu.refresh_period_ns();
-                let active = interp_target
-                    .filter(|_| normal_speed && deint_request_data.is_none());
+                let active = interp_target.filter(|_| normal_speed && deint_request_data.is_none());
                 let (between, canvas_synth, cr_synth, kind) = if let (Some(source), Some(output)) =
                     (source, active)
                 {
@@ -5523,6 +5603,32 @@ impl App {
                         None
                     };
                     let settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
+                        let folder_content = self.opts.file.as_deref().and_then(|path| {
+                            use rpv::neural::{Content, NeuralKey};
+                            use rpv::ui::data::FolderContentUi;
+                            match self.settings.image_neural {
+                                NeuralKey::Anime | NeuralKey::Film => {
+                                    Some(FolderContentUi::CanRemember)
+                                }
+                                NeuralKey::Auto => {
+                                    if let Some(c) =
+                                        rpv::neural::exact_series_content(&self.series_rules, path)
+                                    {
+                                        Some(FolderContentUi::Remembered(c))
+                                    } else {
+                                        let active = self.series_content.or_else(|| {
+                                            let c = rpv::neural::with_shelf(
+                                                media.content(),
+                                                media.anime_shelf(),
+                                            );
+                                            (c != Content::Unknown).then_some(c)
+                                        });
+                                        active.map(|_| FolderContentUi::CanRemember)
+                                    }
+                                }
+                                NeuralKey::Off => None,
+                            }
+                        });
                         rpv::ui::SettingsView {
                             full_refused: gpu.full_motion_refused(),
                             looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
@@ -5533,6 +5639,7 @@ impl App {
                             },
                             can_copy: media.rich_subtitles()
                                 && media.subtitle_codec() == Some(&rpv_core::Codec::Ass),
+                            folder_content,
                             ..rpv::ui::SettingsView::new(
                                 &self.settings,
                                 media.demux.streams(),
@@ -6150,15 +6257,16 @@ impl App {
                                 .map(|m| gpu::SynthDraw::Motion(s, m))
                         })
                     };
-                    let deint_req = deint_request_data.map(|(parity, is_first_field, picture_id, _)| {
-                        gpu::DeintRequest {
-                            prev: media.previous.as_ref(),
-                            next: media.upcoming().next(),
-                            parity,
-                            is_first_field,
-                            picture_id,
-                        }
-                    });
+                    let deint_req =
+                        deint_request_data.map(|(parity, is_first_field, picture_id, _)| {
+                            gpu::DeintRequest {
+                                prev: media.previous.as_ref(),
+                                next: media.upcoming().next(),
+                                parity,
+                                is_first_field,
+                                picture_id,
+                            }
+                        });
                     gpu.draw_video_with_synth_and_deint(
                         frame,
                         synth_ref,
@@ -6985,6 +7093,7 @@ fn ui_frame(
                 | Action::Subtitle(_)
                 | Action::Sidecar(_)
                 | Action::Setting(..)
+                | Action::RememberFolderContent
                 | Action::Section(_)
                 | Action::Looks
                 | Action::LooksBack
@@ -7124,6 +7233,7 @@ fn home_frame(
                 | Action::Close
                 | Action::Settings
                 | Action::Setting(..)
+                | Action::RememberFolderContent
                 | Action::Section(_)
                 | Action::Looks
                 | Action::LooksBack
@@ -7387,12 +7497,12 @@ impl ApplicationHandler<AppEvent> for App {
         } else {
             "rpv".into()
         };
-        let saved_geom = if !start_fullscreen && !self.opts.automated() && self.opts.ui_test.is_none()
-        {
-            rpv::controls::load_window_geometry()
-        } else {
-            None
-        };
+        let saved_geom =
+            if !start_fullscreen && !self.opts.automated() && self.opts.ui_test.is_none() {
+                rpv::controls::load_window_geometry()
+            } else {
+                None
+            };
         let initial_size = saved_geom.map_or(winit::dpi::LogicalSize::new(1280.0, 720.0), |g| {
             winit::dpi::LogicalSize::new(f64::from(g.width), f64::from(g.height))
         });
@@ -7528,10 +7638,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 self.gpu = Some(g);
                 if let (Some(media), Some(path)) = (self.playback.take(), self.opts.file.clone()) {
-                    let newest = self
-                        .home
-                        .as_ref()
-                        .and_then(Home::first_position);
+                    let newest = self.home.as_ref().and_then(Home::first_position);
                     let start = match (newest, self.opts.ui_test.and_then(|ui| ui.fixture((1, 1))))
                     {
                         // The start screen's picture: the newest file, still, where it was left.
@@ -7558,11 +7665,7 @@ impl ApplicationHandler<AppEvent> for App {
                 {
                     // Interactive startup: the window is already mapped and responsive while the
                     // file opens and seeks off the UI thread.
-                    let start = match self
-                        .home
-                        .as_ref()
-                        .and_then(Home::first_position)
-                    {
+                    let start = match self.home.as_ref().and_then(Home::first_position) {
                         Some(position) => Start::At {
                             position,
                             paused: true,
@@ -7608,7 +7711,8 @@ impl ApplicationHandler<AppEvent> for App {
                         let scale = self
                             .window
                             .as_ref()
-                            .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                            .map_or(1.0, |w| w.scale_factor().max(1.0))
+                            as f32;
                         let chapters = self
                             .ui_file
                             .as_ref()
@@ -7625,8 +7729,9 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 } else if let Some(rect) = self.volume_drag {
                     if let Some(p) = &mut self.playback {
-                        let frac =
-                            f64::from(((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0));
+                        let frac = f64::from(
+                            ((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0),
+                        );
                         let level = rpv::ui::layout::volume_fraction_to_level(frac);
                         p.audio.set_volume(level);
                         self.schedule_volume_save(now);
@@ -7660,7 +7765,8 @@ impl ApplicationHandler<AppEvent> for App {
                     let scale = self
                         .window
                         .as_ref()
-                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                        .map_or(1.0, |w| w.scale_factor().max(1.0))
+                        as f32;
                     let on_curtain = !self.ui.panel.holds_controls()
                         && self.gpu.as_ref().is_some_and(|g| {
                             if let gpu::AbMode::Curtain(frac) = g.ab_mode() {
@@ -7768,7 +7874,8 @@ impl ApplicationHandler<AppEvent> for App {
                     let scale = self
                         .window
                         .as_ref()
-                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                        .map_or(1.0, |w| w.scale_factor().max(1.0))
+                        as f32;
                     let on_curtain = !self.ui.panel.holds_controls()
                         && self.home.is_none()
                         && self.gpu.as_ref().is_some_and(|g| {
@@ -8603,8 +8710,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if opts.version {
-        let ver = rpv::update::current_version()
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        let ver =
+            rpv::update::current_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
         println!("rpv {ver}");
         return ExitCode::SUCCESS;
     }
@@ -8737,8 +8844,7 @@ fn main() -> ExitCode {
     let initial_attachments = playback
         .as_ref()
         .map_or_else(std::sync::Arc::default, |p| p.demux.shared_attachments());
-    let initial_volume =
-        ((settings.volume as f32) / 100.0).clamp(0.0, rpv::audio::MAX_VOLUME);
+    let initial_volume = ((settings.volume as f32) / 100.0).clamp(0.0, rpv::audio::MAX_VOLUME);
     if let Some(p) = &mut playback {
         p.audio.set_volume(initial_volume);
         p.audio.set_night_mode(settings.night_mode);
@@ -8777,8 +8883,11 @@ fn main() -> ExitCode {
         rate: Default::default(),
         last_picture: None,
         settings,
+        series_content: opts
+            .file
+            .as_deref()
+            .and_then(|p| rpv::neural::series_content(&series_rules, p)),
         series_rules,
-        series_content: None,
         settings_path,
         sub_styles: rpv::sub_style::load(&rpv::sub_style::path()).unwrap_or_else(|e| {
             eprintln!("rpv: {}: {e}", rpv::sub_style::path().display());
@@ -9398,7 +9507,13 @@ mod subtitle_clock_tests {
         let file = rpv::settings::Settings::parse("deinterlace=off");
         assert!(!run_settings(file.clone(), &args(&["m.mkv"])).deinterlace);
         assert!(run_settings(file.clone(), &args(&["--deinterlace", "auto", "m.mkv"])).deinterlace);
-        assert!(!run_settings(Default::default(), &args(&["--deinterlace", "off", "m.mkv"])).deinterlace);
+        assert!(
+            !run_settings(
+                Default::default(),
+                &args(&["--deinterlace", "off", "m.mkv"])
+            )
+            .deinterlace
+        );
         assert!(parse_args_from(["--deinterlace", "x"].map(str::to_owned).into_iter()).is_err());
     }
     #[test]
@@ -9600,9 +9715,15 @@ mod subtitle_clock_tests {
                 .hdr
         );
         let auto = parse_args_from(
-            ["--hdr-output", "auto", "--measure-peak", "auto", "movie.mkv"]
-                .into_iter()
-                .map(str::to_owned),
+            [
+                "--hdr-output",
+                "auto",
+                "--measure-peak",
+                "auto",
+                "movie.mkv",
+            ]
+            .into_iter()
+            .map(str::to_owned),
         )
         .unwrap();
         assert_eq!(auto.hdr_output, Some(true));
@@ -10317,8 +10438,16 @@ mod subtitle_clock_tests {
         assert_eq!(recents.len(), 1);
         assert!(!recents[0].up_next);
         assert_eq!(home.position_at(0).map(|p| p.path), Some(live.clone()));
-        assert!(rpv::controls::load_position(&store, &dead).unwrap().is_none());
-        assert!(rpv::controls::load_position(&store, &live).unwrap().is_some());
+        assert!(
+            rpv::controls::load_position(&store, &dead)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rpv::controls::load_position(&store, &live)
+                .unwrap()
+                .is_some()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

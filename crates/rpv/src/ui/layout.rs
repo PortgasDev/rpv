@@ -107,6 +107,8 @@ pub enum Action {
     Fullscreen,
     /// A setting's choice in the settings panel; `None` (its name) moves to the next choice.
     Setting(Key, Option<u8>),
+    /// Save or remove the current file's folder rule in `series.conf`.
+    RememberFolderContent,
     /// A one-column panel's section name: open that section.
     Section(u8),
     /// The visible room of a panel that scrolls, by at most this many pixels, and how far it
@@ -1936,7 +1938,9 @@ fn progress(
     };
     let thumb_d = p.f(20.0, 12.0).round() as u32;
     let half_d = (thumb_d as f32 / 2.0).ceil();
-    let thumb_y = ((top + bottom) / 2.0).clamp(half_d, (p.height - half_d).max(half_d)).round() as i32;
+    let thumb_y = ((top + bottom) / 2.0)
+        .clamp(half_d, (p.height - half_d).max(half_d))
+        .round() as i32;
     p.shape(Shape::circle(
         x.round() as i32,
         thumb_y,
@@ -2114,12 +2118,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     data.screenshot_name.clone(),
                 ),
                 Notice::Loop(on) => (
-                    if on {
-                        Msg::LoopOn
-                    } else {
-                        Msg::LoopOff
-                    }
-                    .text(p.lang),
+                    if on { Msg::LoopOn } else { Msg::LoopOff }.text(p.lang),
                     None,
                 ),
                 Notice::NightMode(on) => (
@@ -2132,12 +2131,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     None,
                 ),
                 Notice::OnTop(on) => (
-                    if on {
-                        Msg::OnTopOn
-                    } else {
-                        Msg::OnTopOff
-                    }
-                    .text(p.lang),
+                    if on { Msg::OnTopOn } else { Msg::OnTopOff }.text(p.lang),
                     None,
                 ),
                 Notice::Aspect(a) => (
@@ -2158,12 +2152,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     ),
                 ),
                 Notice::HudPin(on) => (
-                    if on {
-                        Msg::HudPinOn
-                    } else {
-                        Msg::HudPinOff
-                    }
-                    .text(p.lang),
+                    if on { Msg::HudPinOn } else { Msg::HudPinOff }.text(p.lang),
                     None,
                 ),
                 Notice::Reset => (Msg::ResetOverrides.text(p.lang), None),
@@ -2184,13 +2173,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                 let style = p.style(72.0, 360.0, white(1.0)).opsz(72.0);
                 let label = fit(label, &style, p.v(760.0), measure);
                 let x = right - measure(&style, &label, 0.0);
-                p.text(
-                    style,
-                    &label,
-                    x,
-                    p.mid(baseline_in(676.0, 88.0, 72.0)),
-                    0.0,
-                );
+                p.text(style, &label, x, p.mid(baseline_in(676.0, 88.0, 72.0)), 0.0);
             }
         }
         Notice::Audio
@@ -2436,7 +2419,14 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
         .v((720.0 - 0.54 * natural).round())
         .max(p.header + p.v(SHEET_UNDER_TITLE));
     if natural > SHEET_ROOM || top + p.v(natural) > p.v(720.0 + 0.46 * SHEET_ROOM) {
-        return tracks_compact(p, state, &columns, data.night_mode, (left, column, gap), measure);
+        return tracks_compact(
+            p,
+            state,
+            &columns,
+            data.night_mode,
+            (left, column, gap),
+            measure,
+        );
     }
     let sheet = p.rect(
         left - p.v(60.0),
@@ -2527,9 +2517,18 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
             let size = p.v(14.0).max(8.0);
             let mid = y + row_h * 0.5;
             let dot_left = left - p.v(48.0);
-            let outer = p.rect(dot_left, mid - size / 2.0, dot_left + size, mid + size / 2.0);
+            let outer = p.rect(
+                dot_left,
+                mid - size / 2.0,
+                dot_left + size,
+                mid + size / 2.0,
+            );
             if data.night_mode {
-                p.shape(Shape::solid(outer, outer.h as f32 / 2.0, rgba(245, 194, 96, 1.0)));
+                p.shape(Shape::solid(
+                    outer,
+                    outer.h as f32 / 2.0,
+                    rgba(245, 194, 96, 1.0),
+                ));
             } else {
                 let ring_col = white(if hovered { SOFT } else { FAINT });
                 p.shape(Shape::solid(outer, outer.h as f32 / 2.0, ring_col));
@@ -2539,7 +2538,11 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
                     (dot_left + size - 1.5).max(dot_left + 1.5),
                     (mid + size / 2.0 - 1.5).max(mid - size / 2.0 + 1.5),
                 );
-                p.shape(Shape::solid(inner, (inner.h as f32 / 2.0).max(0.0), rgba(14, 14, 16, 0.92)));
+                p.shape(Shape::solid(
+                    inner,
+                    (inner.h as f32 / 2.0).max(0.0),
+                    rgba(14, 14, 16, 0.92),
+                ));
             }
             let night_style = p.style_min(38.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
             let label = fit(Msg::NightMode.text(p.lang), &night_style, column, measure);
@@ -2685,18 +2688,35 @@ fn tracks_compact(
             let size = p.v(10.0).max(7.0);
             let mid = name_top + p.v(NAME * 0.55);
             let dot_left = left - p.v(38.0);
-            let outer = p.rect(dot_left, mid - size / 2.0, dot_left + size, mid + size / 2.0);
+            let outer = p.rect(
+                dot_left,
+                mid - size / 2.0,
+                dot_left + size,
+                mid + size / 2.0,
+            );
             if night_mode {
-                p.shape(Shape::solid(outer, outer.h as f32 / 2.0, rgba(245, 194, 96, 1.0)));
+                p.shape(Shape::solid(
+                    outer,
+                    outer.h as f32 / 2.0,
+                    rgba(245, 194, 96, 1.0),
+                ));
             } else {
-                p.shape(Shape::solid(outer, outer.h as f32 / 2.0, white(if hovered { SOFT } else { FAINT })));
+                p.shape(Shape::solid(
+                    outer,
+                    outer.h as f32 / 2.0,
+                    white(if hovered { SOFT } else { FAINT }),
+                ));
                 let inner = p.rect(
                     dot_left + 1.5,
                     mid - size / 2.0 + 1.5,
                     (dot_left + size - 1.5).max(dot_left + 1.5),
                     (mid + size / 2.0 - 1.5).max(mid - size / 2.0 + 1.5),
                 );
-                p.shape(Shape::solid(inner, (inner.h as f32 / 2.0).max(0.0), rgba(14, 14, 16, 0.92)));
+                p.shape(Shape::solid(
+                    inner,
+                    (inner.h as f32 / 2.0).max(0.0),
+                    rgba(14, 14, 16, 0.92),
+                ));
             }
             let night_style = p.style_min(34.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
             let name_baseline = name_top + p.v(baseline_in(0.0, NAME * 1.02, NAME));
@@ -3097,7 +3117,12 @@ fn audio_mode(p: &mut Page, data: &UiData, measure: &mut Measure) {
             v.subtitle.as_deref(),
             v.detail.as_deref(),
         ),
-        None => (None, fallback_title, Some(Msg::AudioOnly.text(p.lang)), None),
+        None => (
+            None,
+            fallback_title,
+            Some(Msg::AudioOnly.text(p.lang)),
+            None,
+        ),
     };
     let art_side = p.v(460.0).min(h * 0.44).min(w * 0.56).max(p.f(140.0, 96.0));
     let title_style = p
@@ -3131,7 +3156,11 @@ fn audio_mode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         art_top + art_side - 1.0,
     );
     p.shape(Shape::solid(outer, radius, white(0.14)));
-    p.shape(Shape::solid(inner, (radius - 1.0).max(0.0), rgba(16, 17, 23, 1.0)));
+    p.shape(Shape::solid(
+        inner,
+        (radius - 1.0).max(0.0),
+        rgba(16, 17, 23, 1.0),
+    ));
     if let Some(pic) = cover {
         p.picture(pic, inner, (radius - 1.0).max(0.0));
     } else {
@@ -3991,7 +4020,9 @@ mod tests {
             assert!(target.rect.x >= 0 && target.rect.x + target.rect.w as i32 <= w as i32);
             assert!(target.rect.y >= 0 && target.rect.y + target.rect.h as i32 <= h as i32);
             assert!(
-                texts(&items).iter().any(|(s, ..)| s == Msg::NightMode.text(UiLang::Pt)),
+                texts(&items)
+                    .iter()
+                    .any(|(s, ..)| s == Msg::NightMode.text(UiLang::Pt)),
                 "missing NightMode label at {w}x{h}"
             );
         }
@@ -4155,6 +4186,7 @@ mod tests {
                 Action::Setting(Key::ImageQuality, Some(2)),
                 Action::Setting(Key::ImageNeural, Some(1)),
                 Action::Setting(Key::ImageNeural, Some(3)),
+                Action::RememberFolderContent,
                 Action::Setting(Key::ImageEdgeUpscale, Some(0)),
                 Action::Setting(Key::HdrOutput, Some(0)),
                 Action::Setting(Key::Hwdec, Some(1)),
@@ -5045,7 +5077,9 @@ mod tests {
             let (items, hits) = layout(&hs, &hd, size, &mut fixed);
             let shown_texts: Vec<String> = texts(&items).into_iter().map(|(s, ..)| s).collect();
             assert!(
-                shown_texts.iter().any(|s| s == Msg::HelpTitle.text(hd.lang)),
+                shown_texts
+                    .iter()
+                    .any(|s| s == Msg::HelpTitle.text(hd.lang)),
                 "help title missing at {size:?}"
             );
             if hd.lang == UiLang::Pt {
