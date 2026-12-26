@@ -713,32 +713,6 @@ fn add_coeffs(dst: &mut [u8], stride: usize, block: &[i16; 16], eob: u8) {
     }
 }
 
-fn put_inter_block(
-    frame: &mut Frame,
-    plane: usize,
-    x: usize,
-    y: usize,
-    pred: &[u8; 16],
-    block: &[i16; 16],
-    eob: u8,
-) {
-    let off = if plane == 0 {
-        frame.offset(x, y)
-    } else {
-        frame.offset_uv(x, y)
-    };
-    let (data, stride) = frame.plane_mut(plane);
-    for row in 0..4 {
-        data[off + row * stride..off + row * stride + 4]
-            .copy_from_slice(&pred[row * 4..row * 4 + 4]);
-    }
-    if eob == 1 {
-        idct::dc_add(&mut data[off..], stride, block);
-    } else if eob > 1 {
-        idct::idct_add(&mut data[off..], stride, pred, 4, block);
-    }
-}
-
 fn reconstruct_inter(
     frame: &mut Frame,
     mb: &Mb,
@@ -755,17 +729,108 @@ fn reconstruct_inter(
         .ok_or_else(|| Error::Invalid("VP8 missing reference frame".into()))?;
     let part = usize::from(mb.partition);
     let y2 = u8::from(mb.mode != SPLITMV && eob[24] != 0);
+    let y_stride = frame.stride;
+    if mb.mode != SPLITMV {
+        let off = frame.offset(mbx * 16, mby * 16);
+        predict::inter_block(
+            &mut frame.y[off..],
+            y_stride,
+            rf,
+            0,
+            mbx * 16,
+            mby * 16,
+            (mb.mv.x, mb.mv.y),
+            16,
+            16,
+            bilinear,
+        );
+    } else {
+        match part {
+            0 => {
+                for i in 0..2 {
+                    let x = mbx * 16;
+                    let y = mby * 16 + i * 8;
+                    let off = frame.offset(x, y);
+                    let mv = mb.bmv[i];
+                    predict::inter_block(
+                        &mut frame.y[off..],
+                        y_stride,
+                        rf,
+                        0,
+                        x,
+                        y,
+                        (mv.x, mv.y),
+                        16,
+                        8,
+                        bilinear,
+                    );
+                }
+            }
+            1 => {
+                for i in 0..2 {
+                    let x = mbx * 16 + i * 8;
+                    let y = mby * 16;
+                    let off = frame.offset(x, y);
+                    let mv = mb.bmv[i];
+                    predict::inter_block(
+                        &mut frame.y[off..],
+                        y_stride,
+                        rf,
+                        0,
+                        x,
+                        y,
+                        (mv.x, mv.y),
+                        8,
+                        16,
+                        bilinear,
+                    );
+                }
+            }
+            2 => {
+                for i in 0..4 {
+                    let x = mbx * 16 + (i % 2) * 8;
+                    let y = mby * 16 + (i / 2) * 8;
+                    let off = frame.offset(x, y);
+                    let mv = mb.bmv[i];
+                    predict::inter_block(
+                        &mut frame.y[off..],
+                        y_stride,
+                        rf,
+                        0,
+                        x,
+                        y,
+                        (mv.x, mv.y),
+                        8,
+                        8,
+                        bilinear,
+                    );
+                }
+            }
+            _ => {
+                for b in 0..16 {
+                    let x = mbx * 16 + (b % 4) * 4;
+                    let y = mby * 16 + (b / 4) * 4;
+                    let off = frame.offset(x, y);
+                    let mv = mb.bmv[b];
+                    predict::inter_block(
+                        &mut frame.y[off..],
+                        y_stride,
+                        rf,
+                        0,
+                        x,
+                        y,
+                        (mv.x, mv.y),
+                        4,
+                        4,
+                        bilinear,
+                    );
+                }
+            }
+        }
+    }
     for b in 0..16 {
-        let mv = if mb.mode == SPLITMV {
-            mb.bmv[usize::from(MB_SPLITS[part][b])]
-        } else {
-            mb.mv
-        };
-        let x = mbx * 16 + (b % 4) * 4;
-        let y = mby * 16 + (b / 4) * 4;
-        let mut pred = [0u8; 16];
-        predict::inter_block(&mut pred, 4, rf, 0, x, y, (mv.x, mv.y), 4, 4, bilinear);
-        put_inter_block(frame, 0, x, y, &pred, &blocks[b], eob[b] + y2);
+        let off = frame.offset(mbx * 16 + (b % 4) * 4, mby * 16 + (b / 4) * 4);
+        add_coeffs(&mut frame.y[off..], y_stride, &blocks[b], eob[b] + y2);
     }
     let mut uvmv = [(0i32, 0i32); 4];
     for (b, slot) in uvmv.iter_mut().enumerate() {
@@ -806,15 +871,97 @@ fn reconstruct_inter(
         }
         *slot = (uv.x, uv.y);
     }
-    for b in 0..4 {
-        let x = mbx * 8 + (b % 2) * 4;
-        let y = mby * 8 + (b / 2) * 4;
-        let mut pred_u = [0u8; 16];
-        let mut pred_v = [0u8; 16];
-        predict::inter_block(&mut pred_u, 4, rf, 1, x, y, uvmv[b], 4, 4, bilinear);
-        predict::inter_block(&mut pred_v, 4, rf, 2, x, y, uvmv[b], 4, 4, bilinear);
-        put_inter_block(frame, 1, x, y, &pred_u, &blocks[16 + b], eob[16 + b]);
-        put_inter_block(frame, 2, x, y, &pred_v, &blocks[20 + b], eob[20 + b]);
+    let uv_stride = frame.uv_stride;
+    let cx = mbx * 8;
+    let cy = mby * 8;
+    let off00 = frame.offset_uv(cx, cy);
+    let off10 = frame.offset_uv(cx + 4, cy);
+    let off01 = frame.offset_uv(cx, cy + 4);
+    let off11 = frame.offset_uv(cx + 4, cy + 4);
+    for (plane, data) in [(1usize, &mut frame.u), (2usize, &mut frame.v)] {
+        if uvmv[0] == uvmv[1] && uvmv[0] == uvmv[2] && uvmv[0] == uvmv[3] {
+            predict::inter_block(
+                &mut data[off00..],
+                uv_stride,
+                rf,
+                plane,
+                cx,
+                cy,
+                uvmv[0],
+                8,
+                8,
+                bilinear,
+            );
+        } else if uvmv[0] == uvmv[1] && uvmv[2] == uvmv[3] {
+            predict::inter_block(
+                &mut data[off00..],
+                uv_stride,
+                rf,
+                plane,
+                cx,
+                cy,
+                uvmv[0],
+                8,
+                4,
+                bilinear,
+            );
+            predict::inter_block(
+                &mut data[off01..],
+                uv_stride,
+                rf,
+                plane,
+                cx,
+                cy + 4,
+                uvmv[2],
+                8,
+                4,
+                bilinear,
+            );
+        } else if uvmv[0] == uvmv[2] && uvmv[1] == uvmv[3] {
+            predict::inter_block(
+                &mut data[off00..],
+                uv_stride,
+                rf,
+                plane,
+                cx,
+                cy,
+                uvmv[0],
+                4,
+                8,
+                bilinear,
+            );
+            predict::inter_block(
+                &mut data[off10..],
+                uv_stride,
+                rf,
+                plane,
+                cx + 4,
+                cy,
+                uvmv[1],
+                4,
+                8,
+                bilinear,
+            );
+        } else {
+            for (b, off) in [off00, off10, off01, off11].into_iter().enumerate() {
+                predict::inter_block(
+                    &mut data[off..],
+                    uv_stride,
+                    rf,
+                    plane,
+                    cx + (b % 2) * 4,
+                    cy + (b / 2) * 4,
+                    uvmv[b],
+                    4,
+                    4,
+                    bilinear,
+                );
+            }
+        }
+    }
+    for (b, off) in [off00, off10, off01, off11].into_iter().enumerate() {
+        add_coeffs(&mut frame.u[off..], uv_stride, &blocks[16 + b], eob[16 + b]);
+        add_coeffs(&mut frame.v[off..], uv_stride, &blocks[20 + b], eob[20 + b]);
     }
     Ok(())
 }

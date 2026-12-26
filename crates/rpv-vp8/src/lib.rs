@@ -1,5 +1,5 @@
 //! Software VP8 decoder: parser, reconstruction and loop filtering.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![allow(
     clippy::manual_memcpy,
     clippy::needless_range_loop,
@@ -12,6 +12,7 @@ mod frame;
 mod header;
 mod idct;
 mod predict;
+mod simd;
 mod tables;
 
 pub use decoder::Decoder;

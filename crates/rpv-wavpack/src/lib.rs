@@ -1416,6 +1416,7 @@ pub struct Decoder {
     next_pts: Option<i64>,
     pending: VecDeque<AudioFrame>,
     dsd: Option<DsdState>,
+    channel_mask: Option<u64>,
 }
 
 impl Decoder {
@@ -1435,6 +1436,7 @@ impl Decoder {
             next_pts: None,
             pending: VecDeque::new(),
             dsd: None,
+            channel_mask: None,
         })
     }
 
@@ -1489,6 +1491,7 @@ impl Decoder {
 impl AudioDecoder for Decoder {
     fn send(&mut self, packet: &Packet) -> Result<()> {
         let (frame, samples) = self.decode_f32(&packet.data)?;
+        self.channel_mask = (frame.channel_mask != 0).then_some(u64::from(frame.channel_mask));
         let pts = packet.pts.or(self.next_pts).unwrap_or(0);
         self.next_pts = Some(pts.saturating_add(self.duration(frame.frames(), frame.sample_rate)));
         self.pending.push_back(AudioFrame {
@@ -1500,6 +1503,10 @@ impl AudioDecoder for Decoder {
         Ok(())
     }
 
+    fn channel_mask(&self) -> Option<u64> {
+        self.channel_mask
+    }
+
     fn receive(&mut self) -> Result<Option<AudioFrame>> {
         Ok(self.pending.pop_front())
     }
@@ -1509,6 +1516,7 @@ impl AudioDecoder for Decoder {
         self.pending.clear();
         self.next_pts = None;
         self.dsd = None;
+        self.channel_mask = None;
     }
 }
 

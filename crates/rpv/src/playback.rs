@@ -2392,7 +2392,7 @@ mod native_audio_tests {
         bad.index = 99;
         bad.language = Some("jpn".into());
         bad.channels = 6;
-        bad.codec = Codec::Other("wavpack".into());
+        bad.codec = Codec::Other("unavailable_audio".into());
         mux.streams.push(bad);
         let mut unsupported = mux.streams[0].clone();
         unsupported.index = 101;

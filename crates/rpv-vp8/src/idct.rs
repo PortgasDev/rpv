@@ -46,45 +46,16 @@ pub(crate) fn walsh(input: &[i16; 16]) -> [i16; 16] {
     out
 }
 
-/// Adds the inverse transform of `block` to `predict`, writing to `dst`.
-pub(crate) fn idct_add(
-    dst: &mut [u8],
-    dst_stride: usize,
-    predict: &[u8],
-    predict_stride: usize,
-    block: &[i16; 16],
-) {
-    let mut tmp = [0i16; 16];
-    for i in 0..4 {
-        let a1 = i32::from(block[i]) + i32::from(block[8 + i]);
-        let b1 = i32::from(block[i]) - i32::from(block[8 + i]);
-        let c1 = mul_sin(block[4 + i]) - mul_cos(block[12 + i]);
-        let d1 = mul_cos(block[4 + i]) + mul_sin(block[12 + i]);
-        tmp[i * 4] = (a1 + d1) as i16;
-        tmp[i * 4 + 1] = (b1 + c1) as i16;
-        tmp[i * 4 + 2] = (b1 - c1) as i16;
-        tmp[i * 4 + 3] = (a1 - d1) as i16;
-    }
-    for y in 0..4 {
-        let a1 = i32::from(tmp[y]) + i32::from(tmp[8 + y]);
-        let b1 = i32::from(tmp[y]) - i32::from(tmp[8 + y]);
-        let c1 = mul_sin(tmp[4 + y]) - mul_cos(tmp[12 + y]);
-        let d1 = mul_cos(tmp[4 + y]) + mul_sin(tmp[12 + y]);
-        let values = [
-            (a1 + d1 + 4) >> 3,
-            (b1 + c1 + 4) >> 3,
-            (b1 - c1 + 4) >> 3,
-            (a1 - d1 + 4) >> 3,
-        ];
-        for x in 0..4 {
-            dst[y * dst_stride + x] =
-                clamp_u8(i32::from(predict[y * predict_stride + x]) + values[x]);
-        }
-    }
-}
-
 /// Adds a DC-only residual in place.
 pub(crate) fn dc_add(dst: &mut [u8], stride: usize, block: &[i16; 16]) {
+    if crate::simd::dc_add(dst, stride, block) {
+        return;
+    }
+    dc_add_scalar(dst, stride, block);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn dc_add_scalar(dst: &mut [u8], stride: usize, block: &[i16; 16]) {
     let dc = (i32::from(block[0]) + 4) >> 3;
     for y in 0..4 {
         for x in 0..4 {
@@ -129,6 +100,14 @@ pub(crate) fn dequant_factors(
 
 /// Adds the inverse transform of `block` to the pixels already in `dst`.
 pub(crate) fn idct_add_inplace(dst: &mut [u8], stride: usize, block: &[i16; 16]) {
+    if crate::simd::idct_add_inplace(dst, stride, block) {
+        return;
+    }
+    idct_add_inplace_scalar(dst, stride, block);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn idct_add_inplace_scalar(dst: &mut [u8], stride: usize, block: &[i16; 16]) {
     let mut tmp = [0i16; 16];
     for i in 0..4 {
         let a1 = i32::from(block[i]) + i32::from(block[8 + i]);

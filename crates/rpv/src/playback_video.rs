@@ -774,10 +774,10 @@ mod tests {
         let mut video = Video::new(&info, None).unwrap();
         let mut oversized = packets[0].clone();
         oversized.data = vec![0; REPLAY_LIMIT + 1];
-        video.remember(&oversized);
+        video.remember(&oversized, 16384);
         let mut empty = packets[1].clone();
         empty.data.clear();
-        video.remember(&empty);
+        video.remember(&empty, 16384);
         video.fallback("test").unwrap();
         video.send(&packets[1]).unwrap();
         assert!(video.receive().unwrap().is_none());

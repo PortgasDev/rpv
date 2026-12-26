@@ -38,6 +38,7 @@ fn be64(data: &[u8], at: usize) -> u64 {
 struct Props {
     sample_rate: u32,
     channels: u32,
+    channel_mask: Option<u64>,
     compression: Option<[u8; 4]>,
 }
 
@@ -66,6 +67,18 @@ fn parse_props(prop: &[u8], props: &mut Props) -> Result<()> {
                     return Err(invalid("invalid channel list"));
                 }
                 props.channels = channels;
+                let mut ids = Vec::with_capacity(channels as usize);
+                for i in 0..channels as usize {
+                    let o = 2 + i * 4;
+                    ids.push([byte(o), byte(o + 1), byte(o + 2), byte(o + 3)]);
+                }
+                props.channel_mask = match ids.iter().map(|c| c.as_slice()).collect::<Vec<_>>().as_slice() {
+                    [b"C   "] => Some(0x0004),
+                    [b"SLFT", b"SRGT"] | [b"MLFT", b"MRGT"] => Some(0x0003),
+                    [b"MLFT", b"MRGT", b"C   ", b"LS  ", b"RS  "] => Some(0x0607),
+                    [b"MLFT", b"MRGT", b"C   ", b"LFE ", b"LS  ", b"RS  "] => Some(0x060f),
+                    _ => None,
+                };
             }
             b"CMPR" => {
                 if size < 4 {
@@ -96,6 +109,12 @@ fn parse_props(prop: &[u8], props: &mut Props) -> Result<()> {
                     if props.channels == 0 {
                         return Err(invalid("unknown loudspeaker configuration"));
                     }
+                    props.channel_mask = match config {
+                        0 => Some(0x0003),
+                        3 => Some(0x0607),
+                        4 => Some(0x060f),
+                        _ => None,
+                    };
                 }
             }
             _ => (),
@@ -112,6 +131,7 @@ fn parse_props(prop: &[u8], props: &mut Props) -> Result<()> {
 pub struct DffDemuxer {
     input: Box<dyn Input>,
     streams: Vec<StreamInfo>,
+    channel_mask: Option<u64>,
     channels: u64,
     body_start: u64,
     body_end: u64,
@@ -227,6 +247,7 @@ impl DffDemuxer {
                 sample_rate: props.sample_rate,
                 channels: props.channels as u16,
             }],
+            channel_mask: props.channel_mask,
             channels,
             body_start,
             body_end,
@@ -249,6 +270,10 @@ impl Demuxer for DffDemuxer {
 
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+
+    fn audio_channel_mask(&self, stream: u32) -> Option<u64> {
+        (stream == 0).then_some(self.channel_mask).flatten()
     }
 
     fn audio_coding(&self, _stream: u32) -> AudioCoding {

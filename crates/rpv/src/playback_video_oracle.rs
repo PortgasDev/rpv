@@ -293,11 +293,11 @@ fn corrupt_native_packet_waits_for_a_keyframe_without_permanent_fallback() {
 fn empty_packets_cannot_grow_the_replay_without_bound() {
     let (info, packets) = inputs(fixtures()[0]);
     let mut video = Video::new(&info, None).unwrap();
-    video.remember(&packets[0]);
+    video.remember(&packets[0], 16384);
     let mut empty = packets[1].clone();
     empty.data.clear();
     for _ in 0..16385 {
-        video.remember(&empty);
+        video.remember(&empty, 16384);
     }
     assert!(video.replay.is_empty());
     video.fallback("test").unwrap();
@@ -534,7 +534,7 @@ fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
         let mut key = packets[0].clone();
         key.pts = Some(i);
         key.keyframe = i == 0;
-        video.remember(&key);
+        video.remember(&key, 16384);
     }
     video.fallback("test").unwrap();
     assert!(video.buffered.is_empty());
