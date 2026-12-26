@@ -60,9 +60,14 @@ pub fn shaders_digest_ext(coop: bool, generic: bool, paired: bool, coop_fp16: bo
     bytes.push(u8::from(generic));
     bytes.push(u8::from(paired));
     if paired {
-        bytes.push(u8::from(
-            coop && !generic && coop_fp16 && !rife_int8_forced(),
-        ));
+        let mode = if generic || rife_int8_forced() {
+            0u8
+        } else if coop && coop_fp16 {
+            2u8
+        } else {
+            1u8
+        };
+        bytes.push(mode);
     } else if coop && !generic {
         bytes.push(match fuse2_mode() {
             Some(true) => 2,

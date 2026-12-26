@@ -85,6 +85,7 @@ pub(crate) struct VideoSession {
     extent: vk::Extent2D,
     pool_layers: u32,
     pool: Pool,
+    dpb_pool: Pool,
     pub timeline: Arc<Timeline>,
     value: u64,
     commands: Option<CommandPool>,
@@ -95,6 +96,7 @@ pub(crate) struct VideoSession {
     query: vk::QueryPool,
     initialized: bool,
     pub slots: Vec<Option<GpuFrame>>,
+    pub dpb_slots: Vec<Option<Arc<Image>>>,
 }
 
 fn read_query_result(device: &ash::Device, query: vk::QueryPool, idx: u32) -> Result<bool> {
@@ -157,6 +159,7 @@ impl VideoSession {
             pool_layers: pool_layers.max(1),
             caps: caps.clone(),
             pool: Arc::new(Mutex::new(Vec::new())),
+            dpb_pool: Arc::new(Mutex::new(Vec::new())),
             timeline,
             value: 0,
             commands: Some(commands),
@@ -167,6 +170,7 @@ impl VideoSession {
             query: vk::QueryPool::null(),
             initialized: false,
             slots: vec![None; caps.max_dpb_slots as usize],
+            dpb_slots: vec![None; caps.max_dpb_slots as usize],
         };
         s.handle = profile(&s.caps, |p| unsafe {
             s.api.create_video_session(
@@ -263,8 +267,27 @@ impl VideoSession {
         }
         Ok(ok)
     }
+    pub fn is_distinct(&self) -> bool {
+        self.caps.output == crate::OutputMode::Distinct
+    }
+    pub fn reference_image(&self, slot: usize) -> Option<&Arc<Image>> {
+        if self.is_distinct() {
+            self.dpb_slots.get(slot).and_then(Option::as_ref)
+        } else {
+            self.slots.get(slot).and_then(Option::as_ref).map(|f| &f.lease.image)
+        }
+    }
+    pub fn clear_slot(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            *s = None;
+        }
+        if let Some(d) = self.dpb_slots.get_mut(slot) {
+            *d = None;
+        }
+    }
     pub fn acquire(&mut self) -> Result<Arc<Image>> {
         self.reclaim_completed()?;
+        let distinct = self.is_distinct();
         let mut external_waits = 0u32;
         loop {
             let oldest_in_flight = {
@@ -281,13 +304,23 @@ impl VideoSession {
                 }
                 if pool.is_empty() {
                     *pool = profile(&self.caps, |p| {
-                        Image::array(
-                            &self.ctx,
-                            self.extent,
-                            self.caps.format,
-                            p,
-                            self.pool_layers,
-                        )
+                        if distinct {
+                            Image::output_array(
+                                &self.ctx,
+                                self.extent,
+                                self.caps.format,
+                                p,
+                                self.pool_layers,
+                            )
+                        } else {
+                            Image::array(
+                                &self.ctx,
+                                self.extent,
+                                self.caps.format,
+                                p,
+                                self.pool_layers,
+                            )
+                        }
                     })?;
                     return Ok(pool[0].clone());
                 }
@@ -307,6 +340,59 @@ impl VideoSession {
                 }
                 return Err(Error::Invalid(
                     "all video image leases are still in use".into(),
+                ));
+            };
+            external_waits = 0;
+            self.timeline
+                .wait(wait_val)
+                .inspect_err(|_| self.uncertain = true)?;
+            self.reclaim_completed()?;
+        }
+    }
+    pub fn acquire_dpb(&mut self) -> Result<Arc<Image>> {
+        self.reclaim_completed()?;
+        let dpb_layers = self.caps.max_dpb_slots.saturating_add(RING_LEN as u32).min(32);
+        let mut external_waits = 0u32;
+        loop {
+            let oldest_in_flight = {
+                let mut pool = self
+                    .dpb_pool
+                    .lock()
+                    .map_err(|_| Error::Invalid("DPB image pool lock poisoned".into()))?;
+                if let Some(image) = pool.iter().find(|i| {
+                    Arc::strong_count(i) == 1
+                        && i.extent == self.extent
+                        && i.format == self.caps.format
+                }) {
+                    return Ok(image.clone());
+                }
+                if pool.is_empty() {
+                    *pool = profile(&self.caps, |p| {
+                        Image::dpb_array(
+                            &self.ctx,
+                            self.extent,
+                            self.caps.format,
+                            p,
+                            dpb_layers,
+                            self.caps.separate_reference_images,
+                        )
+                    })?;
+                    return Ok(pool[0].clone());
+                }
+                self.ring
+                    .iter()
+                    .filter(|s| s.value > 0 && !s.kept_images.is_empty())
+                    .map(|s| s.value)
+                    .min()
+            };
+            let Some(wait_val) = oldest_in_flight else {
+                if external_waits < 150 {
+                    external_waits += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
+                return Err(Error::Invalid(
+                    "all DPB reference images are still in use".into(),
                 ));
             };
             external_waits = 0;
@@ -355,10 +441,13 @@ impl VideoSession {
         &mut self,
         info: &vk::VideoDecodeInfoKHR<'_>,
         bound: &[vk::VideoReferenceSlotInfoKHR<'_>],
-        image: &Arc<Image>,
+        out_image: &Arc<Image>,
+        dpb_image: &Arc<Image>,
+        preserve_out: bool,
         buffer: Buffer,
     ) -> Result<bool> {
         let mut successful = self.reclaim_completed()?;
+        let distinct = self.is_distinct();
         let idx = self.next_slot;
         self.next_slot = (idx + 1) % RING_LEN;
         if self.ring[idx].value > 0 && !self.ring[idx].checked {
@@ -398,18 +487,77 @@ impl VideoSession {
                 cmd,
                 &vk::DependencyInfo::default().memory_barriers(&barriers),
             );
-            if !image.initialized.load(Ordering::Acquire) {
+            if distinct {
+                let mut img_barriers = Vec::with_capacity(2);
+                if !dpb_image.initialized.load(Ordering::Acquire) {
+                    img_barriers.push(
+                        vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::NONE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+                            .dst_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::VIDEO_DECODE_DPB_KHR)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(dpb_image.handle)
+                            .subresource_range(
+                                vk::ImageSubresourceRange::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .base_array_layer(dpb_image.layer)
+                                    .level_count(1)
+                                    .layer_count(1),
+                            ),
+                    );
+                }
+                let keep_prev = preserve_out && out_image.initialized.load(Ordering::Acquire);
+                let out_pre = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(if keep_prev {
+                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR
+                    } else {
+                        vk::PipelineStageFlags2::NONE
+                    })
+                    .src_access_mask(if keep_prev {
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR
+                    } else {
+                        vk::AccessFlags2::NONE
+                    })
+                    .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+                    .dst_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+                    .old_layout(if keep_prev {
+                        vk::ImageLayout::GENERAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    })
+                    .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(out_image.handle)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_array_layer(out_image.layer)
+                            .level_count(1)
+                            .layer_count(1),
+                    );
+                img_barriers.push(out_pre);
+                ctx.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&img_barriers),
+                );
+            } else if !out_image.initialized.load(Ordering::Acquire) {
                 let barrier = [vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::NONE)
                     .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
                     .dst_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
                     .old_layout(vk::ImageLayout::UNDEFINED)
                     .new_layout(vk::ImageLayout::GENERAL)
-                    .image(image.handle)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(out_image.handle)
                     .subresource_range(
                         vk::ImageSubresourceRange::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .base_array_layer(image.layer)
+                            .base_array_layer(out_image.layer)
                             .level_count(1)
                             .layer_count(1),
                     )];
@@ -450,6 +598,31 @@ impl VideoSession {
             }
             self.api
                 .cmd_end_video_coding(cmd, &vk::VideoEndCodingInfoKHR::default());
+            if distinct {
+                // Dedicated video decode queues may not include graphics/compute stages; the
+                // timeline semaphore signal on queue_submit2 orders subsequent consumer reads.
+                let out_post = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+                    .src_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+                    .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+                    .dst_access_mask(vk::AccessFlags2::NONE)
+                    .old_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(out_image.handle)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_array_layer(out_image.layer)
+                            .level_count(1)
+                            .layer_count(1),
+                    )];
+                ctx.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&out_post),
+                );
+            }
             ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let next = self.value + 1;
@@ -478,14 +651,19 @@ impl VideoSession {
         }
 
         self.value = next;
-        image.initialized.store(true, Ordering::Release);
+        out_image.initialized.store(true, Ordering::Release);
+        dpb_image.initialized.store(true, Ordering::Release);
         self.initialized = true;
         self.ring[idx].value = next;
         self.ring[idx].checked = false;
         self.ring[idx].bitstream = Some(buffer);
         let kept = &mut self.ring[idx].kept_images;
         kept.clear();
-        kept.push(image.clone());
+        kept.push(out_image.clone());
+        if distinct {
+            kept.push(dpb_image.clone());
+            kept.extend(self.dpb_slots.iter().flatten().cloned());
+        }
         kept.extend(self.slots.iter().flatten().map(|f| f.lease.image.clone()));
         #[cfg(test)]
         {
@@ -540,6 +718,9 @@ impl VideoSession {
             for frame in &mut self.slots {
                 std::mem::forget(frame.take());
             }
+            for dpb in &mut self.dpb_slots {
+                std::mem::forget(dpb.take());
+            }
             self.initialized = false;
             return;
         }
@@ -552,6 +733,7 @@ impl VideoSession {
             slot.kept_images.clear();
         }
         self.slots.fill(None);
+        self.dpb_slots.fill(None);
         self.initialized = false;
     }
 }
@@ -560,6 +742,7 @@ impl Drop for VideoSession {
         if self.uncertain || self.timeline.wait(self.value).is_err() {
             // A failed wait does not prove completion: retain every object the queue may still use.
             std::mem::forget(self.pool.clone());
+            std::mem::forget(self.dpb_pool.clone());
             std::mem::forget(self.timeline.clone());
             std::mem::forget(self.commands.take());
             std::mem::forget(std::mem::take(&mut self.ring));

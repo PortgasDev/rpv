@@ -1215,10 +1215,7 @@ impl Rife {
             return Err(inv("head: plan shapes differ from the passes"));
         }
 
-        let use_fp16 = owner.coop_matrix_fp16()
-            && !crate::coop_disabled()
-            && !crate::generic_forced()
-            && !crate::rife_int8_forced();
+        let use_fp16 = !crate::generic_forced() && !crate::rife_int8_forced();
         let elem_bytes = if use_fp16 { 2u64 } else { 1u64 };
         let mut block_preps = Vec::with_capacity(5);
         let mut block_pad32 = [false; 5];

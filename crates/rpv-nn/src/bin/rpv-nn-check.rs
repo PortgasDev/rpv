@@ -2731,10 +2731,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             .filter(|(n, _)| n.starts_with("input") || n.starts_with("block"))
             .map(|(_, m)| *m)
             .sum();
-        let fp16_active = gpu.coop_matrix_fp16()
-            && !no_coop
-            && !rpv_nn::generic_forced()
-            && !rpv_nn::rife_int8_forced();
+        let fp16_active = !rpv_nn::generic_forced() && !rpv_nn::rife_int8_forced();
         let gate_ms = if fp16_active { 2.25 } else { 1.70 };
         let timing_pass = no_coop || record_instant_ms <= gate_ms;
         all_ok &= timing_pass;
@@ -2871,11 +2868,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         )?;
         let bytes = r4k.allocated_bytes();
         let mib = bytes as f64 / (1024.0 * 1024.0);
-        let limit_mib: u64 = if gpu.coop_matrix_fp16()
-            && !rpv_nn::coop_disabled()
-            && !rpv_nn::generic_forced()
-            && !rpv_nn::rife_int8_forced()
-        {
+        let limit_mib: u64 = if !rpv_nn::generic_forced() && !rpv_nn::rife_int8_forced() {
             420
         } else {
             350

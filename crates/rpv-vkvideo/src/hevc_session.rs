@@ -15,11 +15,6 @@ pub(crate) fn extent(p: &Params) -> vk::Extent2D {
 }
 pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps> {
     hevc_validate::parameters(p)?;
-    if !ctx.requirements.unified_layouts {
-        return Err(Error::Unsupported(
-            "shared video images require unifiedImageLayoutsVideo".into(),
-        ));
-    }
     let c = ctx
         .requirements
         .codecs
@@ -28,7 +23,10 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
             c.codec == Codec::Hevc
                 && c.profile == p.sps.profile.general_profile_idc
                 && c.bit_depth == p.sps.depth
-                && c.coincide
+                && match c.output {
+                    crate::OutputMode::Coincide => ctx.requirements.unified_layouts && c.coincide,
+                    crate::OutputMode::Distinct => c.distinct,
+                }
         })
         .cloned()
         .ok_or_else(|| Error::Unsupported("HEVC profile or bit depth unavailable".into()))?;
@@ -62,7 +60,7 @@ impl std::ops::DerefMut for Session {
         &mut self.gpu
     }
 }
-fn pool_layers(p: &Params) -> u32 {
+pub(crate) fn pool_layers(p: &Params) -> u32 {
     let dpb = p.sps.dpb.max_dec_pic_buffering_minus1[p.sps.max_sub_layers as usize] as u32 + 1;
     crate::video_session::dpb_pool_layers(Codec::Hevc, Some(dpb))
 }
@@ -74,20 +72,17 @@ impl Session {
         s.set_params(s.params.clone())?;
         Ok(s)
     }
-    pub fn set_params(&mut self, params: Params) -> Result<()> {
+    pub fn set_params(&mut self, params: Params) -> Result<bool> {
         let caps = capabilities(&self.ctx, &params)?;
         if extent(&params) != extent(&self.params)
             || caps.profile != self.caps.profile
             || caps.bit_depth != self.caps.bit_depth
             || pool_layers(&params) > self.pool_layers()
         {
-            if self.slots.iter().any(Option::is_some) {
-                return Err(Error::Invalid(
-                    "HEVC format changed with live DPB slots".into(),
-                ));
-            }
+            self.gpu.wait()?;
+            self.reset();
             *self = Self::new(&self.ctx, params)?;
-            return Ok(());
+            return Ok(true);
         }
         self.gpu.wait()?;
         let handle = params
@@ -118,7 +113,7 @@ impl Session {
         }
         self.parameters = handle;
         self.params = params;
-        Ok(())
+        Ok(false)
     }
     pub fn picture(&mut self, p: &Picture, validated: bool) -> Result<bool> {
         const MAX_REFS: usize = 16;
@@ -145,18 +140,24 @@ impl Session {
                 "HEVC reference count exceeds session limit".into(),
             ));
         }
-        let image = self.gpu.acquire()?;
-        let dst = image.resource();
+        let distinct = self.gpu.is_distinct();
+        let out_image = self.gpu.acquire()?;
+        let dpb_image = if distinct {
+            self.gpu.acquire_dpb()?
+        } else {
+            out_image.clone()
+        };
+        let dst = out_image.resource();
+        let dpb_res = dpb_image.resource();
         let (buffer, size) = self.gpu.prepare_bitstream(&p.bitstream)?;
         let mut resources = [vk::VideoPictureResourceInfoKHR::default(); MAX_REFS];
         let mut infos = [vk::VideoDecodeH265DpbSlotInfoKHR::default(); MAX_REFS];
         for (idx, (i, r)) in p.references.iter().enumerate() {
-            let frame = self
-                .slots
-                .get(*i as usize)
-                .and_then(Option::as_ref)
+            let img = self
+                .gpu
+                .reference_image(*i as usize)
                 .ok_or_else(|| Error::Invalid("inactive HEVC reference slot".into()))?;
-            resources[idx] = frame.lease.image.resource();
+            resources[idx] = img.resource();
             infos[idx] = vk::VideoDecodeH265DpbSlotInfoKHR::default().std_reference_info(r);
         }
         let mut references = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS];
@@ -177,7 +178,7 @@ impl Session {
         }
         bound[n] = vk::VideoReferenceSlotInfoKHR::default()
             .slot_index(-1)
-            .picture_resource(&dst);
+            .picture_resource(&dpb_res);
         let mut flags = vk::native::StdVideoDecodeH265ReferenceInfoFlags {
             _bitfield_align_1: [],
             _bitfield_1: vk::native::__BindgenBitfieldUnit::new([0; 1]),
@@ -191,7 +192,7 @@ impl Session {
         let mut dpb = vk::VideoDecodeH265DpbSlotInfoKHR::default().std_reference_info(&reference);
         let setup = vk::VideoReferenceSlotInfoKHR::default()
             .slot_index(p.slot as i32)
-            .picture_resource(&dst)
+            .picture_resource(&dpb_res)
             .push(&mut dpb);
         let mut codec = vk::VideoDecodeH265PictureInfoKHR::default()
             .std_picture_info(&p.header)
@@ -203,7 +204,9 @@ impl Session {
             .setup_reference_slot(&setup)
             .reference_slots(&references[..n])
             .push(&mut codec);
-        let success = self.gpu.submit(&info, &bound[..=n], &image, buffer)?;
+        let success = self
+            .gpu
+            .submit(&info, &bound[..=n], &out_image, &dpb_image, false, buffer)?;
         let a = &self.params.sps;
         let color = a.vui.as_ref().map_or(
             ColorInfo {
@@ -248,7 +251,7 @@ impl Session {
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(
-                    image,
+                    out_image,
                     p.pts,
                     a.width,
                     a.height,
@@ -257,6 +260,9 @@ impl Session {
                 )
                 .with_metadata(metadata),
         );
+        if distinct {
+            self.gpu.dpb_slots[p.slot as usize] = Some(dpb_image);
+        }
         Ok(success)
     }
     pub fn reset(&mut self) {

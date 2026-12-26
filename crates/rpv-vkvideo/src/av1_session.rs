@@ -15,11 +15,6 @@ pub(crate) fn extent(p: &Params) -> vk::Extent2D {
 }
 pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps> {
     av1_validate::parameters(p)?;
-    if !ctx.requirements.unified_layouts {
-        return Err(Error::Unsupported(
-            "shared AV1 images require unifiedImageLayoutsVideo".into(),
-        ));
-    }
     let c = ctx
         .requirements
         .codecs
@@ -28,7 +23,10 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
             c.codec == Codec::Av1
                 && c.profile == p.profile as u32
                 && c.bit_depth == p.depth
-                && c.coincide
+                && match c.output {
+                    crate::OutputMode::Coincide => ctx.requirements.unified_layouts && c.coincide,
+                    crate::OutputMode::Distinct => c.distinct,
+                }
         })
         .cloned()
         .ok_or_else(|| Error::Unsupported("AV1 profile or depth unavailable".into()))?;
@@ -88,25 +86,17 @@ impl Session {
         s.set_params(s.params.clone())?;
         Ok(s)
     }
-    pub fn set_params(&mut self, params: Params) -> Result<()> {
-        av1_validate::sequence_change(
-            &self.params,
-            &params,
-            self.slots.iter().any(Option::is_some),
-        )?;
+    pub fn set_params(&mut self, params: Params) -> Result<bool> {
         let caps = capabilities(&self.ctx, &params)?;
         if !Arc::ptr_eq(&params, &self.params)
             || extent(&params) != extent(&self.params)
             || caps.profile != self.caps.profile
             || caps.bit_depth != self.caps.bit_depth
         {
-            if self.slots.iter().any(Option::is_some) {
-                return Err(Error::Invalid(
-                    "AV1 sequence changed with live DPB slots".into(),
-                ));
-            }
+            self.gpu.wait()?;
+            self.reset();
             *self = Self::new(&self.ctx, params)?;
-            return Ok(());
+            return Ok(true);
         }
         self.gpu.wait()?;
         let handle = params
@@ -131,7 +121,7 @@ impl Session {
         }
         self.parameters = handle;
         self.params = params;
-        Ok(())
+        Ok(false)
     }
     pub fn picture(&mut self, p: &Picture, validated: bool) -> Result<bool> {
         const MAX_REFS: usize = 8;
@@ -178,11 +168,19 @@ impl Session {
                 "AV1 reference count exceeds session limit".into(),
             ));
         }
-        let image = self.gpu.acquire()?;
-        let dst = image.resource().coded_extent(vk::Extent2D {
+        let distinct = self.gpu.is_distinct();
+        let out_image = self.gpu.acquire()?;
+        let dpb_image = if distinct {
+            self.gpu.acquire_dpb()?
+        } else {
+            out_image.clone()
+        };
+        let frame_extent = vk::Extent2D {
             width: p.header.upscaled,
             height: p.header.height,
-        });
+        };
+        let dst = out_image.resource().coded_extent(frame_extent);
+        let dpb_res = dpb_image.resource().coded_extent(frame_extent);
         let (buffer, size) = self.gpu.prepare_bitstream(&p.bitstream)?;
         let mut resources = [vk::VideoPictureResourceInfoKHR::default(); MAX_REFS];
         let mut infos = [vk::VideoDecodeAV1DpbSlotInfoKHR::default(); MAX_REFS];
@@ -192,7 +190,11 @@ impl Session {
                 .get(*i as usize)
                 .and_then(Option::as_ref)
                 .ok_or_else(|| Error::Invalid("inactive AV1 reference slot".into()))?;
-            resources[idx] = f.lease.image.resource().coded_extent(vk::Extent2D {
+            let img = self
+                .gpu
+                .reference_image(*i as usize)
+                .ok_or_else(|| Error::Invalid("inactive AV1 reference slot".into()))?;
+            resources[idx] = img.resource().coded_extent(vk::Extent2D {
                 width: f.width,
                 height: f.height,
             });
@@ -216,12 +218,12 @@ impl Session {
         }
         bound[n] = vk::VideoReferenceSlotInfoKHR::default()
             .slot_index(-1)
-            .picture_resource(&dst);
+            .picture_resource(&dpb_res);
         let reference = reference_info(&p.header, self.params.order_bits);
         let mut dpb = vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(&reference);
         let setup = vk::VideoReferenceSlotInfoKHR::default()
             .slot_index(p.slot as i32)
-            .picture_resource(&dst)
+            .picture_resource(&dpb_res)
             .push(&mut dpb);
         let success = with_header(&p.header, |header| {
             let mut codec = vk::VideoDecodeAV1PictureInfoKHR::default()
@@ -237,7 +239,8 @@ impl Session {
                 .setup_reference_slot(&setup)
                 .reference_slots(&references[..n])
                 .push(&mut codec);
-            self.gpu.submit(&info, &bound[..=n], &image, buffer)
+            self.gpu
+                .submit(&info, &bound[..=n], &out_image, &dpb_image, false, buffer)
         })?;
         let depth = if self.gpu.caps.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
             8
@@ -249,7 +252,7 @@ impl Session {
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(
-                    image,
+                    out_image,
                     p.pts,
                     p.header.upscaled,
                     p.header.height,
@@ -258,6 +261,9 @@ impl Session {
                 )
                 .with_metadata(metadata),
         );
+        if distinct {
+            self.gpu.dpb_slots[p.slot as usize] = Some(dpb_image);
+        }
         Ok(success)
     }
     pub fn reset(&mut self) {

@@ -251,6 +251,14 @@ fn main() {
         push_hash(&mut rife_acc, &label, &hash);
         std::fs::write(out.join(&label), spv).unwrap();
     }
+    println!("cargo:rerun-if-changed=src/shaders/conv_fp16.wgsl");
+    {
+        let path = "src/shaders/conv_fp16.wgsl";
+        let source = std::fs::read_to_string(path).unwrap();
+        let (spv, hash) = compile(&source, path, (1, 6));
+        push_hash(&mut rife_acc, "conv_fp16", &hash);
+        std::fs::write(out.join("nn-conv_fp16.spv.z"), spv).unwrap();
+    }
     println!("cargo:rerun-if-changed=src/coop_spv.rs");
     let coop_hash = sha256::sha256(&std::fs::read("src/coop_spv.rs").unwrap());
     push_hash(&mut restore_acc, "coop_spv", &coop_hash);

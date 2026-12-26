@@ -48,6 +48,8 @@ const CONCATQ: usize = 6;
 const BUNDLE: usize = 7;
 const CONV_SAME3: usize = 8;
 const CONV_GROUP1: usize = 9;
+const CONV_FP16_NON_COOP_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv_fp16.spv.z"));
 
 /// Row band grain: a step that costs more than this is recorded as bands of rows of its output.
 pub const BAND_GRAIN_MS: f64 = 0.5;
@@ -97,6 +99,7 @@ pub(crate) enum PipelineId {
     Base(usize),
     Variant(Key, u32, bool, u8, bool),
     VariantFp16(Key, u8, bool),
+    ConvFp16NonCoop,
     Fused2(u32, u32, bool, bool),
 }
 
@@ -240,6 +243,7 @@ impl PipelineBank {
                 need_sg32,
                 true,
             ),
+            PipelineId::ConvFp16NonCoop => (crate::decode_spv(CONV_FP16_NON_COOP_SPV)?, false, true),
             PipelineId::Fused2(ch, k_tile, neg1_a, neg1_b) => (
                 coop_spv::emit_conv2_fused(ch, k_tile, neg1_a, neg1_b),
                 need_sg32,
@@ -871,6 +875,7 @@ fn build_steps(
     small_grid: &[u8],
     pad_input_32: bool,
     fp16: bool,
+    fp16_coop: bool,
     prelu_neg1: &[bool],
     used: &[PipelineId],
     weights: usize,
@@ -951,7 +956,11 @@ fn build_steps(
             }
             let key = forms.key(model, i);
             let pid = if fp16 {
-                PipelineId::VariantFp16(key, small_grid[i], pad_input_32 && i == 0)
+                if fp16_coop {
+                    PipelineId::VariantFp16(key, small_grid[i], pad_input_32 && i == 0)
+                } else {
+                    PipelineId::ConvFp16NonCoop
+                }
             } else {
                 PipelineId::Variant(
                     key,
@@ -989,7 +998,24 @@ fn build_steps(
             ];
             let groups = if fp16 {
                 words.extend([ow, oh, 1.0f32.to_bits()]);
-                coop_spv::dispatch_groups_fp16(key, ow, oh, small_grid[i])
+                if fp16_coop {
+                    coop_spv::dispatch_groups_fp16(key, ow, oh, small_grid[i])
+                } else {
+                    let cin_eff = if pad_input_32 && i == 0 && key.cin < 32 {
+                        32
+                    } else {
+                        key.cin
+                    };
+                    let epi_u32 = match key.epi {
+                        Epi::None => 0u32,
+                        Epi::Lrelu => 1u32,
+                        Epi::ResL => 2u32,
+                        other => panic!("unsupported ConvFp16NonCoop epilogue: {other:?}"),
+                    };
+                    let io_flags = u32::from(key.fout) | (u32::from(key.pout) << 1);
+                    words.extend([cin_eff, key.cout, key.k, key.stride, epi_u32, io_flags]);
+                    [ow.div_ceil(16), oh.div_ceil(4), key.cout.div_ceil(16)]
+                }
             } else if coop_k_tile[i] > 0 {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
                 coop_spv::dispatch_groups(key, coop_k_tile[i], ow, oh, small_grid[i])
@@ -1446,9 +1472,7 @@ impl Plan {
         if (int8 || fp16) && !model.has_int8 {
             return Err(inv("the model has no int8 form"));
         }
-        if fp16 && !owner.coop_matrix_fp16() {
-            return Err(inv("device lacks FP16 cooperative matrix"));
-        }
+        let fp16_coop = fp16 && owner.coop_matrix_fp16() && !no_coop();
         owner
             .check()
             .map_err(|e| inv(format!("device is not usable: {e}")))?;
@@ -1592,7 +1616,15 @@ impl Plan {
         let mut used: Vec<PipelineId> = Vec::new();
         for i in (0..model.nodes.len()).filter(|&i| forms.variant[i] && !forms.skipped[i]) {
             let id = if fp16 {
-                PipelineId::VariantFp16(forms.key(model, i), small_grid[i], pad_input_32 && i == 0)
+                if fp16_coop {
+                    PipelineId::VariantFp16(
+                        forms.key(model, i),
+                        small_grid[i],
+                        pad_input_32 && i == 0,
+                    )
+                } else {
+                    PipelineId::ConvFp16NonCoop
+                }
             } else if let Some((j, _)) = forms.fused_pair[i] {
                 let Op::Conv2d { cout: ch, .. } = model.nodes[i].op else {
                     unreachable!()
@@ -1621,6 +1653,7 @@ impl Plan {
             &small_grid,
             pad_input_32,
             fp16,
+            fp16_coop,
             &prelu_neg1,
             &used,
             weights,

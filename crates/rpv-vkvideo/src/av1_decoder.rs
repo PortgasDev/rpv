@@ -27,11 +27,7 @@ impl Av1Decoder {
                 "Vulkan codec backend not implemented".into(),
             ));
         }
-        if std::env::var("RPV_VKVIDEO_OUTPUT").is_ok_and(|v| v != "coincide") {
-            return Err(Error::Unsupported(
-                "only coincident Vulkan output is implemented".into(),
-            ));
-        }
+        crate::output_mode_override()?;
         let parser = Parser::new(info)?;
         if let Some(p) = parser.initial_params() {
             session::capabilities(ctx, &p)?;
@@ -68,13 +64,21 @@ impl Av1Decoder {
         for e in &events {
             match e {
                 Event::Params(p) => {
-                    if let Some(old) = updated_params
+                    let caps = session::capabilities(&self.ctx, p)?;
+                    let recreated = updated_params
                         .as_ref()
                         .or_else(|| self.session.as_ref().map(|s| &s.params))
-                    {
-                        validate::sequence_change(old, p, live.iter().any(|&v| v))?;
+                        .is_some_and(|old| {
+                            !Arc::ptr_eq(old, p)
+                                || session::extent(old) != session::extent(p)
+                                || old.profile != p.profile
+                                || old.depth != p.depth
+                        });
+                    if recreated {
+                        live.fill(false);
+                        dimensions.fill(None);
                     }
-                    updated_caps = Some(session::capabilities(&self.ctx, p)?);
+                    updated_caps = Some(caps);
                     updated_params = Some(p.clone());
                 }
                 Event::Decode(p) => {
@@ -139,7 +143,10 @@ impl Av1Decoder {
             match e {
                 Event::Params(p) => {
                     if let Some(s) = &mut self.session {
-                        s.set_params(p)?;
+                        if s.set_params(p)? {
+                            self.live.fill(false);
+                            self.headers.fill(None);
+                        }
                     } else {
                         self.session = Some(Session::new(&self.ctx, p)?);
                     }
@@ -199,7 +206,7 @@ impl Av1Decoder {
                     self.live[slot as usize] = false;
                     self.headers[slot as usize] = None;
                     if let Some(s) = &mut self.session {
-                        s.slots[slot as usize] = None;
+                        s.clear_slot(slot as usize);
                     }
                 }
             }
