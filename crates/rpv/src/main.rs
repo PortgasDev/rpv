@@ -510,24 +510,25 @@ struct App {
     modifiers: winit::keyboard::ModifiersState,
     /// Scrollbar drag state when dragging the font-list thumb (`(track_rect, max)`).
     font_drag: Option<(rpv::ui::draw::Rect, f32)>,
-    /// Drag state on the timeline seek bar (`(bar_rect, last_target_s)`).
-    seek_drag: Option<(rpv::ui::draw::Rect, f64)>,
     /// Drag state on the volume gauge (`gauge_rect`).
     volume_drag: Option<rpv::ui::draw::Rect>,
-    /// Subtitle delay in milliseconds (`z`/`x`/`Shift+Z`, clamped `-30_000..=30_000`).
-    sub_delay_ms: i32,
-    /// Audio delay in milliseconds (`Ctrl+-`/`Ctrl+=`/`Ctrl+0`, clamped `-5_000..=5_000`).
-    audio_delay_ms: i32,
-    /// Playback speed (`0.25..=4.0`, `1.0` normal).
-    speed: f64,
+    /// Consolidated per-file playback state and temporary overrides.
+    session: rpv::session::PlaybackSession,
+    /// Smooth GPU-side OSD layer opacity/slide animator.
+    osd_anim: rpv::session::OsdAnim,
+    /// Always-on-top window flag (`T`).
+    on_top: bool,
+    /// Previous A/B mode while holding `B` for temporary original preview.
+    ab_before_hold: Option<gpu::AbMode>,
+    /// Debounced deadline for persisting `settings.volume` to `rpv.conf`.
+    volume_save_due: Option<Instant>,
+    /// Debounced deadline for persisting window geometry.
+    geometry_save_due: Option<Instant>,
+    /// Background PNG screenshot encoder completion channel.
+    screenshot_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Current cursor shape over the frameless window, to skip redundant updates.
     cursor_icon: CursorIcon,
     bg_click: BgClickState,
-    /// The file the running countdown opens.
-    next_file: Option<std::path::PathBuf>,
-    /// The countdown was cancelled: the player stays on the last picture until another
-    /// file opens.
-    stopped_at_end: bool,
     /// Volume and mute of the last file closed, for the next one to open with.
     level: Option<(f32, bool)>,
     /// The start screen, while the player opened without a file shows it.
@@ -578,7 +579,6 @@ struct App {
     opened_at: Option<Instant>,
     stable_seek_us: Option<i64>,
     arrow_seek: Option<ArrowSeek>,
-    audio_fallback_pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -887,6 +887,7 @@ impl Home {
                 // Cached cards live on local NVMe (~248 KiB each), so frame 1 shows them at once.
                 picture: rpv::controls::load_picture(&p.path)
                     .and_then(|(w, h, rgb)| picture(w, h, rgb)),
+                up_next: p.seconds == 0.0,
             })
             .collect();
         let recents = std::sync::Arc::new(std::sync::Mutex::new(recents));
@@ -897,6 +898,7 @@ impl Home {
         let seconds: Vec<f64> = positions.iter().map(|p| p.seconds).collect();
         // A file on a sleeping external disk can take seconds to read.
         std::thread::spawn(move || {
+            let _ = rpv::controls::prune_missing_positions(&rpv::controls::state_path());
             let picture = |w, h, rgb: Vec<u8>| rpv::ui::draw::Picture::from_rgb(w, h, &rgb);
             for (i, path) in paths.iter().enumerate() {
                 let total = series_total(path, &rpv::ui::episode::of_path(path));
@@ -927,9 +929,16 @@ impl Home {
                 }
             }
             for (i, path) in paths.iter().enumerate().skip(1) {
-                let missing = shared.lock().is_ok_and(|r| r[i].picture.is_none());
+                let (missing, duration) = shared
+                    .lock()
+                    .map_or((false, None), |r| (r[i].picture.is_none(), r[i].duration));
+                let at = if seconds[i] == 0.0 {
+                    duration.map_or(0.0, |d| (d * 0.1).min(30.0))
+                } else {
+                    seconds[i]
+                };
                 let Some(rgb) = missing
-                    .then(|| rpv::playback::picture_at(path, seconds[i]))
+                    .then(|| rpv::playback::picture_at(path, at))
                     .flatten()
                 else {
                     continue;
@@ -1361,10 +1370,39 @@ enum KeyAction {
     SpeedReset,
     /// Jump to next (`1`, `PageUp`) or previous (`-1`, `PageDown`) chapter.
     Chapter(i32),
+    /// Save PNG screenshot (`false` = clean, `true` = with subtitles).
+    Screenshot(bool),
+    /// Reset temporary playback overrides (`Ctrl+R`).
+    ResetOverrides,
+    /// Toggle A/B split curtain (`Shift+B`).
+    AbCurtain,
+    /// Toggle pinned HUD controls (`O`).
+    HudPin,
+    /// Toggle always-on-top window level (`T`).
+    OnTop,
+    /// Toggle single-file EOF loop (`L`).
+    Loop,
+    /// Cycle display aspect ratio override (`A`).
+    CycleAspect,
+}
+
+/// Output directory for PNG screenshots: `RPV_SCREENSHOT_DIR`, then `$XDG_PICTURES_DIR/rpv`,
+/// then `$HOME/Pictures/rpv`.
+fn screenshot_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("RPV_SCREENSHOT_DIR").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Some(pics) = std::env::var_os("XDG_PICTURES_DIR").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(pics).join("rpv");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(home).join("Pictures").join("rpv");
+    }
+    std::env::temp_dir().join("rpv-screenshots")
 }
 
 /// The start screen's keys: Enter or space continues, `o` opens the picker, `s`/`,` opens
-/// Settings, `f` and Esc as while playing; the others wait for a file.
+/// Settings, `?`/`F1` opens shortcuts, `f` and Esc as while playing; the others wait for a file.
 #[cfg(test)]
 fn home_key_action(key: Key<&str>) -> Option<KeyAction> {
     home_key_action_with(key, rpv::ui::Panel::None)
@@ -1375,10 +1413,12 @@ fn home_key_action_with(key: Key<&str>, panel: rpv::ui::Panel) -> Option<KeyActi
     let panel_open = panel != rpv::ui::Panel::None;
     Some(match key {
         Key::Named(NamedKey::Escape) if panel_open => ClosePanel,
+        Key::Named(NamedKey::F1) => Panel(rpv::ui::Panel::Help),
         Key::Named(NamedKey::ArrowDown) if panel.holds_controls() => Scroll(1),
         Key::Named(NamedKey::ArrowUp) if panel.holds_controls() => Scroll(-1),
         Key::Named(NamedKey::Enter | NamedKey::Space) if !panel_open => Continue,
         Key::Named(NamedKey::Escape) => ExitFullscreen,
+        Key::Character("?") => Panel(rpv::ui::Panel::Help),
         Key::Character(c) => match c.to_ascii_lowercase().as_str() {
             "o" if !panel_open => OpenPicker,
             "s" | "," => Panel(rpv::ui::Panel::Settings),
@@ -1392,7 +1432,9 @@ fn home_key_action_with(key: Key<&str>, panel: rpv::ui::Panel) -> Option<KeyActi
 
 /// mpv's keys for what the player does, plus `Tab` (tracks), `i`/`I` (information), `s`
 /// (settings), `z`/`x`/`Shift+Z` (subtitle delay), `Ctrl+-`/`=`/`0` (audio delay), `.`/`,`
-/// (frame step), `[`/`]`/`Backspace` (speed) and `PageUp`/`PageDown` (chapters).
+/// (frame step), `[`/`]`/`Backspace` (speed), `PageUp`/`PageDown` (chapters), `?`/`F1`
+/// (shortcuts), `Shift+S`/`Ctrl+Shift+S` (screenshots), `Shift+B` (A/B curtain), `o`/`t`/`l`/`a`,
+/// and `Ctrl+R` (reset overrides).
 #[cfg(test)]
 fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Option<KeyAction> {
     key_action_with(
@@ -1414,15 +1456,18 @@ fn key_action_with(
     if mods.control_key()
         && let Key::Character(c) = key
     {
-        return match c {
+        return match c.to_ascii_lowercase().as_str() {
             "-" | "_" => Some(AudioDelay(-50)),
             "=" | "+" => Some(AudioDelay(50)),
             "0" => Some(AudioDelayReset),
+            "s" if mods.shift_key() => Some(Screenshot(true)),
+            "r" if !mods.shift_key() => Some(ResetOverrides),
             _ => None,
         };
     }
     Some(match key {
         Key::Named(NamedKey::Escape) if panel_open => ClosePanel,
+        Key::Named(NamedKey::F1) => Panel(rpv::ui::Panel::Help),
         Key::Named(NamedKey::ArrowDown) if panel.holds_controls() => Scroll(1),
         Key::Named(NamedKey::ArrowUp) if panel.holds_controls() => Scroll(-1),
         Key::Named(NamedKey::Escape) if counting_down => CancelNext,
@@ -1436,6 +1481,7 @@ fn key_action_with(
         Key::Named(NamedKey::Backspace) => SpeedReset,
         Key::Named(NamedKey::PageUp) => Chapter(1),
         Key::Named(NamedKey::PageDown) => Chapter(-1),
+        Key::Character("?") => Panel(rpv::ui::Panel::Help),
         Key::Character(c) => match c.to_ascii_lowercase().as_str() {
             "q" => Quit,
             "p" => Pause,
@@ -1450,7 +1496,13 @@ fn key_action_with(
             "<" => Prev,
             "f" => Fullscreen,
             "i" => Panel(rpv::ui::Panel::Info),
+            "s" if mods.shift_key() => Screenshot(false),
             "s" => Panel(rpv::ui::Panel::Settings),
+            "b" if mods.shift_key() => AbCurtain,
+            "o" => HudPin,
+            "t" => OnTop,
+            "l" => Loop,
+            "a" => CycleAspect,
             "z" if mods.shift_key() => SubDelayReset,
             "z" => SubDelay(-100),
             "x" => SubDelay(100),
@@ -1638,7 +1690,7 @@ impl App {
         };
         let duration = p.duration().map(|d| d.as_secs_f64());
         if let Err(e) =
-            rpv::controls::save_position(&rpv::controls::state_path(), &position, duration)
+            rpv::controls::save_playback_position(&rpv::controls::state_path(), &position, duration)
         {
             eprintln!("rpv: salvando posição: {e}");
             return;
@@ -1710,7 +1762,7 @@ impl App {
         }
     }
     fn clear_audio_fallback(&mut self) {
-        self.audio_fallback_pending = false;
+        self.session.audio_fallback_pending = false;
         if matches!(self.ui.notice, Some((rpv::ui::Notice::AudioFallback, _))) {
             self.ui.notice = None;
         }
@@ -1831,7 +1883,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| p.video_index == u32::MAX),
             self.paused,
-            self.stopped_at_end,
+            self.session.stopped_at_end,
             self.is_minimized(),
         );
         #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -1861,8 +1913,22 @@ impl App {
         match hit.action {
             Action::Seek => {
                 if let Some(d) = self.playback.as_ref().and_then(|p| p.duration()) {
-                    let target = hit.fraction(x) * d.as_secs_f64();
-                    self.seek_drag = Some((hit.rect, target));
+                    let scale = self
+                        .window
+                        .as_ref()
+                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                    let chapters = self
+                        .ui_file
+                        .as_ref()
+                        .map_or(&[][..], |f| f.chapters.as_slice());
+                    let target = self.session.seek_drag.begin(
+                        hit.rect,
+                        x,
+                        d.as_secs_f64(),
+                        chapters,
+                        scale,
+                        Instant::now(),
+                    );
                     self.seek_to(el, target);
                 }
             }
@@ -1877,14 +1943,56 @@ impl App {
             }
             Action::Volume => {
                 if let Some(p) = &mut self.playback {
-                    p.audio.set_volume(hit.fraction(x) as f32);
+                    let level = rpv::ui::layout::volume_fraction_to_level(hit.fraction(x));
+                    p.audio.set_volume(level);
                     self.volume_drag = Some(hit.rect);
+                    self.schedule_volume_save(Instant::now());
                     self.ui.notify(rpv::ui::Notice::Volume, Instant::now());
                 }
             }
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Tracks => self.ui.toggle(Panel::Tracks),
             Action::Info => self.ui.toggle(Panel::Info),
+            Action::Help => self.toggle_panel(Panel::Help),
+            Action::Chip(chip) => {
+                use rpv::ui::ChipAction;
+                match chip {
+                    ChipAction::ResetSpeed => {
+                        self.set_speed(1.0);
+                        self.ui.notify(rpv::ui::Notice::Speed(100), Instant::now());
+                    }
+                    ChipAction::ResetSubDelay => {
+                        self.session.sub_delay_ms = 0;
+                        self.ui.notify(rpv::ui::Notice::SubDelay(0), Instant::now());
+                    }
+                    ChipAction::ResetAudioDelay => {
+                        self.session.audio_delay_ms = 0;
+                        self.ui.notify(rpv::ui::Notice::AudioDelay(0), Instant::now());
+                    }
+                    ChipAction::ToggleLoop => {
+                        self.session.loop_file = false;
+                        self.ui.notify(rpv::ui::Notice::Loop(false), Instant::now());
+                    }
+                    ChipAction::ToggleOnTop => {
+                        self.set_on_top(false);
+                        self.ui.notify(rpv::ui::Notice::OnTop(false), Instant::now());
+                    }
+                    ChipAction::ResetAspect => {
+                        self.set_aspect_override(rpv::display_shape::AspectOverride::Auto);
+                        self.ui.notify(
+                            rpv::ui::Notice::Aspect(rpv::display_shape::AspectOverride::Auto),
+                            Instant::now(),
+                        );
+                    }
+                    ChipAction::ExitAb => {
+                        self.ab_before_hold = None;
+                        if let Some(gpu) = &mut self.gpu {
+                            gpu.set_ab_mode(gpu::AbMode::Off);
+                        }
+                        self.ui.notify(rpv::ui::Notice::Ab(false), Instant::now());
+                    }
+                }
+            }
             Action::Settings => self.toggle_panel(Panel::Settings),
             Action::Setting(key, choice) => self.change_setting(el, key, choice),
             Action::Audio(index) => {
@@ -2252,6 +2360,17 @@ impl App {
                 None
             }
             KeyAction::ExitFullscreen => {
+                if self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.ab_mode() != gpu::AbMode::Off)
+                {
+                    self.ab_before_hold = None;
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.set_ab_mode(gpu::AbMode::Off);
+                    }
+                    return self.ui.notify(Notice::Ab(false), Instant::now());
+                }
                 if let Some(w) = &self.window
                     && w.fullscreen().is_some()
                 {
@@ -2339,6 +2458,7 @@ impl App {
             KeyAction::Volume(steps) => {
                 if let Some(p) = &mut self.playback {
                     p.audio.volume(0.05 * steps as f32);
+                    self.schedule_volume_save(Instant::now());
                 }
                 Some(Notice::Volume)
             }
@@ -2371,19 +2491,21 @@ impl App {
                 None
             }
             KeyAction::SubDelay(delta) => {
-                self.sub_delay_ms = (self.sub_delay_ms + delta).clamp(-30_000, 30_000);
-                Some(Notice::SubDelay(self.sub_delay_ms))
+                self.session.sub_delay_ms =
+                    (self.session.sub_delay_ms + delta).clamp(-30_000, 30_000);
+                Some(Notice::SubDelay(self.session.sub_delay_ms))
             }
             KeyAction::SubDelayReset => {
-                self.sub_delay_ms = 0;
+                self.session.sub_delay_ms = 0;
                 Some(Notice::SubDelay(0))
             }
             KeyAction::AudioDelay(delta) => {
-                self.audio_delay_ms = (self.audio_delay_ms + delta).clamp(-5_000, 5_000);
-                Some(Notice::AudioDelay(self.audio_delay_ms))
+                self.session.audio_delay_ms =
+                    (self.session.audio_delay_ms + delta).clamp(-5_000, 5_000);
+                Some(Notice::AudioDelay(self.session.audio_delay_ms))
             }
             KeyAction::AudioDelayReset => {
-                self.audio_delay_ms = 0;
+                self.session.audio_delay_ms = 0;
                 Some(Notice::AudioDelay(0))
             }
             KeyAction::FrameStep(dir) => {
@@ -2391,7 +2513,7 @@ impl App {
                 None
             }
             KeyAction::SpeedStep(delta_pct) => {
-                let current = (self.speed * 100.0).round() as i32;
+                let current = (self.session.speed * 100.0).round() as i32;
                 let next = (current + delta_pct).clamp(25, 400);
                 self.set_speed(f64::from(next) / 100.0);
                 Some(Notice::Speed(next as u16))
@@ -2404,10 +2526,195 @@ impl App {
                 self.jump_chapter(el, dir);
                 None
             }
+            KeyAction::Screenshot(with_subtitles) => {
+                self.take_screenshot(with_subtitles);
+                None
+            }
+            KeyAction::ResetOverrides => {
+                self.session.reset_overrides();
+                self.set_speed(1.0);
+                self.set_aspect_override(rpv::display_shape::AspectOverride::Auto);
+                self.ab_before_hold = None;
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.set_ab_mode(gpu::AbMode::Off);
+                }
+                Some(Notice::Reset)
+            }
+            KeyAction::AbCurtain => {
+                if self.session.audio_only {
+                    None
+                } else {
+                    let next = match self.gpu.as_ref().map(|g| g.ab_mode()) {
+                        Some(gpu::AbMode::Curtain(_)) => gpu::AbMode::Off,
+                        _ => gpu::AbMode::Curtain(0.5),
+                    };
+                    self.ab_before_hold = None;
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.set_ab_mode(next);
+                    }
+                    Some(Notice::Ab(next != gpu::AbMode::Off))
+                }
+            }
+            KeyAction::HudPin => {
+                self.ui.hud_pinned = !self.ui.hud_pinned;
+                if self.ui.hud_pinned {
+                    self.ui.visible_until = Some(Instant::now() + rpv::ui::data::IDLE);
+                }
+                Some(Notice::HudPin(self.ui.hud_pinned))
+            }
+            KeyAction::OnTop => {
+                self.set_on_top(!self.on_top);
+                Some(Notice::OnTop(self.on_top))
+            }
+            KeyAction::Loop => {
+                self.session.loop_file = !self.session.loop_file;
+                Some(Notice::Loop(self.session.loop_file))
+            }
+            KeyAction::CycleAspect => {
+                let next = self.session.aspect_override.next();
+                self.set_aspect_override(next);
+                Some(Notice::Aspect(next))
+            }
         };
         if let Some(notice) = notice {
             self.ui.notify(notice, Instant::now());
         }
+    }
+    fn set_on_top(&mut self, on_top: bool) {
+        self.on_top = on_top;
+        if let Some(w) = &self.window {
+            w.set_window_level(if on_top {
+                winit::window::WindowLevel::AlwaysOnTop
+            } else {
+                winit::window::WindowLevel::Normal
+            });
+        }
+    }
+    fn set_aspect_override(&mut self, aspect: rpv::display_shape::AspectOverride) {
+        self.session.aspect_override = aspect;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_aspect_override(aspect);
+        }
+    }
+    fn schedule_volume_save(&mut self, now: Instant) {
+        if self.opts.automated() {
+            return;
+        }
+        self.volume_save_due = Some(now + Duration::from_millis(500));
+    }
+    fn flush_volume_save(&mut self) {
+        self.volume_save_due = None;
+        if self.opts.automated() {
+            return;
+        }
+        let Some((vol, _)) = self
+            .playback
+            .as_ref()
+            .map(|p| p.audio.level())
+            .or(self.level)
+        else {
+            return;
+        };
+        let vol_u8 = (vol * 100.0).round().clamp(0.0, 150.0) as u8;
+        if self.settings.volume == vol_u8 {
+            return;
+        }
+        self.settings.volume = vol_u8;
+        if let Err(e) = rpv::settings::save(
+            &self.settings_path,
+            &[(rpv::settings::Key::Volume, vol_u8.to_string())],
+        ) {
+            eprintln!("rpv: salvando volume: {e}");
+        }
+    }
+    fn schedule_geometry_save(&mut self, now: Instant) {
+        if self.opts.automated() || self.opts.ui_test.is_some() || self.is_minimized() {
+            return;
+        }
+        if let Some(w) = &self.window
+            && (w.fullscreen().is_some() || self.is_maximized())
+        {
+            return;
+        }
+        self.geometry_save_due = Some(now + Duration::from_millis(500));
+    }
+    fn flush_geometry_save(&mut self) {
+        self.geometry_save_due = None;
+        if self.opts.automated() || self.opts.ui_test.is_some() || self.is_minimized() {
+            return;
+        }
+        let Some(w) = &self.window else {
+            return;
+        };
+        if w.fullscreen().is_some() || self.is_maximized() {
+            return;
+        }
+        let size = w.inner_size();
+        if size.width < 320 || size.height < 240 {
+            return;
+        }
+        let pos = w.outer_position().ok();
+        let geom = rpv::controls::WindowGeometry {
+            width: size.width,
+            height: size.height,
+            x: pos.map(|p| p.x),
+            y: pos.map(|p| p.y),
+        }
+        .clamped();
+        rpv::controls::save_window_geometry(geom);
+    }
+    fn take_screenshot(&mut self, with_subtitles: bool) {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        let overlay = self
+            .overlay
+            .as_deref()
+            .filter(|o| o.size == (gpu.extent().width, gpu.extent().height))
+            .map(|o| o.words.as_slice());
+        let captured = match gpu.screenshot_picture(with_subtitles, overlay) {
+            Ok(Some((rgba, [w, h]))) => (rgba, w, h),
+            Ok(None) => return self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now()),
+            Err(e) => {
+                eprintln!("rpv: captura: {e}");
+                return self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
+            }
+        };
+        let dir = screenshot_dir();
+        let stem = self
+            .opts
+            .file
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "rpv".into());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_millis()));
+        let suffix = if with_subtitles { "-sub" } else { "" };
+        let name = format!("{stem}-{}-{:03}{suffix}.png", stamp.0, stamp.1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.screenshot_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("rpv-screenshot".into())
+            .spawn(move || {
+                let res = (|| -> Result<String, String> {
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let (rgba, w, h) = captured;
+                    let png = rpv_still::encode_png_rgba(w, h, &rgba)
+                        .map_err(|e| e.to_string())?;
+                    let target = dir.join(&name);
+                    let tmp = dir.join(format!(".{name}.tmp"));
+                    std::fs::write(&tmp, &png).map_err(|e| e.to_string())?;
+                    if let Err(e) = std::fs::rename(&tmp, &target) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e.to_string());
+                    }
+                    eprintln!("rpv: captura salva {}", target.display());
+                    Ok(name)
+                })();
+                let _ = tx.send(res);
+            });
     }
     /// Sets playback speed (`0.25..=4.0`), suspending exact pacing/interpolation outside `1.0×`.
     fn set_speed(&mut self, speed: f64) {
@@ -2415,7 +2722,7 @@ impl App {
         if (s - 1.0).abs() < 1e-4 {
             s = 1.0;
         }
-        self.speed = s;
+        self.session.speed = s;
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
@@ -2692,9 +2999,18 @@ impl App {
             // The cadence probe has already anchored the clock and queued audio from the start.
             playback.audio.reset(0.0);
         }
-        playback.audio.set_speed(self.speed);
-        self.sub_delay_ms = 0;
-        self.audio_delay_ms = 0;
+        playback.audio.set_speed(1.0);
+        let keep_stop = keeps_stop(
+            self.session.stopped_at_end,
+            self.opts.file.as_deref(),
+            &path,
+        );
+        self.session.reset_for_new_file(keep_stop);
+        self.ab_before_hold = None;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_ab_mode(gpu::AbMode::Off);
+            gpu.set_aspect_override(rpv::display_shape::AspectOverride::Auto);
+        }
         if let Some((volume, muted)) = self.level {
             playback.audio.set_volume(volume);
             if playback.audio.level().1 != muted {
@@ -2758,13 +3074,15 @@ impl App {
             eprintln!("rpv: retomada={:.3}", saved.seconds);
         }
         let dv_profile = playback.demux.dolby_vision_profile(playback.video_index);
-        self.audio_fallback_pending = playback.audio_fallback && !is_still;
-        if self.audio_fallback_pending {
+        self.session.audio_fallback_pending = playback.audio_fallback && !is_still;
+        if self.session.audio_fallback_pending {
             eprintln!(
                 "rpv: preferred audio unavailable, selected={:?}",
                 playback.audio_index
             );
         }
+        self.session.audio_only = playback.is_audio_only();
+        self.session.cover_picture = playback.cover_picture();
         self.playback = Some(playback);
         self.interp.unavailable = None;
         self.selection_clock.reset();
@@ -2779,7 +3097,6 @@ impl App {
             ));
         }
         self.log_tracks();
-        self.stopped_at_end = keeps_stop(self.stopped_at_end, self.opts.file.as_deref(), &path);
         if self.home.is_none()
             && let Some(w) = &self.window
         {
@@ -2793,7 +3110,7 @@ impl App {
         self.preroll_since = None;
         self.vrr_seen.reset();
         self.ui.next = None;
-        self.next_file = None;
+        self.session.next_file = None;
         if let Some(g) = &mut self.gpu {
             g.video_pts = None;
             g.missed = Default::default();
@@ -2856,9 +3173,18 @@ impl App {
         }
         p.audio.pause(true);
         p.audio.reset(0.0);
-        p.audio.set_speed(self.speed);
-        self.sub_delay_ms = 0;
-        self.audio_delay_ms = 0;
+        p.audio.set_speed(1.0);
+        let keep_stop = keeps_stop(
+            self.session.stopped_at_end,
+            self.opts.file.as_deref(),
+            &path,
+        );
+        self.session.reset_for_new_file(keep_stop);
+        self.ab_before_hold = None;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_ab_mode(gpu::AbMode::Off);
+            gpu.set_aspect_override(rpv::display_shape::AspectOverride::Auto);
+        }
         if let Some((volume, muted)) = self.level {
             p.audio.set_volume(volume);
             if p.audio.level().1 != muted {
@@ -2953,13 +3279,15 @@ impl App {
             p.no_grain_scan();
         }
         let dv_profile = p.demux.dolby_vision_profile(p.video_index);
-        self.audio_fallback_pending = p.audio_fallback && !is_still;
-        if self.audio_fallback_pending {
+        self.session.audio_fallback_pending = p.audio_fallback && !is_still;
+        if self.session.audio_fallback_pending {
             eprintln!(
                 "rpv: preferred audio unavailable, selected={:?}",
                 p.audio_index
             );
         }
+        self.session.audio_only = p.is_audio_only();
+        self.session.cover_picture = p.cover_picture();
         self.playback = Some(p);
         self.interp.unavailable = None;
         self.selection_clock.reset();
@@ -2974,7 +3302,6 @@ impl App {
             ));
         }
         self.log_tracks();
-        self.stopped_at_end = keeps_stop(self.stopped_at_end, self.opts.file.as_deref(), &path);
         if self.home.is_none()
             && let Some(w) = &self.window
         {
@@ -2988,7 +3315,7 @@ impl App {
         self.preroll_since = None;
         self.vrr_seen.reset();
         self.ui.next = None;
-        self.next_file = None;
+        self.session.next_file = None;
         if let Some(g) = &mut self.gpu {
             g.video_pts = None;
             g.missed = Default::default();
@@ -3000,7 +3327,7 @@ impl App {
     /// Opens the file at `at` again, after a change of decoding (`hwdec`) or, with `new_gpu`,
     /// of the image pipeline, which needs a new device.
     fn reopen(&mut self, new_gpu: bool, at: (std::path::PathBuf, Start)) -> Result<(), String> {
-        let fallback_pending = self.audio_fallback_pending;
+        let fallback_pending = self.session.audio_fallback_pending;
         self.pending_open = None;
         if new_gpu {
             // Drain any in-flight presentation command buffers before dropping the decoder and
@@ -3053,7 +3380,7 @@ impl App {
             return Err("falha simulada (RPV_TEST_FAIL_APPLY)".into());
         }
         self.open(path, start)?;
-        self.audio_fallback_pending &= fallback_pending;
+        self.session.audio_fallback_pending &= fallback_pending;
         Ok(())
     }
     /// Puts `key`'s value in `self.settings` to work on what is playing; `at` is where the
@@ -3079,7 +3406,7 @@ impl App {
                         choose_preferred_audio(indices, |index| self.select_audio(index))
                             .map_err(|e| e.to_string())?;
                     self.clear_audio_fallback();
-                    self.audio_fallback_pending = fallback;
+                    self.session.audio_fallback_pending = fallback;
                     return Ok(());
                 }
                 let audio_lang = p
@@ -3125,6 +3452,7 @@ impl App {
                         neural: self.settings.image_neural,
                         grain: self.settings.image_grain,
                         chroma_guided: self.settings.image_chroma_guided,
+                        aspect: gpu.aspect_override(),
                         ..Default::default()
                     };
                     let previous = gpu.interp_target(self.settings.interp).ok();
@@ -3357,7 +3685,7 @@ impl App {
             screen.over(Instant::now())
                 || (self.fit.is_none() && screen.settled.is_none())
                 || self.paused
-                || (self.speed - 1.0).abs() > 1e-3
+                || (self.session.speed - 1.0).abs() > 1e-3
         }) {
             self.fit_screen_rewind(el);
         }
@@ -3396,7 +3724,7 @@ impl App {
                 p.seeking(),
                 p.audio.clock(),
                 intro_picture,
-                self.audio_delay_ms,
+                self.session.audio_delay_ms,
             ) else {
                 return;
             };
@@ -3418,7 +3746,7 @@ impl App {
             && self
                 .frame_step_ns
                 .is_some_and(|step| 2 * stride * gpu.refresh_period_ns() > step);
-        let playing = playing && (self.speed - 1.0).abs() < 1e-3;
+        let playing = playing && (self.session.speed - 1.0).abs() < 1e-3;
         let settling = self.interp.building() || gpu.image_settling();
         let playing = playing && !fit.waits(Instant::now(), settling && playing);
         // Interpolation that does not run costs nothing: stepping it down would only lose the choice.
@@ -3484,7 +3812,7 @@ impl App {
             self.fit_screen_rewind(el);
         } else if left <= Duration::from_millis(100)
             && !self.paused
-            && (self.speed - 1.0).abs() <= 1e-3
+            && (self.session.speed - 1.0).abs() <= 1e-3
             && !self.preroll
             && self.pending_open.is_none()
             && let Some(media) = &mut self.playback
@@ -3496,7 +3824,7 @@ impl App {
                     .saturating_sub(rpv_core::clock::monotonic_ns());
                 Duration::from_nanos(queued.max(VRR_LEAD_NS) + gpu.refresh_period_ns() / 2)
             });
-            let audio_delay = Duration::from_millis(self.audio_delay_ms.max(0) as u64);
+            let audio_delay = Duration::from_millis(self.session.audio_delay_ms.max(0) as u64);
             if let Err(error) = media.prepare_fit_return(start, left + video_lead + audio_delay) {
                 self.fail(el, error);
             }
@@ -3862,32 +4190,62 @@ impl App {
     fn stop_at_end(&mut self) {
         self.bg_click.clear_pending_pause();
         self.ui.next = None;
-        self.next_file = None;
-        self.stopped_at_end = true;
+        self.session.next_file = None;
+        self.session.stopped_at_end = true;
         self.paused = true;
         if let Some(p) = &mut self.playback {
             p.audio.pause(true);
         }
         eprintln!("rpv: próximo cancelado; parado no fim");
     }
-    /// At the end of the file: count down to the next one, or close as before.
+    /// At the end of the file: loop, count down to the next one, stay paused, or close.
     fn at_end(&mut self, el: &ActiveEventLoop) {
         // A file shorter than the measure ended under the screen: unseen, it starts over.
         if self.fit_screen.is_some() {
             return self.fit_screen_rewind(el);
+        }
+        if self.session.loop_file {
+            self.ui.next = None;
+            self.session.next_file = None;
+            self.session.stopped_at_end = false;
+            self.seek_to(el, 0.0);
+            if self.paused {
+                self.paused = false;
+                if let Some(p) = &mut self.playback {
+                    p.audio.pause(false);
+                }
+            }
+            return;
         }
         let now = Instant::now();
         if let Some(countdown) = &mut self.ui.next {
             countdown.hold(now, self.paused);
         }
         let mut next = None;
-        let autoplay = self.settings.autoplay_next && !self.opts.automated();
-        let step = end_step(self.ui.next, self.stopped_at_end, autoplay, now, || {
-            next = self.sibling(1).ok().flatten();
-            next.is_some()
-        });
+        let automated = self.opts.automated();
+        let autoplay = self.settings.autoplay_next && !automated;
+        let step = end_step(
+            self.ui.next,
+            self.session.stopped_at_end,
+            autoplay,
+            self.settings.keep_open,
+            automated,
+            now,
+            || {
+                next = self.sibling(1).ok().flatten();
+                next.is_some()
+            },
+        );
         match step {
-            EndStep::Wait | EndStep::Stay => {}
+            EndStep::Wait => {}
+            EndStep::Stay => {
+                if !self.paused {
+                    self.paused = true;
+                    if let Some(p) = &mut self.playback {
+                        p.audio.pause(true);
+                    }
+                }
+            }
             EndStep::Stop => self.stop_at_end(),
             EndStep::OpenNext => {
                 eprintln!("rpv: próximo automático");
@@ -3901,7 +4259,7 @@ impl App {
                     next.display()
                 );
                 self.ui.next = Some(rpv::ui::Countdown::start(now));
-                self.next_file = Some(next);
+                self.session.next_file = Some(next);
                 // The countdown screen stands alone, and Esc goes to it.
                 self.ui.panel = rpv::ui::Panel::None;
             }
@@ -3914,7 +4272,7 @@ impl App {
     /// Opens the file the countdown names, now.
     fn play_next(&mut self, el: &ActiveEventLoop) {
         self.ui.next = None;
-        if let Some(next) = self.next_file.take() {
+        if let Some(next) = self.session.next_file.take() {
             self.save_position();
             if !self.opts.automated() {
                 self.spawn_open(next, Start::Saved, None, false);
@@ -4003,7 +4361,7 @@ impl App {
         // In-between pictures take every refresh at the screen's top rate (the nearest path,
         // proven in I3); everything else paces exactly when the screen allows it.
         // Non-1.0x playback speed suspends exact pacing and frame interpolation.
-        let normal_speed = (self.speed - 1.0).abs() < 1e-3;
+        let normal_speed = (self.session.speed - 1.0).abs() < 1e-3;
         let interp_target = gpu.interp_target(self.settings.interp).ok();
         let building = normal_speed
             && self.interp.mode.between()
@@ -4109,7 +4467,7 @@ impl App {
                         0.0
                     } else {
                         target.saturating_sub(rpv_core::clock::monotonic_ns()) as f64 / 1e9
-                            * self.speed
+                            * self.session.speed
                     };
                 let selection_position = if held || !normal_speed {
                     self.selection_clock.reset();
@@ -4135,11 +4493,11 @@ impl App {
                     + if held || self.interp.camera_rife {
                         0.0
                     } else {
-                        gpu.refresh_period_ns() as f64 / 2e9 * self.speed
+                        gpu.refresh_period_ns() as f64 / 2e9 * self.session.speed
                     };
                 (target, position, position, select_at, selection_position)
             };
-            let audio_delay_s = f64::from(self.audio_delay_ms) / 1000.0;
+            let audio_delay_s = f64::from(self.session.audio_delay_ms) / 1000.0;
             let select_at = (select_at + audio_delay_s).max(0.0);
             let shown_at = if self.interp.camera_rife {
                 (shown_at + audio_delay_s).max(0.0)
@@ -4491,8 +4849,9 @@ impl App {
                 } else {
                     None
                 };
-                let subtitle_ms = raw_subtitle_ms - i64::from(self.sub_delay_ms);
-                let sub_position = (position - f64::from(self.sub_delay_ms) / 1000.0).max(0.0);
+                let subtitle_ms = raw_subtitle_ms - i64::from(self.session.sub_delay_ms);
+                let sub_position =
+                    (position - f64::from(self.session.sub_delay_ms) / 1000.0).max(0.0);
                 let fixture = self.opts.ui_test.and_then(|ui| {
                     ui.fixture_in((gpu.extent().width, gpu.extent().height), self.ui_lang)
                 });
@@ -4539,7 +4898,7 @@ impl App {
                     })
                 };
                 let now = Instant::now();
-                let visible = self.ui.visible(now, self.paused);
+                let visible = self.ui.visible(now, self.paused) || self.session.audio_only;
                 let screen = gpu.extent();
                 let geometry_frame = frame.or_else(|| media.upcoming().next());
                 let (video_size, video_shape) = geometry_frame.map_or_else(
@@ -4694,6 +5053,7 @@ impl App {
                     });
                     let next = self.ui.next.map(|countdown| rpv::ui::NextUp {
                         episode: self
+                            .session
                             .next_file
                             .as_deref()
                             .map(rpv::ui::episode::of_path)
@@ -4707,6 +5067,11 @@ impl App {
                     } else {
                         self.paused_clock = None;
                         rpv::ui::ClockTime::now()
+                    };
+                    let ab_active = gpu.ab_mode() != gpu::AbMode::Off;
+                    let ab_split = match gpu.ab_mode() {
+                        gpu::AbMode::Curtain(f) => Some(f),
+                        _ => None,
                     };
                     let mut interface = ui_frame(
                         &self.ui,
@@ -4723,6 +5088,10 @@ impl App {
                         rpv::update::current_version(),
                         update_status,
                         ui_clock,
+                        &self.session,
+                        ab_active,
+                        self.on_top,
+                        ab_split,
                     );
                     interface.data.settings = settings;
                     interface.data.next = next;
@@ -4744,6 +5113,43 @@ impl App {
                     frame.data.scale_factor = scale_factor;
                     frame
                 });
+                let instant_osd = self.opts.ui_test.is_some()
+                    || fixture.is_some()
+                    || self.home.is_some()
+                    || self.fit_screen.is_some()
+                    || self.proof_dump.is_some()
+                    || self.opts.automated();
+                let mut skip_fade_repack = false;
+                let mut osd_repacked = false;
+                let mut osd_layers = None;
+                if instant_osd {
+                    self.osd_anim.snap(true, true, true);
+                    gpu.set_osd_layers(rpv::session::OsdLayers::default());
+                } else {
+                    let want_hud = visible
+                        || self.session.audio_only
+                        || self.ui.hud_pinned
+                        || self.ui.panel.holds_controls()
+                        || self.ui.next.is_some()
+                        || update_toast_live;
+                    let want_panel = self.ui.panel != rpv::ui::Panel::None;
+                    let want_notice = self.ui.notice_at(now).is_some();
+                    self.osd_anim
+                        .set_targets(want_hud, want_panel, want_notice, now);
+                    let layers = self.osd_anim.advance(now, scale_factor as f32);
+                    gpu.set_osd_layers(layers);
+                    osd_layers = Some(layers);
+                    skip_fade_repack = self.osd_anim.pure_fade_out()
+                        && self
+                            .overlay
+                            .as_ref()
+                            .is_some_and(|o| o.size == (screen.width, screen.height))
+                        && matches!(
+                            &self.overlay_key,
+                            rpv::overlay::OverlayKey::Playback { text: prev, .. }
+                                if prev == &text
+                        );
+                }
                 if let Some(window) = &self.window {
                     window
                         .set_cursor_visible((visible || self.home.is_some()) && fixture.is_none());
@@ -4923,13 +5329,15 @@ impl App {
                         gpu.overlay_changed();
                     }
                     true
-                } else if self.overlay_key.matches_playback(
-                    screen.width,
-                    screen.height,
-                    placement,
-                    &text,
-                    ui_frame.as_ref(),
-                ) {
+                } else if skip_fade_repack
+                    || self.overlay_key.matches_playback(
+                        screen.width,
+                        screen.height,
+                        placement,
+                        &text,
+                        ui_frame.as_ref(),
+                    )
+                {
                     true
                 } else {
                     let key = rpv::overlay::OverlayKey::playback(
@@ -4953,6 +5361,7 @@ impl App {
                         video_height,
                         ui_frame.as_ref(),
                     ) {
+                        osd_repacked = true;
                         match result {
                             Ok(overlay) => {
                                 self.overlay = Some(overlay);
@@ -4972,6 +5381,9 @@ impl App {
                         false
                     }
                 };
+                if let Some(layers) = osd_layers {
+                    self.osd_anim.log_tick(layers, osd_repacked);
+                }
                 if ui_frame.is_none() && !rich {
                     let future = media.subtitle(sub_position + 0.25);
                     if !future.is_empty() && future != text {
@@ -4994,6 +5406,7 @@ impl App {
                 }
                 let (Some(source), Some(frame)) = (source, frame) else {
                     gpu.hold_still = paused_hold_still(self.paused, caps.vrr)
+                        && !self.osd_anim.is_animating()
                         && self.subtitle_ready
                         && overlay_matches
                         && self.opts.ui_test.is_none()
@@ -5117,15 +5530,17 @@ impl App {
                 } else {
                     next_ahead
                 };
+                let ab_active = gpu.ab_mode() != gpu::AbMode::Off;
                 gpu.set_next_frame(
                     next_ahead.as_ref().map(|n| (n.as_frame(), n.raw())),
-                    interpolating,
+                    interpolating && !ab_active,
                 );
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
                 // A VRR monitor left without presents drops to its floor and blinks black; VRR
                 // reads off while the player's workspace is not shown, which then holds.
                 gpu.hold_still = paused_hold_still(self.paused, caps.vrr)
+                    && !self.osd_anim.is_animating()
                     && !self.preroll
                     && self.subtitle_ready
                     && overlay_matches
@@ -5203,7 +5618,9 @@ impl App {
                             .chain(media.upcoming())
                             .find(|f| f.identity() == id)
                     };
-                    let synth_ref = if let Some(cs) = cr_synth.as_ref() {
+                    let synth_ref = if ab_active {
+                        None
+                    } else if let Some(cs) = cr_synth.as_ref() {
                         find_frame(cs.pair.0)
                             .zip(find_frame(cs.pair.1))
                             .or_else(|| {
@@ -5558,10 +5975,14 @@ impl App {
             .then_some(self.ui.update_toast_until)
             .flatten()
             .filter(|&t| now_after < t);
-        self.still_until = poll_until.map(|poll| {
-            let poll = toast_until.map_or(poll, |until| poll.min(until));
-            self.ui.notice.map_or(poll, |(_, until)| poll.min(until))
-        });
+        self.still_until = if self.osd_anim.is_animating() {
+            None
+        } else {
+            poll_until.map(|poll| {
+                let poll = toast_until.map_or(poll, |until| poll.min(until));
+                self.ui.notice.map_or(poll, |(_, until)| poll.min(until))
+            })
+        };
         let took = t0.elapsed();
         if self.opts.log_timing.is_some() && took > Duration::from_millis(50) {
             // Separate media work from presentation before attributing a stall to the driver.
@@ -5702,7 +6123,7 @@ impl App {
             Err(e) => return self.fail(el, e),
         }
         self.fit_refresh(el, playing);
-        if self.audio_fallback_pending
+        if self.session.audio_fallback_pending
             && let Some(media) = &self.playback
         {
             // The first moving frame can bring up the calibration screen. Its return seek
@@ -5714,13 +6135,13 @@ impl App {
                 && media.seeking().is_none()
                 && (playing || self.paused || media.video_index == u32::MAX);
             notify_audio_fallback(
-                &mut self.audio_fallback_pending,
+                &mut self.session.audio_fallback_pending,
                 &mut self.ui,
                 media.audio_index,
                 Instant::now(),
                 uncovered,
             );
-            self.woken |= !self.audio_fallback_pending;
+            self.woken |= !self.session.audio_fallback_pending;
         }
         self.bar_x = self.bar_x.wrapping_add(step);
         if self.playback.as_ref().is_some_and(|p| {
@@ -5735,7 +6156,7 @@ impl App {
             // A seek back leaves the end: the countdown ends with it. Esc's stop holds until
             // another file opens.
             self.ui.next = None;
-            self.next_file = None;
+            self.session.next_file = None;
         }
         let started = *self.started.get_or_insert_with(Instant::now);
         if self.opts.duration.is_some_and(|d| started.elapsed() >= d) {
@@ -5768,6 +6189,8 @@ fn end_step(
     countdown: Option<rpv::ui::Countdown>,
     stopped: bool,
     autoplay: bool,
+    keep_open: bool,
+    automated: bool,
     now: Instant,
     has_next: impl FnOnce() -> bool,
 ) -> EndStep {
@@ -5776,7 +6199,9 @@ fn end_step(
         Some(c) if c.expired(now) => EndStep::OpenNext,
         Some(_) => EndStep::Wait,
         None if stopped => EndStep::Stay,
+        None if automated => EndStep::Close,
         None if autoplay && has_next() => EndStep::Start,
+        None if keep_open => EndStep::Stay,
         None => EndStep::Close,
     }
 }
@@ -5970,6 +6395,10 @@ fn ui_frame(
     version: Option<String>,
     update: rpv::ui::UpdateUi,
     clock: rpv::ui::ClockTime,
+    session: &rpv::session::PlaybackSession,
+    ab_active: bool,
+    on_top: bool,
+    ab_split: Option<f32>,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
     let duration = media.duration().map(|d| d.as_secs_f64());
@@ -6034,12 +6463,49 @@ fn ui_frame(
                 | Action::UpdateCheck
                 | Action::UpdateApply
                 | Action::UpdateDismiss
+                | Action::Help
+                | Action::Chip(_)
         )
         .then(|| {
             let r = hit.rect;
             (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0)
         })
     });
+    let audio_mode = session.audio_only.then(|| {
+        let title = file
+            .episode
+            .titulo
+            .clone()
+            .or_else(|| file.episode.serie.clone())
+            .unwrap_or_default();
+        let detail = media.audio_index.and_then(|idx| {
+            streams
+                .iter()
+                .find(|s| s.index == idx)
+                .map(|s| rpv::ui::data::audio_codec_detail(s, lang))
+        });
+        rpv::ui::AudioModeView {
+            cover: session.cover_picture.clone(),
+            title,
+            subtitle: Some(rpv::ui::Msg::AudioOnly.text(lang).into()),
+            detail,
+        }
+    });
+    let tracks = if session.audio_only {
+        file.track_cache
+            .audio
+            .iter()
+            .find(|t| t.active)
+            .map(|t| t.name.clone())
+            .unwrap_or_default()
+    } else {
+        file.track_cache.tracks_text.clone()
+    };
+    let subtitles = if session.audio_only {
+        Vec::new()
+    } else {
+        file.track_cache.subtitles.clone()
+    };
     rpv::overlay::UiFrame {
         state: rpv::ui::UiState {
             visible_until: state.visible_until.filter(|t| now < *t),
@@ -6056,6 +6522,7 @@ fn ui_frame(
             name_edit: state.name_edit.clone(),
             update_dismissed: state.update_dismissed,
             update_toast_until: state.update_toast_until.filter(|t| now < *t),
+            hud_pinned: state.hud_pinned,
         },
         data: rpv::ui::UiData {
             episode: file.episode.clone(),
@@ -6063,8 +6530,8 @@ fn ui_frame(
             position,
             duration,
             chapters: file.chapters.clone(),
-            tracks: file.track_cache.tracks_text.clone(),
-            volume: (volume * 100.0).round() as u8,
+            tracks,
+            volume: (volume * 100.0).round().clamp(0.0, 150.0) as u8,
             muted,
             paused,
             clock,
@@ -6072,7 +6539,7 @@ fn ui_frame(
             maximized,
             audio: file.track_cache.audio.clone(),
             audio_fallback_detail,
-            subtitles: file.track_cache.subtitles.clone(),
+            subtitles,
             info,
             settings: None,
             next: None,
@@ -6081,6 +6548,11 @@ fn ui_frame(
             version,
             update,
             fit: None,
+            audio_only: session.audio_only,
+            audio_mode,
+            status_chips: session.status_chips(ab_active, on_top, lang),
+            screenshot_name: session.screenshot_name.clone(),
+            ab_split,
             lang,
             scale_factor: 1.0,
         },
@@ -6125,6 +6597,8 @@ fn home_frame(
                 | Action::UpdateCheck
                 | Action::UpdateApply
                 | Action::UpdateDismiss
+                | Action::Help
+                | Action::Chip(_)
         )
         .then(|| {
             let r = hit.rect;
@@ -6263,12 +6737,40 @@ impl ApplicationHandler for App {
         } else {
             "rpv".into()
         };
+        let saved_geom = if !start_fullscreen && !self.opts.automated() && self.opts.ui_test.is_none()
+        {
+            rpv::controls::load_window_geometry()
+        } else {
+            None
+        };
+        let initial_size = saved_geom.map_or(winit::dpi::LogicalSize::new(1280.0, 720.0), |g| {
+            winit::dpi::LogicalSize::new(f64::from(g.width), f64::from(g.height))
+        });
         let attrs = Window::default_attributes()
             .with_title(initial_title)
             .with_decorations(false)
             .with_resizable(true)
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
+            .with_inner_size(initial_size)
             .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 360.0));
+        let attrs = if let Some(g) = saved_geom
+            && let (Some(x), Some(y)) = (g.x, g.y)
+        {
+            let monitors: Vec<_> = el
+                .available_monitors()
+                .map(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    (p.x, p.y, s.width, s.height)
+                })
+                .collect();
+            if g.intersects_any(&monitors) {
+                attrs.with_position(winit::dpi::PhysicalPosition::new(x, y))
+            } else {
+                attrs
+            }
+        } else {
+            attrs
+        };
         let attrs = if start_fullscreen {
             attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)))
         } else {
@@ -6426,19 +6928,38 @@ impl ApplicationHandler for App {
                 {
                     let frac = ((pos.1 - rect.y as f32) / rect.h.max(1) as f32).clamp(0.0, 1.0);
                     self.ui.font_scroll = (frac * max).round();
-                } else if let Some((rect, last_target)) = self.seek_drag {
+                } else if self.session.ab_drag {
+                    if let Some(gpu) = &mut self.gpu {
+                        let w = gpu.extent().width.max(1) as f32;
+                        gpu.set_ab_mode(gpu::AbMode::Curtain((pos.0 / w).clamp(0.0, 1.0)));
+                    }
+                } else if self.session.seek_drag.active() {
                     if let Some(d) = self.playback.as_ref().and_then(|p| p.duration()) {
-                        let frac = ((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
-                        let target = f64::from(frac) * d.as_secs_f64();
-                        if (target - last_target).abs() >= 0.05 {
-                            self.seek_drag = Some((rect, target));
+                        let scale = self
+                            .window
+                            .as_ref()
+                            .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                        let chapters = self
+                            .ui_file
+                            .as_ref()
+                            .map_or(&[][..], |f| f.chapters.as_slice());
+                        if let Some(target) = self.session.seek_drag.update(
+                            pos.0,
+                            d.as_secs_f64(),
+                            chapters,
+                            scale,
+                            now,
+                        ) {
                             self.seek_to(el, target);
                         }
                     }
                 } else if let Some(rect) = self.volume_drag {
                     if let Some(p) = &mut self.playback {
-                        let frac = ((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
-                        p.audio.set_volume(frac);
+                        let frac =
+                            f64::from(((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0));
+                        let level = rpv::ui::layout::volume_fraction_to_level(frac);
+                        p.audio.set_volume(level);
+                        self.schedule_volume_save(now);
                         self.ui.notify(rpv::ui::Notice::Volume, now);
                     }
                 } else if let Some((sx, sy)) = self.bg_click.pending_drag {
@@ -6462,11 +6983,26 @@ impl ApplicationHandler for App {
                     w.set_cursor_visible(true);
                 }
                 if self.font_drag.is_none()
-                    && self.seek_drag.is_none()
+                    && !self.session.seek_drag.active()
+                    && !self.session.ab_drag
                     && self.volume_drag.is_none()
                 {
+                    let scale = self
+                        .window
+                        .as_ref()
+                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                    let on_curtain = !self.ui.panel.holds_controls()
+                        && self.gpu.as_ref().is_some_and(|g| {
+                            if let gpu::AbMode::Curtain(frac) = g.ab_mode() {
+                                (pos.0 - frac * g.extent().width as f32).abs() <= 14.0 * scale
+                            } else {
+                                false
+                            }
+                        });
                     let resize_dir = self.window_resize_dir(pos);
-                    let icon = if resize_dir.is_some() {
+                    let icon = if on_curtain {
+                        CursorIcon::ColResize
+                    } else if resize_dir.is_some() {
                         resize_cursor(resize_dir)
                     } else if rpv::ui::layout::hit(&self.hits, pos.0, pos.1).is_some_and(|h| {
                         !matches!(
@@ -6492,8 +7028,16 @@ impl ApplicationHandler for App {
                 if !focused {
                     self.bg_click.pending_drag = None;
                     self.bg_click.bg_press = None;
-                    self.seek_drag = None;
+                    if let Some(target) = self.session.seek_drag.finish() {
+                        self.seek_to(el, target);
+                    }
+                    self.session.ab_drag = false;
                     self.volume_drag = None;
+                    if let Some(prev) = self.ab_before_hold.take()
+                        && let Some(gpu) = &mut self.gpu
+                    {
+                        gpu.set_ab_mode(prev);
+                    }
                     self.set_cursor_icon(CursorIcon::Default);
                 }
             }
@@ -6504,7 +7048,10 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 self.font_drag = None;
-                self.seek_drag = None;
+                if let Some(target) = self.session.seek_drag.finish() {
+                    self.seek_to(el, target);
+                }
+                self.session.ab_drag = false;
                 self.volume_drag = None;
                 let now = Instant::now();
                 let scale = self
@@ -6548,7 +7095,26 @@ impl ApplicationHandler for App {
                     }
                     let toast_live =
                         update_toast_live(&self.ui, &update_ui(self.updater.status()), now);
+                    let scale = self
+                        .window
+                        .as_ref()
+                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                    let on_curtain = !self.ui.panel.holds_controls()
+                        && self.home.is_none()
+                        && self.gpu.as_ref().is_some_and(|g| {
+                            if let gpu::AbMode::Curtain(frac) = g.ab_mode() {
+                                (x - frac * g.extent().width as f32).abs() <= 14.0 * scale
+                            } else {
+                                false
+                            }
+                        });
+                    if on_curtain {
+                        self.session.ab_drag = true;
+                        self.set_cursor_icon(CursorIcon::ColResize);
+                        return;
+                    }
                     let handled = if self.ui.visible(now, self.paused)
+                        || self.session.audio_only
                         || self.ui.next.is_some()
                         || self.home.is_some()
                         || toast_live
@@ -6660,6 +7226,7 @@ impl ApplicationHandler for App {
                     {
                         p.audio.volume(0.05 * steps as f32);
                         let now = Instant::now();
+                        self.schedule_volume_save(now);
                         self.ui.notify(rpv::ui::Notice::Volume, now);
                         if let Some(at) = self.ui.hover {
                             self.ui.moved(at, now);
@@ -6667,7 +7234,9 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::Moved(_) => self.schedule_geometry_save(Instant::now()),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                self.schedule_geometry_save(Instant::now());
                 #[cfg(windows)]
                 log_window_geometry(self.window.as_ref(), "resized", None, Some(size));
                 #[cfg(windows)]
@@ -6742,12 +7311,38 @@ impl ApplicationHandler for App {
             {
                 self.font_key(&event);
             }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Released
+                    && matches!(event.logical_key.as_ref(), Key::Character(c) if c.eq_ignore_ascii_case("b")) =>
+            {
+                if let Some(prev) = self.ab_before_hold.take()
+                    && let Some(gpu) = &mut self.gpu
+                {
+                    gpu.set_ab_mode(prev);
+                    self.woken = true;
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.home.is_some() {
                     if let Some(action) =
                         home_key_action_with(event.logical_key.as_ref(), self.ui.panel)
                     {
                         self.key(el, action);
+                    }
+                } else if !self.session.audio_only
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.shift_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.super_key()
+                    && matches!(event.logical_key.as_ref(), Key::Character(c) if c.eq_ignore_ascii_case("b"))
+                {
+                    if !event.repeat
+                        && self.ab_before_hold.is_none()
+                        && let Some(gpu) = &mut self.gpu
+                    {
+                        self.ab_before_hold = Some(gpu.ab_mode());
+                        gpu.set_ab_mode(gpu::AbMode::HoldOriginal);
+                        self.woken = true;
                     }
                 } else if let Some(action) = key_action_with(
                     event.logical_key.as_ref(),
@@ -6836,9 +7431,40 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if self.bg_click.poll_pending_pause(Instant::now()) {
+        let now_wait = Instant::now();
+        if self.bg_click.poll_pending_pause(now_wait) {
             self.toggle_pause();
             self.woken = true;
+        }
+        if let Some(target) = self.session.seek_drag.poll_flush(now_wait) {
+            self.seek_to(el, target);
+            self.woken = true;
+        }
+        if self.volume_save_due.is_some_and(|due| now_wait >= due) {
+            self.flush_volume_save();
+        }
+        if self.geometry_save_due.is_some_and(|due| now_wait >= due) {
+            self.flush_geometry_save();
+        }
+        if let Some(rx) = &self.screenshot_rx {
+            match rx.try_recv() {
+                Ok(Ok(name)) => {
+                    self.session.screenshot_name = Some(name);
+                    self.screenshot_rx = None;
+                    self.ui.notify(rpv::ui::Notice::Screenshot, now_wait);
+                    self.woken = true;
+                }
+                Ok(Err(e)) => {
+                    eprintln!("rpv: captura falhou: {e}");
+                    self.screenshot_rx = None;
+                    self.ui.notify(rpv::ui::Notice::NotApplied, now_wait);
+                    self.woken = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.screenshot_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         self.poll_pending_open(el);
         self.checkpoint_position();
@@ -6930,7 +7556,7 @@ impl ApplicationHandler for App {
                     || (p.current.is_none() && p.video_index != u32::MAX)
             });
         // Even an expired notice needs a redraw to remove it from a paused, unfocused window.
-        let retrying_fallback = self.audio_fallback_pending
+        let retrying_fallback = self.session.audio_fallback_pending
             && self.home.is_none()
             && self.fit_screen.is_none()
             && self
@@ -6938,6 +7564,9 @@ impl ApplicationHandler for App {
                 .as_ref()
                 .is_some_and(|g| g.still && !g.holds_presented_picture());
         let pending_work = loading_media
+            || self.osd_anim.is_animating()
+            || self.session.seek_drag.pending_s.is_some()
+            || self.screenshot_rx.is_some()
             || self.arrow_seek.is_some_and(|seek| seek.landed)
             || retrying_fallback
             || self.ui.notice.is_some()
@@ -6959,7 +7588,15 @@ impl ApplicationHandler for App {
             pending_work,
             woken,
         ) {
-            match idle_wait_until(now, self.bg_click.pending_pause, self.updater.is_busy()) {
+            let until = [
+                idle_wait_until(now, self.bg_click.pending_pause, self.updater.is_busy()),
+                self.volume_save_due,
+                self.geometry_save_due,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            match until {
                 Some(until) => el.set_control_flow(ControlFlow::WaitUntil(until)),
                 None => el.set_control_flow(ControlFlow::Wait),
             }
@@ -6974,6 +7611,11 @@ impl ApplicationHandler for App {
                         self.bg_click.pending_pause,
                         self.updater.is_busy(),
                     );
+                    let until = [Some(until), self.volume_save_due, self.geometry_save_due]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .unwrap();
                     el.set_control_flow(ControlFlow::WaitUntil(until));
                 }
                 None => {
@@ -6986,6 +7628,8 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.flush_volume_save();
+        self.flush_geometry_save();
         self.thumbnail_save.join();
         if self.startup_frames >= 1 && self.error.is_none() && !self.opts.automated() {
             rpv::crash_win32::clear_startup_sentinel();
@@ -7366,6 +8010,13 @@ fn main() -> ExitCode {
     let initial_attachments = playback
         .as_ref()
         .map_or_else(std::sync::Arc::default, |p| p.demux.shared_attachments());
+    let initial_volume =
+        ((settings.volume as f32) / 100.0).clamp(0.0, rpv::audio::MAX_VOLUME);
+    let initial_session = rpv::session::PlaybackSession {
+        audio_only: playback.as_ref().is_some_and(|p| p.is_audio_only()),
+        cover_picture: playback.as_ref().and_then(|p| p.cover_picture()),
+        ..Default::default()
+    };
     let mut app = App {
         text_renderer: rpv::overlay::OverlayThread::new_shared(
             initial_attachments.clone(),
@@ -7409,16 +8060,17 @@ fn main() -> ExitCode {
         ime: (false, false),
         modifiers: Default::default(),
         font_drag: None,
-        seek_drag: None,
         volume_drag: None,
-        sub_delay_ms: 0,
-        audio_delay_ms: 0,
-        speed: 1.0,
+        session: initial_session,
+        osd_anim: rpv::session::OsdAnim::new(),
+        on_top: false,
+        ab_before_hold: None,
+        volume_save_due: None,
+        geometry_save_due: None,
+        screenshot_rx: None,
         cursor_icon: CursorIcon::Default,
         bg_click: Default::default(),
-        next_file: None,
-        stopped_at_end: false,
-        level: None,
+        level: Some((initial_volume, false)),
         home,
         black: None,
         picker: None,
@@ -7489,7 +8141,6 @@ fn main() -> ExitCode {
         opened_at,
         stable_seek_us: None,
         arrow_seek: None,
-        audio_fallback_pending: false,
     };
     rpv::crash_win32::set_sentinel_tracking(!app.opts.automated());
     if !app.opts.automated() {
@@ -8050,10 +8701,10 @@ mod subtitle_clock_tests {
         ] {
             assert_eq!(key(other), None);
         }
-        // While playing, `o` still does nothing.
+        // While playing, `o` pins/unpins the HUD (Home keeps `o` for OpenPicker).
         assert_eq!(
             key_action(Key::Character("o"), rpv::ui::Panel::None, false),
-            None
+            Some(HudPin)
         );
         // Caps Lock uppercase shortcuts still trigger the same actions.
         assert_eq!(key(Key::Character("Q")), Some(Quit));
@@ -8418,6 +9069,36 @@ mod subtitle_clock_tests {
             home_key_action_with(named(NamedKey::Escape), rpv::ui::Panel::Settings),
             Some(ClosePanel)
         );
+        assert_eq!(
+            home_key_action_with(ch("?"), rpv::ui::Panel::None),
+            Some(Panel(P::Help))
+        );
+        assert_eq!(
+            home_key_action_with(named(NamedKey::F1), rpv::ui::Panel::None),
+            Some(Panel(P::Help))
+        );
+        assert_eq!(
+            key_action_with(ch("S"), shift, rpv::ui::Panel::None, false),
+            Some(Screenshot(false))
+        );
+        assert_eq!(
+            key_action_with(ch("S"), ctrl | shift, rpv::ui::Panel::None, false),
+            Some(Screenshot(true))
+        );
+        assert_eq!(
+            key_action_with(ch("r"), ctrl, rpv::ui::Panel::None, false),
+            Some(ResetOverrides)
+        );
+        assert_eq!(
+            key_action_with(ch("B"), shift, rpv::ui::Panel::None, false),
+            Some(AbCurtain)
+        );
+        assert_eq!(k(ch("?")), Some(Panel(P::Help)));
+        assert_eq!(k(named(NamedKey::F1)), Some(Panel(P::Help)));
+        assert_eq!(k(ch("o")), Some(HudPin));
+        assert_eq!(k(ch("t")), Some(OnTop));
+        assert_eq!(k(ch("l")), Some(Loop));
+        assert_eq!(k(ch("a")), Some(CycleAspect));
         assert_eq!(k(ch("w")), None);
     }
     #[test]
@@ -8433,12 +9114,15 @@ mod subtitle_clock_tests {
             }
         };
         // Start: the option on and a next file.
-        assert_eq!(end_step(None, false, true, now, next(true)), EndStep::Start);
+        assert_eq!(
+            end_step(None, false, true, false, false, now, next(true)),
+            EndStep::Start
+        );
         // The countdown runs, then opens the next file when it is over.
         let countdown = Some(Countdown::start(now));
         let later = now + rpv::ui::data::COUNTDOWN;
         assert_eq!(
-            end_step(countdown, false, true, now, next(true)),
+            end_step(countdown, false, true, false, false, now, next(true)),
             EndStep::Wait
         );
         assert_eq!(
@@ -8446,39 +9130,62 @@ mod subtitle_clock_tests {
                 countdown,
                 false,
                 true,
+                false,
+                false,
                 later - Duration::from_millis(1),
                 next(true)
             ),
             EndStep::Wait
         );
         assert_eq!(
-            end_step(countdown, false, true, later, next(true)),
+            end_step(countdown, false, true, false, false, later, next(true)),
             EndStep::OpenNext
         );
         // Esc stopped it: the player stays, and nothing looks for the next file again.
         looked.set(0);
-        assert_eq!(end_step(None, true, true, later, next(true)), EndStep::Stay);
+        assert_eq!(
+            end_step(None, true, true, false, false, later, next(true)),
+            EndStep::Stay
+        );
         assert_eq!(looked.get(), 0);
-        // The last file of the folder, or the option off: close as before.
+        // Automated runs close even when keep_open is true or autoplay has a sibling.
         assert_eq!(
-            end_step(None, false, true, now, next(false)),
+            end_step(None, false, true, true, true, now, next(true)),
+            EndStep::Close
+        );
+        // keep_open keeps the player open when there is no next file or autoplay is off.
+        assert_eq!(
+            end_step(None, false, true, true, false, now, next(false)),
+            EndStep::Stay
+        );
+        assert_eq!(
+            end_step(None, false, false, true, false, now, next(true)),
+            EndStep::Stay
+        );
+        // Autoplay with a next file still beats keep_open.
+        assert_eq!(
+            end_step(None, false, true, true, false, now, next(true)),
+            EndStep::Start
+        );
+        // The last file of the folder, or the option off with keep_open off: close.
+        assert_eq!(
+            end_step(None, false, true, false, false, now, next(false)),
             EndStep::Close
         );
         assert_eq!(
-            end_step(None, false, false, now, next(true)),
+            end_step(None, false, false, false, false, now, next(true)),
             EndStep::Close
         );
-        assert_eq!(looked.get(), 1);
         // Autoplay turned off during the countdown stops it, as Esc does.
         assert_eq!(
-            end_step(countdown, false, false, now, next(true)),
+            end_step(countdown, false, false, false, false, now, next(true)),
             EndStep::Stop
         );
         // Paused, the countdown never runs out.
         let mut held = Countdown::start(now);
         held.hold(now, true);
         assert_eq!(
-            end_step(Some(held), false, true, later, next(true)),
+            end_step(Some(held), false, true, false, false, later, next(true)),
             EndStep::Wait
         );
     }

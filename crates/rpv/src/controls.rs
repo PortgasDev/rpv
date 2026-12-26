@@ -205,6 +205,113 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn smart_home_skips_short_promotes_finished_and_prunes_missing() {
+        let dir = std::env::temp_dir().join(format!("rpv-smart-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("positions.tsv");
+        let ep1 = dir.join("Show Ep 01.mkv");
+        let ep2 = dir.join("Show Ep 02.mkv");
+        let gone = dir.join("Gone.mkv");
+        std::fs::write(&ep1, b"1").unwrap();
+        std::fs::write(&ep2, b"2").unwrap();
+
+        // < 10 s skipped.
+        let p_short = Position {
+            path: ep1.clone(),
+            seconds: 5.0,
+            audio_idx: 2,
+            sub_idx: 1,
+        };
+        assert!(save_playback_position(&store, &p_short, Some(100.0)).unwrap().is_none());
+        assert!(load_position(&store, &ep1).unwrap().is_none());
+
+        // >= 10 s saved normally.
+        let p_mid = Position {
+            seconds: 30.0,
+            ..p_short.clone()
+        };
+        assert!(save_playback_position(&store, &p_mid, Some(100.0)).unwrap().is_none());
+        assert!(load_position(&store, &ep1).unwrap().is_some());
+
+        // >= 95% removes Ep 1 and promotes Ep 2 at 0.0 keeping tracks.
+        let p_done = Position {
+            seconds: 96.0,
+            ..p_short
+        };
+        let promoted = save_playback_position(&store, &p_done, Some(100.0)).unwrap();
+        assert_eq!(promoted.as_deref(), Some(ep2.as_path()));
+        assert!(load_position(&store, &ep1).unwrap().is_none());
+        let next_pos = load_position(&store, &ep2).unwrap().unwrap();
+        assert_eq!(next_pos.seconds, 0.0);
+        assert_eq!((next_pos.audio_idx, next_pos.sub_idx), (2, 1));
+
+        // Prune removes missing entries while keeping existing ones.
+        save_position(
+            &store,
+            &Position {
+                path: gone.clone(),
+                seconds: 20.0,
+                audio_idx: -1,
+                sub_idx: -1,
+            },
+            Some(100.0),
+        )
+        .unwrap();
+        let removed = prune_missing_positions(&store).unwrap();
+        assert_eq!(removed, 1);
+        assert!(load_position(&store, &gone).unwrap().is_none());
+        assert!(load_position(&store, &ep2).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_geometry_parses_formats_and_clamps() {
+        let g = WindowGeometry {
+            width: 1280,
+            height: 720,
+            x: Some(100),
+            y: Some(-50),
+        };
+        let line = g.format();
+        assert_eq!(line, "1280\t720\t100\t-50");
+        assert_eq!(WindowGeometry::parse(&line), Some(g));
+        let wayland = WindowGeometry {
+            width: 1920,
+            height: 1080,
+            x: None,
+            y: None,
+        };
+        assert_eq!(WindowGeometry::parse(&wayland.format()), Some(wayland));
+        assert_eq!(
+            WindowGeometry {
+                width: 100,
+                height: 99999,
+                x: Some(0),
+                y: Some(0),
+            }
+            .clamped()
+            .width,
+            320
+        );
+        assert_eq!(
+            WindowGeometry {
+                width: 100,
+                height: 99999,
+                x: Some(0),
+                y: Some(0),
+            }
+            .clamped()
+            .height,
+            4320
+        );
+        let monitors = [(0, 0, 2560u32, 1440u32)];
+        assert!(WindowGeometry { width: 1280, height: 720, x: Some(2490), y: Some(100) }.intersects_any(&monitors));
+        assert!(!WindowGeometry { width: 1280, height: 720, x: Some(2500), y: Some(100) }.intersects_any(&monitors));
+        assert!(!WindowGeometry { width: 1280, height: 720, x: Some(5000), y: Some(100) }.intersects_any(&monitors));
+    }
 }
 
 use rpv_core::{Error, Result};
@@ -386,6 +493,203 @@ pub fn recent(store: &Path, n: usize) -> Result<Vec<Position>> {
 pub fn recent_unchecked(store: &Path, n: usize) -> Result<Vec<Position>> {
     Ok(read_positions(store)?.into_iter().rev().take(n).collect())
 }
+fn write_positions_atomic(store: &Path, all: &[Position]) -> Result<()> {
+    let parent = store
+        .parent()
+        .ok_or_else(|| Error::Invalid("no state directory".into()))?;
+    fs::create_dir_all(parent)?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = parent.join(format!(
+        ".positions-{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        for p in all {
+            writeln!(
+                file,
+                "{}\t{:.6}\t{}\t{}",
+                p.path.display(),
+                p.seconds,
+                p.audio_idx,
+                p.sub_idx
+            )?;
+        }
+        file.sync_all()?;
+        drop(file);
+        crate::settings::atomic_rename(&temp, store)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+        return result;
+    }
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all()) {
+        eprintln!(
+            "rpv: {}: salvo sem confirmar a pasta no disco: {e}",
+            store.display()
+        );
+    }
+    Ok(())
+}
+
+/// Removes entries from `posicoes.tsv` whose files no longer exist on disk.
+/// Returns the number of entries removed.
+pub fn prune_missing_positions(store: &Path) -> Result<usize> {
+    if !store.exists() {
+        return Ok(0);
+    }
+    let parent = store
+        .parent()
+        .ok_or_else(|| Error::Invalid("no state directory".into()))?;
+    fs::create_dir_all(parent)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(store.with_extension("lock"))?;
+    lock.lock()?;
+    let all = read_positions(store)?;
+    let before = all.len();
+    let kept: Vec<Position> = all.into_iter().filter(|p| p.path.is_file()).collect();
+    let removed = before - kept.len();
+    if removed > 0 {
+        write_positions_atomic(store, &kept)?;
+    }
+    Ok(removed)
+}
+
+/// Smart Home wrapper around [`save_position`]:
+/// - skips writes when `seconds < 10.0` (unless `seconds >= 0.95 * duration`);
+/// - when finishing (`>= 95%`), removes `Ep N` and promotes the next sibling (`Ep N+1`) at `0.0`
+///   preserving audio and subtitle track indices.
+///
+/// Returns the promoted sibling path when one was added.
+pub fn save_playback_position(
+    store: &Path,
+    position: &Position,
+    duration: Option<f64>,
+) -> Result<Option<PathBuf>> {
+    let finished = duration.is_some_and(|d| d > 0.0 && position.seconds >= 0.95 * d);
+    if !finished && position.seconds < 10.0 {
+        return Ok(None);
+    }
+    save_position(store, position, duration)?;
+    if finished && let Ok(list) = siblings(&position.path)
+        && let Some(idx) = list.iter().position(|p| p == &position.path)
+        && let Some(next_path) = list.get(idx + 1).cloned()
+    {
+        let next = Position {
+            path: next_path.clone(),
+            seconds: 0.0,
+            audio_idx: position.audio_idx,
+            sub_idx: position.sub_idx,
+        };
+        if save_position(store, &next, None).is_ok() {
+            return Ok(Some(next_path));
+        }
+    }
+    Ok(None)
+}
+
+/// Saved window geometry (`width`, `height`, optional `x`/`y`; Wayland stores `-`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+impl WindowGeometry {
+    pub fn clamped(self) -> Self {
+        Self {
+            width: self.width.clamp(320, 7680),
+            height: self.height.clamp(240, 4320),
+            x: self.x,
+            y: self.y,
+        }
+    }
+
+    pub fn format(self) -> String {
+        let fmt_opt = |v: Option<i32>| v.map_or_else(|| "-".into(), |n| n.to_string());
+        format!("{}\t{}\t{}\t{}", self.width, self.height, fmt_opt(self.x), fmt_opt(self.y))
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let line = text.lines().find(|l| !l.trim().is_empty())?;
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() != 4 {
+            return None;
+        }
+        let width: u32 = parts[0].parse().ok()?;
+        let height: u32 = parts[1].parse().ok()?;
+        let parse_opt = |s: &str| {
+            if s == "-" {
+                Some(None)
+            } else {
+                s.parse::<i32>().ok().map(Some)
+            }
+        };
+        Some(
+            Self {
+                width,
+                height,
+                x: parse_opt(parts[2])?,
+                y: parse_opt(parts[3])?,
+            }
+            .clamped(),
+        )
+    }
+
+    /// True if the saved rectangle intersects at least one monitor `(mx, my, mw, mh)` by >= 64 px.
+    pub fn intersects_any(self, monitors: &[(i32, i32, u32, u32)]) -> bool {
+        let (Some(x), Some(y)) = (self.x, self.y) else {
+            return true;
+        };
+        let (x2, y2) = (x.saturating_add(self.width as i32), y.saturating_add(self.height as i32));
+        monitors.iter().any(|&(mx, my, mw, mh)| {
+            let ox = x2.min(mx.saturating_add(mw as i32)) - x.max(mx);
+            let oy = y2.min(my.saturating_add(mh as i32)) - y.max(my);
+            ox >= 64 && oy >= 64
+        })
+    }
+}
+
+pub fn window_geometry_path() -> Option<PathBuf> {
+    Some(state_path().parent()?.join("window-geometry.tsv"))
+}
+
+pub fn load_window_geometry() -> Option<WindowGeometry> {
+    let path = window_geometry_path()?;
+    WindowGeometry::parse(&fs::read_to_string(path).ok()?)
+}
+
+pub fn save_window_geometry(g: WindowGeometry) {
+    let Some(path) = window_geometry_path() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let temp = parent.join(format!(".window-geometry-{}.tmp", std::process::id()));
+    let content = format!("{}\n", g.clamped().format());
+    if fs::write(&temp, content).is_ok() {
+        let _ = crate::settings::atomic_rename(&temp, &path);
+    } else {
+        let _ = fs::remove_file(&temp);
+    }
+}
+
 pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -> Result<()> {
     let path = position
         .path

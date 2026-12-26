@@ -1102,10 +1102,10 @@ impl NeuralNet for SharedPlan {
         unsafe { NeuralNet::record_if_nonzero(&mut *self.0.borrow_mut(), cb, steps) }
     }
 }
-struct SavedCanvas {
+pub(super) struct SavedCanvas {
     device: ash::Device,
-    image: vk::Image,
-    view: vk::ImageView,
+    pub(super) image: vk::Image,
+    pub(super) view: vk::ImageView,
     memory: vk::DeviceMemory,
     extent: [u32; 2],
     format: vk::Format,
@@ -1132,9 +1132,9 @@ fn lock_moved(shift: [f32; 2], moved: bool) {
     }
 }
 #[derive(Default)]
-struct SavedSlot {
-    canvas: Option<SavedCanvas>,
-    key: Option<Key>,
+pub(super) struct SavedSlot {
+    pub(super) canvas: Option<SavedCanvas>,
+    pub(super) key: Option<Key>,
     kept: Kept,
     grain_opt: bool,
 }
@@ -1143,7 +1143,7 @@ impl SavedSlot {
         self.key = None;
         self.grain_opt = false;
     }
-    fn kept(&self) -> Option<Kept> {
+    pub(super) fn kept(&self) -> Option<Kept> {
         self.key.as_ref().map(|_| self.kept)
     }
     /// Restored with the same choices, whatever the picture.
@@ -1175,15 +1175,46 @@ struct Restore {
     adopt: Option<u64>,
     wait: Option<rpv_vkvideo::GpuFrame>,
 }
+fn baseline_settings(s: &Settings, restored_fp16: bool) -> Settings {
+    Settings {
+        deband: rpv_image::noise::Deband {
+            enabled: false,
+            ..Default::default()
+        },
+        deblock: false,
+        clean: false,
+        dering: false,
+        denoise: false,
+        guard: false,
+        edge: false,
+        neural: false,
+        chroma_guided: false,
+        measure_peak: false,
+        linear_fp16: restored_fp16,
+        ..s.clone()
+    }
+}
+
+pub(super) struct AbBaseline {
+    pipeline: Pipeline,
+    upload_capacity: u64,
+    picture_id: Option<u64>,
+    overlay_token: Option<u64>,
+}
+
 pub(super) struct Quality {
     synth_hold: [Option<rpv_vkvideo::CanvasHold>; FRAMES_IN_FLIGHT],
     in_flight_gpu: [Vec<rpv_vkvideo::GpuFrame>; FRAMES_IN_FLIGHT],
-    saved: [SavedSlot; 3],
+    pub(super) saved: [SavedSlot; 3],
     saved_tick: u64,
     saved_disabled: bool,
-    saved_overlay: Option<u64>,
-    encoded_id: Option<u64>,
+    pub(super) saved_overlay: Option<u64>,
+    pub(super) encoded_id: Option<u64>,
     last_synth_id: Option<u64>,
+    ab_baseline: Option<AbBaseline>,
+    pub(super) ab_linear_ready: bool,
+    pub(super) ab_encoded: Option<(u64, u32)>,
+    ab_overlay_token: Option<u64>,
     pub(super) pipeline: Pipeline,
     /// Present with a network: what to record per refresh and what a shown frame gets.
     slicer: Option<Scheduler>,
@@ -1194,7 +1225,7 @@ pub(super) struct Quality {
     lease_armed: bool,
     /// The picture of the last run begun with interpolation on, and the decoded one behind it.
     begun: Option<(rpv_vkvideo::GpuFrame, u64)>,
-    cache: Cache,
+    pub(super) cache: Cache,
     retained: Option<rpv_vkvideo::GpuFrame>,
     last_source_ns: Option<i64>,
     dual_slot_frame: Option<usize>,
@@ -1252,6 +1283,10 @@ impl Quality {
             saved_overlay: None,
             encoded_id: None,
             last_synth_id: None,
+            ab_baseline: None,
+            ab_linear_ready: false,
+            ab_encoded: None,
+            ab_overlay_token: None,
             pipeline,
             slicer,
             sliced,
@@ -4827,7 +4862,11 @@ impl Gpu {
         self.quality_progressive_active = false;
         self.quality_neural.quality_shader_failed = None;
         self.quality_off = new_off;
-        self.quality_options = rpv::image_quality::Options { target, ..opts };
+        self.quality_options = rpv::image_quality::Options {
+            target,
+            aspect: self.aspect_override,
+            ..opts
+        };
 
         // Preserve the live graph when staying on the float path; runtime preset switches keep
         // rendering on the current graph while the new shaders compile on the background worker.
@@ -5161,7 +5200,7 @@ impl Gpu {
         }
     }
     /// Records an exact `R32G32B32A32_SFLOAT` image copy from `src` to `dst` in `cb`.
-    unsafe fn record_copy_canvas(
+    pub(super) unsafe fn record_copy_canvas(
         &self,
         cb: vk::CommandBuffer,
         src: vk::Image,
@@ -6221,6 +6260,63 @@ impl Gpu {
         q.keep(r.slot, &r.key, r.raw, grain_opt);
     }
 
+    fn ensure_ab_baseline(
+        &mut self,
+        restored_settings: &Settings,
+        restored_fp16: bool,
+        upload_len: u64,
+    ) -> ImageResult<()> {
+        let Some(ctx) = self.decode_context.clone() else {
+            return Err(rpv_image_vk::Error::Invalid(
+                "owned device context unavailable",
+            ));
+        };
+        let target_settings = baseline_settings(restored_settings, restored_fp16);
+        let upload = upload_len.max(4);
+        let needs_new = self
+            .quality
+            .as_ref()
+            .and_then(|q| q.ab_baseline.as_ref())
+            .is_none_or(|b| b.pipeline.settings() != &target_settings || b.upload_capacity < upload);
+        if !needs_new {
+            return Ok(());
+        }
+        let _ = self.wait_all_fences();
+        if let Some(q) = self.quality.as_mut() {
+            q.ab_baseline = None;
+            q.ab_encoded = None;
+        }
+        let prepared = self
+            .quality_neural
+            .take_cached_shaders(&target_settings);
+        let pipeline = Pipeline::with_prepared_shaders(
+            Arc::new(Owner {
+                ctx,
+                fma: self.quality_fma,
+                int8: self.quality_int8,
+                coop: self.quality_coop,
+                coop_k_tile: self.quality_coop_k_tile,
+                coop_subgroup: self.quality_coop_subgroup,
+                storage16: self.quality_storage16,
+                has_memory_budget: self.has_memory_budget,
+            }),
+            Plan::new(target_settings, upload)?,
+            upload,
+            prepared,
+        )?;
+        self.quality_neural
+            .cache_prepared_shaders(pipeline.prepared_shaders());
+        if let Some(q) = self.quality.as_mut() {
+            q.ab_baseline = Some(AbBaseline {
+                pipeline,
+                upload_capacity: upload,
+                picture_id: None,
+                overlay_token: None,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn draw_quality(
         &mut self,
         frame: &Frame,
@@ -6264,7 +6360,8 @@ impl Gpu {
         let has_interface =
             self.interface_after_encode() && overlay.is_some_and(super::osd::has_interface_items);
         let overlay_token = self.quality_overlay_epoch.wrapping_mul(2) | u64::from(linear_overlay);
-        let ahead = rpv::interp::chain_ahead() && !self.paired_engaged();
+        let ab_active = self.ab_mode != AbMode::Off;
+        let ahead = rpv::interp::chain_ahead() && !self.paired_engaged() && !ab_active;
         let source_ns = self
             .metadata
             .get(&(self.present_id + 1))
@@ -6604,7 +6701,19 @@ impl Gpu {
                     .quality
                     .as_ref()
                     .is_some_and(|q| q.cache_picture() == Some(key.picture));
+            let ab_split_px = self.ab_mode.split_px(key.settings.canvas[0]);
+            let ab_need_linear = ab_active
+                && self.quality.as_ref().is_some_and(|q| {
+                    !q.ab_linear_ready || q.ab_overlay_token != Some(overlay_token)
+                });
+            let ab_exit_encode = !ab_active
+                && self
+                    .quality
+                    .as_ref()
+                    .is_some_and(|q| q.ab_encoded.is_some());
             let redraw = replace
+                || ab_need_linear
+                || ab_exit_encode
                 || self
                     .quality
                     .as_ref()
@@ -6651,6 +6760,7 @@ impl Gpu {
                 adopt = ad;
                 self.uploaded_bytes += uploaded;
                 let direct_eligible = allow_gentle_cleanup
+                    && !ab_active
                     && !self.camera_rife_engaged()
                     && !linear_overlay
                     && self.lock_shift.is_none()
@@ -6669,9 +6779,91 @@ impl Gpu {
                     }
                 }
             }
+            // Prepare A/B baseline after any `rebuild_quality_for` so replacing `self.quality`
+            // never drops a freshly constructed baseline before the submit closure reads it.
+            let mut ab_active = ab_active;
+            let mut ab_base_dirty = false;
+            if ab_active {
+                let ab_upload = Self::frame_upload_len(source).unwrap_or(0);
+                let restored_fp16 = self.quality.as_ref().is_some_and(|q| {
+                    q.pipeline.linear_format() == vk::Format::R16G16B16A16_SFLOAT
+                });
+                if let Err(e) = self.ensure_ab_baseline(&key.settings, restored_fp16, ab_upload) {
+                    eprintln!("rpv: ab baseline: {e}");
+                    self.ab_mode = AbMode::Off;
+                    ab_active = false;
+                } else if let Some(b) = self
+                    .quality
+                    .as_mut()
+                    .and_then(|q| q.ab_baseline.as_mut())
+                {
+                    ab_base_dirty = b.picture_id != Some(key.picture)
+                        || b.overlay_token != Some(overlay_token);
+                    if ab_base_dirty {
+                        b.pipeline.set_slot(self.frame);
+                        let input = match source {
+                            Frame::Cpu(f) => {
+                                if let Ok(len) = image_quality::canonical_len(f) {
+                                    if let Some(dst) =
+                                        b.pipeline.active_upload_slice_mut(len as usize)
+                                    {
+                                        if image_quality::write_canonical_into(f, dst).is_ok() {
+                                            Some(Input::CpuMapped(len as usize))
+                                        } else {
+                                            None
+                                        }
+                                    } else if image_quality::canonical_into(
+                                        f,
+                                        &mut self.cpu_upload_scratch,
+                                    )
+                                    .is_ok()
+                                    {
+                                        Some(Input::Cpu(&self.cpu_upload_scratch))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            Frame::Gpu(g) => Some(Input::Gpu(SourceViews {
+                                views: [g.luma, g.chroma, g.chroma],
+                                layout: vk::ImageLayout::GENERAL,
+                            })),
+                        };
+                        if let Some(input) = input {
+                            let res = unsafe {
+                                b.pipeline
+                                    .prepare_frame(input, key.picture, None, 0.0, false)
+                            };
+                            if let Err(e) = res {
+                                eprintln!("rpv: ab baseline prepare: {e}");
+                                self.ab_mode = AbMode::Off;
+                                ab_active = false;
+                                ab_base_dirty = false;
+                            }
+                        } else {
+                            self.ab_mode = AbMode::Off;
+                            ab_active = false;
+                            ab_base_dirty = false;
+                        }
+                    }
+                }
+            }
+            let ab_need_encode = ab_active
+                && self
+                    .quality
+                    .as_ref()
+                    .is_some_and(|q| q.ab_encoded != Some((key.picture, ab_split_px)));
             self.neural_pump(&key);
             self.start_ahead();
-            if hold && !redraw && !self.must_present && !self.overlay_dirty && self.neural_idle() {
+            if hold
+                && !redraw
+                && !ab_need_encode
+                && !self.must_present
+                && !self.overlay_dirty
+                && self.neural_idle()
+            {
                 self.still = true;
                 self.missed.hold(self.present_id + 1);
                 return Ok(vec![]);
@@ -6686,6 +6878,7 @@ impl Gpu {
             };
             let cb = self.cmds[f];
             let image = self.sc.images[index as usize];
+            let mut did_direct_encode = false;
             let submit_res: Res<()> = (|| {
                 unsafe {
                     self.device
@@ -6697,6 +6890,7 @@ impl Gpu {
                     )?;
                     self.record_subtitle_uploads(cb);
                     let direct_encode = redraw
+                        && !ab_active
                         && save_slot.is_none()
                         && !linear_overlay
                         && self.lock_shift.is_none()
@@ -6704,6 +6898,7 @@ impl Gpu {
                             .quality
                             .as_ref()
                             .is_some_and(|q| q.pipeline.can_direct_encode());
+                    did_direct_encode = direct_encode;
                     if let Some(p) = &mut self.profile {
                         p.begin(
                             &self.device,
@@ -6758,7 +6953,32 @@ impl Gpu {
                         if self.has_linear_overlay(overlay) {
                             self.draw_osd(cb, linear, view, overlay.is_some())?;
                         }
-                        self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                        if !ab_active {
+                            self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                        }
+                    }
+                    if ab_active {
+                        if ab_base_dirty {
+                            let (b_linear, b_view, formats_match) = {
+                                let q = self.quality.as_mut().unwrap();
+                                let q_fmt = q.pipeline.linear_format();
+                                let b = q.ab_baseline.as_mut().unwrap();
+                                b.pipeline.record_dither_id(cb, key.picture)?;
+                                b.pipeline.record_video(cb)?;
+                                let (img, view, _) = b.pipeline.linear();
+                                (img, view, b.pipeline.linear_format() == q_fmt)
+                            };
+                            if formats_match && self.has_linear_overlay(overlay) {
+                                self.draw_osd(cb, b_linear, b_view, overlay.is_some())?;
+                            }
+                        }
+                        if redraw || ab_need_encode || ab_base_dirty {
+                            let q = self.quality.as_mut().unwrap();
+                            let r_view = q.pipeline.linear().1;
+                            let b_view = q.ab_baseline.as_ref().unwrap().pipeline.linear().1;
+                            q.pipeline.record_dither_id(cb, key.picture)?;
+                            q.pipeline.record_encode_ab(cb, r_view, b_view, ab_split_px)?;
+                        }
                     }
                     if let Some(p) = &self.profile {
                         p.mark(&self.device, cb, f, 5);
@@ -6773,7 +6993,7 @@ impl Gpu {
                             .semaphore(self.acquired[f])
                             .stage_mask(vk::PipelineStageFlags2::TRANSFER),
                     ];
-                    if redraw && let Frame::Gpu(src) = source {
+                    if (redraw || ab_base_dirty) && let Frame::Gpu(src) = source {
                         waits.push(
                             vk::SemaphoreSubmitInfo::default()
                                 .semaphore(src.ready.0)
@@ -6804,25 +7024,51 @@ impl Gpu {
             }
             self.overlay_dirty = false;
             self.commit_subtitle_uploads();
-            if redraw {
+            if redraw || ab_active {
+                let key_picture = key.picture;
                 let q = self.quality.as_mut().unwrap();
-                q.last_source_ns = source_ns;
-                q.pipeline.neural_committed();
-                if let Frame::Gpu(src) = source {
-                    q.in_flight_gpu[f].push(src.clone());
-                } else if same_picture && let Some(ret) = &q.retained {
-                    q.in_flight_gpu[f].push(ret.clone());
-                }
-                if ahead {
-                    if let Some(slot) = save_slot {
-                        q.keep(slot, &key, raw, self.quality_options.grain);
-                        q.show_saved(slot);
+                if redraw {
+                    q.last_source_ns = source_ns;
+                    q.pipeline.neural_committed();
+                    if let Frame::Gpu(src) = source {
+                        q.in_flight_gpu[f].push(src.clone());
+                    } else if same_picture && let Some(ret) = &q.retained {
+                        q.in_flight_gpu[f].push(ret.clone());
                     }
-                    q.saved_overlay = Some(overlay_token);
-                    q.encoded_id = Some(raw);
-                    q.cache.submitted(key);
-                } else {
-                    q.cache.submitted(key);
+                    if did_direct_encode {
+                        q.ab_linear_ready = false;
+                        q.ab_overlay_token = None;
+                    } else {
+                        q.ab_linear_ready = true;
+                        q.ab_overlay_token = Some(overlay_token);
+                    }
+                    if ahead {
+                        if let Some(slot) = save_slot {
+                            q.keep(slot, &key, raw, self.quality_options.grain);
+                            q.show_saved(slot);
+                        }
+                        q.saved_overlay = Some(overlay_token);
+                        q.encoded_id = Some(raw);
+                        q.cache.submitted(key);
+                    } else {
+                        q.cache.submitted(key);
+                    }
+                }
+                if ab_active {
+                    if ab_base_dirty {
+                        if !redraw && let Frame::Gpu(src) = source {
+                            q.in_flight_gpu[f].push(src.clone());
+                        }
+                        if let Some(b) = q.ab_baseline.as_mut() {
+                            b.picture_id = Some(key_picture);
+                            b.overlay_token = Some(overlay_token);
+                        }
+                    }
+                    if redraw || ab_need_encode || ab_base_dirty {
+                        q.ab_encoded = Some((key_picture, ab_split_px));
+                    }
+                } else if redraw {
+                    q.ab_encoded = None;
                 }
             }
             self.video_pts = Some(frame.pts());

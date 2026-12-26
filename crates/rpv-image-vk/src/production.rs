@@ -792,6 +792,7 @@ pub struct Pipeline {
     sliced_set: vk::DescriptorSet,
     encode_sets: [vk::DescriptorSet; PIPELINE_SLOTS],
     encode_views: [vk::ImageView; PIPELINE_SLOTS],
+    encode_ab_views: [vk::ImageView; PIPELINE_SLOTS],
     nn_hold1_sets: [[vk::DescriptorSet; 4]; PIPELINE_SLOTS],
     slot: usize,
     params_buffers: [usize; PIPELINE_SLOTS],
@@ -916,6 +917,7 @@ impl Pipeline {
             sliced_set: vk::DescriptorSet::null(),
             encode_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
             encode_views: [vk::ImageView::null(); PIPELINE_SLOTS],
+            encode_ab_views: [vk::ImageView::null(); PIPELINE_SLOTS],
             nn_hold1_sets: [[vk::DescriptorSet::null(); 4]; PIPELINE_SLOTS],
             slot: 0,
             params_buffers: [0; PIPELINE_SLOTS],
@@ -2216,6 +2218,7 @@ impl Pipeline {
             }
             self.write_set(4, self.encode_sets[slot], source, upload_buf, params_buf);
             self.encode_views[slot] = self.images[self.plan.bindings(4).0].view;
+            self.encode_ab_views[slot] = vk::ImageView::null();
             if self.plan.neural() {
                 for (k, &mode) in NN_HOLD1_MODES.iter().enumerate() {
                     if mode == DIRECT_ENCODE_2X && !self.plan.neural_2x() {
@@ -3371,17 +3374,35 @@ impl Pipeline {
         linear_view: vk::ImageView,
     ) -> Result<()> {
         self.owner.check()?;
+        let own_linear = self.images[self.plan.linear_index].view;
+        let info_linear = vk::DescriptorImageInfo::default()
+            .image_view(linear_view)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let info_ab = vk::DescriptorImageInfo::default()
+            .image_view(own_linear)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let mut writes = [vk::WriteDescriptorSet::default(); 2];
+        let mut n = 0usize;
         if self.encode_views[self.slot] != linear_view {
-            let info = vk::DescriptorImageInfo::default()
-                .image_view(linear_view)
-                .image_layout(vk::ImageLayout::GENERAL);
-            let write = vk::WriteDescriptorSet::default()
+            writes[n] = vk::WriteDescriptorSet::default()
                 .dst_set(self.encode_sets[self.slot])
                 .dst_binding(4)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(std::slice::from_ref(&info));
-            unsafe { self.owner.device().update_descriptor_sets(&[write], &[]) };
+                .image_info(std::slice::from_ref(&info_linear));
+            n += 1;
             self.encode_views[self.slot] = linear_view;
+        }
+        if self.encode_ab_views[self.slot] != vk::ImageView::null() {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.encode_sets[self.slot])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_ab));
+            n += 1;
+            self.encode_ab_views[self.slot] = vk::ImageView::null();
+        }
+        if n > 0 {
+            unsafe { self.owner.device().update_descriptor_sets(&writes[..n], &[]) };
         }
         unsafe {
             self.encoded_barrier(cb);
@@ -3391,6 +3412,57 @@ impl Pipeline {
                 self.encode_sets[self.slot],
                 self.plan.settings.canvas,
             );
+            compute_to_external(self.owner.device(), cb);
+        }
+        Ok(())
+    }
+    /// Record the final transfer/quantization splitting vertically at `split_x_px`:
+    /// `at.x < split_x_px` samples `baseline_view` (binding 1), `at.x >= split_x_px` samples
+    /// `restored_view` (binding 4). Both share identical color encoding, dithering and quantization.
+    /// # Safety
+    /// Both views must be in `GENERAL` layout and stay valid until submission completes.
+    pub unsafe fn record_encode_ab(
+        &mut self,
+        cb: vk::CommandBuffer,
+        restored_view: vk::ImageView,
+        baseline_view: vk::ImageView,
+        split_x_px: u32,
+    ) -> Result<()> {
+        self.owner.check()?;
+        let info_restored = vk::DescriptorImageInfo::default()
+            .image_view(restored_view)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let info_baseline = vk::DescriptorImageInfo::default()
+            .image_view(baseline_view)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let mut writes = [vk::WriteDescriptorSet::default(); 2];
+        let mut n = 0usize;
+        if self.encode_views[self.slot] != restored_view {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.encode_sets[self.slot])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_restored));
+            n += 1;
+            self.encode_views[self.slot] = restored_view;
+        }
+        if self.encode_ab_views[self.slot] != baseline_view {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.encode_sets[self.slot])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_baseline));
+            n += 1;
+            self.encode_ab_views[self.slot] = baseline_view;
+        }
+        if n > 0 {
+            unsafe { self.owner.device().update_descriptor_sets(&writes[..n], &[]) };
+        }
+        let canvas = self.plan.settings.canvas;
+        let pad = split_x_px.min(canvas[0]).saturating_add(1);
+        unsafe {
+            self.encoded_barrier(cb);
+            self.stage_with_pad(cb, 4, self.encode_sets[self.slot], canvas, pad);
             compute_to_external(self.owner.device(), cb);
         }
         Ok(())
@@ -3645,6 +3717,16 @@ impl Pipeline {
         set: vk::DescriptorSet,
         extent: [u32; 2],
     ) {
+        unsafe { self.stage_with_pad(cb, mode, set, extent, 0) }
+    }
+    unsafe fn stage_with_pad(
+        &self,
+        cb: vk::CommandBuffer,
+        mode: u32,
+        set: vk::DescriptorSet,
+        extent: [u32; 2],
+        pad: u32,
+    ) {
         unsafe {
             let d = self.owner.device();
             compute_barrier(d, cb);
@@ -3671,7 +3753,7 @@ impl Pipeline {
                 mode,
                 extent[0],
                 extent[1],
-                0,
+                pad,
                 self.dither_id as u32,
                 (self.dither_id >> 32) as u32,
             ];
@@ -4569,6 +4651,7 @@ mod tests {
             sliced_set: vk::DescriptorSet::null(),
             encode_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
             encode_views: [vk::ImageView::null(); PIPELINE_SLOTS],
+            encode_ab_views: [vk::ImageView::null(); PIPELINE_SLOTS],
             nn_hold1_sets: [[vk::DescriptorSet::null(); 4]; PIPELINE_SLOTS],
             slot: 0,
             params_buffers: [0; PIPELINE_SLOTS],

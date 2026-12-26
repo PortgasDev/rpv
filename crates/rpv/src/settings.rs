@@ -29,6 +29,8 @@ pub enum Key {
     SubSize,
     SubPosition,
     AutoplayNext,
+    KeepOpen,
+    Volume,
     Resume,
     ClickPause,
     Pacing,
@@ -42,7 +44,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 26] = [
+    pub const ALL: [Key; 28] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -59,6 +61,8 @@ impl Key {
         Key::SubSize,
         Key::SubPosition,
         Key::AutoplayNext,
+        Key::KeepOpen,
+        Key::Volume,
         Key::Resume,
         Key::ClickPause,
         Key::Pacing,
@@ -90,6 +94,8 @@ impl Key {
             Key::SubSize => "sub-size",
             Key::SubPosition => "sub-position",
             Key::AutoplayNext => "autoplay-next",
+            Key::KeepOpen => "keep-open",
+            Key::Volume => "volume",
             Key::Resume => "resume",
             Key::ClickPause => "click-pause",
             Key::Pacing => "pacing",
@@ -168,6 +174,10 @@ pub struct Settings {
     pub sub_position: SubPosition,
     /// Count down to the next file of the folder at the end of one.
     pub autoplay_next: bool,
+    /// Hold the last frame open at EOF instead of closing the window.
+    pub keep_open: bool,
+    /// Software volume percent (`0..=150`, default `100`).
+    pub volume: u8,
     /// Open a file where it was left.
     pub resume: bool,
     /// Pause/resume when left-clicking empty video background.
@@ -212,6 +222,8 @@ impl Default for Settings {
             sub_size: SubSize::Medium,
             sub_position: SubPosition::Bottom,
             autoplay_next: true,
+            keep_open: true,
+            volume: 100,
             resume: true,
             click_pause: true,
             still_lock: false,
@@ -335,6 +347,12 @@ impl Settings {
                     }
                 }
                 Key::AutoplayNext => s.autoplay_next = flag(value).unwrap_or(s.autoplay_next),
+                Key::KeepOpen => s.keep_open = flag(value).unwrap_or(s.keep_open),
+                Key::Volume => {
+                    if let Ok(v) = value.parse::<u16>() {
+                        s.volume = v.min(150) as u8;
+                    }
+                }
                 Key::Resume => s.resume = flag(value).unwrap_or(s.resume),
                 Key::ClickPause => s.click_pause = flag(value).unwrap_or(s.click_pause),
                 Key::StillLock => s.still_lock = flag(value).unwrap_or(s.still_lock),
@@ -421,6 +439,8 @@ impl Settings {
             }
             .into(),
             Key::AutoplayNext => flag_text(self.autoplay_next).into(),
+            Key::KeepOpen => flag_text(self.keep_open).into(),
+            Key::Volume => self.volume.to_string(),
             Key::Resume => flag_text(self.resume).into(),
             Key::ClickPause => flag_text(self.click_pause).into(),
             Key::StillLock => flag_text(self.still_lock).into(),
@@ -442,7 +462,7 @@ impl Settings {
     /// How many choices `key` offers in the panel, in its order; 0 for the language lists.
     pub fn choices(key: Key) -> usize {
         match key {
-            Key::AudioLang | Key::SubLang | Key::SubStyle => 0,
+            Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => 0,
             Key::SubSize | Key::ImageDeband => 3,
             Key::Interp | Key::ImageNeural | Key::UiLang => 4,
             Key::ImageQuality => IMAGE_STEPS,
@@ -455,7 +475,7 @@ impl Settings {
     pub fn active(&self, key: Key) -> usize {
         let off = |on: bool| usize::from(!on);
         match key {
-            Key::AudioLang | Key::SubLang | Key::SubStyle => 0,
+            Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => 0,
             // The image ladder: Original, Basic, Without bands, Restored, Redrawn. A hand-edited
             // mix lands on the step its network and debanding say.
             Key::ImageQuality => match (self.image_quality, self.image_neural) {
@@ -482,6 +502,7 @@ impl Settings {
             Key::SubSize => self.sub_size as usize,
             Key::SubPosition => self.sub_position as usize,
             Key::AutoplayNext => off(self.autoplay_next),
+            Key::KeepOpen => off(self.keep_open),
             Key::Resume => off(self.resume),
             Key::ClickPause => off(self.click_pause),
             Key::StillLock => off(self.still_lock),
@@ -502,7 +523,7 @@ impl Settings {
         }
         let on = index == 0;
         match key {
-            Key::AudioLang | Key::SubLang | Key::SubStyle => {}
+            Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => {}
             Key::ImageQuality => {
                 // Original only turns the image graph off: going back keeps the rest.
                 self.image_quality = index > 0;
@@ -541,6 +562,7 @@ impl Settings {
             }
             Key::SubPosition => self.sub_position = [SubPosition::Bottom, SubPosition::Top][index],
             Key::AutoplayNext => self.autoplay_next = on,
+            Key::KeepOpen => self.keep_open = on,
             Key::Resume => self.resume = on,
             Key::ClickPause => self.click_pause = on,
             Key::StillLock => self.still_lock = on,

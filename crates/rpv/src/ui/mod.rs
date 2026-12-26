@@ -10,12 +10,14 @@ pub mod icons;
 pub mod layout;
 mod looks;
 mod panels;
+pub mod shortcuts;
 pub mod text;
 pub(crate) mod track_names;
 
 pub use data::{
-    Chapter, ClockTime, Countdown, FitView, HomeView, LanguageChoice, LooksPage, NameEdit, NextUp,
-    Notice, Panel, Recent, SettingsView, TrackItem, UiData, UiState, UpdateUi,
+    AudioModeView, Chapter, ChipAction, ClockTime, Countdown, FitView, HomeView, LanguageChoice,
+    LooksPage, NameEdit, NextUp, Notice, Panel, Recent, SettingsView, StatusChip, TrackItem,
+    UiData, UiState, UpdateUi,
 };
 pub use draw::Fonts;
 pub use episode::Episode;
@@ -72,6 +74,10 @@ pub enum Screen {
     Ajuste,
     /// The measuring screen halfway, two choices given up.
     AjusteMeio,
+    /// Dedicated Audio Mode screen for audio-only files.
+    Audio,
+    /// Keyboard shortcuts help modal (`?` / `F1`).
+    Ajuda,
 }
 
 /// The fixtures' saved looks: the mockup's "Meu anime", and the one copied from Bokurano 18.
@@ -109,7 +115,7 @@ fn looks(copied: bool) -> Vec<crate::sub_style::SubStyle> {
 }
 
 impl Screen {
-    const NAMES: [(&str, Screen); 16] = [
+    const NAMES: [(&str, Screen); 18] = [
         ("card", Screen::Card),
         ("barra", Screen::Barra),
         ("pausa", Screen::Pausa),
@@ -126,6 +132,8 @@ impl Screen {
         ("fonte", Screen::Fonte),
         ("ajuste", Screen::Ajuste),
         ("ajuste-meio", Screen::AjusteMeio),
+        ("audio", Screen::Audio),
+        ("ajuda", Screen::Ajuda),
     ];
 
     fn settings_shown(self) -> bool {
@@ -183,7 +191,9 @@ impl Screen {
             | Screen::Copia
             | Screen::Fonte
             | Screen::Ajuste
-            | Screen::AjusteMeio => (312.0, ClockTime::default(), false),
+            | Screen::AjusteMeio
+            | Screen::Audio
+            | Screen::Ajuda => (312.0, ClockTime::default(), false),
             Screen::Proximo => (1385.0, ClockTime::default(), false),
             Screen::Card | Screen::Inicio | Screen::Primeira | Screen::Arraste => return None,
         };
@@ -331,6 +341,8 @@ impl Screen {
                     },
                     sub_style_ass: false,
                     auto_update: true,
+                    keep_open: true,
+                    volume: 65,
                 };
                 SettingsView {
                     audio: vec![language("jpn"), language("por"), language("eng")],
@@ -371,7 +383,36 @@ impl Screen {
             version: None,
             update: UpdateUi::None,
             fit: self.fit_view(),
+            audio_only: self == Screen::Audio,
+            audio_mode: (self == Screen::Audio).then(|| data::AudioModeView {
+                cover: None,
+                title: "Uninstall (TV Size)".into(),
+                subtitle: Some("Chiaki Ishikawa".into()),
+                detail: Some("FLAC · 2.0 · 48 kHz".into()),
+            }),
+            status_chips: if self == Screen::Audio {
+                vec![
+                    StatusChip {
+                        label: "1.25×".into(),
+                        action: ChipAction::ResetSpeed,
+                    },
+                    StatusChip {
+                        label: Msg::ChipLoop.text(lang).into(),
+                        action: ChipAction::ToggleLoop,
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
+            screenshot_name: None,
+            ab_split: None,
         };
+        let mut data = data;
+        if self == Screen::Audio {
+            data.volume = 125;
+            data.subtitles.clear();
+            data.tracks = named("por");
+        }
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.
         let far = std::time::Instant::now() + std::time::Duration::from_secs(24 * 3600);
@@ -383,6 +424,7 @@ impl Screen {
                 state.section = 1;
             }
             Screen::Info => state.panel = Panel::Info,
+            Screen::Ajuda => state.panel = Panel::Help,
             Screen::Config => state.panel = Panel::Settings,
             Screen::Leg | Screen::Copia | Screen::Fonte => {
                 // On a one-column panel the page is the subtitle section.
@@ -482,6 +524,7 @@ impl Screen {
                 position,
                 duration: Some(duration),
                 picture: None,
+                up_next: false,
             };
         let recents = match self {
             Screen::Inicio | Screen::Arraste => vec![

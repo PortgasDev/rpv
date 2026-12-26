@@ -255,6 +255,7 @@ pub struct Playback {
     pub eof: bool,
     /// The main video stream; `u32::MAX` for audio alone.
     pub video_index: u32,
+    cover_picture: Option<crate::ui::draw::Picture>,
     pub alternate_video: bool,
     pub audio_fallback: bool,
     pub audio_index: Option<u32>,
@@ -396,6 +397,7 @@ impl Playback {
             time_base: media.time_base,
             eof: media.eof,
             video_index: media.video_index,
+            cover_picture: media.cover_picture(),
             alternate_video: media.alternate_video,
             audio_fallback: !media.refused_audio.is_empty(),
             audio_index: media.audio_index,
@@ -491,6 +493,12 @@ impl Playback {
     /// Arrives with the grain model too; unknown until then.
     pub fn content(&self) -> crate::neural::Content {
         self.content
+    }
+    pub fn is_audio_only(&self) -> bool {
+        self.video_index == u32::MAX
+    }
+    pub fn cover_picture(&self) -> Option<crate::ui::draw::Picture> {
+        self.cover_picture.clone()
     }
     pub fn has_device(&self) -> bool {
         self.direct.as_ref().is_some_and(Decoder::has_device)

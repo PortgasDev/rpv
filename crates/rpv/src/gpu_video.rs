@@ -1316,6 +1316,7 @@ impl Gpu {
                         &vk::DependencyInfo::default().memory_barriers(&memory),
                     );
                     // Source holds the rotated pixels; only the destination takes the display shape.
+                    let shape = self.aspect_override.resolve(shape);
                     let [x, y, w, h] =
                         rpv::display_shape::rect([e.width, e.height], [disp_w, disp_h], shape);
                     // The camera lock moves the picture by a fraction of a pixel: drawn at the
@@ -1628,6 +1629,412 @@ impl Gpu {
             extent,
         )))
     }
+    /// Captures the current video picture as tightly packed RGBA8 for screenshots.
+    /// When `with_subtitles` is false, re-encodes from a clean saved pre-OSD canvas when
+    /// available so neither HUD nor subtitles appear. Supports RGBA8, RGB10A2 and f16 linear.
+    pub fn screenshot_picture(
+        &mut self,
+        with_subtitles: bool,
+        overlay: Option<&[u32]>,
+    ) -> Res<Option<(Vec<u8>, [u32; 2])>> {
+        let has_subs = with_subtitles
+            && (!self.subtitle_frame.images.is_empty()
+                || overlay.is_some_and(super::osd::has_subtitle_items));
+        if self.quality.as_ref().is_some_and(|_| self.quality_enabled) {
+            let reencode_slot = {
+                let q = self.quality.as_ref().unwrap();
+                let need_clean = !with_subtitles && self.has_linear_overlay(overlay);
+                let need_sub_only = with_subtitles && !self.interface_after_encode();
+                if need_clean || need_sub_only {
+                    q.saved.iter().position(|s| {
+                        s.canvas.is_some()
+                            && (s.kept().is_some_and(|k| Some(k.raw) == q.encoded_id)
+                                || s.key.as_ref().is_some_and(|k| Some(k.picture) == q.encoded_id))
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(slot) = reencode_slot {
+                self.wait_all_fences()?;
+                let cb = self.cmds[0];
+                let mut submitted = false;
+                let res: Res<()> = (|| {
+                    unsafe {
+                        self.device
+                            .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                        self.device.begin_command_buffer(
+                            cb,
+                            &vk::CommandBufferBeginInfo::default()
+                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                        )?;
+                        let (saved_img, saved_view, linear, linear_view, canvas) = {
+                            let q = self.quality.as_ref().unwrap();
+                            let c = q.saved[slot].canvas.as_ref().unwrap();
+                            let (lin, lin_view, ext) = q.pipeline.linear();
+                            (c.image, c.view, lin, lin_view, ext)
+                        };
+                        if has_subs {
+                            self.record_copy_canvas(
+                                cb,
+                                saved_img,
+                                vk::ImageLayout::GENERAL,
+                                linear,
+                                vk::ImageLayout::UNDEFINED,
+                                canvas,
+                            );
+                            self.draw_osd_kinds(
+                                cb,
+                                linear,
+                                linear_view,
+                                overlay.is_some(),
+                                super::osd::SUBTITLE_KINDS,
+                            )?;
+                            self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                        } else {
+                            self.quality
+                                .as_mut()
+                                .unwrap()
+                                .pipeline
+                                .record_encode_from(cb, saved_view)?;
+                        }
+                        self.device.end_command_buffer(cb)?;
+                        self.reset_and_submit_slot(
+                            0,
+                            &[vk::SubmitInfo2::default().command_buffer_infos(&[
+                                vk::CommandBufferSubmitInfo::default().command_buffer(cb),
+                            ])],
+                        )?;
+                        submitted = true;
+                        self.wait_slot_fence(0)?;
+                    }
+                    Ok(())
+                })();
+                if submitted {
+                    let _ = self.wait_slot_fence(0);
+                }
+                if let Some(q) = self.quality.as_mut() {
+                    q.saved_overlay = None;
+                    q.ab_linear_ready = false;
+                    q.ab_encoded = None;
+                    q.cache.invalidate();
+                }
+                self.must_present = true;
+                res?;
+            }
+            let (image, format, extent) = self.quality.as_ref().unwrap().pipeline.encoded();
+            let bpp: u64 = match format {
+                vk::Format::R8G8B8A8_UNORM | vk::Format::A2B10G10R10_UNORM_PACK32 => 4,
+                vk::Format::R16G16B16A16_SFLOAT => 8,
+                _ => return Ok(None),
+            };
+            let size = u64::from(extent[0]) * u64::from(extent[1]) * bpp;
+            let raw = self.read_back(size, None, Some((image, extent)))?;
+            return Ok(decode_encoded_to_rgba8(&raw, format, extent).map(|px| (px, extent)));
+        }
+        let Some(v) = &self.video else {
+            return Ok(None);
+        };
+        let extent = [v.width, v.height];
+        let size = v.output.size;
+        if has_subs
+            && self
+                .osd
+                .as_ref()
+                .is_some_and(|o| !o.linear && o.format == vk::Format::B8G8R8A8_UNORM)
+        {
+            self.wait_all_fences()?;
+            let sc_extent = [self.sc.extent.width, self.sc.extent.height];
+            let sc_size = u64::from(sc_extent[0]) * u64::from(sc_extent[1]) * 4;
+            let shape = self.aspect_override.resolve(v.shape);
+            let [dx, dy, dw, dh] =
+                rpv::display_shape::rect(sc_extent, [v.width, v.height], shape);
+            let make_img = |w: u32, h: u32, usage: vk::ImageUsageFlags| -> Res<(vk::Image, vk::DeviceMemory)> {
+                let img = unsafe {
+                    self.device.create_image(
+                        &vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(vk::Format::B8G8R8A8_UNORM)
+                            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                            .mip_levels(1)
+                            .array_layers(1)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .tiling(vk::ImageTiling::OPTIMAL)
+                            .usage(usage)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                        None,
+                    )?
+                };
+                let req = unsafe { self.device.get_image_memory_requirements(img) };
+                let mem = match self
+                    .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .and_then(|ty| unsafe {
+                        Ok(self.device.allocate_memory(
+                            &vk::MemoryAllocateInfo::default()
+                                .allocation_size(req.size)
+                                .memory_type_index(ty),
+                            None,
+                        )?)
+                    }) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        unsafe { self.device.destroy_image(img, None) };
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = unsafe { self.device.bind_image_memory(img, mem, 0) } {
+                    unsafe {
+                        self.device.destroy_image(img, None);
+                        self.device.free_memory(mem, None);
+                    }
+                    return Err(e.into());
+                }
+                Ok((img, mem))
+            };
+            let (src_img, src_mem) = make_img(
+                v.width,
+                v.height,
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?;
+            let (img, mem) = match make_img(
+                sc_extent[0],
+                sc_extent[1],
+                vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_image(src_img, None);
+                        self.device.free_memory(src_mem, None);
+                    }
+                    return Err(e);
+                }
+            };
+            let view = unsafe {
+                self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(img)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(vk::Format::B8G8R8A8_UNORM)
+                        .subresource_range(COLOR_RANGE),
+                    None,
+                )
+            };
+            let view = match view {
+                Ok(view) => view,
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_image(img, None);
+                        self.device.free_memory(mem, None);
+                        self.device.destroy_image(src_img, None);
+                        self.device.free_memory(src_mem, None);
+                    }
+                    return Err(e.into());
+                }
+            };
+            let readback = match self.buffer(sc_size, vk::BufferUsageFlags::TRANSFER_DST) {
+                Ok(buf) => buf,
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_image_view(view, None);
+                        self.device.destroy_image(img, None);
+                        self.device.free_memory(mem, None);
+                        self.device.destroy_image(src_img, None);
+                        self.device.free_memory(src_mem, None);
+                    }
+                    return Err(e);
+                }
+            };
+            let cb = self.cmds[0];
+            let res: Res<Vec<u8>> = (|| unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let img_barrier = |image: vk::Image, old, new, src_s, src_a, dst_s, dst_a| {
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(src_s)
+                        .src_access_mask(src_a)
+                        .dst_stage_mask(dst_s)
+                        .dst_access_mask(dst_a)
+                        .old_layout(old)
+                        .new_layout(new)
+                        .image(image)
+                        .subresource_range(COLOR_RANGE)
+                };
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[
+                        img_barrier(
+                            src_img,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TOP_OF_PIPE,
+                            vk::AccessFlags2::NONE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                        img_barrier(
+                            img,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TOP_OF_PIPE,
+                            vk::AccessFlags2::NONE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                    ]),
+                );
+                let layers = vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1);
+                self.device.cmd_copy_buffer_to_image(
+                    cb,
+                    v.output.handle,
+                    src_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(layers)
+                        .image_extent(vk::Extent3D {
+                            width: v.width,
+                            height: v.height,
+                            depth: 1,
+                        })],
+                );
+                self.device.cmd_clear_color_image(
+                    cb,
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                    &[COLOR_RANGE],
+                );
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[
+                        img_barrier(
+                            src_img,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_READ,
+                        ),
+                        img_barrier(
+                            img,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                    ]),
+                );
+                let blit = vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: v.width as i32,
+                            y: v.height as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(layers)
+                    .dst_offsets([
+                        vk::Offset3D { x: dx, y: dy, z: 0 },
+                        vk::Offset3D {
+                            x: dx + dw,
+                            y: dy + dh,
+                            z: 1,
+                        },
+                    ]);
+                self.device.cmd_blit_image(
+                    cb,
+                    src_img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[blit],
+                    vk::Filter::LINEAR,
+                );
+                self.draw_osd_kinds(
+                    cb,
+                    img,
+                    view,
+                    overlay.is_some(),
+                    super::osd::SUBTITLE_KINDS,
+                )?;
+                self.device.cmd_copy_image_to_buffer(
+                    cb,
+                    img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    readback.handle,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(layers)
+                        .image_extent(vk::Extent3D {
+                            width: sc_extent[0],
+                            height: sc_extent[1],
+                            depth: 1,
+                        })],
+                );
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&[
+                        vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                            .dst_access_mask(vk::AccessFlags2::HOST_READ),
+                    ]),
+                );
+                self.device.end_command_buffer(cb)?;
+                self.reset_and_submit_slot(
+                    0,
+                    &[vk::SubmitInfo2::default().command_buffer_infos(&[
+                        vk::CommandBufferSubmitInfo::default().command_buffer(cb),
+                    ])],
+                )?;
+                self.wait_slot_fence(0)?;
+                let mapped = self.device.map_memory(
+                    readback.memory,
+                    0,
+                    sc_size,
+                    vk::MemoryMapFlags::empty(),
+                )?;
+                let mut bytes =
+                    std::slice::from_raw_parts(mapped.cast::<u8>(), sc_size as usize).to_vec();
+                self.device.unmap_memory(readback.memory);
+                for px in bytes.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+                Ok(bytes)
+            })();
+            unsafe {
+                self.device.destroy_buffer(readback.handle, None);
+                self.device.free_memory(readback.memory, None);
+                self.device.destroy_image_view(view, None);
+                self.device.destroy_image(img, None);
+                self.device.free_memory(mem, None);
+                self.device.destroy_image(src_img, None);
+                self.device.free_memory(src_mem, None);
+            }
+            return res.map(|px| Some((px, sc_extent)));
+        }
+        let mut bytes = self.read_back(size, Some(v.output.handle), None)?;
+        for px in bytes.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        Ok(Some((bytes, extent)))
+    }
     /// Hardware-scaled 16:9 center-cropped thumbnail (`384x216` tight RGB8) from the last
     /// encoded frame on the image-quality path; `Ok(None)` falls back to `encoded_picture`.
     pub fn encoded_thumbnail(&self) -> Res<Option<Vec<u8>>> {
@@ -1911,8 +2318,125 @@ impl Gpu {
     }
 }
 
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = (bits >> 10) & 0x1f;
+    let mant = bits & 0x3ff;
+    let fbits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | (((e + 127) as u32) << 23) | (u32::from(m) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (u32::from(mant) << 13)
+    } else {
+        sign | ((u32::from(exp) + 112) << 23) | (u32::from(mant) << 13)
+    };
+    f32::from_bits(fbits)
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let x = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let s = if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+fn decode_encoded_to_rgba8(bytes: &[u8], format: vk::Format, extent: [u32; 2]) -> Option<Vec<u8>> {
+    let pixels = (extent[0] as usize).checked_mul(extent[1] as usize)?;
+    match format {
+        vk::Format::R8G8B8A8_UNORM => {
+            if bytes.len() != pixels.checked_mul(4)? {
+                return None;
+            }
+            Some(bytes.to_vec())
+        }
+        vk::Format::A2B10G10R10_UNORM_PACK32 => {
+            if bytes.len() != pixels.checked_mul(4)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for chunk in bytes.as_chunks::<4>().0 {
+                let px = u32::from_le_bytes(*chunk);
+                let r = (((px & 0x3ff) * 255 + 511) / 1023) as u8;
+                let g = ((((px >> 10) & 0x3ff) * 255 + 511) / 1023) as u8;
+                let b = ((((px >> 20) & 0x3ff) * 255 + 511) / 1023) as u8;
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            Some(out)
+        }
+        vk::Format::R16G16B16A16_SFLOAT => {
+            if bytes.len() != pixels.checked_mul(8)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for chunk in bytes.as_chunks::<8>().0 {
+                let mut r = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let mut g = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+                let mut b = f16_to_f32(u16::from_le_bytes([chunk[4], chunk[5]]));
+                let peak = r.max(g).max(b);
+                if peak.is_finite() && peak > 1.0 {
+                    let shoulder = 0.85 + 0.15 * (1.0 - (-(peak - 0.85) / 0.5).exp());
+                    let scale = shoulder / peak;
+                    r *= scale;
+                    g *= scale;
+                    b *= scale;
+                }
+                out.extend_from_slice(&[
+                    linear_to_srgb_u8(r),
+                    linear_to_srgb_u8(g),
+                    linear_to_srgb_u8(b),
+                    255,
+                ]);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{decode_encoded_to_rgba8, vk};
+
+    #[test]
+    fn decode_encoded_handles_rgb10a2_and_f16() {
+        let rgb10: u32 = 1023 | (512 << 10) | (3 << 30);
+        let out10 = decode_encoded_to_rgba8(
+            &rgb10.to_le_bytes(),
+            vk::Format::A2B10G10R10_UNORM_PACK32,
+            [1, 1],
+        )
+        .unwrap();
+        assert_eq!(out10, vec![255, 128, 0, 255]);
+
+        // f16: 1.0 = 0x3c00, 0.2140 = ~0x32d6 (~0.50 sRGB), 0.0 = 0x0000
+        let mut f16_px = Vec::new();
+        for bits in [0x3c00u16, 0x32d6u16, 0x0000u16, 0x3c00u16] {
+            f16_px.extend_from_slice(&bits.to_le_bytes());
+        }
+        let out16 =
+            decode_encoded_to_rgba8(&f16_px, vk::Format::R16G16B16A16_SFLOAT, [1, 1]).unwrap();
+        assert_eq!(out16[0], 255);
+        assert!((out16[1] as i32 - 127).abs() <= 2);
+        assert_eq!(out16[2], 0);
+        assert_eq!(out16[3], 255);
+    }
     use super::*;
     use ash::vk::Handle as _;
     use std::cell::RefCell;

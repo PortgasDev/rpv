@@ -156,7 +156,7 @@ fn start(
     }
     let mut x = block_left;
     for (i, recent) in others.iter().enumerate() {
-        recent_picture(p, x, y(p, 1149.0), recent);
+        recent_picture(p, x, y(p, 1149.0), recent, measure);
         caption(p, &recent.episode, x, y(p, ROW_BASELINE), card, measure);
         let rect = p.rect(x, y(p, 1149.0), x + card, y(p, 1365.0));
         p.hit(rect, 0.0, Action::OpenRecent(i + 1));
@@ -200,7 +200,7 @@ fn list(p: &mut Page, others: &[Recent], x: f32, top: f32, measure: &mut Measure
     let baseline = |top: f32| top + card_height / 2.0 + (ASCENT - 0.5) * number.size;
     let mut row_top = top;
     for (i, recent) in others.iter().enumerate() {
-        recent_picture(p, x, row_top, recent);
+        recent_picture(p, x, row_top, recent, measure);
         let text_x = x + card + beside;
         caption(p, &recent.episode, text_x, baseline(row_top), room, measure);
         let rect = p.rect(x, row_top, row_right, row_top + card_height);
@@ -258,7 +258,20 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
         let series = fit(series, &series_style, room, measure);
         // At the floors the series is larger than the title's scale: it keeps above it.
         let clear = baseline - ASCENT * style.size - (1.0 - ASCENT) * series_style.size - 1.0;
-        p.text(series_style, &series, x, y(p, 1091.0).min(clear), 0.0);
+        let series_y = y(p, 1091.0).min(clear);
+        p.text(series_style, &series, x, series_y, 0.0);
+        if recent.up_next {
+            let sw = measure(&series_style, &series, 0.0);
+            up_next_badge(
+                p,
+                x + sw + p.f(20.0, 8.0),
+                series_y - 0.36 * series_style.size,
+                measure,
+            );
+        }
+    } else if recent.up_next {
+        let clear = baseline - ASCENT * style.size - p.f(26.0, 14.0);
+        up_next_badge(p, x, clear, measure);
     }
     let title = fit(title, &style, room, measure);
     p.text(style, &title, x, baseline, -0.012 * style.size);
@@ -293,13 +306,74 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
     p.hit(rect, 0.0, Action::Continue);
 }
 
+/// Compact amber-bordered "Up next" pill (uniform 1 px border, tonal fill, no thick sidebar).
+fn up_next_badge(p: &mut Page, left: f32, center_y: f32, measure: &mut Measure) {
+    let text = Msg::UpNext.text(p.lang);
+    let style = p.style_min(22.0, 14.0, 500.0, rgba(245, 194, 96, 1.0));
+    let tw = measure(&style, text, 0.0);
+    let pad_x = p.f(14.0, 8.0);
+    let h = p.f(34.0, 22.0);
+    let w = tw + 2.0 * pad_x;
+    let top = center_y - h / 2.0;
+    let radius = h / 2.0;
+    let outer = p.rect(left, top, left + w, top + h);
+    let inner = p.rect(
+        left + 1.0,
+        top + 1.0,
+        (left + w - 1.0).max(left + 1.0),
+        (top + h - 1.0).max(top + 1.0),
+    );
+    p.shape(Shape::solid(outer, radius, rgba(245, 165, 36, 0.50)));
+    p.shape(Shape::solid(
+        inner,
+        (radius - 1.0).max(0.0),
+        rgba(18, 16, 12, 0.78),
+    ));
+    let base = super::layout::baseline_in(top, h, style.size);
+    p.text(style, text, left + pad_x, base, 0.0);
+}
+
 /// `.card .pic`: a dark picture `(x, top)` with the line of where the file was left.
-fn recent_picture(p: &mut Page, x: f32, top: f32, recent: &Recent) {
+fn recent_picture(p: &mut Page, x: f32, top: f32, recent: &Recent, measure: &mut Measure) {
     let bottom = top + p.v(162.0);
     let picture = p.rect(x, top, x + p.v(CARD), bottom);
     match &recent.picture {
         Some(frame) => p.picture(frame, picture, p.v(4.0)),
         None => p.shape(Shape::solid(picture, p.v(4.0), white(0.07))),
+    }
+    if recent.up_next {
+        let inset = p.f(10.0, 6.0);
+        let h = p.f(34.0, 22.0);
+        let badge_cy = top + inset + h / 2.0;
+        let label = Msg::UpNext.text(p.lang);
+        let st = p.style_min(20.0, 14.0, 500.0, rgba(245, 194, 96, 1.0));
+        let tw = measure(&st, label, 0.0);
+        let pad_x = p.f(12.0, 6.0);
+        let bw = tw + 2.0 * pad_x;
+        if bw + 2.0 * inset <= p.v(CARD) {
+            let bl = x + inset;
+            let bt = badge_cy - h / 2.0;
+            let outer = p.rect(bl, bt, bl + bw, bt + h);
+            let inner = p.rect(
+                bl + 1.0,
+                bt + 1.0,
+                (bl + bw - 1.0).max(bl + 1.0),
+                (bt + h - 1.0).max(bt + 1.0),
+            );
+            p.shape(Shape::solid(outer, h / 2.0, rgba(245, 165, 36, 0.50)));
+            p.shape(Shape::solid(
+                inner,
+                (h / 2.0 - 1.0).max(0.0),
+                rgba(18, 16, 12, 0.78),
+            ));
+            p.text(
+                st,
+                label,
+                bl + pad_x,
+                super::layout::baseline_in(bt, h, st.size),
+                0.0,
+            );
+        }
     }
     if let Some(duration) = recent.duration.filter(|d| *d > 0.0) {
         // `.rail`: white at 34 % over black at 55 %, along the picture's bottom.

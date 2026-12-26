@@ -46,6 +46,8 @@ const TIME_BASELINE: f32 = 1374.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawItem {
+    /// Sets the animation layer (`draw::LAYER_*`) for subsequent emitted items.
+    Layer(u32),
     Shape(Shape),
     Text {
         style: TextStyle,
@@ -141,6 +143,10 @@ pub enum Action {
     OpenRecent(usize),
     /// The start screen: choose a file to open.
     OpenPicker,
+    /// Open or toggle the keyboard shortcuts help modal (`?` / `F1`).
+    Help,
+    /// Click on an active amber status chip to reset or toggle its override.
+    Chip(super::data::ChipAction),
 }
 
 /// What the page of looks does to them.
@@ -273,6 +279,8 @@ pub(super) struct Page {
     pub(super) lang: UiLang,
     /// Optional 1 px dark drop shadow alpha (`0..255`) for bare-video HUD glyphs/icons.
     pub(super) hud_shadow: u8,
+    /// Current animation layer (`draw::LAYER_*`) emitted into [`DrawItem::Layer`].
+    layer: u32,
 }
 
 impl Page {
@@ -293,6 +301,13 @@ impl Page {
             header: 0.0,
             lang: UiLang::Pt,
             hud_shadow: 0,
+            layer: super::draw::LAYER_STATIC,
+        }
+    }
+    pub(super) fn set_layer(&mut self, layer: u32) {
+        if self.layer != layer {
+            self.layer = layer;
+            self.items.push(DrawItem::Layer(layer));
         }
     }
     pub(super) fn v(&self, design: f32) -> f32 {
@@ -500,10 +515,59 @@ impl Page {
 }
 
 /// Whether `state` and `data` show the controls: while the mouse moved recently (the frame's
-/// state carries `visible_until` only then), while paused and while a panel is open. A notice
-/// alone shows without them.
+/// state carries `visible_until` only then), while paused, while pinned, in Audio Mode and
+/// while a panel is open. A notice alone shows without them.
 pub fn controls_shown(state: &UiState, data: &UiData) -> bool {
-    state.visible_until.is_some() || data.paused || state.panel.holds_controls()
+    state.visible_until.is_some()
+        || data.paused
+        || data.audio_only
+        || state.hud_pinned
+        || state.panel.holds_controls()
+}
+
+/// Converts a volume slider fraction (`0.0..=1.0`) to gain (`0.0..=1.5`), placing `100%` at
+/// `2/3` of the track with a `±2%` snap detent.
+pub fn volume_fraction_to_level(frac: f64) -> f32 {
+    let raw = (frac.clamp(0.0, 1.0) * 1.5) as f32;
+    if (raw - 1.0).abs() <= 0.02 {
+        1.0
+    } else {
+        raw.clamp(0.0, crate::audio::MAX_VOLUME)
+    }
+}
+
+/// Snaps cursor position `x` on the seek track to the nearest chapter start (`start > 0.0`)
+/// within `8.0 * scale` pixels. Returns `(seconds, snapped_chapter_index)`.
+pub fn snap_chapter_detent(
+    x: f32,
+    track_left: f32,
+    track_width: f32,
+    duration: f64,
+    chapters: &[super::data::Chapter],
+    scale: f32,
+) -> (f64, Option<usize>) {
+    let width = track_width.max(1.0);
+    let clamped_x = x.clamp(track_left, track_left + width);
+    let radius = 8.0 * scale.max(1.0);
+    let mut best: Option<(usize, f32, f64)> = None;
+    if duration > 0.0 {
+        for (i, ch) in chapters.iter().enumerate() {
+            if ch.start <= 0.0 || ch.start > duration {
+                continue;
+            }
+            let cx = track_left + (ch.start / duration).clamp(0.0, 1.0) as f32 * width;
+            let dist = (clamped_x - cx).abs();
+            if dist <= radius && best.is_none_or(|(_, bd, _)| dist < bd) {
+                best = Some((i, dist, ch.start));
+            }
+        }
+    }
+    if let Some((idx, _, start)) = best {
+        (start, Some(idx))
+    } else {
+        let frac = f64::from((clamped_x - track_left) / width).clamp(0.0, 1.0);
+        (frac * duration.max(0.0), None)
+    }
 }
 
 /// The interface over a `screen` of `(width, height)` pixels: what to draw, in painting
@@ -536,6 +600,7 @@ pub fn layout(
         if state.panel == Panel::Settings
             && let Some(view) = &data.settings
         {
+            p.set_layer(super::draw::LAYER_PANEL);
             p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.72));
             let all = p.rect(0.0, 0.0, w, h);
             p.hits.push(HitRect {
@@ -544,8 +609,19 @@ pub fn layout(
             });
             window_controls(&mut p, state, data);
             super::panels::settings(&mut p, state, view, data, measure);
+        } else if state.panel == Panel::Help {
+            p.set_layer(super::draw::LAYER_PANEL);
+            p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.72));
+            let all = p.rect(0.0, 0.0, w, h);
+            p.hits.push(HitRect {
+                rect: all,
+                action: Action::ClosePanel,
+            });
+            window_controls(&mut p, state, data);
+            super::panels::help(&mut p, state, measure);
         }
         if let Some((notice, _)) = state.notice {
+            p.set_layer(super::draw::LAYER_NOTICE);
             quick_notice(&mut p, notice, data, measure);
         }
         return (p.items, p.hits);
@@ -577,9 +653,34 @@ pub fn layout(
         return (p.items, p.hits);
     }
     let shown = controls_shown(state, data);
+    // Dedicated Audio Mode: opaque dark backdrop + centered cover/disc card, persistent HUD.
+    if data.audio_only {
+        p.fill(0.0, 0.0, w, h, rgba(10, 10, 14, 1.0));
+        audio_mode(&mut p, data, measure);
+    } else if let Some(split) = data.ab_split {
+        // A/B curtain hairline and grab handle drawn on the static layer under HUD/panels.
+        let s = p.density();
+        let x = (split.clamp(0.0, 1.0) * w).round();
+        p.fill(x - 2.0 * s, 0.0, x + 2.0 * s, h, black(0.45));
+        p.fill(x - 1.0 * s, 0.0, x + 1.0 * s, h, white(0.82));
+        let diam = (24.0 * s).round().max(12.0) as u32;
+        p.shape(Shape::circle(
+            x as i32,
+            (h / 2.0).round() as i32,
+            diam,
+            black(0.45),
+        ));
+        p.shape(Shape::circle(
+            x as i32,
+            (h / 2.0).round() as i32,
+            diam.saturating_sub(2).max(8),
+            white(0.88),
+        ));
+    }
     // The stats overlay keeps the picture playing beside it: no shade, and clicks act as usual.
     let panel = state.panel.holds_controls();
     if panel {
+        p.set_layer(super::draw::LAYER_PANEL);
         // `.dim.deep`: a panel sets the picture well back; a click outside it closes it.
         p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.55));
         let all = p.rect(0.0, 0.0, w, h);
@@ -587,22 +688,29 @@ pub fn layout(
             rect: all,
             action: Action::ClosePanel,
         });
-    } else if data.paused {
+    } else if data.paused && !data.audio_only {
         // `.dim`: the paused picture steps back.
         p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.18));
     }
+    let bar_from = p.items.len();
     if shown {
-        if !panel {
+        p.set_layer(super::draw::LAYER_HUD);
+        if !panel && !data.audio_only {
             p.hud_shadow = 115;
         }
-        corners(&mut p);
+        if !data.audio_only {
+            corners(&mut p);
+        }
         // The stats overlay takes the top left corner and names the file itself.
-        if state.panel != Panel::Info {
+        if state.panel != Panel::Info && !data.audio_only {
             episode(&mut p, data, measure);
         }
         window_controls(&mut p, state, data);
+        if !data.status_chips.is_empty() && !panel {
+            status_chips(&mut p, state, data, measure);
+        }
     }
-    let bar_from = p.items.len();
+    let bar_from = if shown { p.items.len() } else { bar_from };
     if shown {
         let bar = Bar::new(&p, data, !panel, true, measure);
         // The line first: a button over the band wins the click.
@@ -618,8 +726,12 @@ pub fn layout(
     p.hud_shadow = 0;
     // After the bar, whose top bounds the panel; neither covers the other.
     match state.panel {
-        Panel::Tracks => tracks_panel(&mut p, state, data, measure),
+        Panel::Tracks => {
+            p.set_layer(super::draw::LAYER_PANEL);
+            tracks_panel(&mut p, state, data, measure);
+        }
         Panel::Info => {
+            p.set_layer(super::draw::LAYER_PANEL);
             if let Some(info) = &data.info {
                 // Above the bar and every text or icon drawn with it, the time included.
                 let ink = p.items[bar_from..]
@@ -637,9 +749,14 @@ pub fn layout(
             }
         }
         Panel::Settings => {
+            p.set_layer(super::draw::LAYER_PANEL);
             if let Some(view) = &data.settings {
                 super::panels::settings(&mut p, state, view, data, measure);
             }
+        }
+        Panel::Help => {
+            p.set_layer(super::draw::LAYER_PANEL);
+            super::panels::help(&mut p, state, measure);
         }
         Panel::None => {}
     }
@@ -652,7 +769,14 @@ pub fn layout(
                 UpdateUi::Downloading(..) | UpdateUi::Installing(_)
             ))
     {
-        let controls_top = window_controls_bottom(&p) + p.f(18.0, 10.0);
+        p.set_layer(super::draw::LAYER_HUD);
+        let controls_top = window_controls_bottom(&p)
+            + p.f(18.0, 10.0)
+            + if !data.status_chips.is_empty() && shown {
+                p.f(38.0, FLOOR_TARGET).round() + p.f(14.0, 8.0)
+            } else {
+                0.0
+            };
         let num_sz = p.f(96.0, FLOOR_PRIMARY);
         let title_sz = p.f(44.0, FLOOR_PRIMARY);
         let base_floor = p
@@ -675,6 +799,7 @@ pub fn layout(
         );
     }
     if let Some((notice, _)) = state.notice {
+        p.set_layer(super::draw::LAYER_NOTICE);
         quick_notice(&mut p, notice, data, measure);
     }
     (p.items, p.hits)
@@ -1564,17 +1689,42 @@ fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cel
                 p.bar.push(rect);
             }
             Part::Slider => {
-                // A 4 px track, its target 44 px tall.
+                // A 4 px track covering 0..=150% with 100% at 2/3 width; amber fill above 100%.
                 let (left, right) = (x, x + cell.width);
+                let span = right - left;
                 let half = p.f(2.0, 1.5);
                 let (top, bottom) = (center - half, center + half);
+                let unity_x = left + span * (2.0 / 3.0);
                 p.fill(left, top, right, bottom, white(0.30));
-                let level = if data.muted {
+                let vol = if data.muted {
                     0.0
                 } else {
-                    f32::from(data.volume.min(100)) / 100.0
+                    f32::from(data.volume.min(150))
                 };
-                p.fill(left, top, left + (right - left) * level, bottom, white(1.0));
+                let unity_fill = (vol.min(100.0) / 150.0) * span;
+                if unity_fill > 0.0 {
+                    p.fill(left, top, left + unity_fill, bottom, white(1.0));
+                }
+                if vol > 100.0 {
+                    let boost_fill = (vol / 150.0) * span;
+                    p.fill(
+                        unity_x,
+                        top,
+                        left + boost_fill,
+                        bottom,
+                        rgba(245, 165, 36, 0.95),
+                    );
+                }
+                // Subtle tick marking 100% unity gain.
+                let tick_w = p.density().max(1.0);
+                let tick_h = half * 2.4;
+                p.fill(
+                    unity_x - tick_w / 2.0,
+                    center - tick_h,
+                    unity_x + tick_w / 2.0,
+                    center + tick_h,
+                    white(0.55),
+                );
                 let reach = p.f(22.0, FLOOR_TARGET / 2.0);
                 let slider = p.rect(left, center - reach, right, center + reach);
                 p.hits.push(HitRect {
@@ -1752,27 +1902,56 @@ fn progress(
     p.fill(left, top, right, bottom, white(0.34));
     p.fill(left, top, played, bottom, white(1.0));
     let hover = hover.map(|(x, _)| x.clamp(left, right));
-    if let Some(x) = hover {
-        p.fill(played, top, x.max(played), bottom, white(0.62));
+    let snapped = match (hover, duration) {
+        (Some(hx), Some(d)) => {
+            let (secs, idx) = snap_chapter_detent(hx, left, length, d, &data.chapters, p.density());
+            let sx = if idx.is_some() { at(secs) } else { hx };
+            Some((sx, secs, idx))
+        }
+        _ => None,
+    };
+    if let Some((sx, _, _)) = snapped {
+        p.fill(played, top, sx.max(played), bottom, white(0.62));
     }
     if duration.is_some() {
         let cut = p.f(5.0, 2.0);
-        for chapter in &data.chapters {
+        let snapped_idx = snapped.and_then(|(_, _, idx)| idx);
+        for (i, chapter) in data.chapters.iter().enumerate() {
             if chapter.start > 0.0 {
                 let x = at(chapter.start) - cut * 0.4;
-                p.fill(x, top, x + cut, bottom, black(0.9));
+                if snapped_idx == Some(i) {
+                    let lift = p.f(4.0, 2.0);
+                    p.fill(x, top - lift, x + cut, bottom, white(0.92));
+                } else {
+                    p.fill(x, top, x + cut, bottom, black(0.9));
+                }
             }
         }
     }
 
-    let (Some(x), Some(duration)) = (hover, duration) else {
+    let (Some((x, seconds, snapped_idx)), Some(duration)) = (snapped, duration) else {
         return;
     };
-    let seconds = f64::from((x - left) / length.max(1.0)) * duration;
+    let thumb_d = p.f(20.0, 12.0).round() as u32;
+    let half_d = (thumb_d as f32 / 2.0).ceil();
+    let thumb_y = ((top + bottom) / 2.0).clamp(half_d, (p.height - half_d).max(half_d)).round() as i32;
+    p.shape(Shape::circle(
+        x.round() as i32,
+        thumb_y,
+        thumb_d,
+        if snapped_idx.is_some() {
+            rgba(245, 194, 96, 1.0)
+        } else {
+            white(1.0)
+        },
+    ));
     let time_style = p.style(32.0, 450.0, white(1.0));
     let chapter_style = p.style(32.0, 400.0, white(DIM)).italic();
     let time = time_text(seconds, Some(duration));
-    let chapter = data.chapter_at(seconds).map(|c| format!("· {}", c.name));
+    let chapter = snapped_idx
+        .and_then(|i| data.chapters.get(i))
+        .or_else(|| data.chapter_at(seconds))
+        .map(|c| format!("· {}", c.name));
     let time = if chapter.is_some() {
         format!("{time} ")
     } else {
@@ -1919,6 +2098,89 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             p.text(style, &value, x, p.mid(baseline), 0.0);
         }
         Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen => {}
+        Notice::Screenshot
+        | Notice::Loop(_)
+        | Notice::OnTop(_)
+        | Notice::Aspect(_)
+        | Notice::Ab(_)
+        | Notice::HudPin(_)
+        | Notice::Reset => {
+            let (label, value): (&str, Option<String>) = match notice {
+                Notice::Screenshot => (
+                    Msg::ScreenshotSaved.text(p.lang),
+                    data.screenshot_name.clone(),
+                ),
+                Notice::Loop(on) => (
+                    if on {
+                        Msg::LoopOn
+                    } else {
+                        Msg::LoopOff
+                    }
+                    .text(p.lang),
+                    None,
+                ),
+                Notice::OnTop(on) => (
+                    if on {
+                        Msg::OnTopOn
+                    } else {
+                        Msg::OnTopOff
+                    }
+                    .text(p.lang),
+                    None,
+                ),
+                Notice::Aspect(a) => (
+                    Msg::Aspect.text(p.lang),
+                    Some(match a {
+                        crate::display_shape::AspectOverride::Auto => {
+                            Msg::AspectAuto.text(p.lang).into()
+                        }
+                        other => other.label().into(),
+                    }),
+                ),
+                Notice::Ab(on) => (
+                    Msg::AbCompare.text(p.lang),
+                    Some(
+                        if on { Msg::OnFem } else { Msg::OffFem }
+                            .text(p.lang)
+                            .into(),
+                    ),
+                ),
+                Notice::HudPin(on) => (
+                    if on {
+                        Msg::HudPinOn
+                    } else {
+                        Msg::HudPinOff
+                    }
+                    .text(p.lang),
+                    None,
+                ),
+                Notice::Reset => (Msg::ResetOverrides.text(p.lang), None),
+                _ => unreachable!(),
+            };
+            if let Some(val) = value {
+                let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
+                let head = p.style(38.0, 400.0, white(DIM)).italic();
+                let label = fit(label, &head, (right - p.v(EDGE)).max(0.0), measure);
+                let x = right - measure(&head, &label, 0.0);
+                p.text(head, &label, x, p.mid(baseline_in(top, 38.0, 38.0)), 0.0);
+                let style = p.style(72.0, 360.0, white(1.0)).opsz(72.0);
+                let val = fit(&val, &style, p.v(760.0), measure);
+                let x = right - measure(&style, &val, 0.0);
+                let baseline = baseline_in(top + 52.0, 85.68, 72.0);
+                p.text(style, &val, x, p.mid(baseline), 0.0);
+            } else {
+                let style = p.style(72.0, 360.0, white(1.0)).opsz(72.0);
+                let label = fit(label, &style, p.v(760.0), measure);
+                let x = right - measure(&style, &label, 0.0);
+                p.text(
+                    style,
+                    &label,
+                    x,
+                    p.mid(baseline_in(676.0, 88.0, 72.0)),
+                    0.0,
+                );
+            }
+        }
         Notice::Audio
         | Notice::AudioFallback
         | Notice::Subtitle
@@ -1989,30 +2251,63 @@ fn volume_notice(p: &mut Page, data: &UiData, measure: &mut Measure) {
     let gauge_right = p.width - p.v(EDGE);
     let gauge_left = gauge_right - p.v(5.0);
     let (top, bottom) = (p.mid(470.0), p.mid(970.0));
-    let level = f32::from(data.volume.min(100)) / 100.0;
+    let vol = f32::from(data.volume.min(150));
+    let level = (vol / 150.0).clamp(0.0, 1.0);
+    let unity = 2.0 / 3.0;
     let filled = if data.muted { 0.0 } else { level };
     p.fill(gauge_left, top, gauge_right, bottom, black(0.4));
     p.fill(gauge_left, top, gauge_right, bottom, white(0.3));
-    p.fill(
-        gauge_left,
-        bottom - (bottom - top) * filled,
-        gauge_right,
-        bottom,
-        white(1.0),
-    );
+    let h = bottom - top;
+    let unity_y = bottom - h * unity;
+    let filled_unity = filled.min(unity);
+    if filled_unity > 0.0 {
+        p.fill(
+            gauge_left,
+            bottom - h * filled_unity,
+            gauge_right,
+            bottom,
+            white(1.0),
+        );
+    }
+    if filled > unity {
+        p.fill(
+            gauge_left,
+            bottom - h * filled,
+            gauge_right,
+            unity_y,
+            rgba(245, 165, 36, 0.95),
+        );
+    }
     // `.gauge b`: 23 x 3 from 9 px left of the gauge, its top at the level.
-    let tick = top + (bottom - top) * (1.0 - level);
+    let tick = top + h * (1.0 - level);
     p.fill(
         gauge_left - p.v(9.0),
         tick,
         gauge_left - p.v(9.0) + p.v(23.0),
         tick + p.v(3.0),
-        white(1.0),
+        if vol > 100.0 && !data.muted {
+            rgba(245, 165, 36, 1.0)
+        } else {
+            white(1.0)
+        },
+    );
+    // Reference notch at 100% unity gain.
+    p.fill(
+        gauge_left - p.v(5.0),
+        unity_y,
+        gauge_right + p.v(3.0),
+        unity_y + p.density().max(1.0),
+        white(0.5),
     );
     // `.read`: 200 px wide, 36 px left of the gauge.
     let read_right = gauge_left - p.v(36.0);
     // `.val`: top at the level, lifted by 60 % of its 112 px line; kept over the speaker.
-    let style = p.style(112.0, 360.0, white(1.0)).opsz(72.0);
+    let ink = if vol > 100.0 && !data.muted {
+        rgba(245, 194, 96, 1.0)
+    } else {
+        white(1.0)
+    };
+    let style = p.style(112.0, 360.0, ink).opsz(72.0);
     let text = if data.muted {
         Msg::Muted.text(p.lang).to_owned()
     } else {
@@ -2077,8 +2372,8 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
     if !data.audio.is_empty() {
         columns.push((Msg::Audio.text(p.lang), &data.audio, true));
     }
-    // Only "Sem legenda" means the file has no subtitles to choose.
-    if data.subtitles.iter().any(|t| t.id.is_some() || t.external) {
+    // Only "Sem legenda" (or Audio Mode) means there are no subtitles to choose.
+    if !data.audio_only && data.subtitles.iter().any(|t| t.id.is_some() || t.external) {
         columns.push((Msg::Subtitles.text(p.lang), &data.subtitles, false));
     }
     if columns.is_empty() {
@@ -2659,7 +2954,7 @@ pub(super) fn wrap_parts(
 pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
     use Msg::*;
     let msgs: &[Msg] = match key {
-        Key::AudioLang | Key::SubLang | Key::SubStyle => &[],
+        Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => &[],
         Key::UiLang => return UiLang::ALL.iter().map(|l| l.endonym()).collect(),
         Key::ImageQuality => &[Original, Basic, Debanded, Restored, Redrawn],
         Key::ImageDeband => &[Full, BandsOnly, OffFem],
@@ -2672,7 +2967,8 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::Resume
         | Key::ClickPause
         | Key::StillLock
-        | Key::SubStyleAss => &[OnMasc, OffMasc],
+        | Key::SubStyleAss
+        | Key::KeepOpen => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
         Key::CadenceDedup => &[Auto, OffMasc],
@@ -2684,6 +2980,149 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         Key::ImageNeural => &[OffFem, KindAuto, Anime, Film],
     };
     msgs.iter().map(|m| m.text(lang)).collect()
+}
+
+/// Dedicated Audio Mode screen: opaque dark surface, centered framed cover art (or vector
+/// disc placeholder), title/subtitle/detail, without any subtitle labels.
+fn audio_mode(p: &mut Page, data: &UiData, measure: &mut Measure) {
+    let (w, h) = (p.width, p.height);
+    let fallback_title = data
+        .episode
+        .titulo
+        .as_deref()
+        .or(data.episode.serie.as_deref())
+        .unwrap_or("");
+    let (cover, title, subtitle, detail) = match &data.audio_mode {
+        Some(v) => (
+            v.cover.as_ref(),
+            v.title.as_str(),
+            v.subtitle.as_deref(),
+            v.detail.as_deref(),
+        ),
+        None => (None, fallback_title, Some(Msg::AudioOnly.text(p.lang)), None),
+    };
+    let art_side = p.v(460.0).min(h * 0.44).min(w * 0.56).max(p.f(140.0, 96.0));
+    let title_style = p
+        .style_min(64.0, FLOOR_PRIMARY, 380.0, white(1.0))
+        .opsz(72.0);
+    let sub_style = p.style_min(34.0, FLOOR_PRIMARY, 400.0, white(DIM)).italic();
+    let detail_style = p.style_min(24.0, FLOOR_TEXT, 420.0, white(FAINT));
+    let gap_after_art = p.f(44.0, 18.0);
+    let text_h = title_style.size * 1.15
+        + if subtitle.is_some() {
+            p.f(10.0, 4.0) + sub_style.size * 1.15
+        } else {
+            0.0
+        }
+        + if detail.is_some() {
+            p.f(10.0, 4.0) + detail_style.size * 1.2
+        } else {
+            0.0
+        };
+    let bar_reserve = p.v(210.0).max(p.f(120.0, 88.0));
+    let usable_h = (h - bar_reserve).max(art_side + text_h);
+    let block_h = art_side + gap_after_art + text_h;
+    let art_top = ((usable_h - block_h) / 2.0).max(p.f(56.0, 28.0));
+    let art_left = ((w - art_side) / 2.0).round();
+    let radius = p.f(14.0, 8.0);
+    let outer = p.rect(art_left, art_top, art_left + art_side, art_top + art_side);
+    let inner = p.rect(
+        art_left + 1.0,
+        art_top + 1.0,
+        art_left + art_side - 1.0,
+        art_top + art_side - 1.0,
+    );
+    p.shape(Shape::solid(outer, radius, white(0.14)));
+    p.shape(Shape::solid(inner, (radius - 1.0).max(0.0), rgba(16, 17, 23, 1.0)));
+    if let Some(pic) = cover {
+        p.picture(pic, inner, (radius - 1.0).max(0.0));
+    } else {
+        // Minimal concentric vector disc placeholder.
+        let cx = (art_left + art_side / 2.0).round() as i32;
+        let cy = (art_top + art_side / 2.0).round() as i32;
+        let d_outer = (art_side * 0.56).round() as u32;
+        let d_mid = (art_side * 0.22).round() as u32;
+        let d_hole = (art_side * 0.08).round() as u32;
+        p.shape(Shape::circle(cx, cy, d_outer, rgba(255, 255, 255, 0.12)));
+        p.shape(Shape::circle(
+            cx,
+            cy,
+            d_outer.saturating_sub(2),
+            rgba(22, 23, 30, 1.0),
+        ));
+        p.shape(Shape::circle(cx, cy, d_mid, rgba(245, 165, 36, 0.26)));
+        p.shape(Shape::circle(cx, cy, d_hole, rgba(16, 17, 23, 1.0)));
+    }
+    let room = (w - 2.0 * p.v(EDGE)).max(120.0 * p.density());
+    let mut y = art_top + art_side + gap_after_art;
+    let shown_title = fit(title, &title_style, room, measure);
+    let tw = measure(&title_style, &shown_title, 0.0);
+    let t_base = baseline_in(y, title_style.size * 1.15, title_style.size);
+    p.text(title_style, &shown_title, (w - tw) / 2.0, t_base, 0.0);
+    y += title_style.size * 1.15;
+    if let Some(sub) = subtitle {
+        y += p.f(10.0, 4.0);
+        let shown_sub = fit(sub, &sub_style, room, measure);
+        let sw = measure(&sub_style, &shown_sub, 0.0);
+        let s_base = baseline_in(y, sub_style.size * 1.15, sub_style.size);
+        p.text(sub_style, &shown_sub, (w - sw) / 2.0, s_base, 0.0);
+        y += sub_style.size * 1.15;
+    }
+    if let Some(det) = detail {
+        y += p.f(10.0, 4.0);
+        let shown_det = fit(det, &detail_style, room, measure);
+        let dw = measure(&detail_style, &shown_det, 0.0);
+        let d_base = baseline_in(y, detail_style.size * 1.2, detail_style.size);
+        p.text(detail_style, &shown_det, (w - dw) / 2.0, d_base, 0.0);
+    }
+}
+
+/// Clickable amber status pills below the top-right window controls (uniform 1 px border,
+/// tonal surface — no thick colored sidebars).
+fn status_chips(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
+    let style = p.style_min(22.0, FLOOR_TEXT, 500.0, rgba(245, 194, 96, 1.0));
+    let chip_h = p.f(38.0, FLOOR_TARGET).round();
+    let pad_x = p.f(16.0, 10.0);
+    let gap = p.f(12.0, 8.0);
+    let edge = p.v(EDGE);
+    let top = window_controls_bottom(p) + p.f(16.0, 10.0);
+    let radius = chip_h / 2.0;
+    let mut right = p.width - edge;
+    for chip in data.status_chips.iter().rev() {
+        let tw = measure(&style, &chip.label, 0.0);
+        let chip_w = (tw + 2.0 * pad_x).max(FLOOR_TARGET * p.density());
+        let left = right - chip_w;
+        if left < edge {
+            break;
+        }
+        let outer = p.rect(left, top, right, top + chip_h);
+        let inner = p.rect(
+            left + 1.0,
+            top + 1.0,
+            (right - 1.0).max(left + 1.0),
+            (top + chip_h - 1.0).max(top + 1.0),
+        );
+        let hov = super::panels::hovered(state, outer);
+        let border = if hov {
+            rgba(245, 165, 36, 0.85)
+        } else {
+            rgba(245, 165, 36, 0.50)
+        };
+        let fill = if hov {
+            rgba(32, 27, 18, 0.88)
+        } else {
+            rgba(18, 16, 12, 0.78)
+        };
+        p.shape(Shape::solid(outer, radius, border));
+        p.shape(Shape::solid(inner, (radius - 1.0).max(0.0), fill));
+        let base = baseline_in(top, chip_h, style.size);
+        p.text(style, &chip.label, left + pad_x, base, 0.0);
+        p.hits.push(HitRect {
+            rect: outer,
+            action: Action::Chip(chip.action),
+        });
+        right = left - gap;
+    }
 }
 
 /// The measuring screen over the first video on a new card (`telas/v2/variant-b`): the load
@@ -3185,7 +3624,10 @@ mod tests {
         let mut paused = data();
         paused.paused = true;
         let (items, _) = layout(&shown(), &paused, (2560, 1440), &mut fixed);
-        assert!(matches!(&items[0], DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440));
+        assert!(matches!(
+            items.iter().find(|i| !matches!(i, DrawItem::Layer(_))),
+            Some(DrawItem::Shape(s)) if s.rect.w == 2560 && s.rect.h == 1440
+        ));
         assert!(
             items
                 .iter()
@@ -3579,14 +4021,14 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
                 && (s.rect.y - full.2).abs() < 30)));
-        // A rule over every row: two in Picture, three in Motion, eleven in the third.
+        // A rule over every row: two in Picture, three in Motion, twelve in the third (incl. KeepOpen).
         let rules = items
             .iter()
             .filter(
                 |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
             )
             .count();
-        assert_eq!(rules, 2 + 3 + 11);
+        assert_eq!(rules, 2 + 3 + 12);
         answers(
             &hits,
             &[
@@ -3625,7 +4067,10 @@ mod tests {
             hit(&hits, 1280.0, 200.0).map(|h| h.action),
             Some(Action::ClosePanel)
         );
-        assert!(matches!(&items[0], DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440));
+        assert!(matches!(
+            items.iter().find(|i| !matches!(i, DrawItem::Layer(_))),
+            Some(DrawItem::Shape(s)) if s.rect.w == 2560 && s.rect.h == 1440
+        ));
         assert!(!t.iter().any(|r| r.0.contains("termina")));
     }
 
@@ -3969,10 +4414,10 @@ mod tests {
         assert!(hits.is_empty(), "{hits:?}");
         let t = texts(&items);
         assert_eq!(t.len(), 1, "{t:?}");
-        // "65" ends 36 px left of the gauge, its baseline at the 65 % tick (mockup 3).
+        // "65" ends 36 px left of the gauge, its baseline at the 65 / 150 % tick.
         let style = TextStyle::new(112.0, 360.0, 0);
         assert!((t[0].1 + fixed(&style, "65", 0.0) - 2423.0).abs() < 0.5);
-        assert_eq!(t[0].2, 660);
+        assert_eq!(t[0].2, 768);
         assert!(
             items
                 .iter()
@@ -4415,6 +4860,94 @@ mod tests {
         let (items, _) = layout(&notice_state, &data(), (400, 300), &mut fixed);
         for (text, x, _, _) in texts(&items) {
             assert!(x >= 0.0, "notice overflowed left edge: {text} at x={x}");
+        }
+    }
+
+    #[test]
+    fn volume_fraction_places_unity_at_two_thirds_with_detent_and_boost() {
+        assert!((volume_fraction_to_level(0.0) - 0.0).abs() < 1e-6);
+        assert!((volume_fraction_to_level(2.0 / 3.0) - 1.0).abs() < 1e-6);
+        // Inside ±2% detent around 100% snaps to unity.
+        assert!((volume_fraction_to_level(1.015 / 1.5) - 1.0).abs() < 1e-6);
+        assert!((volume_fraction_to_level(0.985 / 1.5) - 1.0).abs() < 1e-6);
+        // Boost up to 150%.
+        assert!((volume_fraction_to_level(1.0) - 1.5).abs() < 1e-6);
+        assert!((volume_fraction_to_level(1.4) - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn seek_chapter_detent_snaps_within_eight_scaled_pixels() {
+        let chapters = vec![
+            Chapter {
+                start: 0.0,
+                name: "Intro".into(),
+            },
+            Chapter {
+                start: 50.0,
+                name: "Opening".into(),
+            },
+        ];
+        // Chapter 50s of 100s on [100..1100] is at x=600. Within 8 px snaps.
+        assert_eq!(
+            snap_chapter_detent(594.0, 100.0, 1000.0, 100.0, &chapters, 1.0),
+            (50.0, Some(1))
+        );
+        // Outside 8 px at scale 1.0 does not snap.
+        let (s, idx) = snap_chapter_detent(588.0, 100.0, 1000.0, 100.0, &chapters, 1.0);
+        assert_eq!(idx, None);
+        assert!((s - 48.8).abs() < 1e-3);
+        // Inside 16 px at scale 2.0 snaps.
+        assert_eq!(
+            snap_chapter_detent(588.0, 100.0, 1000.0, 100.0, &chapters, 2.0),
+            (50.0, Some(1))
+        );
+    }
+
+    #[test]
+    fn audio_mode_omits_no_subtitle_text_and_help_fits_target_sizes() {
+        let (state, d, _) = crate::ui::Screen::Audio.fixture((1280, 720)).unwrap();
+        let (items, _) = layout(&state, &d, (1280, 720), &mut fixed);
+        let found: Vec<String> = texts(&items).into_iter().map(|(s, ..)| s).collect();
+        assert!(
+            !found.iter().any(|s| s.contains("Sem legenda")),
+            "audio mode must omit 'Sem legenda': {found:?}"
+        );
+
+        for size in [(2560, 1440), (1280, 720), (800, 600)] {
+            let (mut hs, hd, _) = crate::ui::Screen::Ajuda.fixture(size).unwrap();
+            let (items, _) = layout(&hs, &hd, size, &mut fixed);
+            assert!(
+                texts(&items)
+                    .iter()
+                    .any(|(s, ..)| s == Msg::HelpTitle.text(hd.lang)),
+                "help title missing at {size:?}"
+            );
+            if size == (800, 600) {
+                // Single-column compact layout scrolls to reveal later shortcut groups.
+                let (_, hits) = layout(&hs, &hd, size, &mut fixed);
+                let max = hits
+                    .iter()
+                    .find_map(|h| match h.action {
+                        Action::Scroll(m, _) => Some(f32::from(m)),
+                        _ => None,
+                    })
+                    .expect("expected scroll area at (800, 600)");
+                let mut found = false;
+                for frac in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                    hs.scroll = max * frac;
+                    let (scrolled, _) = layout(&hs, &hd, size, &mut fixed);
+                    if texts(&scrolled).iter().any(|(s, ..)| s == "Ctrl+Shift+S") {
+                        found = true;
+                        break;
+                    }
+                }
+                assert!(found, "help shortcuts missing across scroll range [0, {max}] at {size:?}");
+            } else {
+                assert!(
+                    texts(&items).iter().any(|(s, ..)| s == "Ctrl+Shift+S"),
+                    "help shortcuts missing at {size:?}"
+                );
+            }
         }
     }
 }

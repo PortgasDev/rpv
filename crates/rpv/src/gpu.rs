@@ -9,6 +9,33 @@ mod profile;
 #[path = "gpu_quality.rs"]
 mod quality;
 pub use quality::{SynthDraw, frame_to_yuv420_bytes};
+
+/// Live before/after comparison mode on the image-quality path.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AbMode {
+    #[default]
+    Off,
+    HoldOriginal,
+    Curtain(f32),
+}
+
+impl AbMode {
+    /// Split column in canvas pixels: pixels with `x < split_px` show the un-restored baseline.
+    pub fn split_px(self, canvas_width: u32) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::HoldOriginal => canvas_width,
+            Self::Curtain(frac) => {
+                if !frac.is_finite() {
+                    canvas_width / 2
+                } else {
+                    (frac.clamp(0.0, 1.0) * canvas_width as f32).round() as u32
+                }
+                .min(canvas_width)
+            }
+        }
+    }
+}
 #[path = "gpu_resources.rs"]
 mod resources;
 #[path = "gpu_subtitle.rs"]
@@ -156,6 +183,9 @@ pub struct Gpu {
     /// While the camera lock is on: the picture moved by this many source pixels, inside the
     /// scaler (subtitles and the OSD stay put).
     pub lock_shift: Option<[f32; 2]>,
+    ab_mode: AbMode,
+    osd_layers: osd::OsdLayers,
+    aspect_override: rpv::display_shape::AspectOverride,
     /// The last `draw_video` presented nothing: the screen already shows its picture.
     pub still: bool,
     /// The swapchain's images may not show the current picture (a new swapchain, an expose).
@@ -804,6 +834,9 @@ impl Gpu {
             overlay_dirty: true,
             hold_still: false,
             lock_shift: None,
+            ab_mode: AbMode::Off,
+            osd_layers: osd::OsdLayers::default(),
+            aspect_override: rpv::display_shape::AspectOverride::Auto,
             still: false,
             must_present: true,
             black_drawn: false,
@@ -882,6 +915,53 @@ impl Gpu {
     /// Whether the image graph is enabled for video rendering.
     pub fn image_quality_enabled(&self) -> bool {
         self.quality_enabled
+    }
+
+    pub fn ab_mode(&self) -> AbMode {
+        self.ab_mode
+    }
+
+    pub fn set_ab_mode(&mut self, mode: AbMode) {
+        let clamped = match mode {
+            AbMode::Curtain(f) if f.is_finite() => AbMode::Curtain(f.clamp(0.0, 1.0)),
+            AbMode::Curtain(_) => AbMode::Curtain(0.5),
+            other => other,
+        };
+        if self.ab_mode != clamped {
+            self.ab_mode = clamped;
+            if let Some(q) = self.quality.as_mut() {
+                q.encoded_id = None;
+            }
+            self.must_present = true;
+        }
+    }
+
+    pub fn set_osd_layers(&mut self, layers: osd::OsdLayers) {
+        if self.osd_layers != layers {
+            self.osd_layers = layers;
+            if !self.interface_after_encode()
+                && let Some(q) = self.quality.as_mut()
+            {
+                q.saved_overlay = None;
+            }
+            self.must_present = true;
+        }
+    }
+
+    pub fn aspect_override(&self) -> rpv::display_shape::AspectOverride {
+        self.aspect_override
+    }
+
+    pub fn set_aspect_override(&mut self, aspect: rpv::display_shape::AspectOverride) {
+        if self.aspect_override != aspect {
+            self.aspect_override = aspect;
+            self.quality_options.aspect = aspect;
+            if let Some(q) = self.quality.as_mut() {
+                q.encoded_id = None;
+                q.saved_overlay = None;
+            }
+            self.must_present = true;
+        }
     }
 
     /// Whether this device can toggle the float image graph on in-place without recreating Vulkan.

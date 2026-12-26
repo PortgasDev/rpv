@@ -229,6 +229,7 @@ struct Still {
     color: ColorInfo,
     metadata: VideoMetadata,
     planes: Vec<(usize, Vec<u8>)>,
+    has_cover: bool,
 }
 impl Still {
     /// Longest side of a decoded cover; larger pictures are scaled down once.
@@ -262,6 +263,7 @@ impl Still {
                         .into_iter()
                         .map(|p| (p.stride, p.data))
                         .collect(),
+                    has_cover: true,
                 }
             }
             failed => {
@@ -291,7 +293,85 @@ impl Still {
                 .into_iter()
                 .map(|value| (width as usize, vec![value; size]))
                 .collect(),
+            has_cover: false,
         }
+    }
+    fn cover_picture(&self, max_side: u32) -> Option<crate::ui::draw::Picture> {
+        if !self.has_cover || self.width == 0 || self.height == 0 || max_side == 0 {
+            return None;
+        }
+        let scale = (max_side as f64 / self.width.max(self.height) as f64).min(1.0);
+        let out_w = ((self.width as f64 * scale).round() as u32).max(1);
+        let out_h = ((self.height as f64 * scale).round() as u32).max(1);
+        let (kr, kb) = match self.color.matrix {
+            1 => (0.2126f32, 0.0722f32),
+            9 | 10 => (0.2627f32, 0.0593f32),
+            _ => (0.299f32, 0.114f32),
+        };
+        let kg = 1.0 - kr - kb;
+        let sample_yuv = |sx: usize, sy: usize| -> Option<(f32, f32, f32)> {
+            match self.format {
+                PixelFormat::Yuv444p => {
+                    let (y_s, y_p) = self.planes.first()?;
+                    let (u_s, u_p) = self.planes.get(1)?;
+                    let (v_s, v_p) = self.planes.get(2)?;
+                    let y = *y_p.get(sy * *y_s + sx)? as f32;
+                    let u = *u_p.get(sy * *u_s + sx)? as f32;
+                    let v = *v_p.get(sy * *v_s + sx)? as f32;
+                    Some((y, u, v))
+                }
+                PixelFormat::Yuv420p => {
+                    let (y_s, y_p) = self.planes.first()?;
+                    let (u_s, u_p) = self.planes.get(1)?;
+                    let (v_s, v_p) = self.planes.get(2)?;
+                    let y = *y_p.get(sy * *y_s + sx)? as f32;
+                    let u = *u_p.get((sy / 2) * *u_s + sx / 2)? as f32;
+                    let v = *v_p.get((sy / 2) * *v_s + sx / 2)? as f32;
+                    Some((y, u, v))
+                }
+                PixelFormat::Yuv422p => {
+                    let (y_s, y_p) = self.planes.first()?;
+                    let (u_s, u_p) = self.planes.get(1)?;
+                    let (v_s, v_p) = self.planes.get(2)?;
+                    let y = *y_p.get(sy * *y_s + sx)? as f32;
+                    let u = *u_p.get(sy * *u_s + sx / 2)? as f32;
+                    let v = *v_p.get(sy * *v_s + sx / 2)? as f32;
+                    Some((y, u, v))
+                }
+                PixelFormat::Nv12 => {
+                    let (y_s, y_p) = self.planes.first()?;
+                    let (uv_s, uv_p) = self.planes.get(1)?;
+                    let y = *y_p.get(sy * *y_s + sx)? as f32;
+                    let uv_at = (sy / 2) * *uv_s + (sx / 2) * 2;
+                    let u = *uv_p.get(uv_at)? as f32;
+                    let v = *uv_p.get(uv_at + 1)? as f32;
+                    Some((y, u, v))
+                }
+                _ => None,
+            }
+        };
+        let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
+        for oy in 0..out_h {
+            let sy = (((oy as f64 + 0.5) * self.height as f64 / out_h as f64) as usize)
+                .min(self.height as usize - 1);
+            for ox in 0..out_w {
+                let sx = (((ox as f64 + 0.5) * self.width as f64 / out_w as f64) as usize)
+                    .min(self.width as usize - 1);
+                let (y, u, v) = sample_yuv(sx, sy)?;
+                let (yn, cb, cr) = if self.color.full_range {
+                    (y / 255.0, (u - 128.0) / 255.0, (v - 128.0) / 255.0)
+                } else {
+                    ((y - 16.0) / 219.0, (u - 128.0) / 224.0, (v - 128.0) / 224.0)
+                };
+                let r = yn + 2.0 * (1.0 - kr) * cr;
+                let b = yn + 2.0 * (1.0 - kb) * cb;
+                let g = yn - (2.0 * kb * (1.0 - kb) / kg) * cb - (2.0 * kr * (1.0 - kr) / kg) * cr;
+                rgb.push((r.clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgb.push((g.clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgb.push((b.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+        crate::ui::draw::Picture::from_rgb(out_w, out_h, &rgb)
     }
     fn frame(&self) -> VideoFrame {
         VideoFrame::new(VideoFrameParts {
@@ -556,6 +636,9 @@ impl Decoder {
     /// Starts `cadence-dedup` on the software decoder, before the first picture.
     pub fn set_cadence(&mut self, state: Arc<std::sync::atomic::AtomicU8>, step: f64) {
         self.cadence = Some(crate::cadence::Dedup::new(state, step, self.time_base));
+    }
+    pub(super) fn cover_picture(&self) -> Option<crate::ui::draw::Picture> {
+        self.still.as_ref()?.cover_picture(480)
     }
     pub fn has_device(&self) -> bool {
         self.device.is_some()

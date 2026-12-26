@@ -1,6 +1,54 @@
 //! Where the picture goes on screen: the stored pixels drawn at the shape the container
 //! declares (non-square pixels), or square when it declares none.
 
+/// User-selected aspect ratio override cycled with `A`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AspectOverride {
+    #[default]
+    Auto,
+    R16x9,
+    R4x3,
+    R21x9,
+    R16x10,
+}
+
+impl AspectOverride {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::R16x9,
+            Self::R16x9 => Self::R4x3,
+            Self::R4x3 => Self::R21x9,
+            Self::R21x9 => Self::R16x10,
+            Self::R16x10 => Self::Auto,
+        }
+    }
+
+    pub fn ratio(self) -> Option<[u32; 2]> {
+        match self {
+            Self::Auto => None,
+            Self::R16x9 => Some([16, 9]),
+            Self::R4x3 => Some([4, 3]),
+            Self::R21x9 => Some([21, 9]),
+            Self::R16x10 => Some([16, 10]),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::R16x9 => "16:9",
+            Self::R4x3 => "4:3",
+            Self::R21x9 => "21:9",
+            Self::R16x10 => "16:10",
+        }
+    }
+
+    /// Resolves the effective display shape, giving preference to an explicit user override.
+    pub fn resolve(self, declared: Option<[u32; 2]>) -> Option<[u32; 2]> {
+        self.ratio().or(declared)
+    }
+}
+
 /// The width:height the picture is drawn at: the declared shape, or the visible pixel size
 /// when none is declared or the declared one has the pixels' own ratio (so square-pixel
 /// files keep today's arithmetic exactly).
@@ -151,6 +199,16 @@ mod tests {
             rect_rotated([2560, 1440], [1920, 1080], None, 180),
             rect([2560, 1440], [1920, 1080], None)
         );
+    }
+
+    #[test]
+    fn aspect_override_cycles_and_overrides_declared_shape() {
+        let mut a = AspectOverride::Auto;
+        assert_eq!(a.resolve(Some([4, 3])), Some([4, 3]));
+        a = a.next();
+        assert_eq!(a, AspectOverride::R16x9);
+        assert_eq!(a.resolve(Some([4, 3])), Some([16, 9]));
+        assert_eq!(a.next().next().next().next(), AspectOverride::Auto);
     }
 
     fn gcd(a: u32, b: u32) -> u32 {

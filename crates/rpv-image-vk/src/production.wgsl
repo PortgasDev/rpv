@@ -1855,6 +1855,10 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    }
    case 4u:{
     var result=output_rgb(at);
+    if dispatch.pad!=0u&&at.x<dispatch.pad-1u {
+     let base_rgb=textureLoad(plane_y,vec2<i32>(at),0).rgb;parameter_base=256u;
+     result=clamp(color_encode_rgb_precomputed(base_rgb,bitcast<f32>(params[313u]),bitcast<f32>(params[314u])),vec3<f32>(0.0),vec3<f32>(1.0));
+    }
     let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,dispatch.dither_lo,dispatch.dither_hi));}
     result=clamp(floor(clamp(result,vec3(0.0),vec3(1.0))*levels+noise+0.5),vec3(0.0),vec3(levels))/levels;
     textureStore(destination,vec2<i32>(destination_at),vec4<f32>(result,1.0));

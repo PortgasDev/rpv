@@ -82,7 +82,7 @@ fn inks_of(state: &UiState, data: &UiData, size: (u32, u32), fonts: &mut Fonts) 
                 right: (x + size as i32) as f32,
                 bottom: (y + size as i32) as f32,
             }),
-            DrawItem::Shape(_) | DrawItem::Picture { .. } => None,
+            DrawItem::Layer(_) | DrawItem::Shape(_) | DrawItem::Picture { .. } => None,
         })
         .collect()
 }

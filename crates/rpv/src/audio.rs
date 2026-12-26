@@ -14,6 +14,25 @@ use std::{
 
 /// Hard cap on queued audio duration so a stalled or slow consumer cannot exhaust RAM.
 const MAX_QUEUED_SECONDS: usize = 8;
+/// Maximum software volume multiplier (150%). Boost above 1.0 uses [`soft_limit`].
+pub const MAX_VOLUME: f32 = 1.5;
+
+/// Smooth knee soft limiter applied only when gain > 1.0 (bit-exact passthrough <= 1.0).
+pub fn soft_limit(sample: f32) -> f32 {
+    let abs = sample.abs();
+    if abs <= 0.85 {
+        sample
+    } else {
+        let compressed = 0.85 + 0.145 * (1.0 - (-(abs - 0.85) / 0.145).exp());
+        compressed.copysign(sample)
+    }
+}
+
+#[inline]
+fn apply_gain(sample: f32, gain: f32) -> f32 {
+    let out = sample * gain;
+    if gain > 1.0 { soft_limit(out) } else { out }
+}
 
 struct State {
     samples: VecDeque<f32>,
@@ -1367,13 +1386,25 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 let eff_vol = s.gain;
                 let (first, second) = s.samples.as_slices();
                 let first_take = first.len().min(run_samples);
-                for (out, &value) in dst[..first_take].iter_mut().zip(&first[..first_take]) {
-                    *out = T::from_sample(value * eff_vol);
-                }
-                if first_take < run_samples {
-                    let rem = run_samples - first_take;
-                    for (out, &value) in dst[first_take..].iter_mut().zip(&second[..rem]) {
+                if eff_vol > 1.0 {
+                    for (out, &value) in dst[..first_take].iter_mut().zip(&first[..first_take]) {
+                        *out = T::from_sample(soft_limit(value * eff_vol));
+                    }
+                    if first_take < run_samples {
+                        let rem = run_samples - first_take;
+                        for (out, &value) in dst[first_take..].iter_mut().zip(&second[..rem]) {
+                            *out = T::from_sample(soft_limit(value * eff_vol));
+                        }
+                    }
+                } else {
+                    for (out, &value) in dst[..first_take].iter_mut().zip(&first[..first_take]) {
                         *out = T::from_sample(value * eff_vol);
+                    }
+                    if first_take < run_samples {
+                        let rem = run_samples - first_take;
+                        for (out, &value) in dst[first_take..].iter_mut().zip(&second[..rem]) {
+                            *out = T::from_sample(value * eff_vol);
+                        }
                     }
                 }
                 s.samples.drain(..run_samples);
@@ -1405,7 +1436,7 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
             } else {
                 0.0
             };
-            *out = T::from_sample(value * gain);
+            *out = T::from_sample(apply_gain(value, gain));
         }
         if ready {
             let block = s.blocks.front_mut().unwrap();
@@ -1475,7 +1506,7 @@ fn fade_out<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 .and_then(|i| s.samples.get(i + c))
                 .copied()
                 .unwrap_or(0.0);
-            *out = T::from_sample(value * s.gain * gain);
+            *out = T::from_sample(apply_gain(value, s.gain * gain));
         }
     }
 }
@@ -1608,9 +1639,21 @@ mod tests {
         assert!((volume - 0.65).abs() < 1e-6 && muted);
         a.set_volume(1.7);
         a.mute();
-        assert_eq!(a.level(), (1.0, false));
+        assert_eq!(a.level(), (MAX_VOLUME, false));
         a.set_volume(f32::NAN);
-        assert_eq!(a.level().0, 1.0);
+        assert_eq!(a.level().0, MAX_VOLUME);
+    }
+
+    #[test]
+    fn soft_limiter_is_exact_up_to_unity_and_caps_boost() {
+        assert_eq!(apply_gain(0.95, 1.0), 0.95);
+        assert_eq!(apply_gain(-0.98, 0.8), -0.98 * 0.8);
+        assert_eq!(soft_limit(0.5), 0.5);
+        assert_eq!(soft_limit(-0.85), -0.85);
+        let pos = apply_gain(1.0, 1.5);
+        let neg = apply_gain(-1.0, 1.5);
+        assert!(pos > 0.85 && pos < 1.0, "expected soft ceiling, got {pos}");
+        assert!((pos + neg).abs() < 1e-6);
     }
     #[test]
     fn device_clock_counts_samples_and_subtracts_latency() {
@@ -2660,7 +2703,7 @@ impl AudioControl {
     }
     pub fn volume(&mut self, delta: f32) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.volume = (s.volume + delta).clamp(0.0, 1.0);
+        s.volume = (s.volume + delta).clamp(0.0, MAX_VOLUME);
     }
     pub fn mute(&mut self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2669,7 +2712,7 @@ impl AudioControl {
     pub fn set_volume(&mut self, level: f32) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if level.is_finite() {
-            s.volume = level.clamp(0.0, 1.0);
+            s.volume = level.clamp(0.0, MAX_VOLUME);
         }
     }
     pub fn level(&self) -> (f32, bool) {

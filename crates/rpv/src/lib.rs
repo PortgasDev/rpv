@@ -27,6 +27,7 @@ mod playback_audio;
 mod playback_source;
 pub mod rich_subtitle;
 pub mod selection;
+pub mod session;
 pub mod settings;
 pub mod stats;
 pub mod sub_style;

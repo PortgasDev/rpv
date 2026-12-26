@@ -21,6 +21,7 @@ pub struct Options {
     pub neural: crate::neural::NeuralKey,
     pub grain: bool,
     pub chroma_guided: bool,
+    pub aspect: crate::display_shape::AspectOverride,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -35,6 +36,7 @@ impl Default for Options {
             neural: Default::default(),
             grain: false,
             chroma_guided: false,
+            aspect: crate::display_shape::AspectOverride::Auto,
         }
     }
 }
@@ -344,7 +346,8 @@ pub fn request_with(
     };
     // A declared shape scales the two axes by different ratios; the plan and its scaler
     // take each axis on its own (weights, polar centres, edge and network triggers).
-    let [x, y, w, h] = crate::display_shape::rect(canvas, visible, metadata.display_shape);
+    let shape = options.aspect.resolve(metadata.display_shape);
+    let [x, y, w, h] = crate::display_shape::rect(canvas, visible, shape);
     let output = [w as u32, h as u32];
     let origin = [x as u32, y as u32];
     let full_hd = u64::from(source.extent[0]) * u64::from(source.extent[1]) <= 1920 * 1088;

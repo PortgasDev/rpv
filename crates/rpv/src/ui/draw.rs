@@ -20,6 +20,12 @@ const KIND_SHAPE: u32 = 2;
 const KIND_GLYPH: u32 = 3;
 const KIND_PICTURE: u32 = 4;
 
+/// Animation layer encoded in bits 24..=25 of OSD item word 7 (`osd.wgsl`).
+pub const LAYER_STATIC: u32 = 0;
+pub const LAYER_HUD: u32 = 1;
+pub const LAYER_PANEL: u32 = 2;
+pub const LAYER_NOTICE: u32 = 3;
+
 /// `Shape::flags` bit: smooth cubic gradient falloff (used for HUD vignettes).
 pub const SHAPE_SMOOTH_CURVE: u32 = 1 << 17;
 
@@ -541,7 +547,8 @@ enum Source {
 pub struct Canvas {
     pub width: u32,
     pub height: u32,
-    items: Vec<Item>,
+    layer: u32,
+    items: Vec<(u32, Item)>,
     glyphs: Vec<u8>,
     glyph_shelf: (u32, u32, u32),
     #[allow(clippy::type_complexity)]
@@ -557,6 +564,7 @@ impl Canvas {
         Self {
             width,
             height,
+            layer: LAYER_STATIC,
             items: Vec::new(),
             glyphs: Vec::new(),
             glyph_shelf: (0, 0, 0),
@@ -567,9 +575,12 @@ impl Canvas {
             picture_shelf: (0, 0, 0),
         }
     }
+    pub fn set_layer(&mut self, layer: u32) {
+        self.layer = layer & 3;
+    }
     pub fn shape(&mut self, shape: Shape) {
         if shape.rect.w > 0 && shape.rect.h > 0 {
-            self.items.push(Item::Shape(shape));
+            self.items.push((self.layer, Item::Shape(shape)));
         }
     }
     /// Sets `text` with its pen at `x` and its baseline at `baseline`; returns the advance.
@@ -641,19 +652,22 @@ impl Canvas {
                     (sx, sy)
                 }
             };
-            self.items.push(Item::Glyph {
-                source: Source::Glyphs,
-                words: [
-                    (q.x + x) as u32,
-                    (q.y + baseline) as u32,
-                    q.width,
-                    q.height,
-                    sx,
-                    sy,
-                    style.color,
-                    KIND_GLYPH | (u32::from(shadow) << 8),
-                ],
-            });
+            self.items.push((
+                self.layer,
+                Item::Glyph {
+                    source: Source::Glyphs,
+                    words: [
+                        (q.x + x) as u32,
+                        (q.y + baseline) as u32,
+                        q.width,
+                        q.height,
+                        sx,
+                        sy,
+                        style.color,
+                        KIND_GLYPH | (u32::from(shadow) << 8),
+                    ],
+                },
+            ));
         }
         Ok(layout.advance)
     }
@@ -757,19 +771,22 @@ impl Canvas {
             self.icons[to..to + mask.w as usize]
                 .copy_from_slice(&mask.data[from..from + mask.w as usize]);
         }
-        self.items.push(Item::Glyph {
-            source: Source::Icons,
-            words: [
-                x as u32,
-                y as u32,
-                mask.w,
-                mask.h,
-                sx,
-                sy,
-                color,
-                KIND_GLYPH | (u32::from(shadow) << 8),
-            ],
-        });
+        self.items.push((
+            self.layer,
+            Item::Glyph {
+                source: Source::Icons,
+                words: [
+                    x as u32,
+                    y as u32,
+                    mask.w,
+                    mask.h,
+                    sx,
+                    sy,
+                    color,
+                    KIND_GLYPH | (u32::from(shadow) << 8),
+                ],
+            },
+        ));
         self.shelf = (sx + mask.w, sy, row.max(mask.h));
         Ok(())
     }
@@ -795,19 +812,22 @@ impl Canvas {
             self.pictures[to..to + w as usize].copy_from_slice(line);
         }
         let radius = radius.round().clamp(0.0, 255.0) as u32;
-        self.items.push(Item::Glyph {
-            source: Source::Pictures,
-            words: [
-                rect.x as u32,
-                rect.y as u32,
-                w,
-                h,
-                sx,
-                sy,
-                white(1.0),
-                KIND_PICTURE | (radius << 8),
-            ],
-        });
+        self.items.push((
+            self.layer,
+            Item::Glyph {
+                source: Source::Pictures,
+                words: [
+                    rect.x as u32,
+                    rect.y as u32,
+                    w,
+                    h,
+                    sx,
+                    sy,
+                    white(1.0),
+                    KIND_PICTURE | (radius << 8),
+                ],
+            },
+        ));
         self.picture_shelf = (sx + w, sy, row.max(h));
         Ok(())
     }
@@ -817,7 +837,7 @@ impl Canvas {
         let mut sources: Vec<Source> = self
             .items
             .iter()
-            .filter_map(|i| match i {
+            .filter_map(|(_, i)| match i {
                 Item::Glyph { source, .. } => Some(*source),
                 Item::Shape(_) => None,
             })
@@ -845,9 +865,14 @@ impl Canvas {
         let mut words =
             Vec::with_capacity(2 + 8 * self.items.len() + strips as usize * strip_words);
         words.extend([ATLAS_WIDTH, self.items.len() as u32]);
-        for item in &self.items {
+        for (layer, item) in &self.items {
+            let layer_bits = (layer & 3) << 24;
             match item {
-                Item::Shape(shape) => words.extend(shape.words()),
+                Item::Shape(shape) => {
+                    let mut w = shape.words();
+                    w[7] = (w[7] & !(3 << 24)) | layer_bits;
+                    words.extend(w);
+                }
                 Item::Glyph { source, words: w } => {
                     let offset = offsets.iter().find(|(s, _)| s == source).unwrap().1;
                     let mut w = *w;
@@ -855,6 +880,7 @@ impl Canvas {
                         Source::Pictures => offset + w[5] * 4,
                         Source::Glyphs | Source::Icons => offset + w[5],
                     };
+                    w[7] = (w[7] & !(3 << 24)) | layer_bits;
                     words.extend(w);
                 }
             }
@@ -886,6 +912,7 @@ pub fn paint(
     let mut canvas = Canvas::new(width, height);
     for item in items {
         match item {
+            DrawItem::Layer(layer) => canvas.set_layer(*layer),
             DrawItem::Shape(shape) => canvas.shape(*shape),
             DrawItem::Text {
                 style,
@@ -1137,7 +1164,7 @@ mod tests {
         let cells: Vec<Shape> = canvas
             .items
             .iter()
-            .map(|i| match i {
+            .map(|(_, i)| match i {
                 Item::Shape(s) => *s,
                 Item::Glyph { .. } => unreachable!(),
             })
@@ -1227,7 +1254,7 @@ mod tests {
         canvas
             .items
             .iter()
-            .filter(|i| matches!(i, Item::Glyph { .. }))
+            .filter(|(_, i)| matches!(i, Item::Glyph { .. }))
             .count()
     }
 

@@ -28,8 +28,8 @@ pub(super) struct OsdGpu {
     pool: vk::DescriptorPool,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    format: vk::Format,
-    linear: bool,
+    pub(super) format: vk::Format,
+    pub(super) linear: bool,
     pipeline: vk::Pipeline,
     /// Pipelines for the other `(format, linear)` canvas combinations, kept so a switch never compiles.
     spare: Vec<((vk::Format, bool), vk::Pipeline)>,
@@ -49,6 +49,9 @@ pub struct Uploads {
     pub total: std::time::Duration,
     pub max: std::time::Duration,
 }
+
+/// Per-layer GPU opacity and vertical offset animated without repacking the OSD buffer.
+pub use rpv::session::OsdLayers;
 
 /// Item kinds of `osd.wgsl`: subtitle glyphs and solid quads, then interface shapes, glyphs
 /// and pictures.
@@ -222,7 +225,7 @@ impl OsdGpu {
             let layouts = [descriptor_layout];
             let ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                .size(24)];
+                .size(48)];
             let layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
@@ -538,7 +541,7 @@ impl Gpu {
             || overlay
                 .is_some_and(|words| !self.interface_after_encode() || has_subtitle_items(words))
     }
-    fn osd_params(&self, kinds: u32) -> [f32; 6] {
+    fn osd_params(&self, kinds: u32) -> [f32; 12] {
         let e = self.sc.extent;
         let video_height =
             if let Some(q) = self.quality.as_ref().filter(|_| self.uses_linear_overlay()) {
@@ -546,11 +549,13 @@ impl Gpu {
         } else {
             self.video.as_ref().map_or(e.height as f32, |v| {
                 // The picture's shown height, in today's float arithmetic for square pixels.
-                let [w, h] = rpv::display_shape::shape([v.width, v.height], v.shape);
+                let shape = self.aspect_override.resolve(v.shape);
+                let [w, h] = rpv::display_shape::shape([v.width, v.height], shape);
                 h as f32 * (e.width as f32 / w as f32).min(e.height as f32 / h as f32)
             })
         };
         let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);
+        let l = self.osd_layers;
         [
             e.width as f32,
             e.height as f32,
@@ -558,6 +563,12 @@ impl Gpu {
             radius + 1.0,
             f32::from_bits(u32::from(self.quality_options.target.primaries)),
             f32::from_bits(kinds),
+            l.hud_alpha,
+            l.hud_dy,
+            l.panel_alpha,
+            l.panel_dy,
+            l.notice_alpha,
+            l.notice_dy,
         ]
     }
     pub(super) fn draw_black_osd(&self, cb: vk::CommandBuffer) {
@@ -622,7 +633,7 @@ impl Gpu {
                 osd.layout,
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
-                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 48),
             );
             self.device.cmd_draw(cb, 6, osd.count, 0, 0);
         }
@@ -707,7 +718,7 @@ impl Gpu {
                 osd.layout,
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
-                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 48),
             );
             self.device.cmd_draw(cb, 6, osd.count, 0, 0);
             self.device.cmd_end_rendering(cb);
@@ -731,6 +742,22 @@ impl Gpu {
         image: vk::Image,
         view: vk::ImageView,
         visible: bool,
+    ) -> Res<()> {
+        let kinds = if self.interface_after_encode() {
+            SUBTITLE_KINDS
+        } else {
+            ALL_KINDS
+        };
+        self.draw_osd_kinds(cb, image, view, visible, kinds)
+    }
+
+    pub(super) fn draw_osd_kinds(
+        &self,
+        cb: vk::CommandBuffer,
+        image: vk::Image,
+        view: vk::ImageView,
+        visible: bool,
+        kinds: u32,
     ) -> Res<()> {
         let e = self.sc.extent;
         unsafe {
@@ -810,17 +837,13 @@ impl Gpu {
                         &[osd.sets[self.frame]],
                         &[],
                     );
-                    let params = self.osd_params(if self.interface_after_encode() {
-                        SUBTITLE_KINDS
-                    } else {
-                        ALL_KINDS
-                    });
+                    let params = self.osd_params(kinds);
                     self.device.cmd_push_constants(
                         cb,
                         osd.layout,
                         vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                         0,
-                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 48),
                     );
                     self.device.cmd_draw(cb, 6, osd.count, 0, 0);
                 }

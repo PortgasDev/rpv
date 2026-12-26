@@ -182,6 +182,7 @@ fn faded(color: u32, alpha: f32) -> u32 {
 /// `item` moved down by `dy` pixels, its ink times `alpha`.
 pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
     match item {
+        DrawItem::Layer(_) => item,
         DrawItem::Shape(mut s) => {
             s.rect.y += dy;
             s.color_a = faded(s.color_a, alpha);
@@ -440,6 +441,7 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
         Msg::Playback,
         &[
             Block::Op(Key::AutoplayNext, Msg::Autoplay),
+            Block::Op(Key::KeepOpen, Msg::KeepOpen),
             Block::Op(Key::Resume, Msg::Resume),
             Block::Op(Key::ClickPause, Msg::ClickPause),
             Block::Op(Key::AutoUpdate, Msg::AutoUpdate),
@@ -1345,4 +1347,140 @@ pub(super) fn tracks_one(
         y += height + gap;
     }
     rows.show(p, state.scroll, left - dot_x, right);
+}
+
+// ------------------------------------------------------------------------------ help modal
+
+/// Keyboard shortcuts help modal (`?` / `F1`), driven by [`super::shortcuts::SHORTCUTS`].
+/// Uses tonal surfaces and uniform 1 px borders (no thick colored sidebars).
+pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
+    use super::shortcuts::{Group, SHORTCUTS};
+    let (w, _h, u, d) = (p.width, p.height, p.v(1.0), p.density());
+    let edge = p.v(EDGE);
+    let top_min = p.header + p.f(32.0, 14.0);
+    let bottom_max = p.bar_top() - p.f(28.0, 14.0);
+    let one = one_column(p);
+    let panel_w = if one {
+        (w - 2.0 * edge).max(200.0 * d)
+    } else {
+        (w - 2.0 * edge).min(1760.0 * u).max(600.0 * d)
+    };
+    let panel_x = ((w - panel_w) / 2.0).round();
+    let pad_x = p.f(44.0, 20.0);
+    let pad_y = p.f(36.0, 18.0);
+    let title_style = p
+        .style_min(52.0, FLOOR_PRIMARY, 360.0, white(1.0))
+        .opsz(72.0);
+    let head_style = p.style_min(30.0, FLOOR_PRIMARY, 420.0, white(DIM)).italic();
+    let key_style = p.style_min(22.0, 14.0, 500.0, white(0.95));
+    let label_style = p.style_min(24.0, 14.0, 400.0, white(SOFT));
+    let col_gap = p.f(72.0, 28.0);
+    let inner_w = (panel_w - 2.0 * pad_x).max(160.0 * d);
+    let col_w = if one {
+        inner_w
+    } else {
+        ((inner_w - col_gap) / 2.0).max(160.0 * d)
+    };
+    let row_h = p.f(46.0, 28.0);
+    let head_h = p.f(44.0, 26.0);
+    let group_gap = p.f(26.0, 14.0);
+    let col_groups: Vec<Vec<Group>> = if one {
+        vec![Group::ALL.to_vec()]
+    } else {
+        vec![
+            vec![Group::Playback, Group::Navigation, Group::AudioSubtitles],
+            vec![Group::ImageCapture, Group::WindowPanels],
+        ]
+    };
+    let col_height = |groups: &[Group]| -> f32 {
+        let mut ch = 0.0;
+        for (gi, &g) in groups.iter().enumerate() {
+            if gi > 0 {
+                ch += group_gap;
+            }
+            let count = SHORTCUTS.iter().filter(|s| s.group == g).count();
+            ch += head_h + count as f32 * row_h;
+        }
+        ch
+    };
+    let content_h = col_groups
+        .iter()
+        .map(|gs| col_height(gs))
+        .fold(0.0f32, f32::max);
+    let title_h = title_style.size * 1.15;
+    let title_gap = p.f(26.0, 14.0);
+    let desired_h = pad_y * 2.0 + title_h + title_gap + content_h;
+    let max_h = (bottom_max - top_min).max(140.0 * d);
+    let panel_h = desired_h.min(max_h);
+    let panel_y = (top_min + (max_h - panel_h) / 2.0).round();
+    let radius = p.f(18.0, 10.0);
+
+    let outer = p.rect(panel_x, panel_y, panel_x + panel_w, panel_y + panel_h);
+    let inner = p.rect(
+        panel_x + 1.0,
+        panel_y + 1.0,
+        panel_x + panel_w - 1.0,
+        panel_y + panel_h - 1.0,
+    );
+    p.shape(Shape::solid(outer, radius, white(0.14)));
+    p.shape(Shape::solid(
+        inner,
+        (radius - 1.0).max(0.0),
+        rgba(14, 15, 20, 0.92),
+    ));
+    p.hits.push(HitRect {
+        rect: outer,
+        action: Action::Inside,
+    });
+
+    let title_x = panel_x + pad_x;
+    let title_base = baseline_in(panel_y + pad_y, title_h, title_style.size);
+    p.text(title_style, Msg::HelpTitle.text(p.lang), title_x, title_base, 0.0);
+
+    let list_top = panel_y + pad_y + title_h + title_gap;
+    let list_bottom = panel_y + panel_h - pad_y;
+    let mut rows = Rows::new_scrolled(p, list_top, list_bottom, state.scroll);
+    let key_pad_x = p.f(12.0, 6.0);
+    let key_h = p.f(32.0, 22.0);
+    let key_r = p.f(7.0, 4.0);
+    for (ci, groups) in col_groups.iter().enumerate() {
+        let cx = panel_x + pad_x + ci as f32 * (col_w + col_gap);
+        let mut y = list_top;
+        for (gi, &group) in groups.iter().enumerate() {
+            if gi > 0 {
+                y += group_gap;
+            }
+            let hbase = baseline_in(y, head_h, head_style.size);
+            p.text(head_style, group.label(p.lang), cx, hbase, 0.0);
+            p.fill(cx, y + head_h - p.f(6.0, 3.0), cx + col_w, y + head_h - p.f(6.0, 3.0) + d, white(0.14));
+            rows.end(p, y, hbase, y + head_h);
+            y += head_h;
+            for sc in SHORTCUTS.iter().filter(|s| s.group == group) {
+                let rbase = baseline_in(y, row_h, label_style.size);
+                let kw = measure(&key_style, sc.keys, 0.0);
+                let cap_w = (kw + 2.0 * key_pad_x).min(col_w * 0.48);
+                let cap_top = y + (row_h - key_h) / 2.0;
+                let cap_outer = p.rect(cx, cap_top, cx + cap_w, cap_top + key_h);
+                let cap_inner = p.rect(
+                    cx + 1.0,
+                    cap_top + 1.0,
+                    (cx + cap_w - 1.0).max(cx + 1.0),
+                    (cap_top + key_h - 1.0).max(cap_top + 1.0),
+                );
+                p.shape(Shape::solid(cap_outer, key_r, white(0.18)));
+                p.shape(Shape::solid(cap_inner, (key_r - 1.0).max(0.0), rgba(24, 26, 34, 0.88)));
+                let kbase = baseline_in(cap_top, key_h, key_style.size);
+                let ktext = fit(sc.keys, &key_style, (cap_w - 2.0 * key_pad_x).max(0.0), measure);
+                p.text(key_style, &ktext, cx + key_pad_x, kbase, 0.0);
+
+                let lx = cx + cap_w + p.f(18.0, 10.0);
+                let lroom = (cx + col_w - lx).max(0.0);
+                let ltext = fit(sc.label.text(p.lang), &label_style, lroom, measure);
+                p.text(label_style, &ltext, lx, rbase, 0.0);
+                rows.end(p, y, rbase.max(kbase), y + row_h);
+                y += row_h;
+            }
+        }
+    }
+    rows.show(p, state.scroll, panel_x + pad_x, panel_x + panel_w - pad_x);
 }

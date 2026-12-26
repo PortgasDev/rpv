@@ -167,7 +167,7 @@ pub struct UiData {
     pub chapters: Vec<Chapter>,
     /// Active tracks, as "Português · Português".
     pub tracks: String,
-    /// 0 to 100.
+    /// 0 to 150 (100 is unity gain; 101..=150 uses soft-limited boost).
     pub volume: u8,
     pub muted: bool,
     pub paused: bool,
@@ -201,6 +201,44 @@ pub struct UiData {
     pub update: UpdateUi,
     /// The measuring screen over the first video on a card not fitted yet.
     pub fit: Option<FitView>,
+    /// True when the open media has no video stream (Audio Mode).
+    pub audio_only: bool,
+    /// Metadata and optional cover art shown in Audio Mode.
+    pub audio_mode: Option<AudioModeView>,
+    /// Clickable amber status chips for active non-default overrides.
+    pub status_chips: Vec<StatusChip>,
+    /// Filename of the last saved screenshot (keeps [`Notice`] `Copy`).
+    pub screenshot_name: Option<String>,
+    /// Active A/B curtain split fraction (`0.0..=1.0`) when curtain comparison is enabled.
+    pub ab_split: Option<f32>,
+}
+
+/// Content displayed by the dedicated Audio Mode screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioModeView {
+    pub cover: Option<super::draw::Picture>,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Action triggered when clicking an active override status chip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChipAction {
+    ResetSpeed,
+    ResetSubDelay,
+    ResetAudioDelay,
+    ToggleLoop,
+    ToggleOnTop,
+    ResetAspect,
+    ExitAb,
+}
+
+/// One amber status pill representing an active temporary override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusChip {
+    pub label: String,
+    pub action: ChipAction,
 }
 
 /// The measuring screen: the card's load as it is measured, the settings given up where they
@@ -233,6 +271,8 @@ pub struct Recent {
     pub duration: Option<f64>,
     /// The last frame seen of it, when the player kept one.
     pub picture: Option<super::draw::Picture>,
+    /// True when this entry is the next episode queued after a finished one.
+    pub up_next: bool,
 }
 
 /// The start screen: the files left unfinished, newest first; the newest is the picture
@@ -403,6 +443,7 @@ pub enum Panel {
     Tracks,
     Info,
     Settings,
+    Help,
 }
 
 impl Panel {
@@ -442,6 +483,20 @@ pub enum Notice {
     Interp(Option<crate::interp::Mode>),
     /// Dolby Vision Profile 5 (IPT-PQ-C2) is not decoded natively; colors may look wrong.
     DolbyVisionProfile5,
+    /// A PNG screenshot was saved (filename read from [`UiData::screenshot_name`]).
+    Screenshot,
+    /// Single-file EOF loop toggled (`L`).
+    Loop(bool),
+    /// Always-on-top window flag toggled (`T`).
+    OnTop(bool),
+    /// Display aspect override cycled (`A`).
+    Aspect(crate::display_shape::AspectOverride),
+    /// A/B comparison toggled (`B` / `Shift+B`).
+    Ab(bool),
+    /// Controls bar pinned open toggled (`O`).
+    HudPin(bool),
+    /// Temporary playback overrides reset (`Ctrl+R`).
+    Reset,
 }
 
 /// How long a notice stays on screen.
@@ -549,6 +604,8 @@ pub struct UiState {
     pub update_dismissed: bool,
     /// Deadline until which the floating update toast stays shown over active playback.
     pub update_toast_until: Option<Instant>,
+    /// True while the user pinned the controls bar visible (`O`).
+    pub hud_pinned: bool,
 }
 
 /// The settings' page of subtitle looks, open from the subtitle section.
@@ -605,9 +662,12 @@ impl UiState {
         self.hover = Some(at);
         self.visible_until = Some(now + IDLE);
     }
-    /// Shown while the mouse moved recently, while paused and while a panel is open.
+    /// Shown while the mouse moved recently, while paused, while pinned and while a panel is open.
     pub fn visible(&self, now: Instant, paused: bool) -> bool {
-        paused || self.panel.holds_controls() || self.visible_until.is_some_and(|t| now < t)
+        paused
+            || self.hud_pinned
+            || self.panel.holds_controls()
+            || self.visible_until.is_some_and(|t| now < t)
     }
     /// Shows `notice` for [`NOTICE`] from `now`, replacing the one on screen.
     pub fn notify(&mut self, notice: Notice, now: Instant) {

@@ -8,8 +8,28 @@ fn overlay_rgb(rgb:vec3<f32>)->vec3<f32> {
  return linear;
 }
 // `kinds`: bit k set draws the items of kind k (see the fragment shader); the others collapse.
-struct Screen { width: f32, height: f32, radius: f32, shadow: f32, primaries:u32, kinds:u32 }
+struct Screen {
+    width: f32, height: f32, radius: f32, shadow: f32,
+    primaries: u32, kinds: u32,
+    hud_alpha: f32, hud_dy: f32,
+    panel_alpha: f32, panel_dy: f32,
+    notice_alpha: f32, notice_dy: f32,
+}
 var<immediate> screen: Screen;
+fn layer_alpha(q: u32) -> f32 {
+    let layer = (words[q+7u] >> 24u) & 3u;
+    if layer == 1u { return screen.hud_alpha; }
+    if layer == 2u { return screen.panel_alpha; }
+    if layer == 3u { return screen.notice_alpha; }
+    return 1.0;
+}
+fn layer_dy(q: u32) -> f32 {
+    let layer = (words[q+7u] >> 24u) & 3u;
+    if layer == 1u { return screen.hud_dy; }
+    if layer == 2u { return screen.panel_dy; }
+    if layer == 3u { return screen.notice_dy; }
+    return 0.0;
+}
 @group(0) @binding(0) var<storage, read> words: array<u32>;
 struct Vertex { @builtin(position) position: vec4<f32>, @location(0) local: vec2<f32>, @location(1) @interpolate(flat) quad: u32 }
 @vertex
@@ -18,10 +38,15 @@ fn vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance:
     let q = 2u+instance*8u;
     let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
     let local = corners[vertex]*size;
-    let pixel = vec2(f32(bitcast<i32>(words[q])),f32(bitcast<i32>(words[q+1u])))+local;
+    let layer = (words[q+7u] >> 24u) & 3u;
+    let la = layer_alpha(q);
+    var dy = layer_dy(q);
+    if layer == 1u && f32(bitcast<i32>(words[q+1u])) + size.y * 0.5 < screen.height * 0.45 { dy = -dy; }
+    if size.y >= screen.height * 0.9 { dy = 0.0; }
+    let pixel = vec2(f32(bitcast<i32>(words[q])),f32(bitcast<i32>(words[q+1u]))+dy)+local;
     var out: Vertex;
     out.position = vec4(pixel.x/screen.width*2.0-1.0,1.0-pixel.y/screen.height*2.0,0.0,1.0);
-    if ((screen.kinds >> min(words[q+7u] & 255u,31u)) & 1u) == 0u { out.position = vec4(-2.0,-2.0,0.0,1.0); }
+    if ((screen.kinds >> min(words[q+7u] & 255u,31u)) & 1u) == 0u || la <= 0.001 { out.position = vec4(-2.0,-2.0,0.0,1.0); }
     out.local = local; out.quad = q; return out;
 }
 // The item's RGBA word at `at` (for pictures, where word 5 is the atlas strip offset).
@@ -92,13 +117,14 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     // 3 interface glyph or icon (coverage only; byte 1 = optional dark drop-shadow alpha),
     // 4 picture (straight RGBA atlas words, its corner radius in the second byte of word 7).
     let kind = words[q+7u] & 255u;
-    if kind == 1u { return vec4(overlay_rgb(ink)*opacity,opacity); }
-    if kind == 2u { return shape(q,input.local,input.position.xy); }
+    let la = layer_alpha(q);
+    if kind == 1u { return vec4(overlay_rgb(ink)*opacity,opacity) * la; }
+    if kind == 2u { return shape(q,input.local,input.position.xy) * la; }
     if kind == 4u {
         let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
         let c = unpack(texel_rgba(q,vec2<i32>(input.local)));
         let a = c.a*opacity*rounded(input.local,size,f32((words[q+7u] >> 8u) & 255u));
-        return vec4(overlay_rgb(c.rgb)*a,a);
+        return vec4(overlay_rgb(c.rgb)*a,a) * la;
     }
     let at = vec2<i32>(input.local);
     let alpha = coverage(q,at)*opacity;
@@ -107,9 +133,9 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
         if sh > 0.0 {
             let sh_a = coverage(q,at-vec2(1,1))*sh*opacity;
             let out_a = alpha + sh_a * (1.0 - alpha);
-            return vec4(overlay_rgb(ink)*alpha,out_a);
+            return vec4(overlay_rgb(ink)*alpha,out_a) * la;
         }
-        return vec4(overlay_rgb(ink)*alpha,alpha);
+        return vec4(overlay_rgb(ink)*alpha,alpha) * la;
     }
     var outline = 0.0;
     let radius = i32(ceil(screen.radius));
@@ -118,5 +144,5 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     } }
     let shadow = coverage(q,at-vec2(i32(round(screen.shadow))))*0.75;
     let total = max(alpha,max(outline*0.9,shadow));
-    return vec4(overlay_rgb(ink)*alpha,total);
+    return vec4(overlay_rgb(ink)*alpha,total) * la;
 }

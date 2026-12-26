@@ -162,6 +162,7 @@ pub struct UiStateKey {
     pub name_edit: Option<crate::ui::data::NameEdit>,
     pub notice: Option<crate::ui::Notice>,
     pub visible: bool,
+    pub hud_pinned: bool,
     pub update_dismissed: bool,
     pub update_toast_live: bool,
     pub data: crate::ui::UiData,
@@ -181,6 +182,7 @@ impl UiStateKey {
             name_edit: f.state.name_edit.clone(),
             notice: f.state.notice.map(|n| n.0),
             visible: f.state.visible_until.is_some(),
+            hud_pinned: f.state.hud_pinned,
             update_dismissed: f.state.update_dismissed,
             update_toast_live: f.state.update_toast_until.is_some(),
             data: f.data.clone(),
@@ -199,6 +201,7 @@ impl UiStateKey {
             && self.name_edit == f.state.name_edit
             && self.notice == f.state.notice.map(|n| n.0)
             && self.visible == f.state.visible_until.is_some()
+            && self.hud_pinned == f.state.hud_pinned
             && self.update_dismissed == f.state.update_dismissed
             && self.update_toast_live == f.state.update_toast_until.is_some()
             && self.data == f.data
