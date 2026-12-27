@@ -442,7 +442,8 @@ impl Decoder {
             let ydc = (base + i32::from(h.data.delta_q_y_dc)).clamp(0, 255);
             let uvdc = (base + i32::from(h.data.delta_q_uv_dc)).clamp(0, 255);
             let uvac = (base + i32::from(h.data.delta_q_uv_ac)).clamp(0, 255);
-            cfg.seg_q_idx[i] = if cfg.lossless || (base == 0 && ydc == 0 && uvdc == 0 && uvac == 0) {
+            cfg.seg_q_idx[i] = if cfg.lossless || (base == 0 && ydc == 0 && uvdc == 0 && uvac == 0)
+            {
                 0
             } else {
                 base as u8

@@ -496,7 +496,10 @@ fn growing_file_extends_last_segment_after_refresh() {
         first += 1;
     }
     {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         f.write_all(&full[cut..]).unwrap();
     }
     assert!(demux.refresh_growing().unwrap());

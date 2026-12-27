@@ -609,8 +609,9 @@ fn sony_xavc_valid_prefix_matches_es_oracle_and_rejects_truncated_tail() {
     use std::io::Write;
     use std::process::Stdio;
 
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-data/fate-samples/h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../test-data/fate-samples/h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF",
+    );
     assert!(path.exists(), "missing SonyXAVC sample: {}", path.display());
 
     // Use the elementary-stream FFmpeg oracle (1 field per packet): FFmpeg 9.0.3

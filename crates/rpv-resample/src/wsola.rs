@@ -263,7 +263,8 @@ impl Wsola {
         let start_frame = (pos - self.in_base).max(0) as usize + self.hop_s;
         let start = start_frame * ch;
         let len = self.hop_s * ch;
-        self.ref_buf.copy_from_slice(&self.in_buf[start..start + len]);
+        self.ref_buf
+            .copy_from_slice(&self.in_buf[start..start + len]);
         for f in 0..self.hop_s {
             let w = self.window[self.hop_s + f];
             let src_off = start + f * ch;

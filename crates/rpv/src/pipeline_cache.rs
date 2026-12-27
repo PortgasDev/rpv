@@ -472,9 +472,6 @@ mod tests {
         let guard = live_lock.write().unwrap();
         assert!(try_with_cache_handle(&live_lock, |h| h).is_none());
         drop(guard);
-        assert_eq!(
-            try_with_cache_handle(&live_lock, |h| h.as_raw()),
-            Some(1)
-        );
+        assert_eq!(try_with_cache_handle(&live_lock, |h| h.as_raw()), Some(1));
     }
 }

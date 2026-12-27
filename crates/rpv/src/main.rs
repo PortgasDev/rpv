@@ -5015,7 +5015,9 @@ impl App {
         let exact = if building || !normal_speed {
             None
         } else {
-            self.settings.pacing.exact_for_step(caps, self.frame_step_ns)
+            self.settings
+                .pacing
+                .exact_for_step(caps, self.frame_step_ns)
         };
         // Hyprland turns VRR on a few hundred ms before the panel follows: the first picture
         // waits for the panel, at most 500 ms, so playing starts on the even spacing. A monitor
@@ -5415,13 +5417,15 @@ impl App {
                             if !reports.is_empty() {
                                 self.interp.ingest_rife_detections(&reports);
                             }
-                            let (cs, kind) = self
-                                .interp
-                                .poll_and_pick_steady(media, shown_at, interp_period, held);
+                            let (cs, kind) = self.interp.poll_and_pick_steady(
+                                media,
+                                shown_at,
+                                interp_period,
+                                held,
+                            );
                             (cs, kind, run_mode)
                         }
-                        rpv::interp::RifeRunMode::Camera
-                        | rpv::interp::RifeRunMode::All => {
+                        rpv::interp::RifeRunMode::Camera | rpv::interp::RifeRunMode::All => {
                             let all_motion = run_mode == rpv::interp::RifeRunMode::All;
                             self.interp
                                 .set_camera_rife_half1_ns(gpu.camera_rife_half1_est_ns());
@@ -5580,7 +5584,11 @@ impl App {
                         }
                         self.interp.hold_lock_only(media);
                     }
-                    (None, rpv::interp::Kind::HoldOff, rpv::interp::RifeRunMode::Off)
+                    (
+                        None,
+                        rpv::interp::Kind::HoldOff,
+                        rpv::interp::RifeRunMode::Off,
+                    )
                 };
                 let frame = source;
                 let (mut source_pts_us, raw_subtitle_ms) = frame_times(
@@ -6095,10 +6103,8 @@ impl App {
                                 self.secondary_subtitle_source != Some(sec_source_key);
                             if sec_source_changed {
                                 self.secondary_subtitle_source = Some(sec_source_key);
-                                self.secondary_subtitle_source_gen = self
-                                    .secondary_subtitle_source_gen
-                                    .wrapping_add(1)
-                                    .max(1);
+                                self.secondary_subtitle_source_gen =
+                                    self.secondary_subtitle_source_gen.wrapping_add(1).max(1);
                             }
                             let sec_previous = if sec_source_changed {
                                 &[][..]
@@ -6643,8 +6649,7 @@ impl App {
                 }
                 if result.is_ok() {
                     match post_run_mode {
-                        rpv::interp::RifeRunMode::Camera
-                        | rpv::interp::RifeRunMode::All => {
+                        rpv::interp::RifeRunMode::Camera | rpv::interp::RifeRunMode::All => {
                             if let Some(cur) = media.current.as_ref() {
                                 let to_ns = |f: &rpv::playback::Frame| {
                                     (rpv::playback::seconds(f.pts(), media.time_base) * 1e9).round()
@@ -6718,8 +6723,7 @@ impl App {
                                 gpu.camera_rife_pump_restore();
                             }
                         }
-                        rpv::interp::RifeRunMode::LockOnly
-                        | rpv::interp::RifeRunMode::Steady => {
+                        rpv::interp::RifeRunMode::LockOnly | rpv::interp::RifeRunMode::Steady => {
                             if let Some(cur) = media.current.as_ref() {
                                 gpu.camera_rife_submit_detect_only(
                                     cur,
@@ -7658,8 +7662,7 @@ fn fill_stats(
         1
     };
     stats.interp_off = off;
-    stats.interp_preparing =
-        setting != rpv::interp::Mode::Off && gpu.camera_rife_preparing();
+    stats.interp_preparing = setting != rpv::interp::Mode::Off && gpu.camera_rife_preparing();
     gpu.fill_stats(stats);
     if !said
         .as_ref()
@@ -8871,12 +8874,9 @@ fn attach_parent_console_for_cli() {
         fn AttachConsole(process_id: u32) -> i32;
         fn GetStdHandle(id: u32) -> *mut std::ffi::c_void;
     }
-    let has_cli_flag = std::env::args().skip(1).any(|a| {
-        matches!(
-            a.as_str(),
-            "-h" | "--help" | "-V" | "--version"
-        )
-    });
+    let has_cli_flag = std::env::args()
+        .skip(1)
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"));
     if !has_cli_flag {
         return;
     }

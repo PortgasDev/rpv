@@ -1249,9 +1249,6 @@ mod field_tests {
         let mut out = Vec::new();
         let long = p.mark(&s, &sps, Some(0), &mut out);
         assert_eq!(long, None);
-        assert_eq!(
-            p.dpb[0].field_ref,
-            [FieldRef::ShortTerm, FieldRef::Unused]
-        );
+        assert_eq!(p.dpb[0].field_ref, [FieldRef::ShortTerm, FieldRef::Unused]);
     }
 }

@@ -379,8 +379,13 @@ fn query_profile(
         Codec::Av1 => Some(av1.max_level),
         _ => None,
     };
-    result.output =
-        choose_output_with(decode.flags, coincide, distinct, unified_layouts, force_mode)?;
+    result.output = choose_output_with(
+        decode.flags,
+        coincide,
+        distinct,
+        unified_layouts,
+        force_mode,
+    )?;
     result.coincide = coincide
         && decode
             .flags
@@ -1142,10 +1147,7 @@ mod tests {
             choose_output_with(coincide | distinct, true, true, false, None),
             Some(OutputMode::Distinct)
         );
-        assert_eq!(
-            choose_output_with(coincide, true, false, false, None),
-            None
-        );
+        assert_eq!(choose_output_with(coincide, true, false, false, None), None);
         // Distinct-only hardware works even with unified_layouts enabled.
         assert_eq!(
             choose_output_with(distinct, false, true, true, None),

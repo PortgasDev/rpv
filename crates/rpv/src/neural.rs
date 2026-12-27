@@ -1647,13 +1647,7 @@ mod tests {
         use crate::stats::EngineReason;
         let hdr = Scope { hdr: true, ..s };
         assert_eq!(
-            off(
-                &hdr,
-                effective_mode(&hdr),
-                Beside::Go,
-                None,
-                None
-            ),
+            off(&hdr, effective_mode(&hdr), Beside::Go, None, None),
             Some(FullOff::Preparing)
         );
         assert_eq!(

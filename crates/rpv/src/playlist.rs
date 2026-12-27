@@ -68,15 +68,16 @@ fn decode_file_uri(uri: &str) -> Option<PathBuf> {
         rest
     };
     // Strip optional query/fragment.
-    let path_part = path_part
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(path_part);
+    let path_part = path_part.split(['?', '#']).next().unwrap_or(path_part);
     let decoded = percent_decode(path_part);
     #[cfg(windows)]
     {
         let bytes = decoded.as_bytes();
-        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
             return Some(PathBuf::from(decoded[1..].replace('/', "\\")));
         }
     }

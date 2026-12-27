@@ -1,11 +1,11 @@
 //! Single-instance local IPC (Unix domain socket on Linux/macOS, Named Pipe on Windows).
 
+#[cfg(unix)]
+use std::time::Duration;
 use std::{
     io::{self, Read, Write},
     path::PathBuf,
 };
-#[cfg(unix)]
-use std::time::Duration;
 
 const MAGIC: &[u8; 4] = b"RPVI";
 const VERSION: u8 = 1;
@@ -125,7 +125,10 @@ pub fn socket_path() -> PathBuf {
 
 #[cfg(windows)]
 pub fn pipe_name() -> String {
-    if let Some(custom) = std::env::var("RPV_IPC_SOCKET").ok().filter(|v| !v.is_empty()) {
+    if let Some(custom) = std::env::var("RPV_IPC_SOCKET")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
         return custom;
     }
     let user = std::env::var("USERNAME")
@@ -516,7 +519,10 @@ mod tests {
     #[test]
     fn framing_round_trips_and_rejects_bad_input() {
         for cmd in [
-            IpcCommand::OpenReplace(vec![PathBuf::from("/a/b c.mkv"), PathBuf::from("/d/é.flac")]),
+            IpcCommand::OpenReplace(vec![
+                PathBuf::from("/a/b c.mkv"),
+                PathBuf::from("/d/é.flac"),
+            ]),
             IpcCommand::Enqueue(vec![PathBuf::from("/e/f.mp4")]),
             IpcCommand::Focus,
         ] {

@@ -3982,7 +3982,12 @@ mod tests {
                 tref,
                 atom(
                     b"mdia",
-                    &[mdhd_v0(1000, 5000), hdlr(b"vide"), atom(b"minf", &video_stbl)].concat(),
+                    &[
+                        mdhd_v0(1000, 5000),
+                        hdlr(b"vide"),
+                        atom(b"minf", &video_stbl),
+                    ]
+                    .concat(),
                 ),
             ]
             .concat(),
@@ -4009,7 +4014,12 @@ mod tests {
                 tkhd_v0(2, 4000, identity_matrix(), 0, 0),
                 atom(
                     b"mdia",
-                    &[mdhd_v0(1000, 4000), hdlr(b"text"), atom(b"minf", &chap_stbl)].concat(),
+                    &[
+                        mdhd_v0(1000, 4000),
+                        hdlr(b"text"),
+                        atom(b"minf", &chap_stbl),
+                    ]
+                    .concat(),
                 ),
             ]
             .concat(),
@@ -4021,7 +4031,10 @@ mod tests {
         chpl_body.extend_from_slice(b"Chpl");
         let udta = atom(b"udta", &full_atom(b"chpl", 1, 0, &chpl_body));
 
-        let bytes = build_mp4(&[mvhd_v0(1000, 5000), video_trak, chap_trak, udta], &payload);
+        let bytes = build_mp4(
+            &[mvhd_v0(1000, 5000), video_trak, chap_trak, udta],
+            &payload,
+        );
         let demux = Mp4Demuxer::from_bytes(bytes).unwrap();
         assert_eq!(demux.streams().len(), 1);
         assert_eq!(
@@ -4060,21 +4073,34 @@ mod tests {
                 tkhd_v0(1, 2000, identity_matrix(), 64, 64),
                 atom(
                     b"mdia",
-                    &[mdhd_v0(1000, 2000), hdlr(b"vide"), atom(b"minf", &dummy_stbl)].concat(),
+                    &[
+                        mdhd_v0(1000, 2000),
+                        hdlr(b"vide"),
+                        atom(b"minf", &dummy_stbl),
+                    ]
+                    .concat(),
                 ),
             ]
             .concat(),
         );
         let dummy_moov = atom(b"moov", &[mvhd_v0(1000, 2000), dummy_trak].concat());
         let mdat_data_off = (dummy_moov.len() + 8) as u32;
-        let real_stbl = atom(b"stbl", &[stbl.as_slice(), &stco_one(mdat_data_off)].concat());
+        let real_stbl = atom(
+            b"stbl",
+            &[stbl.as_slice(), &stco_one(mdat_data_off)].concat(),
+        );
         let real_trak = atom(
             b"trak",
             &[
                 tkhd_v0(1, 2000, identity_matrix(), 64, 64),
                 atom(
                     b"mdia",
-                    &[mdhd_v0(1000, 2000), hdlr(b"vide"), atom(b"minf", &real_stbl)].concat(),
+                    &[
+                        mdhd_v0(1000, 2000),
+                        hdlr(b"vide"),
+                        atom(b"minf", &real_stbl),
+                    ]
+                    .concat(),
                 ),
             ]
             .concat(),
@@ -4083,15 +4109,17 @@ mod tests {
         let mut full = moov;
         full.extend_from_slice(&atom(b"mdat", &[s0, s1].concat()));
 
-        let path =
-            std::env::temp_dir().join(format!("rpv-mp4-grow-{}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("rpv-mp4-grow-{}.mp4", std::process::id()));
         std::fs::write(&path, &full[..full.len() - 4]).unwrap();
         let mut d = Mp4Demuxer::open(&path).unwrap();
         assert_eq!(d.read_packet().unwrap().unwrap().data, s0);
         assert!(d.read_packet().unwrap().is_none());
         assert!(!d.refresh_growing().unwrap());
         {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             f.write_all(&s1).unwrap();
         }
         assert!(d.refresh_growing().unwrap());
@@ -4100,7 +4128,12 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         // Fragmented MP4: append a second moof+mdat after EOF.
-        let trex = full_atom(b"trex", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let trex = full_atom(
+            b"trex",
+            0,
+            0,
+            &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
         let mvex = atom(b"mvex", &trex);
         let f_stbl = atom(
             b"stbl",
@@ -4145,14 +4178,16 @@ mod tests {
         };
         let frag1 = make_frag(0, 10);
         let frag2 = make_frag(1000, 20);
-        let fpath =
-            std::env::temp_dir().join(format!("rpv-fmp4-grow-{}.mp4", std::process::id()));
+        let fpath = std::env::temp_dir().join(format!("rpv-fmp4-grow-{}.mp4", std::process::id()));
         std::fs::write(&fpath, [&f_moov[..], &frag1[..], &frag2[..5]].concat()).unwrap();
         let mut fd = Mp4Demuxer::open(&fpath).unwrap();
         assert_eq!(fd.read_packet().unwrap().unwrap().data, [10; 4]);
         assert!(fd.read_packet().unwrap().is_none());
         {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&fpath).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&fpath)
+                .unwrap();
             f.write_all(&frag2[5..]).unwrap();
         }
         assert!(fd.refresh_growing().unwrap());

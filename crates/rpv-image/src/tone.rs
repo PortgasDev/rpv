@@ -259,7 +259,13 @@ pub fn soft_gamut_compress(
         || !black.is_finite()
         || white <= black
     {
-        return rgb.map(|v| if v.is_finite() { v.clamp(black, white) } else { black });
+        return rgb.map(|v| {
+            if v.is_finite() {
+                v.clamp(black, white)
+            } else {
+                black
+            }
+        });
     }
     const KNEE: f64 = 0.85;
     const WIDTH: f64 = 0.15;

@@ -931,22 +931,19 @@ pub fn deblock_pair_row(pic: &mut Picture, pair_y: usize, chroma_offsets: [i32; 
                     }
                 } else {
                     // Mixed frame/field vertical edge: filter each row in frame coordinates.
-                    let mixed_bs = |pic: &Picture,
-                                    cur_mb: usize,
-                                    l_mb: usize,
-                                    p_row: usize,
-                                    q_row: usize| {
-                        let c_intra = pic.mb[cur_mb].intra;
-                        let l_intra = pic.mb[l_mb].intra;
-                        if c_intra || l_intra {
-                            return 4u8;
-                        }
-                        let cur_side = Side::of(pic, cur_mb);
-                        let l_side = Side::of(pic, l_mb);
-                        let p_coded = (cur_side.coded >> (4 * p_row)) & 1 != 0;
-                        let q_coded = (l_side.coded >> (4 * q_row + 3)) & 1 != 0;
-                        if p_coded || q_coded { 2 } else { 1 }
-                    };
+                    let mixed_bs =
+                        |pic: &Picture, cur_mb: usize, l_mb: usize, p_row: usize, q_row: usize| {
+                            let c_intra = pic.mb[cur_mb].intra;
+                            let l_intra = pic.mb[l_mb].intra;
+                            if c_intra || l_intra {
+                                return 4u8;
+                            }
+                            let cur_side = Side::of(pic, cur_mb);
+                            let l_side = Side::of(pic, l_mb);
+                            let p_coded = (cur_side.coded >> (4 * p_row)) & 1 != 0;
+                            let q_coded = (l_side.coded >> (4 * q_row + 3)) & 1 != 0;
+                            if p_coded || q_coded { 2 } else { 1 }
+                        };
                     for r in 0..16usize {
                         let (frame_y, l_mb, p_row, q_row) = if !cur_field {
                             let fy = bottom * 16 + r;
@@ -976,20 +973,12 @@ pub fn deblock_pair_row(pic: &mut Picture, pair_y: usize, chroma_offsets: [i32; 
                         );
                         if chroma444 {
                             for (comp, &offset) in chroma_offsets.iter().enumerate() {
-                                let avg_c = (chroma_qp(qp_l, offset, bd)
-                                    + chroma_qp(qp, offset, bd)
-                                    + 1)
-                                    >> 1;
+                                let avg_c =
+                                    (chroma_qp(qp_l, offset, bd) + chroma_qp(qp, offset, bd) + 1)
+                                        >> 1;
                                 let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
                                 filter_single_vert_row(
-                                    plane,
-                                    row_base,
-                                    bs,
-                                    avg_c,
-                                    alpha,
-                                    beta,
-                                    max,
-                                    false,
+                                    plane, row_base, bs, avg_c, alpha, beta, max, false,
                                 );
                             }
                         }
@@ -1021,20 +1010,12 @@ pub fn deblock_pair_row(pic: &mut Picture, pair_y: usize, chroma_offsets: [i32; 
                             let row_base =
                                 (2 * pair_y * chroma_height + c_frame_y) * chroma_stride + cx0 - 4;
                             for (comp, &offset) in chroma_offsets.iter().enumerate() {
-                                let avg_c = (chroma_qp(qp_l, offset, bd)
-                                    + chroma_qp(qp, offset, bd)
-                                    + 1)
-                                    >> 1;
+                                let avg_c =
+                                    (chroma_qp(qp_l, offset, bd) + chroma_qp(qp, offset, bd) + 1)
+                                        >> 1;
                                 let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
                                 filter_single_vert_row(
-                                    plane,
-                                    row_base,
-                                    bs,
-                                    avg_c,
-                                    alpha,
-                                    beta,
-                                    max,
-                                    true,
+                                    plane, row_base, bs, avg_c, alpha, beta, max, true,
                                 );
                             }
                         }
@@ -1747,7 +1728,12 @@ mod bs_oracle {
             if (cur.coded >> p | other.coded >> q) & 1 != 0 {
                 2
             } else {
-                u8::from(check_mv(&cur.motion[p], &other.motion[q], b_slice, mvy_limit))
+                u8::from(check_mv(
+                    &cur.motion[p],
+                    &other.motion[q],
+                    b_slice,
+                    mvy_limit,
+                ))
             }
         })
     }
@@ -2004,13 +1990,11 @@ mod shortcut_tests {
             for edge in 1..=3 {
                 if !transform8 || edge == 2 {
                     let (p, q) = (COLUMNS[edge], COLUMNS[edge - 1]);
-                    out.vertical[edge - 1] =
-                        edge_bs((&cur, p), (&cur, q), 3, b_slice, mvy_limit);
+                    out.vertical[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice, mvy_limit);
                 }
                 if !transform8 || edge == 2 || chroma422 {
                     let (p, q) = (ROWS[edge], ROWS[edge - 1]);
-                    out.horizontal[edge - 1] =
-                        edge_bs((&cur, p), (&cur, q), 3, b_slice, mvy_limit);
+                    out.horizontal[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice, mvy_limit);
                 }
             }
         }
@@ -2276,7 +2260,10 @@ mod high_depth_tests {
             let before = pic.luma.clone();
             deblock_pair_row(&mut pic, 0, [0, 0]);
             deblock_pair_row(&mut pic, 1, [0, 0]);
-            assert_ne!(pic.luma, before, "chroma={chroma}: deblocking must filter edges");
+            assert_ne!(
+                pic.luma, before,
+                "chroma={chroma}: deblocking must filter edges"
+            );
         }
     }
 }

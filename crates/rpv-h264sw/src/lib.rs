@@ -1202,29 +1202,34 @@ impl Job {
                 }
             }
         }
-        let resolve_list = |entries: &[refs::RefEntry], mb_p: refs::Parity| -> Vec<inter::ResolvedRef<'_>> {
-            entries
-                .iter()
-                .map(|&entry| {
-                    let idx = entry.meta_idx as usize;
-                    let m = &meta[idx];
-                    let pic = ref_pic_table[ref_key(idx, mb_p, entry.parity)]
-                        .as_ref()
-                        .expect("ref pic populated");
-                    inter::ResolvedRef {
-                        poc: entry_poc(m, entry.parity),
-                        long: m.is_long(entry.parity).is_some(),
-                        slot: m.slot,
-                        parity: entry.parity,
-                        pic,
-                    }
-                })
-                .collect()
-        };
-        let resolved_l0: Vec<Vec<inter::ResolvedRef<'_>>> =
-            lists0.iter().map(|l| resolve_list(l, curr_parity)).collect();
-        let resolved_l1: Vec<Vec<inter::ResolvedRef<'_>>> =
-            lists1.iter().map(|l| resolve_list(l, curr_parity)).collect();
+        let resolve_list =
+            |entries: &[refs::RefEntry], mb_p: refs::Parity| -> Vec<inter::ResolvedRef<'_>> {
+                entries
+                    .iter()
+                    .map(|&entry| {
+                        let idx = entry.meta_idx as usize;
+                        let m = &meta[idx];
+                        let pic = ref_pic_table[ref_key(idx, mb_p, entry.parity)]
+                            .as_ref()
+                            .expect("ref pic populated");
+                        inter::ResolvedRef {
+                            poc: entry_poc(m, entry.parity),
+                            long: m.is_long(entry.parity).is_some(),
+                            slot: m.slot,
+                            parity: entry.parity,
+                            pic,
+                        }
+                    })
+                    .collect()
+            };
+        let resolved_l0: Vec<Vec<inter::ResolvedRef<'_>>> = lists0
+            .iter()
+            .map(|l| resolve_list(l, curr_parity))
+            .collect();
+        let resolved_l1: Vec<Vec<inter::ResolvedRef<'_>>> = lists1
+            .iter()
+            .map(|l| resolve_list(l, curr_parity))
+            .collect();
         let resolved_fl0: Vec<[Vec<inter::ResolvedRef<'_>>; 2]> = field_lists0
             .iter()
             .map(|p| {
@@ -1247,9 +1252,10 @@ impl Job {
             .iter()
             .map(|c| {
                 c.as_ref().map(|info| {
-                    let field_source = info.field_decoded.as_ref().map(|[t, b]| {
-                        [inter::ColSource::Banded(t), inter::ColSource::Banded(b)]
-                    });
+                    let field_source = info
+                        .field_decoded
+                        .as_ref()
+                        .map(|[t, b]| [inter::ColSource::Banded(t), inter::ColSource::Banded(b)]);
                     let field_lists = info.field_decoded.as_ref().map(|[t, b]| {
                         [
                             [t.lists[0].as_slice(), t.lists[1].as_slice()],
@@ -2062,10 +2068,15 @@ impl Decoder {
                     .iter()
                     .flat_map(|(_, s, _)| s.decoded_parts().into_iter().flatten()),
             )
-            .chain(self.frames.iter().flat_map(|f| match &f.frame {
-                QueuedFrame::Held((_, s, _)) => s.decoded_parts(),
-                _ => [None, None],
-            }).flatten());
+            .chain(
+                self.frames
+                    .iter()
+                    .flat_map(|f| match &f.frame {
+                        QueuedFrame::Held((_, s, _)) => s.decoded_parts(),
+                        _ => [None, None],
+                    })
+                    .flatten(),
+            );
         retained
             .filter(|d| seen.insert(Arc::as_ptr(d)))
             .map(|d| d.storage_bytes())
@@ -2087,16 +2098,25 @@ impl Decoder {
                     .iter()
                     .flat_map(|(_, s, _)| s.decoded_parts().into_iter().flatten()),
             )
-            .chain(self.frames.iter().flat_map(|f| match &f.frame {
-                QueuedFrame::Held((_, s, _)) => s.decoded_parts(),
-                _ => [None, None],
-            }).flatten())
+            .chain(
+                self.frames
+                    .iter()
+                    .flat_map(|f| match &f.frame {
+                        QueuedFrame::Held((_, s, _)) => s.decoded_parts(),
+                        _ => [None, None],
+                    })
+                    .flatten(),
+            )
             .map(Arc::as_ptr)
             .collect();
-        let pending = self.frames.iter().flat_map(|f| match &f.frame {
-            QueuedFrame::Pending((_, s, _)) => s.decoded_parts(),
-            _ => [None, None],
-        }).flatten();
+        let pending = self
+            .frames
+            .iter()
+            .flat_map(|f| match &f.frame {
+                QueuedFrame::Pending((_, s, _)) => s.decoded_parts(),
+                _ => [None, None],
+            })
+            .flatten();
         let batches = self.batches.iter().flat_map(|b| {
             b.pictures
                 .iter()
@@ -2283,7 +2303,9 @@ impl Decoder {
                                 if if bottom { bot.is_none() } else { top.is_none() }
                         );
                         if !valid_slot {
-                            return Err(invalid("complementary field without matching first field"));
+                            return Err(invalid(
+                                "complementary field without matching first field",
+                            ));
                         }
                     } else if self.slots.contains_key(&pic.slot) {
                         return Err(invalid("slot reused before it was freed"));
@@ -3529,12 +3551,17 @@ pub(crate) mod tests {
                     .iter()
                     .flat_map(|(_, s, _)| s.decoded_parts().into_iter().flatten()),
             )
-            .chain(dec.frames.iter().flat_map(|f| match &f.frame {
-                QueuedFrame::Held((_, s, _)) | QueuedFrame::Pending((_, s, _)) => {
-                    s.decoded_parts()
-                }
-                QueuedFrame::Ready(_) => [None, None],
-            }).flatten())
+            .chain(
+                dec.frames
+                    .iter()
+                    .flat_map(|f| match &f.frame {
+                        QueuedFrame::Held((_, s, _)) | QueuedFrame::Pending((_, s, _)) => {
+                            s.decoded_parts()
+                        }
+                        QueuedFrame::Ready(_) => [None, None],
+                    })
+                    .flatten(),
+            )
             .chain(dec.batches.iter().flat_map(|b| {
                 b.pictures
                     .iter()

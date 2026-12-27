@@ -1874,7 +1874,10 @@ mod tests {
     fn scaled_estimates_anchor_at_1080p_and_scale_across_resolutions() {
         assert_eq!(scaled_detect_slice_ns([0, 0], [0, 0]), 2_200_000);
         assert_eq!(scaled_half1_est_ns([0, 0]), 900_000);
-        assert_eq!(scaled_detect_slice_ns([1920, 1080], [1920, 1080]), 2_200_000);
+        assert_eq!(
+            scaled_detect_slice_ns([1920, 1080], [1920, 1080]),
+            2_200_000
+        );
         assert_eq!(scaled_half1_est_ns([1920, 1080]), 900_000);
         // 480p (scale=1): well below 1080p anchor and below the old 400 us half1 floor.
         let s480 = scaled_detect_slice_ns([854, 480], [854, 480]);
@@ -1890,7 +1893,10 @@ mod tests {
         let s1440 = scaled_detect_slice_ns([2560, 1440], [1280, 720]);
         assert!(s1440 > s720 && s1440 < 1_300_000, "s1440={s1440}");
         // 4K (scale=2 -> 1920x1080 internal)
-        assert_eq!(scaled_detect_slice_ns([3840, 2160], [1920, 1080]), 2_600_000);
+        assert_eq!(
+            scaled_detect_slice_ns([3840, 2160], [1920, 1080]),
+            2_600_000
+        );
         assert_eq!(scaled_half1_est_ns([1920, 1080]), 900_000);
     }
 }

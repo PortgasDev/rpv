@@ -3,14 +3,14 @@ mod camera_rife;
 #[path = "gpu_deinterlace.rs"]
 mod deinterlace;
 pub use deinterlace::DeintRequest;
+#[path = "gpu_neural_jobs.rs"]
+mod neural_jobs;
 #[path = "gpu_osd.rs"]
 mod osd;
 #[path = "gpu_output.rs"]
 mod output;
 #[path = "gpu_profile.rs"]
 mod profile;
-#[path = "gpu_neural_jobs.rs"]
-mod neural_jobs;
 #[path = "gpu_quality.rs"]
 mod quality;
 pub use neural_jobs::SynthDraw;
@@ -31,14 +31,12 @@ impl AbMode {
         match self {
             Self::Off => 0,
             Self::HoldOriginal => canvas_width,
-            Self::Curtain(frac) => {
-                if !frac.is_finite() {
-                    canvas_width / 2
-                } else {
-                    (frac.clamp(0.0, 1.0) * canvas_width as f32).round() as u32
-                }
-                .min(canvas_width)
+            Self::Curtain(frac) => if !frac.is_finite() {
+                canvas_width / 2
+            } else {
+                (frac.clamp(0.0, 1.0) * canvas_width as f32).round() as u32
             }
+            .min(canvas_width),
         }
     }
 }
@@ -332,7 +330,9 @@ impl Gpu {
         };
 
         let env_gpu = std::env::var("RPV_GPU").ok();
-        let gpu_pref = gpu_override.or(env_gpu.as_deref()).filter(|s| !s.trim().is_empty());
+        let gpu_pref = gpu_override
+            .or(env_gpu.as_deref())
+            .filter(|s| !s.trim().is_empty());
         let (pdev, family) = pick_device(&instance, &surface_fn, surface, gpu_pref)?;
         let available: Vec<String> =
             unsafe { instance.enumerate_device_extension_properties(pdev)? }
@@ -1361,9 +1361,10 @@ impl Gpu {
         self.sc = next;
         self.sc.color_space = format.color_space;
         self.swapchain_suboptimal = false;
-        if let (Some(metadata), Some(fp)) =
-            (self.surface_state.config.metadata, self.hdr_metadata.as_ref())
-        {
+        if let (Some(metadata), Some(fp)) = (
+            self.surface_state.config.metadata,
+            self.hdr_metadata.as_ref(),
+        ) {
             let xy = |p: [f32; 2]| vk::XYColorEXT { x: p[0], y: p[1] };
             let value = vk::HdrMetadataEXT::default()
                 .display_primary_red(xy(metadata.primaries[0]))
@@ -2718,10 +2719,7 @@ fn pick_device(
             .push(&mut q13)
             .push(&mut q12);
         unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
-        if q13.dynamic_rendering == 0
-            || q13.synchronization2 == 0
-            || q12.timeline_semaphore == 0
-        {
+        if q13.dynamic_rendering == 0 || q13.synchronization2 == 0 || q12.timeline_semaphore == 0 {
             continue;
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
@@ -2955,10 +2953,9 @@ mod tests {
         let host_oom: Box<dyn std::error::Error + 'static> =
             Box::new(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
         let lost: Box<dyn std::error::Error + 'static> = Box::new(vk::Result::ERROR_DEVICE_LOST);
-        let img_oom: Box<dyn std::error::Error + 'static> =
-            Box::new(rpv_image_vk::Error::Vulkan(
-                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
-            ));
+        let img_oom: Box<dyn std::error::Error + 'static> = Box::new(rpv_image_vk::Error::Vulkan(
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        ));
         assert!(is_vk_oom(&*dev_oom));
         assert!(is_vk_oom(&*host_oom));
         assert!(is_vk_oom(&*img_oom));
@@ -3004,8 +3001,17 @@ mod tests {
         assert!(!present_timing_allowed(true));
         assert!(!should_refresh_domains(3, 3));
         assert!(should_refresh_domains(3, 4));
-        assert!(!should_reset_aim_bias(6_060_606, 6_060_606, 6_060_606, 6_060_606));
-        assert!(should_reset_aim_bias(6_060_606, 6_060_606, 16_666_667, 16_666_667));
-        assert!(should_reset_aim_bias(6_060_606, 6_060_606, 6_060_606, u64::MAX));
+        assert!(!should_reset_aim_bias(
+            6_060_606, 6_060_606, 6_060_606, 6_060_606
+        ));
+        assert!(should_reset_aim_bias(
+            6_060_606, 6_060_606, 16_666_667, 16_666_667
+        ));
+        assert!(should_reset_aim_bias(
+            6_060_606,
+            6_060_606,
+            6_060_606,
+            u64::MAX
+        ));
     }
 }

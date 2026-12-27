@@ -1442,12 +1442,16 @@ pub fn reposition_script(script: &mut rpv_ass::Script, target: SubPosition) {
 
 fn remap_tag_alignment(align: rpv_ass::Alignment, target: SubPosition) -> rpv_ass::Alignment {
     match align {
-        rpv_ass::Alignment::Numpad(n) => {
-            rpv_ass::Alignment::Numpad(remap_alignment(rpv_ass::ScriptFormat::Ass, i32::from(n), target) as u8)
-        }
-        rpv_ass::Alignment::Legacy(n) => {
-            rpv_ass::Alignment::Legacy(remap_alignment(rpv_ass::ScriptFormat::Ssa, i32::from(n), target) as u8)
-        }
+        rpv_ass::Alignment::Numpad(n) => rpv_ass::Alignment::Numpad(remap_alignment(
+            rpv_ass::ScriptFormat::Ass,
+            i32::from(n),
+            target,
+        ) as u8),
+        rpv_ass::Alignment::Legacy(n) => rpv_ass::Alignment::Legacy(remap_alignment(
+            rpv_ass::ScriptFormat::Ssa,
+            i32::from(n),
+            target,
+        ) as u8),
     }
 }
 
@@ -3452,18 +3456,24 @@ Style: OS,Impact,50,&H0000FFFF,&H000000FF,&H00201000,&H00000000,0,0,0,0,100,100,
     fn reposition_cues_moves_dialogue_alignment_skips_signs_and_reuses_arcs() {
         let dialogue = ass_packet_cue(1, 0, 2000, "Default", "", "{\\an2}Hello");
         let sign_pos = ass_packet_cue(2, 0, 2000, "Default", "", "{\\an2\\pos(100,100)}Sign");
-        let sign_move =
-            ass_packet_cue(3, 0, 2000, "Default", "", "{\\an2\\move(0,0,10,10)}Move");
+        let sign_move = ass_packet_cue(3, 0, 2000, "Default", "", "{\\an2\\move(0,0,10,10)}Move");
         let sign_draw = ass_packet_cue(4, 0, 2000, "Default", "", "{\\an2\\p1}m 0 0 l 10 10");
         let cues = vec![dialogue, sign_pos, sign_move, sign_draw];
         let moved = reposition_cues(&cues, SubPosition::Top, &[]);
-        let first_tags = moved[0].ass.as_ref().unwrap().event.spans.iter().find_map(|s| {
-            if let rpv_ass::Span::Tags(tags) = s {
-                Some(tags.as_slice())
-            } else {
-                None
-            }
-        });
+        let first_tags = moved[0]
+            .ass
+            .as_ref()
+            .unwrap()
+            .event
+            .spans
+            .iter()
+            .find_map(|s| {
+                if let rpv_ass::Span::Tags(tags) = s {
+                    Some(tags.as_slice())
+                } else {
+                    None
+                }
+            });
         assert!(matches!(
             first_tags,
             Some([rpv_ass::Tag::Alignment(Some(rpv_ass::Alignment::Numpad(8)))])

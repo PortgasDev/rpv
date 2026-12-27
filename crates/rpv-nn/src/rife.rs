@@ -2086,12 +2086,8 @@ impl Rife {
                 let storage = vk::DescriptorType::STORAGE_BUFFER;
                 let s_img = vk::DescriptorType::SAMPLED_IMAGE;
                 let st_img = vk::DescriptorType::STORAGE_IMAGE;
-                tmu.feat_to_tex = make_pass_set_layout(
-                    &*owner,
-                    &[(2, storage), (12, st_img)],
-                    PUSH_BYTES,
-                    2,
-                )?;
+                tmu.feat_to_tex =
+                    make_pass_set_layout(&*owner, &[(2, storage), (12, st_img)], PUSH_BYTES, 2)?;
                 aux_jobs.push((
                     AuxSlot::TmuFeatToTex,
                     tmu.feat_to_tex.layout,
@@ -2613,18 +2609,19 @@ impl Rife {
             }
             let aux_specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = aux_jobs
                 .iter()
-                .map(|(_, layout, words)| rpv_image_vk::production::ComputePipelineSpec {
-                    layout: *layout,
-                    words,
-                    entry: c"main",
-                    flags: vk::PipelineCreateFlags::empty(),
-                    required_subgroup_size: None,
-                })
+                .map(
+                    |(_, layout, words)| rpv_image_vk::production::ComputePipelineSpec {
+                        layout: *layout,
+                        words,
+                        entry: c"main",
+                        flags: vk::PipelineCreateFlags::empty(),
+                        required_subgroup_size: None,
+                    },
+                )
                 .collect();
-            let aux_pipes =
-                rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
-                    &*r.owner, &aux_specs, false, stop,
-                )?;
+            let aux_pipes = rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+                &*r.owner, &aux_specs, false, stop,
+            )?;
             for ((slot, _, _), pipe) in aux_jobs.into_iter().zip(aux_pipes) {
                 match slot {
                     AuxSlot::StdPass(idx) => r.pipelines[idx] = pipe,

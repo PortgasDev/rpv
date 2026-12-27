@@ -34,10 +34,7 @@ pub struct Scene {
 }
 
 /// Maps resolved video color metadata to an ASS [`rpv_ass::YcbcrMatrix`] for subtitle color matching.
-pub fn video_ycbcr_matrix(
-    color: rpv_image::ColorSpec,
-    video: [u32; 2],
-) -> rpv_ass::YcbcrMatrix {
+pub fn video_ycbcr_matrix(color: rpv_image::ColorSpec, video: [u32; 2]) -> rpv_ass::YcbcrMatrix {
     let full = matches!(color.range, rpv_image::Range::Full);
     match (color.matrix, full) {
         (1, false) => rpv_ass::YcbcrMatrix::Tv709,
@@ -200,7 +197,9 @@ impl SubtitleWorker {
         {
             Ok(thread) => (Some(jobs), Some(thread)),
             Err(err) => {
-                eprintln!("rpv: subtitle worker unavailable ({err}); continuing without rich subtitles");
+                eprintln!(
+                    "rpv: subtitle worker unavailable ({err}); continuing without rich subtitles"
+                );
                 (None, None)
             }
         };
@@ -484,12 +483,10 @@ impl LayerState {
                     selector.clone()
                 }
                 _ => {
-                    let selector = rpv_assrender::FontSelector::new_shared(attachments, &script.fonts);
-                    *cached_fonts = Some((
-                        attachments.clone(),
-                        script.fonts.clone(),
-                        selector.clone(),
-                    ));
+                    let selector =
+                        rpv_assrender::FontSelector::new_shared(attachments, &script.fonts);
+                    *cached_fonts =
+                        Some((attachments.clone(), script.fonts.clone(), selector.clone()));
                     selector
                 }
             };
@@ -628,9 +625,7 @@ pub fn place_bitmap_images(
         let video_mid = y + h / 2;
         let margin = (h as f64 * 0.04).round() as i32;
         let shift = match target_edge {
-            crate::settings::SubPosition::Top if group_center >= video_mid => {
-                (y + margin) - min_y
-            }
+            crate::settings::SubPosition::Top if group_center >= video_mid => (y + margin) - min_y,
             crate::settings::SubPosition::Bottom if group_center < video_mid => {
                 (y + h - margin) - max_y
             }
@@ -737,8 +732,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             merged_bounds.dedup();
             merged_has_webvtt =
                 primary.has_webvtt || (s.secondary.is_some() && secondary.has_webvtt);
-            cursor =
-                start_cursor_cached(s, &merged_bounds, merged_has_webvtt, job.time, job.step);
+            cursor = start_cursor_cached(s, &merged_bounds, merged_has_webvtt, job.time, job.step);
         } else {
             let target =
                 start_cursor_cached(s, &merged_bounds, merged_has_webvtt, job.time, job.step);
@@ -772,9 +766,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             // Do not hold a past image across the start/end of any event, even if the worker is late.
             let cue_until = next_boundary_cached(s, &merged_bounds, merged_has_webvtt, cursor);
             let static_until = if s.secondary.is_some() {
-                p_static
-                    .zip(s_static)
-                    .map(|(a, b)| cue_until.min(a).min(b))
+                p_static.zip(s_static).map(|(a, b)| cue_until.min(a).min(b))
             } else {
                 p_static.map(|vu| cue_until.min(vu))
             };
@@ -1674,7 +1666,10 @@ mod packing_tests {
             {
                 break f;
             }
-            assert!(std::time::Instant::now() < deadline, "dual render timed out");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dual render timed out"
+            );
             thread::sleep(std::time::Duration::from_millis(5));
         };
         let min_y = frame.images.iter().map(|i| i.y).min().unwrap();
@@ -1684,8 +1679,14 @@ mod packing_tests {
             .map(|i| i.y + i.display[1] as i32)
             .max()
             .unwrap();
-        assert!(min_y < 180, "secondary should render near top, got min_y={min_y}");
-        assert!(max_y > 540, "primary should render near bottom, got max_y={max_y}");
+        assert!(
+            min_y < 180,
+            "secondary should render near top, got min_y={min_y}"
+        );
+        assert!(
+            max_y > 540,
+            "primary should render near bottom, got max_y={max_y}"
+        );
         let lifted = lift_above(frame, 600, 720);
         let lifted_min_y = lifted.images.iter().map(|i| i.y).min().unwrap();
         let lifted_max_y = lifted
@@ -1695,7 +1696,10 @@ mod packing_tests {
             .max()
             .unwrap();
         assert_eq!(lifted_min_y, min_y, "top secondary layer must stay pinned");
-        assert!(lifted_max_y <= 600, "bottom primary layer must lift above bar");
+        assert!(
+            lifted_max_y <= 600,
+            "bottom primary layer must lift above bar"
+        );
     }
 
     #[test]

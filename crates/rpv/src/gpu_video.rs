@@ -1820,7 +1820,9 @@ impl Gpu {
                     q.saved.iter().position(|s| {
                         s.canvas.is_some()
                             && (s.kept().is_some_and(|k| Some(k.raw) == q.encoded_id)
-                                || s.key.as_ref().is_some_and(|k| Some(k.picture) == q.encoded_id))
+                                || s.key
+                                    .as_ref()
+                                    .is_some_and(|k| Some(k.picture) == q.encoded_id))
                     })
                 } else {
                     None
@@ -1918,15 +1920,21 @@ impl Gpu {
             let sc_extent = [self.sc.extent.width, self.sc.extent.height];
             let sc_size = u64::from(sc_extent[0]) * u64::from(sc_extent[1]) * 4;
             let shape = self.aspect_override.resolve(v.shape);
-            let [dx, dy, dw, dh] =
-                rpv::display_shape::rect(sc_extent, [v.width, v.height], shape);
-            let make_img = |w: u32, h: u32, usage: vk::ImageUsageFlags| -> Res<(vk::Image, vk::DeviceMemory)> {
+            let [dx, dy, dw, dh] = rpv::display_shape::rect(sc_extent, [v.width, v.height], shape);
+            let make_img = |w: u32,
+                            h: u32,
+                            usage: vk::ImageUsageFlags|
+             -> Res<(vk::Image, vk::DeviceMemory)> {
                 let img = unsafe {
                     self.device.create_image(
                         &vk::ImageCreateInfo::default()
                             .image_type(vk::ImageType::TYPE_2D)
                             .format(vk::Format::B8G8R8A8_UNORM)
-                            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                            .extent(vk::Extent3D {
+                                width: w,
+                                height: h,
+                                depth: 1,
+                            })
                             .mip_levels(1)
                             .array_layers(1)
                             .samples(vk::SampleCountFlags::TYPE_1)
@@ -2137,13 +2145,7 @@ impl Gpu {
                     &[blit],
                     vk::Filter::LINEAR,
                 );
-                self.draw_osd_kinds(
-                    cb,
-                    img,
-                    view,
-                    overlay.is_some(),
-                    super::osd::SUBTITLE_KINDS,
-                )?;
+                self.draw_osd_kinds(cb, img, view, overlay.is_some(), super::osd::SUBTITLE_KINDS)?;
                 self.device.cmd_copy_image_to_buffer(
                     cb,
                     img,
@@ -2159,13 +2161,12 @@ impl Gpu {
                 );
                 self.device.cmd_pipeline_barrier2(
                     cb,
-                    &vk::DependencyInfo::default().memory_barriers(&[
-                        vk::MemoryBarrier2::default()
-                            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                            .dst_access_mask(vk::AccessFlags2::HOST_READ),
-                    ]),
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
                 );
                 self.device.end_command_buffer(cb)?;
                 self.reset_and_submit_slot(

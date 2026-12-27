@@ -66,8 +66,8 @@ enum PortalOutcome {
 
 #[cfg(any(target_os = "linux", test))]
 mod dbus_wire {
-    pub use crate::dbus::*;
     use super::{PortalOutcome, decode_file_uri};
+    pub use crate::dbus::*;
 
     pub fn build_open_file_body(title: &str, token: &str) -> Vec<u8> {
         let mut e = Encoder::new();

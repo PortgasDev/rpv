@@ -48,7 +48,9 @@ fn pack_planar(planes: &[Vec<f64>; 3], depth: u8) -> Vec<u8> {
                 bytes.push(v.round().clamp(0.0, 255.0) as u8);
             } else {
                 let max = (1_u32 << depth) - 1;
-                bytes.extend_from_slice(&(v.round().clamp(0.0, f64::from(max)) as u16).to_le_bytes());
+                bytes.extend_from_slice(
+                    &(v.round().clamp(0.0, f64::from(max)) as u16).to_le_bytes(),
+                );
             }
         }
     }
@@ -169,7 +171,8 @@ fn run_with_block_qp(
 #[test]
 #[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
 fn subsampled_and_12bit_restore_stages_match_cpu_oracles() {
-    let Some(ctx) = guarded_device("subsampling::subsampled_and_12bit_restore_stages_match_cpu_oracles")
+    let Some(ctx) =
+        guarded_device("subsampling::subsampled_and_12bit_restore_stages_match_cpu_oracles")
     else {
         return;
     };
@@ -335,22 +338,46 @@ fn subsampled_and_12bit_restore_stages_match_cpu_oracles() {
         .unwrap();
         let cblk = [16_u32 >> sub[0], 16_u32 >> sub[1]];
         let cb = restore::clean_qp::clean_qp_rect(
-            &planes[1], w.div_ceil(1 << sub[0]), h.div_ceil(1 << sub[1]), depth, &steps, [cols, rows], cblk, &strengths,
+            &planes[1],
+            w.div_ceil(1 << sub[0]),
+            h.div_ceil(1 << sub[1]),
+            depth,
+            &steps,
+            [cols, rows],
+            cblk,
+            &strengths,
         )
         .unwrap();
         let cr = restore::clean_qp::clean_qp_rect(
-            &planes[2], w.div_ceil(1 << sub[0]), h.div_ceil(1 << sub[1]), depth, &steps, [cols, rows], cblk, &strengths,
+            &planes[2],
+            w.div_ceil(1 << sub[0]),
+            h.div_ceil(1 << sub[1]),
+            depth,
+            &steps,
+            [cols, rows],
+            cblk,
+            &strengths,
         )
         .unwrap();
         let label = format!("block_qp sub={sub:?} d={depth} {extent:?}");
-        check_restored(&packed, &[luma, cb, cr], extent, sub, depth, Some(0), 0.15, &label);
+        check_restored(
+            &packed,
+            &[luma, cb, cr],
+            extent,
+            sub,
+            depth,
+            Some(0),
+            0.15,
+            &label,
+        );
     }
 }
 
 #[test]
 #[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
 fn twelve_bit_grain_guard_bright_pixels_do_not_overflow() {
-    let Some(ctx) = guarded_device("subsampling::twelve_bit_grain_guard_bright_pixels_do_not_overflow")
+    let Some(ctx) =
+        guarded_device("subsampling::twelve_bit_grain_guard_bright_pixels_do_not_overflow")
     else {
         return;
     };
@@ -494,7 +521,10 @@ fn twelve_bit_edi_edge_does_not_clip_above_4080() {
                 (9.0 * center + 3.0 * right + 3.0 * bot + dr) * 0.0625,
             ];
             for (k, &expected) in bilinear.iter().enumerate() {
-                let (x, y) = ((sx * 2 + (k as i32 & 1)) as usize, (sy * 2 + (k as i32 >> 1)) as usize);
+                let (x, y) = (
+                    (sx * 2 + (k as i32 & 1)) as usize,
+                    (sy * 2 + (k as i32 >> 1)) as usize,
+                );
                 let word = words[y * w as usize + x / 2];
                 let actual = f64::from((word >> (16 * (x % 2))) & 65535) / 65535.0 * max;
                 if actual > 4080.5 {
@@ -509,8 +539,15 @@ fn twelve_bit_edi_edge_does_not_clip_above_4080() {
             }
         }
     }
-    assert_eq!(above_4080, tw * th, "expected all 12-bit EDI pixels > 4080.5");
-    println!("12-bit EDI: {above_4080}/{total} pixels > 4080.5, worst {worst:.5} codes10", total = tw * th);
+    assert_eq!(
+        above_4080,
+        tw * th,
+        "expected all 12-bit EDI pixels > 4080.5"
+    );
+    println!(
+        "12-bit EDI: {above_4080}/{total} pixels > 4080.5, worst {worst:.5} codes10",
+        total = tw * th
+    );
 }
 
 struct CopyNet {
@@ -547,11 +584,12 @@ impl NeuralNet for CopyNet {
                 );
                 self.ctx.device.cmd_pipeline_barrier2(
                     cb,
-                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                        .dst_access_mask(vk::AccessFlags2::SHADER_READ)]),
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)]),
                 );
             }
         }
@@ -640,7 +678,8 @@ fn neural_1x_chroma_roundtrip_for_422_and_444() {
                     } else {
                         let cx = x / 2;
                         let a = planes[c + 1][y * cw as usize + cx] as f32;
-                        let b = planes[c + 1][y * cw as usize + (cx + 1).min(cw as usize - 1)] as f32;
+                        let b =
+                            planes[c + 1][y * cw as usize + (cx + 1).min(cw as usize - 1)] as f32;
                         (if x % 2 == 0 { a } else { 0.5 * (a + b) }) / max
                     };
                     assert!(
@@ -669,7 +708,10 @@ fn neural_1x_chroma_roundtrip_for_422_and_444() {
                 let want = planes[0][y * w as usize + x] / f64::from(max);
                 let err = (got - want).abs() * 1023.0;
                 worst = worst.max(err);
-                assert!(err <= 0.02, "nn 1x sub={sub:?} d={depth} y ({x},{y}): {err:.5}");
+                assert!(
+                    err <= 0.02,
+                    "nn 1x sub={sub:?} d={depth} y ({x},{y}): {err:.5}"
+                );
             }
         }
         for y in 0..ch as usize {

@@ -176,7 +176,12 @@ fn interleave_fields(same: Vec<RefEntry>, opp: Vec<RefEntry>) -> Vec<RefEntry> {
 
 /// Expands ordered reference frames into interleaved same/opposite parity
 /// field entries (clause 8.2.4.2.5).
-fn expand_fields<F>(ordered_frames: &[u32], refs: &[RefMeta], curr_bottom: bool, keep: F) -> Vec<RefEntry>
+fn expand_fields<F>(
+    ordered_frames: &[u32],
+    refs: &[RefMeta],
+    curr_bottom: bool,
+    keep: F,
+) -> Vec<RefEntry>
 where
     F: Fn(&RefMeta, usize) -> bool,
 {

@@ -58,8 +58,8 @@ impl<'a> Picture<'a> {
         let dc_b8 = seq.mb_width * 2 + 1;
         let luma = dc_b8 * (seq.mb_height * 2 + 2) + dc_b8;
         let chroma = seq.mb_width * seq.mb_height;
-        let frame =
-            Frame::new(seq, time, pts).ok_or_else(|| Error::Invalid("invalid frame size".into()))?;
+        let frame = Frame::new(seq, time, pts)
+            .ok_or_else(|| Error::Invalid("invalid frame size".into()))?;
         Ok(Self {
             seq,
             frame,

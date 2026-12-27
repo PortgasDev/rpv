@@ -1034,7 +1034,11 @@ impl Poc {
     }
     /// Returns `(raw_poc, stored_poc, mmco5_offset)`. For non-MMCO5 pictures
     /// `raw_poc == stored_poc` and `mmco5_offset == 0`.
-    pub fn compute_with_mmco5(&mut self, sps: &Sps, s: &Slice) -> Result<([i32; 2], [i32; 2], i32)> {
+    pub fn compute_with_mmco5(
+        &mut self,
+        sps: &Sps,
+        s: &Slice,
+    ) -> Result<([i32; 2], [i32; 2], i32)> {
         if s.idr {
             *self = Self::default();
         }

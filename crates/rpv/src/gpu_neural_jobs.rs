@@ -8,8 +8,7 @@ use rpv::{
     neural::{
         self, Choice, Content, ContentLatch, Net, NetOff, NeuralKey, Situation, StrengthLatch,
     },
-    neural_slices,
-    plan_cost,
+    neural_slices, plan_cost,
     playback::Frame,
 };
 use rpv_image_vk::{
@@ -458,14 +457,22 @@ impl NeuralState {
             a.settings() == b.settings()
         });
     }
-    pub(super) fn take_cached_shaders(&mut self, settings: &Settings) -> Option<Arc<PreparedShaders>> {
+    pub(super) fn take_cached_shaders(
+        &mut self,
+        settings: &Settings,
+    ) -> Option<Arc<PreparedShaders>> {
         lru_touch(&mut self.shader_cache, |s| s.settings() == settings).map(Arc::clone)
     }
     pub(super) fn has_cached_shaders(&self, settings: &Settings) -> bool {
         self.shader_cache.iter().any(|s| s.settings() == settings)
     }
 }
-pub(super) fn lru_insert<T>(entries: &mut Vec<T>, cap: usize, item: T, same: impl Fn(&T, &T) -> bool) {
+pub(super) fn lru_insert<T>(
+    entries: &mut Vec<T>,
+    cap: usize,
+    item: T,
+    same: impl Fn(&T, &T) -> bool,
+) {
     entries.retain(|existing| !same(existing, &item));
     entries.push(item);
     while entries.len() > cap {
@@ -2452,9 +2459,7 @@ impl Gpu {
         {
             return want_mode;
         }
-        if self.quality_neural.camera_rife_job.is_some()
-            || self.quality_neural.job.is_some()
-        {
+        if self.quality_neural.camera_rife_job.is_some() || self.quality_neural.job.is_some() {
             return want_mode;
         }
         let Some(ctx) = self.decode_context.clone() else {
@@ -3075,8 +3080,7 @@ impl Gpu {
                         let last_before_switch = target_pair == cur_pair
                             || t_ns.saturating_add(interval_ns as i64) >= switch_ns;
                         let bundle = !camera_rife::no_coop_mode(self.quality_coop)
-                            && (cr.run_mode == camera_rife::RifeRunMode::All
-                                || cr.last_est.is_pan)
+                            && (cr.run_mode == camera_rife::RifeRunMode::All || cr.last_est.is_pan)
                             && (stride == 1 || last_before_switch);
                         unsafe {
                             shared.rife.record_detect(run_gen, cb)?;
@@ -3411,7 +3415,12 @@ impl Gpu {
         self.quality_neural.rife2x_active = false;
     }
 
-    pub(super) fn release_neural_for_oom(&mut self, wanted: Option<Net>, extent: [u32; 2], canvas: [u32; 2]) {
+    pub(super) fn release_neural_for_oom(
+        &mut self,
+        wanted: Option<Net>,
+        extent: [u32; 2],
+        canvas: [u32; 2],
+    ) {
         eprintln!(
             "rpv: VRAM OOM — releasing neural restoration plan at {}x{}, keeping classic restoration",
             extent[0], extent[1]
@@ -3589,7 +3598,9 @@ pub(super) fn forget_costs(entry: &mut Option<std::path::PathBuf>) {
     }
 }
 
-pub(super) fn paired_mode_unavailable_guard(interp_available: bool) -> Option<(rpv::interp::Mode, bool)> {
+pub(super) fn paired_mode_unavailable_guard(
+    interp_available: bool,
+) -> Option<(rpv::interp::Mode, bool)> {
     (!interp_available).then_some((rpv::interp::Mode::Off, false))
 }
 
@@ -3688,4 +3699,3 @@ pub(super) fn trace_at(seq: u64, what: std::fmt::Arguments) {
         eprintln!("rpv: rife2x trace {seq} {what} at {ms:.3}");
     }
 }
-

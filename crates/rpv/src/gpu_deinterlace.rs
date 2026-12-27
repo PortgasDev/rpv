@@ -382,7 +382,8 @@ fn create_buffer_mem(
 fn load_module(device: &ash::Device, compressed: &[u8]) -> Res<vk::ShaderModule> {
     let words = rpv_image_vk::decompress_spv(compressed)?;
     unsafe {
-        Ok(device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?)
+        Ok(device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?)
     }
 }
 
@@ -491,7 +492,11 @@ impl Deinterlacer {
                         .set_layouts(&comb_layouts),
                 )?;
 
-                let mut comb_bufs = [(vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut()); FRAMES_IN_FLIGHT];
+                let mut comb_bufs = [(
+                    vk::Buffer::null(),
+                    vk::DeviceMemory::null(),
+                    std::ptr::null_mut(),
+                ); FRAMES_IN_FLIGHT];
                 for entry in &mut comb_bufs {
                     let (buf, mem) = create_buffer_mem(
                         device,
@@ -637,7 +642,10 @@ impl Deinterlacer {
             )?;
             self.out_bufs[slot] = Some((b, m, need_bytes));
         }
-        if self.out_slots[slot].as_ref().is_none_or(|s| s.shape != shape) {
+        if self.out_slots[slot]
+            .as_ref()
+            .is_none_or(|s| s.shape != shape)
+        {
             if let Some(mut old) = self.out_slots[slot].take() {
                 old.destroy(device);
             }
@@ -685,9 +693,11 @@ impl Deinterlacer {
         locked: &[usize],
     ) -> Res<(usize, Option<PendingUpload>, [vk::ImageView; 3], bool)> {
         let id = frame.identity();
-        if let Some(idx) = self.cpu_pool.iter().position(|s| {
-            s.as_ref().is_some_and(|slot| slot.frame_id == Some(id))
-        }) {
+        if let Some(idx) = self
+            .cpu_pool
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|slot| slot.frame_id == Some(id)))
+        {
             let slot = self.cpu_pool[idx].as_mut().unwrap();
             self.cpu_seq = self.cpu_seq.wrapping_add(1);
             slot.last_seq = self.cpu_seq;
@@ -760,7 +770,11 @@ impl Deinterlacer {
             let mut views = [vk::ImageView::null(); 3];
             let plane_count = if packed_uv { 2 } else { 3 };
             for i in 0..plane_count {
-                let fmt = if i == 0 || !packed_uv { img_fmt } else { uv_fmt };
+                let fmt = if i == 0 || !packed_uv {
+                    img_fmt
+                } else {
+                    uv_fmt
+                };
                 match create_planar_img(device, mem_type, shape.widths[i], shape.heights[i], fmt) {
                     Ok((img, mem, view)) => {
                         images[i] = img;
@@ -848,7 +862,10 @@ impl Deinterlacer {
     ) -> Res<([vk::ImageView; 3], [u32; 2], bool, bool)> {
         match frame {
             Frame::Gpu(g) => {
-                if !wait_sems.iter().any(|&(s, v)| s == g.ready.0 && v >= g.ready.1) {
+                if !wait_sems
+                    .iter()
+                    .any(|&(s, v)| s == g.ready.0 && v >= g.ready.1)
+                {
                     if let Some(existing) = wait_sems.iter_mut().find(|(s, _)| *s == g.ready.0) {
                         existing.1 = existing.1.max(g.ready.1);
                     } else {
@@ -1037,9 +1054,9 @@ impl Deinterlacer {
         let mut gpu_leases = vec![cur.clone()];
         let mut prev_view = cur.luma;
         let mut has_prev = false;
-        if let Some(p) = prev.filter(|p| {
-            p.width == cur.width && p.height == cur.height && p.format == cur.format
-        }) {
+        if let Some(p) = prev
+            .filter(|p| p.width == cur.width && p.height == cur.height && p.format == cur.format)
+        {
             if let Some(existing) = wait_sems.iter_mut().find(|(s, _)| *s == p.ready.0) {
                 existing.1 = existing.1.max(p.ready.1);
             } else {
@@ -1116,9 +1133,7 @@ impl Deinterlacer {
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(
-                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                )];
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
             device.cmd_pipeline_barrier2(
                 cb,
                 &vk::DependencyInfo::default().memory_barriers(&clear_barrier),

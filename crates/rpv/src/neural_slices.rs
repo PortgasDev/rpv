@@ -4613,11 +4613,7 @@ mod paired_tests {
             Some((1, 2))
         );
         assert_eq!(
-            shown_pair(
-                1,
-                [Some(2), None, None, None],
-                [Some(C), None, None, None]
-            ),
+            shown_pair(1, [Some(2), None, None, None], [Some(C), None, None, None]),
             Some((1, 2))
         );
         assert_eq!(

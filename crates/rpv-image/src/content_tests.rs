@@ -289,8 +289,14 @@ fn classify_covers_all_five_anime_clauses_both_film_clauses_and_frame_minimums()
     assert_eq!(classify(&[]), Content::Unknown);
     // Real live-action / documentary boundary fixtures must never classify as Anime.
     for (name, f) in [
-        ("The Act of Killing", frame(1.09e-4, 0.331, 0.306, 16.43e-4, 0.292)),
-        ("Badly in Love", frame(0.30e-4, 0.289, 0.267, 55.66e-4, 0.532)),
+        (
+            "The Act of Killing",
+            frame(1.09e-4, 0.331, 0.306, 16.43e-4, 0.292),
+        ),
+        (
+            "Badly in Love",
+            frame(0.30e-4, 0.289, 0.267, 55.66e-4, 0.532),
+        ),
         ("Mad Max", frame(0.85e-4, 0.464, 0.330, 9.53e-4, 0.330)),
     ] {
         assert!(!looks_drawn(&f), "{name}");

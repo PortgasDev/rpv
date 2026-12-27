@@ -1025,9 +1025,8 @@ mod avx2 {
             let dp = dst.as_mut_ptr();
             for y in 0..4 {
                 let rp = dp.add(y * stride);
-                let pix = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(
-                    rp.cast::<u32>().read_unaligned() as i32,
-                ));
+                let pix =
+                    _mm_cvtepu8_epi32(_mm_cvtsi32_si128(rp.cast::<u32>().read_unaligned() as i32));
                 let sum = _mm_add_epi32(pix, out[y]);
                 let p16 = _mm_packs_epi32(sum, sum);
                 let p8 = _mm_packus_epi16(p16, p16);
@@ -1057,18 +1056,15 @@ mod avx2 {
         unsafe {
             let p = i16::from(*ptr.add(base - stride - 1));
             if n == 16 {
-                let above = _mm256_sub_epi16(
-                    load_u8x16_i16(ptr.add(base - stride)),
-                    _mm256_set1_epi16(p),
-                );
+                let above =
+                    _mm256_sub_epi16(load_u8x16_i16(ptr.add(base - stride)), _mm256_set1_epi16(p));
                 for y in 0..16 {
                     let row = ptr.add(base + y * stride);
                     let left = _mm256_set1_epi16(i16::from(*row.sub(1)));
                     store_i16x16_u8(row, _mm256_add_epi16(left, above));
                 }
             } else {
-                let above =
-                    _mm_sub_epi16(load_u8x8_i16(ptr.add(base - stride)), _mm_set1_epi16(p));
+                let above = _mm_sub_epi16(load_u8x8_i16(ptr.add(base - stride)), _mm_set1_epi16(p));
                 for y in 0..8 {
                     let row = ptr.add(base + y * stride);
                     let left = _mm_set1_epi16(i16::from(*row.sub(1)));
@@ -1085,7 +1081,10 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn sat8_256(v: __m256i) -> __m256i {
-        _mm256_max_epi16(_mm256_min_epi16(v, _mm256_set1_epi16(127)), _mm256_set1_epi16(-128))
+        _mm256_max_epi16(
+            _mm256_min_epi16(v, _mm256_set1_epi16(127)),
+            _mm256_set1_epi16(-128),
+        )
     }
 
     #[inline]
@@ -1121,7 +1120,10 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn clamp_u8_256(v: __m256i) -> __m256i {
-        _mm256_max_epi16(_mm256_min_epi16(v, _mm256_set1_epi16(255)), _mm256_setzero_si256())
+        _mm256_max_epi16(
+            _mm256_min_epi16(v, _mm256_set1_epi16(255)),
+            _mm256_setzero_si256(),
+        )
     }
 
     #[inline]
@@ -1151,8 +1153,14 @@ mod avx2 {
                 sat8_256(_mm256_sub_epi16(p1, q1)),
             ));
             let c127 = _mm256_set1_epi16(127);
-            let f1 = _mm256_srai_epi16(_mm256_min_epi16(_mm256_add_epi16(a, _mm256_set1_epi16(4)), c127), 3);
-            let f2 = _mm256_srai_epi16(_mm256_min_epi16(_mm256_add_epi16(a, _mm256_set1_epi16(3)), c127), 3);
+            let f1 = _mm256_srai_epi16(
+                _mm256_min_epi16(_mm256_add_epi16(a, _mm256_set1_epi16(4)), c127),
+                3,
+            );
+            let f2 = _mm256_srai_epi16(
+                _mm256_min_epi16(_mm256_add_epi16(a, _mm256_set1_epi16(3)), c127),
+                3,
+            );
             let np0 = _mm256_blendv_epi8(p0, clamp_u8_256(_mm256_add_epi16(p0, f2)), mask);
             let nq0 = _mm256_blendv_epi8(q0, clamp_u8_256(_mm256_sub_epi16(q0, f1)), mask);
             store_i16x16_u8(base.add(at - stride), np0);
@@ -1212,12 +1220,30 @@ mod avx2 {
                 _mm256_srai_epi16(_mm256_abs_epi16(_mm256_sub_epi16(p1, q1)), 1),
             );
             let mut m = le_mask_256(lhs, blim);
-            m = _mm256_and_si256(m, le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(p3, p2)), ilim));
-            m = _mm256_and_si256(m, le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(p2, p1)), ilim));
-            m = _mm256_and_si256(m, le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(p1, p0)), ilim));
-            m = _mm256_and_si256(m, le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(q3, q2)), ilim));
-            m = _mm256_and_si256(m, le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(q2, q1)), ilim));
-            _mm256_and_si256(m, le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(q1, q0)), ilim))
+            m = _mm256_and_si256(
+                m,
+                le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(p3, p2)), ilim),
+            );
+            m = _mm256_and_si256(
+                m,
+                le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(p2, p1)), ilim),
+            );
+            m = _mm256_and_si256(
+                m,
+                le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(p1, p0)), ilim),
+            );
+            m = _mm256_and_si256(
+                m,
+                le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(q3, q2)), ilim),
+            );
+            m = _mm256_and_si256(
+                m,
+                le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(q2, q1)), ilim),
+            );
+            _mm256_and_si256(
+                m,
+                le_mask_256(_mm256_abs_epi16(_mm256_sub_epi16(q1, q0)), ilim),
+            )
         }
     }
 
@@ -1271,7 +1297,8 @@ mod avx2 {
             let q1 = load_u8x16_i16(base.add(at + stride));
             let q2 = load_u8x16_i16(base.add(at + 2 * stride));
             let q3 = load_u8x16_i16(base.add(at + 3 * stride));
-            let mask = normal_threshold_256(p3, p2, p1, p0, q0, q1, q2, q3, edge_limit, interior_limit);
+            let mask =
+                normal_threshold_256(p3, p2, p1, p0, q0, q1, q2, q3, edge_limit, interior_limit);
             if _mm256_testz_si256(mask, mask) != 0 {
                 return;
             }
@@ -1285,15 +1312,30 @@ mod avx2 {
                 mul3_256(_mm256_sub_epi16(q0, p0)),
             ));
             let c127 = _mm256_set1_epi16(127);
-            let f1 = _mm256_srai_epi16(_mm256_min_epi16(_mm256_add_epi16(w, _mm256_set1_epi16(4)), c127), 3);
-            let f2 = _mm256_srai_epi16(_mm256_min_epi16(_mm256_add_epi16(w, _mm256_set1_epi16(3)), c127), 3);
+            let f1 = _mm256_srai_epi16(
+                _mm256_min_epi16(_mm256_add_epi16(w, _mm256_set1_epi16(4)), c127),
+                3,
+            );
+            let f2 = _mm256_srai_epi16(
+                _mm256_min_epi16(_mm256_add_epi16(w, _mm256_set1_epi16(3)), c127),
+                3,
+            );
             let hp0 = clamp_u8_256(_mm256_add_epi16(p0, f2));
             let hq0 = clamp_u8_256(_mm256_sub_epi16(q0, f1));
 
             let c63 = _mm256_set1_epi16(63);
-            let a27 = _mm256_srai_epi16(_mm256_add_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi16(27)), c63), 7);
-            let a18 = _mm256_srai_epi16(_mm256_add_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi16(18)), c63), 7);
-            let a9 = _mm256_srai_epi16(_mm256_add_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi16(9)), c63), 7);
+            let a27 = _mm256_srai_epi16(
+                _mm256_add_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi16(27)), c63),
+                7,
+            );
+            let a18 = _mm256_srai_epi16(
+                _mm256_add_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi16(18)), c63),
+                7,
+            );
+            let a9 = _mm256_srai_epi16(
+                _mm256_add_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi16(9)), c63),
+                7,
+            );
             let mp0 = clamp_u8_256(_mm256_add_epi16(p0, a27));
             let mq0 = clamp_u8_256(_mm256_sub_epi16(q0, a27));
             let mp1 = clamp_u8_256(_mm256_add_epi16(p1, a18));
@@ -1337,7 +1379,8 @@ mod avx2 {
             let q1 = load_u8x8_i16(base.add(at + stride));
             let q2 = load_u8x8_i16(base.add(at + 2 * stride));
             let q3 = load_u8x8_i16(base.add(at + 3 * stride));
-            let mask = normal_threshold_128(p3, p2, p1, p0, q0, q1, q2, q3, edge_limit, interior_limit);
+            let mask =
+                normal_threshold_128(p3, p2, p1, p0, q0, q1, q2, q3, edge_limit, interior_limit);
             if _mm_testz_si128(mask, mask) != 0 {
                 return;
             }
@@ -1357,8 +1400,14 @@ mod avx2 {
             let hq0 = clamp_u8_128(_mm_sub_epi16(q0, f1));
 
             let c63 = _mm_set1_epi16(63);
-            let a27 = _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(w, _mm_set1_epi16(27)), c63), 7);
-            let a18 = _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(w, _mm_set1_epi16(18)), c63), 7);
+            let a27 = _mm_srai_epi16(
+                _mm_add_epi16(_mm_mullo_epi16(w, _mm_set1_epi16(27)), c63),
+                7,
+            );
+            let a18 = _mm_srai_epi16(
+                _mm_add_epi16(_mm_mullo_epi16(w, _mm_set1_epi16(18)), c63),
+                7,
+            );
             let a9 = _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(w, _mm_set1_epi16(9)), c63), 7);
             let mp0 = clamp_u8_128(_mm_add_epi16(p0, a27));
             let mq0 = clamp_u8_128(_mm_sub_epi16(q0, a27));
@@ -1403,7 +1452,8 @@ mod avx2 {
             let q1 = load_u8x16_i16(base.add(at + stride));
             let q2 = load_u8x16_i16(base.add(at + 2 * stride));
             let q3 = load_u8x16_i16(base.add(at + 3 * stride));
-            let mask = normal_threshold_256(p3, p2, p1, p0, q0, q1, q2, q3, edge_limit, interior_limit);
+            let mask =
+                normal_threshold_256(p3, p2, p1, p0, q0, q1, q2, q3, edge_limit, interior_limit);
             if _mm256_testz_si256(mask, mask) != 0 {
                 return;
             }
@@ -1414,10 +1464,19 @@ mod avx2 {
             );
             let inner_mask = _mm256_andnot_si256(outer_mask, mask);
             let outer_term = _mm256_and_si256(sat8_256(_mm256_sub_epi16(p1, q1)), outer_mask);
-            let a = sat8_256(_mm256_add_epi16(mul3_256(_mm256_sub_epi16(q0, p0)), outer_term));
+            let a = sat8_256(_mm256_add_epi16(
+                mul3_256(_mm256_sub_epi16(q0, p0)),
+                outer_term,
+            ));
             let c127 = _mm256_set1_epi16(127);
-            let f1 = _mm256_srai_epi16(_mm256_min_epi16(_mm256_add_epi16(a, _mm256_set1_epi16(4)), c127), 3);
-            let f2 = _mm256_srai_epi16(_mm256_min_epi16(_mm256_add_epi16(a, _mm256_set1_epi16(3)), c127), 3);
+            let f1 = _mm256_srai_epi16(
+                _mm256_min_epi16(_mm256_add_epi16(a, _mm256_set1_epi16(4)), c127),
+                3,
+            );
+            let f2 = _mm256_srai_epi16(
+                _mm256_min_epi16(_mm256_add_epi16(a, _mm256_set1_epi16(3)), c127),
+                3,
+            );
             let adj = _mm256_srai_epi16(_mm256_add_epi16(f1, _mm256_set1_epi16(1)), 1);
 
             let fp0 = _mm256_blendv_epi8(p0, clamp_u8_256(_mm256_add_epi16(p0, f2)), mask);
@@ -1451,7 +1510,8 @@ mod avx2 {
             let q1 = load_u8x8_i16(base.add(at + stride));
             let q2 = load_u8x8_i16(base.add(at + 2 * stride));
             let q3 = load_u8x8_i16(base.add(at + 3 * stride));
-            let mask = normal_threshold_128(p3, p2, p1, p0, q0, q1, q2, q3, edge_limit, interior_limit);
+            let mask =
+                normal_threshold_128(p3, p2, p1, p0, q0, q1, q2, q3, edge_limit, interior_limit);
             if _mm_testz_si128(mask, mask) != 0 {
                 return;
             }
@@ -1539,8 +1599,7 @@ mod avx2 {
                 // Load only [p1, p0, q0, q1] (at-2..at+2) so callers need not have p3/p2/q2/q3 in bounds.
                 for r in 0..8 {
                     let p = base.add(row0 + r * stride - 2);
-                    src[r * 8 + 2..r * 8 + 6]
-                        .copy_from_slice(std::slice::from_raw_parts(p, 4));
+                    src[r * 8 + 2..r * 8 + 6].copy_from_slice(std::slice::from_raw_parts(p, 4));
                 }
                 transpose_8x8_u8(&src, &mut tr);
                 simple_h_edge_8(&mut tr, 4 * 8, 8, limit);
@@ -1736,11 +1795,12 @@ mod tests {
         for r in 0..40 {
             for c in 0..src_stride {
                 // Worst-case alternating pattern for mx=4: [0, 0, 255, 255, 0, 0] -> 40864 > i16::MAX.
-                checker[r * src_stride + c] = if (c % 6 == 2 || c % 6 == 3) ^ (r % 6 == 2 || r % 6 == 3) {
-                    255
-                } else {
-                    0
-                };
+                checker[r * src_stride + c] =
+                    if (c % 6 == 2 || c % 6 == 3) ^ (r % 6 == 2 || r % 6 == 3) {
+                        255
+                    } else {
+                        0
+                    };
             }
         }
         patterns.push(("checker_overflow", checker));
@@ -1851,10 +1911,22 @@ mod tests {
             [20000i16; 16],
             [-20000i16; 16],
             [
-                i16::MAX, i16::MIN, i16::MAX, i16::MIN,
-                i16::MIN, i16::MAX, i16::MIN, i16::MAX,
-                i16::MAX, i16::MIN, i16::MAX, i16::MIN,
-                i16::MIN, i16::MAX, i16::MIN, i16::MAX,
+                i16::MAX,
+                i16::MIN,
+                i16::MAX,
+                i16::MIN,
+                i16::MIN,
+                i16::MAX,
+                i16::MIN,
+                i16::MAX,
+                i16::MAX,
+                i16::MIN,
+                i16::MAX,
+                i16::MIN,
+                i16::MIN,
+                i16::MAX,
+                i16::MIN,
+                i16::MAX,
             ],
         ];
         for _ in 0..256 {
@@ -1899,7 +1971,13 @@ mod tests {
                     *x = match case {
                         0 => 0,
                         1 => 255,
-                        2 => if rng.next_u8() & 1 == 0 { 0 } else { 255 },
+                        2 => {
+                            if rng.next_u8() & 1 == 0 {
+                                0
+                            } else {
+                                255
+                            }
+                        }
                         _ => rng.next_u8(),
                     };
                 }
@@ -1928,8 +2006,20 @@ mod tests {
                     *x = match case {
                         // Gentle gradients that trigger every threshold branch.
                         0 => ((i / stride) * 2 + (i % stride)) as u8,
-                        1 => if (i / stride) < 6 { 120 } else { 130 },
-                        2 => if (i % stride) < 8 { 120 } else { 130 },
+                        1 => {
+                            if (i / stride) < 6 {
+                                120
+                            } else {
+                                130
+                            }
+                        }
+                        2 => {
+                            if (i % stride) < 8 {
+                                120
+                            } else {
+                                130
+                            }
+                        }
                         _ => 100u8.wrapping_add(rng.next_u8() % 64),
                     };
                 }

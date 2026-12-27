@@ -1021,10 +1021,7 @@ mod tests {
             Mode::Auto.exact_for_step(caps60, Some(fps(24000.0, 1001.0))),
             None
         );
-        assert_eq!(
-            Mode::Auto.exact_for_step(caps60, Some(ns(24.0))),
-            None
-        );
+        assert_eq!(Mode::Auto.exact_for_step(caps60, Some(ns(24.0))), None);
         assert_eq!(
             Mode::Auto.exact_for_step(caps60, Some(ns(25.0))),
             Some(hz60)
@@ -1033,10 +1030,7 @@ mod tests {
             Mode::Exact.exact_for_step(caps60, Some(fps(24000.0, 1001.0))),
             Some(hz60)
         );
-        assert_eq!(
-            Mode::Nearest.exact_for_step(caps60, Some(ns(25.0))),
-            None
-        );
+        assert_eq!(Mode::Nearest.exact_for_step(caps60, Some(ns(25.0))), None);
     }
 
     #[test]
@@ -1054,14 +1048,7 @@ mod tests {
         let s1 = pace.next(1_000_000_000, 0, 1_000_000_000, None, hz60, true);
         assert_eq!(s1.target_ns - 1_000_000_000, VRR_FLOOR_SPACING_NS);
         // Stall catch-up also keeps paused VRR spacing clamped to 20 ms.
-        let s2 = pace.next(
-            1_100_000_000,
-            0,
-            1_105_000_000,
-            None,
-            hz60,
-            true,
-        );
+        let s2 = pace.next(1_100_000_000, 0, 1_105_000_000, None, hz60, true);
         assert!(s2.target_ns >= 1_105_000_000);
         assert_eq!((s2.target_ns - s1.target_ns) % VRR_FLOOR_SPACING_NS, 0);
         assert_eq!(pace.last_spacing(), Some(28_000_000));

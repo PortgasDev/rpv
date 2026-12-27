@@ -276,15 +276,24 @@ fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>, update: bool) -> u32 
     }
     if let Some(pid) = wait_pid {
         let outcome = wait_for_pid(pid);
-        append_setup_log(&log_path, &format!("wait_for_pid pid={pid} outcome={outcome:?}"));
+        append_setup_log(
+            &log_path,
+            &format!("wait_for_pid pid={pid} outcome={outcome:?}"),
+        );
         if outcome == WaitPidOutcome::TimedOut {
-            append_setup_log(&log_path, "error code=105 timed out waiting for rpv to exit");
+            append_setup_log(
+                &log_path,
+                "error code=105 timed out waiting for rpv to exit",
+            );
             return crate::scene::EXIT_WAIT_TIMEOUT;
         }
     }
     let backup = match crate::backup::ExeBackup::create(&player()) {
         Ok(Some(b)) => {
-            append_setup_log(&log_path, &format!("backup created path={}", b.prev().display()));
+            append_setup_log(
+                &log_path,
+                &format!("backup created path={}", b.prev().display()),
+            );
             Some(b)
         }
         Ok(None) => None,

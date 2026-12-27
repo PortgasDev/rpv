@@ -590,7 +590,12 @@ impl Decoder {
         vf.set_scan_mode(frame.scan_mode);
         let mb_width = frame.width / 16;
         let mb_height = frame.height / 16;
-        let mut nonzero: Vec<u8> = frame.mb_qscale.iter().copied().filter(|&q| q != 0).collect();
+        let mut nonzero: Vec<u8> = frame
+            .mb_qscale
+            .iter()
+            .copied()
+            .filter(|&q| q != 0)
+            .collect();
         if !nonzero.is_empty() && frame.mb_qscale.len() == mb_width * mb_height {
             nonzero.sort_unstable();
             let median_qs = nonzero[nonzero.len() / 2];

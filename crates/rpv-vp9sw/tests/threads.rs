@@ -337,7 +337,10 @@ fn persistent_pools_keep_thread_count_bounded_across_frames_and_flushes() {
     decoder.drain().unwrap();
     while decoder.receive().unwrap().is_some() {}
     let after_warmup = decoder.worker_spawns();
-    assert!(after_warmup > 0, "expected persistent worker pools to spawn");
+    assert!(
+        after_warmup > 0,
+        "expected persistent worker pools to spawn"
+    );
     for round in 0..8 {
         if round % 2 == 1 {
             decoder.flush();

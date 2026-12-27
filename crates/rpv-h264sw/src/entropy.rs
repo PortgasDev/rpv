@@ -571,8 +571,12 @@ impl Entropy for Front<'_> {
         field: bool,
     ) -> Result<Levels64> {
         match self {
-            Self::Cavlc(f) => f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra, field),
-            Self::Cabac(f) => f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra, field),
+            Self::Cavlc(f) => {
+                f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra, field)
+            }
+            Self::Cabac(f) => {
+                f.residual_8x8(plane, coded_flag, block_nb, seg_ctx, cur_intra, field)
+            }
         }
     }
 }

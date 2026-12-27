@@ -408,7 +408,10 @@ mod tests {
             fs::write(&tmp, bytes).unwrap();
             let kind = detect(&tmp).unwrap();
             fs::remove_file(tmp).unwrap();
-            assert!(matches!(kind, Some(Kind::Mp4)), "failed for {ext} ({brand:?})");
+            assert!(
+                matches!(kind, Some(Kind::Mp4)),
+                "failed for {ext} ({brand:?})"
+            );
         }
     }
     #[test]

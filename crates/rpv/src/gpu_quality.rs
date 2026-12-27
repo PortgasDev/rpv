@@ -321,7 +321,13 @@ impl Quality {
     /// The slot of the picture whose names are `raw` and `copy`, restored with the choices of `key`.
     /// When a scan of the file ends meanwhile, the network's picture stays: its output is gone, and
     /// drawing it again would take the network away.
-    pub(super) fn find_saved(&self, key: &Key, raw: u64, copy: u64, grain_opt: bool) -> Option<usize> {
+    pub(super) fn find_saved(
+        &self,
+        key: &Key,
+        raw: u64,
+        copy: u64,
+        grain_opt: bool,
+    ) -> Option<usize> {
         let finished = neural_slices::finished(self.slicer.as_ref(), raw, copy);
         let serves = |s: &SavedSlot| {
             !self.saved_disabled && s.canvas.is_some() && s.kept.serves(raw, finished)
@@ -547,10 +553,8 @@ impl Gpu {
 
         // Preserve the live graph when staying on the float path; runtime preset switches keep
         // rendering on the current graph while the new shaders compile on the background worker.
-        let keep_quality = was_enabled
-            && new_enabled
-            && !self.paired_engaged()
-            && self.quality.is_some();
+        let keep_quality =
+            was_enabled && new_enabled && !self.paired_engaged() && self.quality.is_some();
         if let Some(q) = self.quality.as_mut().filter(|_| keep_quality) {
             q.cache.invalidate();
             for slot in &mut q.saved {
@@ -2756,628 +2760,593 @@ impl Gpu {
         if self.quality.as_ref().is_some_and(|q| q.saved_disabled) {
             return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
         }
-                let can_reuse_blit = !reset_peak
-                    && self.pending_2x.is_none()
-                    && self.quality_neural.camera_rife.last_drawn_synth_id == Some(cs.id)
-                    && self
-                        .quality
-                        .as_ref()
-                        .is_some_and(|q| q.saved_overlay == Some(overlay_token));
-                if can_reuse_blit {
-                    self.quality_neural.new_picture = false;
-                    self.start_ahead();
-                    self.upload_osd(overlay)?;
-                    let f = self.frame;
-                    if let Some(profile) = &mut self.profile {
-                        profile.collect(&self.device, f)?;
+        let can_reuse_blit = !reset_peak
+            && self.pending_2x.is_none()
+            && self.quality_neural.camera_rife.last_drawn_synth_id == Some(cs.id)
+            && self
+                .quality
+                .as_ref()
+                .is_some_and(|q| q.saved_overlay == Some(overlay_token));
+        if can_reuse_blit {
+            self.quality_neural.new_picture = false;
+            self.start_ahead();
+            self.upload_osd(overlay)?;
+            let f = self.frame;
+            if let Some(profile) = &mut self.profile {
+                profile.collect(&self.device, f)?;
+            }
+            let Some(index) = self.acquire_image(f)? else {
+                return Ok(vec![]);
+            };
+            let cb = self.cmds[f];
+            let image = self.sc.images[index as usize];
+            let submit_res: Res<()> = (|| {
+                unsafe {
+                    self.device
+                        .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                    self.device.begin_command_buffer(
+                        cb,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )?;
+                    self.record_subtitle_uploads(cb);
+                    if let Some(p) = &mut self.profile {
+                        p.begin(
+                            &self.device,
+                            cb,
+                            f,
+                            self.present_id + 1,
+                            false,
+                            true,
+                            false,
+                            false,
+                        );
                     }
-                    let Some(index) = self.acquire_image(f)? else {
-                        return Ok(vec![]);
-                    };
-                    let cb = self.cmds[f];
-                    let image = self.sc.images[index as usize];
-                    let submit_res: Res<()> = (|| {
-                        unsafe {
-                            self.device
-                                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-                            self.device.begin_command_buffer(
-                                cb,
-                                &vk::CommandBufferBeginInfo::default()
-                                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                            )?;
-                            self.record_subtitle_uploads(cb);
-                            if let Some(p) = &mut self.profile {
-                                p.begin(
-                                    &self.device,
-                                    cb,
-                                    f,
-                                    self.present_id + 1,
-                                    false,
-                                    true,
-                                    false,
-                                    false,
-                                );
-                            }
-                            if let Some(p) = &self.profile {
-                                p.mark(&self.device, cb, f, 1);
-                                p.mark(&self.device, cb, f, 2);
-                                p.mark(&self.device, cb, f, 3);
-                                p.mark(&self.device, cb, f, 4);
-                                p.mark(&self.device, cb, f, 5);
-                            }
-                            self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
-                            if let Some(p) = &self.profile {
-                                p.mark(&self.device, cb, f, 6);
-                            }
-                            self.device.end_command_buffer(cb)?;
-                            let waits = [vk::SemaphoreSubmitInfo::default()
-                                .semaphore(self.acquired[f])
-                                .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
-                            let signals = [vk::SemaphoreSubmitInfo::default()
-                                .semaphore(self.sc.render_done[index as usize])
-                                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-                            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-                            self.reset_and_submit_slot(
-                                f,
-                                &[vk::SubmitInfo2::default()
-                                    .wait_semaphore_infos(&waits)
-                                    .signal_semaphore_infos(&signals)
-                                    .command_buffer_infos(&cbs)],
-                            )?;
+                    if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 1);
+                        p.mark(&self.device, cb, f, 2);
+                        p.mark(&self.device, cb, f, 3);
+                        p.mark(&self.device, cb, f, 4);
+                        p.mark(&self.device, cb, f, 5);
+                    }
+                    self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                    if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 6);
+                    }
+                    self.device.end_command_buffer(cb)?;
+                    let waits = [vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.acquired[f])
+                        .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
+                    let signals = [vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.sc.render_done[index as usize])
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                    let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                    self.reset_and_submit_slot(
+                        f,
+                        &[vk::SubmitInfo2::default()
+                            .wait_semaphore_infos(&waits)
+                            .signal_semaphore_infos(&signals)
+                            .command_buffer_infos(&cbs)],
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = submit_res {
+                self.recycle_acquired_semaphore(f);
+                return Err(err);
+            }
+            self.overlay_dirty = false;
+            self.commit_subtitle_uploads();
+            self.video_pts = Some(cs.pts);
+            self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+            return self.present(index);
+        }
+        if cs.shift.is_some() && self.quality_neural.shared_rife.is_none() {
+            return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+        }
+        let pair = (frame_a.identity(), frame_b.identity());
+        if cs.shift.is_none() && !self.camera_rife_can_synth(pair) {
+            return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+        }
+        let (raw_a, raw_b) = (frame_a.identity(), frame_b.identity());
+        let (mut base_a, _) = match self.inspect_quality_key(frame_a, 0, allow_gentle_cleanup) {
+            Ok(v) => v,
+            Err(e) => return self.quality_fallback(e, frame, overlay),
+        };
+        let (mut base_b, _) = match self.inspect_quality_key(frame_b, 0, allow_gentle_cleanup) {
+            Ok(v) => v,
+            Err(e) => return self.quality_fallback(e, frame, overlay),
+        };
+        if let Some(ref p) = self.pending_2x {
+            let matches = !reset_peak
+                && !base_a.requires_pipeline(p.pipeline.settings())
+                && !base_b.requires_pipeline(p.pipeline.settings())
+                && self
+                    .quality_neural
+                    .plans
+                    .as_ref()
+                    .zip(p.sliced.as_ref())
+                    .is_some_and(|((_, _, plan), s)| Rc::ptr_eq(plan, s));
+            if !matches {
+                self.wait_slices();
+                self.pending_2x.take();
+            } else {
+                let action = p.slicer.as_ref().map_or(Pending2xAction::KeepWarming, |s| {
+                    pending_2x_action(
+                        s.finished_ids(),
+                        raw_a,
+                        Some(raw_b),
+                        self.quality_neural.next_seen,
+                    )
+                });
+                match action {
+                    Pending2xAction::Promote => {
+                        if let Err(e) = self.promote_pending_2x() {
+                            return self.quality_fallback(e, frame, overlay);
                         }
-                        Ok(())
-                    })();
-                    if let Err(err) = submit_res {
-                        self.recycle_acquired_semaphore(f);
-                        return Err(err);
                     }
-                    self.overlay_dirty = false;
-                    self.commit_subtitle_uploads();
-                    self.video_pts = Some(cs.pts);
-                    self.frame = (f + 1) % FRAMES_IN_FLIGHT;
-                    return self.present(index);
-                }
-                if cs.shift.is_some() && self.quality_neural.shared_rife.is_none() {
-                    return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
-                }
-                let pair = (frame_a.identity(), frame_b.identity());
-                if cs.shift.is_none() && !self.camera_rife_can_synth(pair) {
-                    return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
-                }
-                let (raw_a, raw_b) = (frame_a.identity(), frame_b.identity());
-                let (mut base_a, _) =
-                    match self.inspect_quality_key(frame_a, 0, allow_gentle_cleanup) {
-                        Ok(v) => v,
-                        Err(e) => return self.quality_fallback(e, frame, overlay),
-                    };
-                let (mut base_b, _) =
-                    match self.inspect_quality_key(frame_b, 0, allow_gentle_cleanup) {
-                        Ok(v) => v,
-                        Err(e) => return self.quality_fallback(e, frame, overlay),
-                    };
-                if let Some(ref p) = self.pending_2x {
-                    let matches = !reset_peak
-                        && !base_a.requires_pipeline(p.pipeline.settings())
-                        && !base_b.requires_pipeline(p.pipeline.settings())
-                        && self
-                            .quality_neural
-                            .plans
-                            .as_ref()
-                            .zip(p.sliced.as_ref())
-                            .is_some_and(|((_, _, plan), s)| Rc::ptr_eq(plan, s));
-                    if !matches {
+                    Pending2xAction::Discard => {
                         self.wait_slices();
                         self.pending_2x.take();
-                    } else {
-                        let action = p.slicer.as_ref().map_or(Pending2xAction::KeepWarming, |s| {
-                            pending_2x_action(
-                                s.finished_ids(),
-                                raw_a,
-                                Some(raw_b),
-                                self.quality_neural.next_seen,
-                            )
-                        });
-                        match action {
-                            Pending2xAction::Promote => {
-                                if let Err(e) = self.promote_pending_2x() {
-                                    return self.quality_fallback(e, frame, overlay);
-                                }
-                            }
-                            Pending2xAction::Discard => {
-                                self.wait_slices();
-                                self.pending_2x.take();
-                            }
-                            Pending2xAction::KeepWarming => {
-                                if self
-                                    .quality
-                                    .as_ref()
-                                    .is_some_and(|q| !q.pipeline.settings().neural)
-                                {
-                                    base_a.set_neural(false, false);
-                                    base_b.set_neural(false, false);
-                                }
-                            }
+                    }
+                    Pending2xAction::KeepWarming => {
+                        if self
+                            .quality
+                            .as_ref()
+                            .is_some_and(|q| !q.pipeline.settings().neural)
+                        {
+                            base_a.set_neural(false, false);
+                            base_b.set_neural(false, false);
                         }
                     }
                 }
-                let mut replace = self.quality.as_ref().is_none_or(|q| {
-                    base_a.requires_pipeline(q.pipeline.settings())
-                        || base_b.requires_pipeline(q.pipeline.settings())
-                });
-                if replace
-                    && let Some(active) =
-                        self.quality.as_ref().map(|q| q.pipeline.settings().clone())
-                    && quality_can_hold_frame(&active, &base_a.settings)
-                    && quality_can_hold_frame(&active, &base_b.settings)
+            }
+        }
+        let mut replace = self.quality.as_ref().is_none_or(|q| {
+            base_a.requires_pipeline(q.pipeline.settings())
+                || base_b.requires_pipeline(q.pipeline.settings())
+        });
+        if replace
+            && let Some(active) = self.quality.as_ref().map(|q| q.pipeline.settings().clone())
+            && quality_can_hold_frame(&active, &base_a.settings)
+            && quality_can_hold_frame(&active, &base_b.settings)
+        {
+            let want_settings = if base_a.requires_pipeline(&active) {
+                base_a.settings.clone()
+            } else {
+                base_b.settings.clone()
+            };
+            if self.can_compile_quality_async(&want_settings, true) {
+                self.start_quality_shader_job(want_settings);
+                base_a.settings = active.clone();
+                base_b.settings = active;
+                replace = false;
+            }
+        }
+        if replace {
+            self.wait_pending_restore_finalize();
+            let (mut k, wanted_net, _) = match self.prepare_quality_key(
+                frame_a,
+                0,
+                allow_gentle_cleanup,
+                source_ns,
+                reset_peak,
+            ) {
+                Ok(v) => v,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            let upload_len = match Self::frame_upload_len(frame_a) {
+                Ok(n) => n,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            if let Err(e) = self.rebuild_quality_for(&mut k, wanted_net, upload_len) {
+                return self.quality_fallback(e, frame, overlay);
+            }
+        }
+        if self
+            .quality_neural
+            .pending_restore_finalize
+            .as_ref()
+            .is_some_and(|(r, _)| r.raw == raw_a || r.raw == raw_b)
+        {
+            self.wait_pending_restore_finalize();
+        }
+        let grain_opt = self.quality_options.grain;
+        let canon_a = self.quality_neural.camera_rife.canonical_pair(pair).0;
+        let (mut slot_a, mut slot_b, held, stores) = {
+            let q = self.quality.as_ref().unwrap();
+            let slot_a = q.find_saved(&base_a, raw_a, raw_a, grain_opt).or_else(|| {
+                (canon_a != raw_a)
+                    .then(|| q.find_saved(&base_a, canon_a, canon_a, grain_opt))
+                    .flatten()
+            });
+            let slot_b = q.find_saved(&base_b, raw_b, raw_b, grain_opt);
+            let s = q.slicer.as_ref();
+            let finished = neural_slices::finished(s, raw_b, raw_b);
+            (
+                slot_a,
+                slot_b,
+                neural_slices::holds_near(true, false, s.is_some(), slot_b.is_some(), finished),
+                finished
+                    && slot_b.is_none()
+                    && slot_a.is_some_and(|a| {
+                        let other = q.pick_saved_slot(raw_b, &[a], true);
+                        neural_slices::stores_ahead(q.saved[other].kept(), raw_b)
+                    }),
+            )
+        };
+        let is_steady_shift = cs.shift.is_some();
+        let need_b = !held && !is_steady_shift;
+        if slot_a.is_none() || (slot_b.is_none() && (need_b || stores)) {
+            self.wait_pending_restore_finalize();
+        }
+        let mut dual_cold = false;
+        let mut prepared_miss: Option<Restore> = None;
+        let f = self.frame;
+        if slot_a.is_none() && slot_b.is_none() && need_b {
+            let dual_cpu = matches!(frame_a, Frame::Cpu(_)) || matches!(frame_b, Frame::Cpu(_));
+            let can_dual = self.quality.as_ref().is_some_and(|q| {
+                q.slicer.is_none()
+                    && !q.pipeline.shared_dual_slot(dual_cpu)
+                    && !base_a.requires_pipeline(q.pipeline.settings())
+                    && !base_b.requires_pipeline(q.pipeline.settings())
+            });
+            if can_dual {
+                if let Some(other) = self
+                    .quality
+                    .as_ref()
+                    .unwrap()
+                    .dual_slot_frame
+                    .filter(|&o| o != f)
+                    && let Err(e) = self.wait_slot_fence(other)
                 {
-                    let want_settings = if base_a.requires_pipeline(&active) {
-                        base_a.settings.clone()
-                    } else {
-                        base_b.settings.clone()
-                    };
-                    if self.can_compile_quality_async(&want_settings, true) {
-                        self.start_quality_shader_job(want_settings);
-                        base_a.settings = active.clone();
-                        base_b.settings = active;
-                        replace = false;
-                    }
+                    return self.quality_fallback(rpv_image_vk::Error::Vulkan(e), frame, overlay);
                 }
-                if replace {
-                    self.wait_pending_restore_finalize();
-                    let (mut k, wanted_net, _) = match self.prepare_quality_key(
-                        frame_a,
-                        0,
-                        allow_gentle_cleanup,
-                        source_ns,
-                        reset_peak,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => return self.quality_fallback(e, frame, overlay),
-                    };
-                    let upload_len = match Self::frame_upload_len(frame_a) {
+                if let Some(q) = self.quality.as_mut() {
+                    q.dual_slot_frame = None;
+                }
+                if !self.ensure_saved_slot(0, base_a.settings.canvas)
+                    || !self.ensure_saved_slot(1, base_a.settings.canvas)
+                {
+                    return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+                }
+                dual_cold = true;
+                slot_a = Some(0);
+                slot_b = Some(1);
+            } else {
+                let (key_a, _, _) = match self.prepare_quality_key(
+                    frame_a,
+                    0,
+                    allow_gentle_cleanup,
+                    source_ns,
+                    reset_peak,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return self.quality_fallback(e, frame, overlay),
+                };
+                let allow_a = self
+                    .quality
+                    .as_ref()
+                    .and_then(|q| q.slicer.as_ref())
+                    .is_none_or(|s| s.tracks(raw_a) || !s.tracks(raw_b));
+                if let Err(e) = self
+                    .restore_saved_sync(frame_a, raw_a, &key_a, 0, source_ns, reset_peak, allow_a)
+                {
+                    return self.quality_fallback(e, frame, overlay);
+                }
+                slot_a = Some(0);
+            }
+        }
+        let miss_endpoint = if dual_cold {
+            None
+        } else {
+            let q = self.quality.as_ref().unwrap();
+            match (slot_a, slot_b) {
+                (None, Some(sb)) => Some((frame_a, raw_a, q.pick_saved_slot(raw_a, &[sb], true))),
+                (None, None) => Some((frame_a, raw_a, q.pick_saved_slot(raw_a, &[], true))),
+                (Some(sa), None) if need_b || stores => {
+                    Some((frame_b, raw_b, q.pick_saved_slot(raw_b, &[sa], true)))
+                }
+                _ => None,
+            }
+        };
+        if let Some((ep_frame, raw, slot_miss)) = miss_endpoint {
+            if !self.ensure_saved_slot(slot_miss, base_a.settings.canvas) {
+                return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+            }
+            let (mut key_m, wanted_m, _) = match self.prepare_quality_key(
+                ep_frame,
+                0,
+                allow_gentle_cleanup,
+                source_ns,
+                reset_peak && slot_a.is_none(),
+            ) {
+                Ok(v) => v,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            if self
+                .quality
+                .as_ref()
+                .is_some_and(|q| key_m.requires_pipeline(q.pipeline.settings()))
+            {
+                if let Some(active) = self.quality.as_ref().map(|q| q.pipeline.settings().clone())
+                    && quality_can_hold_frame(&active, &key_m.settings)
+                    && self.can_compile_quality_async(&key_m.settings, true)
+                {
+                    self.start_quality_shader_job(key_m.settings.clone());
+                    key_m.settings = active;
+                } else {
+                    let upload_len = match Self::frame_upload_len(ep_frame) {
                         Ok(n) => n,
                         Err(e) => return self.quality_fallback(e, frame, overlay),
                     };
-                    if let Err(e) = self.rebuild_quality_for(&mut k, wanted_net, upload_len) {
+                    if let Err(e) = self.rebuild_quality_for(&mut key_m, wanted_m, upload_len) {
                         return self.quality_fallback(e, frame, overlay);
                     }
+                    return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
                 }
-                if self
-                    .quality_neural
-                    .pending_restore_finalize
-                    .as_ref()
-                    .is_some_and(|(r, _)| r.raw == raw_a || r.raw == raw_b)
-                {
-                    self.wait_pending_restore_finalize();
-                }
-                let grain_opt = self.quality_options.grain;
-                let canon_a = self.quality_neural.camera_rife.canonical_pair(pair).0;
-                let (mut slot_a, mut slot_b, held, stores) = {
-                    let q = self.quality.as_ref().unwrap();
-                    let slot_a = q.find_saved(&base_a, raw_a, raw_a, grain_opt).or_else(|| {
-                        (canon_a != raw_a)
-                            .then(|| q.find_saved(&base_a, canon_a, canon_a, grain_opt))
-                            .flatten()
-                    });
-                    let slot_b = q.find_saved(&base_b, raw_b, raw_b, grain_opt);
-                    let s = q.slicer.as_ref();
-                    let finished = neural_slices::finished(s, raw_b, raw_b);
-                    (
-                        slot_a,
-                        slot_b,
-                        neural_slices::holds_near(
-                            true,
-                            false,
-                            s.is_some(),
-                            slot_b.is_some(),
-                            finished,
-                        ),
-                        finished
-                            && slot_b.is_none()
-                            && slot_a.is_some_and(|a| {
-                                let other = q.pick_saved_slot(raw_b, &[a], true);
-                                neural_slices::stores_ahead(q.saved[other].kept(), raw_b)
-                            }),
-                    )
-                };
-                let is_steady_shift = cs.shift.is_some();
-                let need_b = !held && !is_steady_shift;
-                if slot_a.is_none() || (slot_b.is_none() && (need_b || stores)) {
-                    self.wait_pending_restore_finalize();
-                }
-                let mut dual_cold = false;
-                let mut prepared_miss: Option<Restore> = None;
-                let f = self.frame;
-                if slot_a.is_none() && slot_b.is_none() && need_b {
-                    let dual_cpu =
-                        matches!(frame_a, Frame::Cpu(_)) || matches!(frame_b, Frame::Cpu(_));
-                    let can_dual = self.quality.as_ref().is_some_and(|q| {
-                        q.slicer.is_none()
-                            && !q.pipeline.shared_dual_slot(dual_cpu)
-                            && !base_a.requires_pipeline(q.pipeline.settings())
-                            && !base_b.requires_pipeline(q.pipeline.settings())
-                    });
-                    if can_dual {
-                        if let Some(other) = self
-                            .quality
-                            .as_ref()
-                            .unwrap()
-                            .dual_slot_frame
-                            .filter(|&o| o != f)
-                            && let Err(e) = self.wait_slot_fence(other)
-                        {
-                            return self.quality_fallback(
-                                rpv_image_vk::Error::Vulkan(e),
-                                frame,
-                                overlay,
-                            );
-                        }
-                        if let Some(q) = self.quality.as_mut() {
-                            q.dual_slot_frame = None;
-                        }
-                        if !self.ensure_saved_slot(0, base_a.settings.canvas)
-                            || !self.ensure_saved_slot(1, base_a.settings.canvas)
-                        {
-                            return self.draw_quality(
-                                frame,
-                                None,
-                                overlay,
-                                allow_gentle_cleanup,
-                                hold,
-                            );
-                        }
-                        dual_cold = true;
-                        slot_a = Some(0);
-                        slot_b = Some(1);
-                    } else {
-                        let (key_a, _, _) = match self.prepare_quality_key(
-                            frame_a,
-                            0,
-                            allow_gentle_cleanup,
-                            source_ns,
-                            reset_peak,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => return self.quality_fallback(e, frame, overlay),
-                        };
-                        let allow_a = self
-                            .quality
-                            .as_ref()
-                            .and_then(|q| q.slicer.as_ref())
-                            .is_none_or(|s| s.tracks(raw_a) || !s.tracks(raw_b));
-                        if let Err(e) = self.restore_saved_sync(
-                            frame_a, raw_a, &key_a, 0, source_ns, reset_peak, allow_a,
-                        ) {
-                            return self.quality_fallback(e, frame, overlay);
-                        }
-                        slot_a = Some(0);
-                    }
-                }
-                let miss_endpoint = if dual_cold {
-                    None
-                } else {
-                    let q = self.quality.as_ref().unwrap();
-                    match (slot_a, slot_b) {
-                        (None, Some(sb)) => {
-                            Some((frame_a, raw_a, q.pick_saved_slot(raw_a, &[sb], true)))
-                        }
-                        (None, None) => Some((frame_a, raw_a, q.pick_saved_slot(raw_a, &[], true))),
-                        (Some(sa), None) if need_b || stores => {
-                            Some((frame_b, raw_b, q.pick_saved_slot(raw_b, &[sa], true)))
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some((ep_frame, raw, slot_miss)) = miss_endpoint {
-                    if !self.ensure_saved_slot(slot_miss, base_a.settings.canvas) {
-                        return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
-                    }
-                    let (mut key_m, wanted_m, _) = match self.prepare_quality_key(
-                        ep_frame,
-                        0,
-                        allow_gentle_cleanup,
-                        source_ns,
-                        reset_peak && slot_a.is_none(),
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => return self.quality_fallback(e, frame, overlay),
-                    };
-                    if self
-                        .quality
-                        .as_ref()
-                        .is_some_and(|q| key_m.requires_pipeline(q.pipeline.settings()))
-                    {
-                        if let Some(active) =
-                            self.quality.as_ref().map(|q| q.pipeline.settings().clone())
-                            && quality_can_hold_frame(&active, &key_m.settings)
-                            && self.can_compile_quality_async(&key_m.settings, true)
-                        {
-                            self.start_quality_shader_job(key_m.settings.clone());
-                            key_m.settings = active;
-                        } else {
-                            let upload_len = match Self::frame_upload_len(ep_frame) {
-                                Ok(n) => n,
-                                Err(e) => return self.quality_fallback(e, frame, overlay),
-                            };
-                            if let Err(e) =
-                                self.rebuild_quality_for(&mut key_m, wanted_m, upload_len)
-                            {
-                                return self.quality_fallback(e, frame, overlay);
-                            }
-                            return self.draw_quality(
-                                frame,
-                                None,
-                                overlay,
-                                allow_gentle_cleanup,
-                                hold,
-                            );
-                        }
-                    }
-                    let (ad, uploaded, gpu_wait) = match self.prepare_restore_endpoint(
-                        ep_frame,
-                        &key_m,
-                        false,
-                        source_ns,
-                        reset_peak && slot_a.is_none(),
+            }
+            let (ad, uploaded, gpu_wait) = match self.prepare_restore_endpoint(
+                ep_frame,
+                &key_m,
+                false,
+                source_ns,
+                reset_peak && slot_a.is_none(),
+                true,
+            ) {
+                Ok(v) => v,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            self.uploaded_bytes += uploaded;
+            self.quality.as_mut().unwrap().saved[slot_miss].invalidate();
+            prepared_miss = Some(Restore {
+                slot: slot_miss,
+                key: key_m,
+                raw,
+                adopt: ad,
+                wait: gpu_wait,
+            });
+            if slot_a.is_none() {
+                slot_a = Some(slot_miss);
+            } else {
+                slot_b = Some(slot_miss);
+            }
+        }
+        let fresh = dual_cold || prepared_miss.is_some();
+        let reused_synth =
+            !fresh && self.quality_neural.camera_rife.last_drawn_synth_id == Some(cs.id);
+        let need_encode = !reused_synth
+            || self
+                .quality
+                .as_ref()
+                .is_some_and(|q| q.saved_overlay != Some(overlay_token));
+        let inline_restore = dual_cold || prepared_miss.as_ref().is_some_and(|r| r.adopt.is_none());
+        self.quality_neural.new_picture = inline_restore;
+        self.neural_pump(&base_a);
+        self.start_ahead();
+        self.upload_osd(overlay)?;
+        let f = self.frame;
+        if let Some(profile) = &mut self.profile {
+            profile.collect(&self.device, f)?;
+        }
+        let Some(index) = self.acquire_image(f)? else {
+            return Ok(vec![]);
+        };
+        let cb = self.cmds[f];
+        let image = self.sc.images[index as usize];
+        let sa = slot_a.unwrap();
+        let sb = if held || is_steady_shift {
+            sa
+        } else {
+            slot_b.unwrap_or(sa)
+        };
+        let mut dual_restored: Option<(Restore, Restore)> = None;
+        let submit_res: Res<()> = (|| {
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                self.record_subtitle_uploads(cb);
+                if let Some(p) = &mut self.profile {
+                    p.begin(
+                        &self.device,
+                        cb,
+                        f,
+                        self.present_id + 1,
+                        fresh,
                         true,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => return self.quality_fallback(e, frame, overlay),
-                    };
-                    self.uploaded_bytes += uploaded;
-                    self.quality.as_mut().unwrap().saved[slot_miss].invalidate();
-                    prepared_miss = Some(Restore {
-                        slot: slot_miss,
-                        key: key_m,
-                        raw,
-                        adopt: ad,
-                        wait: gpu_wait,
-                    });
-                    if slot_a.is_none() {
-                        slot_a = Some(slot_miss);
-                    } else {
-                        slot_b = Some(slot_miss);
-                    }
+                        need_encode,
+                        need_encode,
+                    );
                 }
-                let fresh = dual_cold || prepared_miss.is_some();
-                let reused_synth =
-                    !fresh && self.quality_neural.camera_rife.last_drawn_synth_id == Some(cs.id);
-                let need_encode = !reused_synth
-                    || self
-                        .quality
-                        .as_ref()
-                        .is_some_and(|q| q.saved_overlay != Some(overlay_token));
-                let inline_restore =
-                    dual_cold || prepared_miss.as_ref().is_some_and(|r| r.adopt.is_none());
-                self.quality_neural.new_picture = inline_restore;
-                self.neural_pump(&base_a);
-                self.start_ahead();
-                self.upload_osd(overlay)?;
-                let f = self.frame;
-                if let Some(profile) = &mut self.profile {
-                    profile.collect(&self.device, f)?;
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 1);
                 }
-                let Some(index) = self.acquire_image(f)? else {
-                    return Ok(vec![]);
-                };
-                let cb = self.cmds[f];
-                let image = self.sc.images[index as usize];
-                let sa = slot_a.unwrap();
-                let sb = if held || is_steady_shift {
-                    sa
-                } else {
-                    slot_b.unwrap_or(sa)
-                };
-                let mut dual_restored: Option<(Restore, Restore)> = None;
-                let submit_res: Res<()> = (|| {
-                    unsafe {
-                        self.device
-                            .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-                        self.device.begin_command_buffer(
-                            cb,
-                            &vk::CommandBufferBeginInfo::default()
-                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                        )?;
-                        self.record_subtitle_uploads(cb);
-                        if let Some(p) = &mut self.profile {
-                            p.begin(
-                                &self.device,
-                                cb,
-                                f,
-                                self.present_id + 1,
-                                fresh,
-                                true,
-                                need_encode,
-                                need_encode,
-                            );
-                        }
-                        if let Some(p) = &self.profile {
-                            p.mark(&self.device, cb, f, 1);
-                        }
-                        if dual_cold {
-                            self.quality.as_mut().unwrap().pipeline.set_slot(2);
-                            self.update_quality_key(&mut base_a, source_ns, reset_peak, true);
-                            let r_a = self
-                                .prepare_saved_restore(
-                                    frame_a, raw_a, 0, base_a, source_ns, reset_peak,
-                                )
-                                .map_err(|e| format!("dual endpoint A prepare: {e}"))?;
-                            self.record_restore(cb, &r_a)?;
-                            self.quality.as_mut().unwrap().pipeline.set_slot(f);
-                            self.update_quality_key(&mut base_b, source_ns, false, true);
-                            let r_b = self
-                                .prepare_saved_restore(frame_b, raw_b, 1, base_b, source_ns, false)
-                                .map_err(|e| format!("dual endpoint B prepare: {e}"))?;
-                            self.record_restore(cb, &r_b)?;
-                            dual_restored = Some((r_a, r_b));
-                        } else if let Some(r) = &prepared_miss {
-                            self.record_restore(cb, r)?;
-                        }
-                        if let Some(p) = &self.profile {
-                            p.mark(&self.device, cb, f, 2);
-                            p.mark(&self.device, cb, f, 3);
-                        }
-                        if need_encode {
-                            let q = self.quality.as_ref().unwrap();
-                            let (linear, view, canvas) = q.pipeline.linear();
-                            let settings = q.pipeline.settings();
-                            let view_a = q.saved[sa].canvas.as_ref().unwrap().view;
-                            let view_b = q.saved[sb].canvas.as_ref().unwrap().view;
-                            let fp16 =
-                                q.pipeline.linear_format() == vk::Format::R16G16B16A16_SFLOAT;
-                            barrier(
-                                &self.device,
-                                cb,
-                                linear,
-                                (
-                                    vk::ImageLayout::UNDEFINED,
-                                    vk::PipelineStageFlags2::ALL_COMMANDS,
-                                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                                ),
-                                (
-                                    vk::ImageLayout::GENERAL,
-                                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                    vk::AccessFlags2::SHADER_WRITE,
-                                ),
-                            );
-                            let shared = self
-                                .quality_neural
-                                .shared_rife
-                                .as_mut()
-                                .ok_or("missing shared rife")?;
-                            let cr = &mut self.quality_neural.camera_rife;
-                            let run_gen = cr.generation;
-                            if let Some(shift) = cs.shift {
-                                let s = shared.rife.internal_scale().max(1) as f32;
-                                let mut params = shared.rife.pan_params();
-                                params.h_cam = [0.0, 0.0, shift[0] / s, 0.0, 0.0, shift[1] / s];
-                                params.hold_enabled = false;
-                                params.lock_enabled = false;
-                                shared.rife.set_pan_params(params);
-                            } else if !held {
-                                if let Some((p, t_pred)) = cr.half1_done.take()
-                                    && cr.matches_active_pair(p)
-                                    && (t_pred - cs.t).abs() <= 0.03
-                                {
-                                    let (_, half2) = shared.rife.instant_flow_split_steps();
-                                    shared
-                                        .rife
-                                        .record_instant_range(run_gen, cb, t_pred, half2)?;
-                                    cr.half1_gen = cr.half1_gen.wrapping_add(1);
-                                    cr.last_was_sliced = true;
-                                } else {
-                                    cr.half1_gen = cr.half1_gen.wrapping_add(1);
-                                    shared.rife.record_instant(run_gen, cb, cs.t)?;
-                                    cr.last_was_sliced = false;
-                                }
-                            }
-                            let target = camera_rife::canvas_target(
-                                view_a,
-                                view_b,
-                                view,
-                                fp16,
-                                canvas,
-                                settings.origin,
-                                settings.output,
-                                settings.target.black_nits as f32,
-                                settings.target.peak_nits as f32,
-                                need_b,
-                            );
-                            shared.rife.record_final_canvas(run_gen, cb, &target)?;
-                        }
-                        if let Some(p) = &self.profile {
-                            p.mark(&self.device, cb, f, 4);
-                        }
-                        if need_encode {
-                            let q = self.quality.as_mut().unwrap();
-                            let (linear, view, _) = q.pipeline.linear();
-                            q.pipeline.record_dither_id(cb, cs.id)?;
-                            if self.has_linear_overlay(overlay) {
-                                self.draw_osd(cb, linear, view, overlay.is_some())?;
-                            }
-                            self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
-                        }
-                        if let Some(p) = &self.profile {
-                            p.mark(&self.device, cb, f, 5);
-                        }
-                        self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
-                        if let Some(p) = &self.profile {
-                            p.mark(&self.device, cb, f, 6);
-                        }
-                        self.device.end_command_buffer(cb)?;
-                        let mut waits = vec![
-                            vk::SemaphoreSubmitInfo::default()
-                                .semaphore(self.acquired[f])
-                                .stage_mask(vk::PipelineStageFlags2::TRANSFER),
-                        ];
-                        if let Some((r_a, r_b)) = &dual_restored {
-                            if let Some(g) = &r_a.wait {
-                                waits.push(
-                                    vk::SemaphoreSubmitInfo::default()
-                                        .semaphore(g.ready.0)
-                                        .value(g.ready.1)
-                                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                                );
-                            }
-                            if let Some(g) = &r_b.wait {
-                                waits.push(
-                                    vk::SemaphoreSubmitInfo::default()
-                                        .semaphore(g.ready.0)
-                                        .value(g.ready.1)
-                                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                                );
-                            }
-                        }
-                        if let Some(g) = prepared_miss.as_ref().and_then(|r| r.wait.as_ref()) {
-                            waits.push(
-                                vk::SemaphoreSubmitInfo::default()
-                                    .semaphore(g.ready.0)
-                                    .value(g.ready.1)
-                                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                            );
-                        }
-                        let signals = [vk::SemaphoreSubmitInfo::default()
-                            .semaphore(self.sc.render_done[index as usize])
-                            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-                        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-                        self.reset_and_submit_slot(
-                            f,
-                            &[vk::SubmitInfo2::default()
-                                .wait_semaphore_infos(&waits)
-                                .signal_semaphore_infos(&signals)
-                                .command_buffer_infos(&cbs)],
-                        )?;
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = submit_res {
-                    self.recycle_acquired_semaphore(f);
-                    return Err(err);
+                if dual_cold {
+                    self.quality.as_mut().unwrap().pipeline.set_slot(2);
+                    self.update_quality_key(&mut base_a, source_ns, reset_peak, true);
+                    let r_a = self
+                        .prepare_saved_restore(frame_a, raw_a, 0, base_a, source_ns, reset_peak)
+                        .map_err(|e| format!("dual endpoint A prepare: {e}"))?;
+                    self.record_restore(cb, &r_a)?;
+                    self.quality.as_mut().unwrap().pipeline.set_slot(f);
+                    self.update_quality_key(&mut base_b, source_ns, false, true);
+                    let r_b = self
+                        .prepare_saved_restore(frame_b, raw_b, 1, base_b, source_ns, false)
+                        .map_err(|e| format!("dual endpoint B prepare: {e}"))?;
+                    self.record_restore(cb, &r_b)?;
+                    dual_restored = Some((r_a, r_b));
+                } else if let Some(r) = &prepared_miss {
+                    self.record_restore(cb, r)?;
                 }
-                self.overlay_dirty = false;
-                self.commit_subtitle_uploads();
-                if let Some((r_a, r_b)) = dual_restored {
-                    self.commit_restore(f, r_a, source_ns);
-                    self.commit_restore(f, r_b, source_ns);
-                    self.quality.as_mut().unwrap().dual_slot_frame = Some(f);
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 2);
+                    p.mark(&self.device, cb, f, 3);
                 }
-                if let Some(r) = prepared_miss {
-                    self.commit_restore(f, r, source_ns);
-                }
-                let q = self.quality.as_mut().unwrap();
-                q.show_saved(sa);
-                if need_b {
-                    q.show_saved(sb);
-                }
-                q.encoded_id = None;
                 if need_encode {
-                    q.saved_overlay = Some(overlay_token);
-                    q.last_synth_id = None;
-                    self.quality_neural.camera_rife.last_drawn_synth_id = (!held).then_some(cs.id);
+                    let q = self.quality.as_ref().unwrap();
+                    let (linear, view, canvas) = q.pipeline.linear();
+                    let settings = q.pipeline.settings();
+                    let view_a = q.saved[sa].canvas.as_ref().unwrap().view;
+                    let view_b = q.saved[sb].canvas.as_ref().unwrap().view;
+                    let fp16 = q.pipeline.linear_format() == vk::Format::R16G16B16A16_SFLOAT;
+                    barrier(
+                        &self.device,
+                        cb,
+                        linear,
+                        (
+                            vk::ImageLayout::UNDEFINED,
+                            vk::PipelineStageFlags2::ALL_COMMANDS,
+                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                        ),
+                        (
+                            vk::ImageLayout::GENERAL,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_WRITE,
+                        ),
+                    );
+                    let shared = self
+                        .quality_neural
+                        .shared_rife
+                        .as_mut()
+                        .ok_or("missing shared rife")?;
+                    let cr = &mut self.quality_neural.camera_rife;
+                    let run_gen = cr.generation;
+                    if let Some(shift) = cs.shift {
+                        let s = shared.rife.internal_scale().max(1) as f32;
+                        let mut params = shared.rife.pan_params();
+                        params.h_cam = [0.0, 0.0, shift[0] / s, 0.0, 0.0, shift[1] / s];
+                        params.hold_enabled = false;
+                        params.lock_enabled = false;
+                        shared.rife.set_pan_params(params);
+                    } else if !held {
+                        if let Some((p, t_pred)) = cr.half1_done.take()
+                            && cr.matches_active_pair(p)
+                            && (t_pred - cs.t).abs() <= 0.03
+                        {
+                            let (_, half2) = shared.rife.instant_flow_split_steps();
+                            shared
+                                .rife
+                                .record_instant_range(run_gen, cb, t_pred, half2)?;
+                            cr.half1_gen = cr.half1_gen.wrapping_add(1);
+                            cr.last_was_sliced = true;
+                        } else {
+                            cr.half1_gen = cr.half1_gen.wrapping_add(1);
+                            shared.rife.record_instant(run_gen, cb, cs.t)?;
+                            cr.last_was_sliced = false;
+                        }
+                    }
+                    let target = camera_rife::canvas_target(
+                        view_a,
+                        view_b,
+                        view,
+                        fp16,
+                        canvas,
+                        settings.origin,
+                        settings.output,
+                        settings.target.black_nits as f32,
+                        settings.target.peak_nits as f32,
+                        need_b,
+                    );
+                    shared.rife.record_final_canvas(run_gen, cb, &target)?;
                 }
-                self.video_pts = Some(cs.pts);
-                self.frame = (f + 1) % FRAMES_IN_FLIGHT;
-                self.present(index)
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 4);
+                }
+                if need_encode {
+                    let q = self.quality.as_mut().unwrap();
+                    let (linear, view, _) = q.pipeline.linear();
+                    q.pipeline.record_dither_id(cb, cs.id)?;
+                    if self.has_linear_overlay(overlay) {
+                        self.draw_osd(cb, linear, view, overlay.is_some())?;
+                    }
+                    self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                }
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 5);
+                }
+                self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 6);
+                }
+                self.device.end_command_buffer(cb)?;
+                let mut waits = vec![
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.acquired[f])
+                        .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+                ];
+                if let Some((r_a, r_b)) = &dual_restored {
+                    if let Some(g) = &r_a.wait {
+                        waits.push(
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(g.ready.0)
+                                .value(g.ready.1)
+                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                        );
+                    }
+                    if let Some(g) = &r_b.wait {
+                        waits.push(
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(g.ready.0)
+                                .value(g.ready.1)
+                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                        );
+                    }
+                }
+                if let Some(g) = prepared_miss.as_ref().and_then(|r| r.wait.as_ref()) {
+                    waits.push(
+                        vk::SemaphoreSubmitInfo::default()
+                            .semaphore(g.ready.0)
+                            .value(g.ready.1)
+                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                    );
+                }
+                let signals = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.sc.render_done[index as usize])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                self.reset_and_submit_slot(
+                    f,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&waits)
+                        .signal_semaphore_infos(&signals)
+                        .command_buffer_infos(&cbs)],
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = submit_res {
+            self.recycle_acquired_semaphore(f);
+            return Err(err);
+        }
+        self.overlay_dirty = false;
+        self.commit_subtitle_uploads();
+        if let Some((r_a, r_b)) = dual_restored {
+            self.commit_restore(f, r_a, source_ns);
+            self.commit_restore(f, r_b, source_ns);
+            self.quality.as_mut().unwrap().dual_slot_frame = Some(f);
+        }
+        if let Some(r) = prepared_miss {
+            self.commit_restore(f, r, source_ns);
+        }
+        let q = self.quality.as_mut().unwrap();
+        q.show_saved(sa);
+        if need_b {
+            q.show_saved(sb);
+        }
+        q.encoded_id = None;
+        if need_encode {
+            q.saved_overlay = Some(overlay_token);
+            q.last_synth_id = None;
+            self.quality_neural.camera_rife.last_drawn_synth_id = (!held).then_some(cs.id);
+        }
+        self.video_pts = Some(cs.pts);
+        self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+        self.present(index)
     }
 
     unsafe fn blit_and_present_setup(
@@ -3467,7 +3436,6 @@ impl Gpu {
         }
         Ok(())
     }
-
 }
 impl Quality {
     fn cache_picture(&self) -> Option<u64> {
@@ -3554,7 +3522,6 @@ fn next_oom_step(has_paired: bool, has_neural: bool) -> OomStep {
         OomStep::CompatibilityFallback
     }
 }
-
 
 fn build_settled<T, E>(
     key: &mut Key,
@@ -4445,7 +4412,6 @@ fn pending_2x_action(
         Pending2xAction::Discard
     }
 }
-
 
 #[cfg(test)]
 mod progressive_open_tests {

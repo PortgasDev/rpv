@@ -1828,8 +1828,7 @@ fn fetch_hop_curl_strict(
         return Ok(Some(HopOutcome::NotModified));
     }
     let has_range = has_range_header(extra_headers);
-    let accepted_status =
-        head.status == 200 || (has_range && matches!(head.status, 206 | 416));
+    let accepted_status = head.status == 200 || (has_range && matches!(head.status, 206 | 416));
     if !accepted_status {
         kill_and_reap(&mut child, cancel);
         return Err(UpdateError::http_status(format!("HTTP {}", head.status)));
@@ -2328,60 +2327,62 @@ fn http_download_into_file_with_delay(
             false,
             cancel,
             |ev| match ev {
-                HttpEvent::Start(info) => match plan_resume(attempt_offset, &info, expected_size, limit) {
-                    ResumePlan::ResetToZero { total: t } => {
-                        if expected_size == 0
-                            && let Some(len) = t
-                            && len > 0
-                        {
-                            attempt_total = len;
-                        }
-                        attempt_done = 0;
-                        attempt_last_pct = None;
-                        attempt_etag = info.etag.clone();
-                        skip_body = false;
-                        file.seek(SeekFrom::Start(0))
-                            .and_then(|_| file.set_len(0))
-                            .map_err(|e| {
-                                UpdateError::disk(format!("{}: {e}", dest_label.display()))
-                            })?;
-                        Ok(())
-                    }
-                    ResumePlan::AppendFrom { offset, total: t } => {
-                        if expected_size == 0
-                            && let Some(len) = t
-                            && len > 0
-                        {
-                            attempt_total = len;
-                        }
-                        if info.etag.is_some() {
+                HttpEvent::Start(info) => {
+                    match plan_resume(attempt_offset, &info, expected_size, limit) {
+                        ResumePlan::ResetToZero { total: t } => {
+                            if expected_size == 0
+                                && let Some(len) = t
+                                && len > 0
+                            {
+                                attempt_total = len;
+                            }
+                            attempt_done = 0;
+                            attempt_last_pct = None;
                             attempt_etag = info.etag.clone();
+                            skip_body = false;
+                            file.seek(SeekFrom::Start(0))
+                                .and_then(|_| file.set_len(0))
+                                .map_err(|e| {
+                                    UpdateError::disk(format!("{}: {e}", dest_label.display()))
+                                })?;
+                            Ok(())
                         }
-                        attempt_done = offset;
-                        skip_body = false;
-                        file.set_len(offset)
-                            .and_then(|_| file.seek(SeekFrom::Start(offset)))
-                            .map_err(|e| {
+                        ResumePlan::AppendFrom { offset, total: t } => {
+                            if expected_size == 0
+                                && let Some(len) = t
+                                && len > 0
+                            {
+                                attempt_total = len;
+                            }
+                            if info.etag.is_some() {
+                                attempt_etag = info.etag.clone();
+                            }
+                            attempt_done = offset;
+                            skip_body = false;
+                            file.set_len(offset)
+                                .and_then(|_| file.seek(SeekFrom::Start(offset)))
+                                .map_err(|e| {
+                                    UpdateError::disk(format!("{}: {e}", dest_label.display()))
+                                })?;
+                            Ok(())
+                        }
+                        ResumePlan::AlreadyComplete { total: t } => {
+                            attempt_total = t;
+                            attempt_done = t;
+                            skip_body = true;
+                            file.set_len(t).map_err(|e| {
                                 UpdateError::disk(format!("{}: {e}", dest_label.display()))
                             })?;
-                        Ok(())
-                    }
-                    ResumePlan::AlreadyComplete { total: t } => {
-                        attempt_total = t;
-                        attempt_done = t;
-                        skip_body = true;
-                        file.set_len(t).map_err(|e| {
-                            UpdateError::disk(format!("{}: {e}", dest_label.display()))
-                        })?;
-                        Ok(())
-                    }
-                    ResumePlan::Reject(msg) => {
-                        if info.status == 416 && attempt_offset > 0 {
-                            reset_and_retry = true;
+                            Ok(())
                         }
-                        Err(UpdateError::http_status(msg))
+                        ResumePlan::Reject(msg) => {
+                            if info.status == 416 && attempt_offset > 0 {
+                                reset_and_retry = true;
+                            }
+                            Err(UpdateError::http_status(msg))
+                        }
                     }
-                },
+                }
                 HttpEvent::Chunk(chunk) => {
                     if skip_body {
                         return Ok(());
@@ -2397,8 +2398,8 @@ fn http_download_into_file_with_delay(
                     file.write_all(chunk)
                         .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
                     attempt_done = next;
-                    if let Some(pct) = (attempt_done.min(attempt_total) * 100)
-                        .checked_div(attempt_total)
+                    if let Some(pct) =
+                        (attempt_done.min(attempt_total) * 100).checked_div(attempt_total)
                     {
                         let pct = pct as u8;
                         if Some(pct) != attempt_last_pct {
@@ -2935,8 +2936,10 @@ mod win_http {
                 content_range,
                 etag: etag.clone(),
             };
-            if matches!(on_event(WinHttpEvent::Start(&start_info))?, StartAction::SkipBody)
-                || status == 416
+            if matches!(
+                on_event(WinHttpEvent::Start(&start_info))?,
+                StartAction::SkipBody
+            ) || status == 416
             {
                 return Ok(FetchOutcome::Done { etag });
             }
@@ -3161,8 +3164,8 @@ mod win_http {
                             UpdateError::disk(format!("{}: {e}", dest_label.display()))
                         })?;
                         attempt_done = next;
-                        if let Some(pct) = (attempt_done.min(attempt_total) * 100)
-                            .checked_div(attempt_total)
+                        if let Some(pct) =
+                            (attempt_done.min(attempt_total) * 100).checked_div(attempt_total)
                         {
                             let pct = pct as u8;
                             if Some(pct) != attempt_last_pct {
@@ -3328,8 +3331,11 @@ fn fetch_and_verify_expected_sha(
         .as_deref()
         .ok_or_else(|| UpdateError::signature("release missing SHA256SUMS.txt.sig"))?;
     let fetch_meta = |url: &str, max_bytes: usize| -> Result<Vec<u8>, UpdateError> {
-        retry_transient(DISCOVER_MAX_ATTEMPTS, DISCOVER_RETRY_BASE_DELAY, cancel, |_| {
-            match http_get_bytes_with_backend(
+        retry_transient(
+            DISCOVER_MAX_ATTEMPTS,
+            DISCOVER_RETRY_BASE_DELAY,
+            cancel,
+            |_| match http_get_bytes_with_backend(
                 url,
                 max_bytes,
                 None,
@@ -3348,8 +3354,8 @@ fn fetch_and_verify_expected_sha(
                     ))
                 }
                 Err(e) => Err(e),
-            }
-        })
+            },
+        )
     };
     let sums_bytes = fetch_meta(checksums_url, MAX_CHECKSUMS_BYTES)?;
     let sig_bytes = fetch_meta(checksums_sig_url, MAX_SIGNATURE_BYTES)?;
@@ -3459,7 +3465,13 @@ fn discover_latest_from_url_with_delay(
     cancel: &CancelToken,
 ) -> Result<DiscoveredLatest, UpdateError> {
     retry_transient(DISCOVER_MAX_ATTEMPTS, retry_base_delay, cancel, |_| {
-        discover_latest_once(url, if_none_match, allow_localhost, prefer_wget_only, cancel)
+        discover_latest_once(
+            url,
+            if_none_match,
+            allow_localhost,
+            prefer_wget_only,
+            cancel,
+        )
     })
 }
 
@@ -5790,7 +5802,10 @@ mod tests {
 
     #[test]
     fn content_range_parser_and_resume_plan_cover_206_200_416_and_overflow() {
-        assert_eq!(parse_content_range("bytes 10-19/100"), Some((10, Some(19), Some(100))));
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some((10, Some(19), Some(100)))
+        );
         assert_eq!(parse_content_range("bytes 0-9/*"), Some((0, Some(9), None)));
         assert_eq!(parse_content_range("bytes 20-10/100"), None);
         assert_eq!(parse_content_range("bytes 90-100/100"), None);
@@ -5933,7 +5948,9 @@ mod tests {
             return;
         }
         use std::io::{BufRead, BufReader};
-        let payload: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(37) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(37) % 251) as u8)
+            .collect();
         let run_case = |support_range: bool| {
             let payload_srv = payload.clone();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5958,9 +5975,10 @@ mod tests {
                         req_headers.push(trimmed.to_owned());
                         line.clear();
                     }
-                    let range_hdr = req_headers
-                        .iter()
-                        .find_map(|h| h.strip_prefix("Range: ").or_else(|| h.strip_prefix("range: ")));
+                    let range_hdr = req_headers.iter().find_map(|h| {
+                        h.strip_prefix("Range: ")
+                            .or_else(|| h.strip_prefix("range: "))
+                    });
                     let attempt = req_count_srv.fetch_add(1, Ordering::SeqCst);
                     if attempt == 0 {
                         let hdr = format!(
@@ -5975,7 +5993,8 @@ mod tests {
                     if let Some(r) = range_hdr {
                         saw_range_srv.store(true, Ordering::SeqCst);
                         if support_range
-                            && let Some(start_s) = r.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-'))
+                            && let Some(start_s) =
+                                r.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-'))
                             && let Ok(start) = start_s.parse::<usize>()
                             && start < payload_srv.len()
                         {

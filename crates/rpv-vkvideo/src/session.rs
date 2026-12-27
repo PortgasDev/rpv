@@ -169,8 +169,8 @@ impl Session {
             ));
         }
         let distinct = self.gpu.is_distinct();
-        let is_second_field = p.header.flags.field_pic_flag() != 0
-            && p.header.flags.complementary_field_pair() != 0;
+        let is_second_field =
+            p.header.flags.field_pic_flag() != 0 && p.header.flags.complementary_field_pair() != 0;
         let (out_image, dpb_image) = if is_second_field {
             let out = self
                 .slots

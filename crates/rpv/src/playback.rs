@@ -1582,7 +1582,9 @@ impl Decoder {
                 (d, l) => d.or(l),
             };
         }
-        self.demux.duration().or_else(|| self.eof.then_some(live).flatten())
+        self.demux
+            .duration()
+            .or_else(|| self.eof.then_some(live).flatten())
     }
     fn queue_video(&mut self, mut frame: Frame) {
         if let Some(stats) = &mut self.seek_stats {

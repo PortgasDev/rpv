@@ -72,7 +72,12 @@ fn parse_props(prop: &[u8], props: &mut Props) -> Result<()> {
                     let o = 2 + i * 4;
                     ids.push([byte(o), byte(o + 1), byte(o + 2), byte(o + 3)]);
                 }
-                props.channel_mask = match ids.iter().map(|c| c.as_slice()).collect::<Vec<_>>().as_slice() {
+                props.channel_mask = match ids
+                    .iter()
+                    .map(|c| c.as_slice())
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
                     [b"C   "] => Some(0x0004),
                     [b"SLFT", b"SRGT"] | [b"MLFT", b"MRGT"] => Some(0x0003),
                     [b"MLFT", b"MRGT", b"C   ", b"LS  ", b"RS  "] => Some(0x0607),

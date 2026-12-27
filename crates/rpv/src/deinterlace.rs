@@ -16,7 +16,8 @@ impl CombScore {
         if self.total_tiles == 0 || self.combed_tiles == 0 {
             return false;
         }
-        self.combed_tiles >= 2 && (u64::from(self.combed_tiles) * 100 >= u64::from(self.total_tiles) * 2)
+        self.combed_tiles >= 2
+            && (u64::from(self.combed_tiles) * 100 >= u64::from(self.total_tiles) * 2)
     }
 }
 
@@ -160,7 +161,9 @@ fn sample_luma(frame: &VideoFrame, x: usize, y: usize) -> Option<i32> {
     let plane = frame.planes.first()?;
     let depth = frame.format.bit_depth();
     if depth > 8 {
-        let off = y.checked_mul(plane.stride)?.checked_add(x.checked_mul(2)?)?;
+        let off = y
+            .checked_mul(plane.stride)?
+            .checked_add(x.checked_mul(2)?)?;
         let lo = *plane.data.get(off)?;
         let hi = *plane.data.get(off + 1)?;
         let raw = u16::from_le_bytes([lo, hi]);
@@ -379,7 +382,10 @@ mod tests {
     #[test]
     fn bob_policy_thresholds_and_override() {
         let scan = Some(ScanMode::InterlacedTff);
-        assert_eq!(BobPolicy::select(None, 0.033, 1.0, 0.002, None), BobMode::Off);
+        assert_eq!(
+            BobPolicy::select(None, 0.033, 1.0, 0.002, None),
+            BobMode::Off
+        );
         assert_eq!(
             BobPolicy::select(scan, 0.033, 1.0, 0.005, None),
             BobMode::Bob2x

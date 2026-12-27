@@ -1872,8 +1872,8 @@ mod tests {
 
     #[test]
     fn tta_surround_decodes_natively() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/audio/tta-surround16.tta");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/tta-surround16.tta");
         let source = crate::playback_source::open(&path).unwrap();
         let info = source
             .demux
@@ -1928,8 +1928,8 @@ mod tests {
     #[test]
     fn wavpack_surround_decodes_natively() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
-        let wv_dsd_surround = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../rpv-wavpack/tests/data/dsd-surround.wv");
+        let wv_dsd_surround =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-wavpack/tests/data/dsd-surround.wv");
         let cases = [
             root.join("wavpack-surround.wv"),
             root.join("wavpack-surround.mka"),

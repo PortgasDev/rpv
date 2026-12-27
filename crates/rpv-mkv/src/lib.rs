@@ -1831,7 +1831,10 @@ impl Demuxer for MkvDemuxer {
                     }
                     Ok((e, _)) if !e.unknown => self.top = e.end,
                     Ok((e, _)) => self.resync(e.data),
-                    Err(_) if self.may_grow_tail() && self.segment_end.saturating_sub(self.top) < 16 => {
+                    Err(_)
+                        if self.may_grow_tail()
+                            && self.segment_end.saturating_sub(self.top) < 16 =>
+                    {
                         return Ok(None);
                     }
                     Err(_) => self.resync(self.top + 1),
@@ -1850,7 +1853,11 @@ impl Demuxer for MkvDemuxer {
             }
             let (e, truncated) = match header(&mut self.input, at, cluster.end) {
                 Ok(h) => h,
-                Err(_) if self.may_grow_tail() && cluster.end == self.input.len && cluster.end.saturating_sub(at) < 16 => {
+                Err(_)
+                    if self.may_grow_tail()
+                        && cluster.end == self.input.len
+                        && cluster.end.saturating_sub(at) < 16 =>
+                {
                     return Ok(None);
                 }
                 Err(_) => {

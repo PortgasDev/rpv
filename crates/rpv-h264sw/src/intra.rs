@@ -61,7 +61,11 @@ pub fn predict_4x4_with_avail(
     };
     let mut t = [0u32; 8];
     if top4 {
-        let top_y = if by > 0 { gy - step_y } else { y0 - avail.top_dy };
+        let top_y = if by > 0 {
+            gy - step_y
+        } else {
+            y0 - avail.top_dy
+        };
         let row = &samples[top_y * stride + gx..];
         for i in 0..4 {
             t[i] = u32::from(row[i]);
@@ -303,8 +307,9 @@ pub fn predict_16x16_with_avail(
         }
         // DC, 8-118 to 8-121.
         _ => {
-            let sum_top =
-                || crate::simd::intra_16x16_sum(&samples[(y0 - avail.top_dy) * stride + x0..][..16]);
+            let sum_top = || {
+                crate::simd::intra_16x16_sum(&samples[(y0 - avail.top_dy) * stride + x0..][..16])
+            };
             let sum_left = || -> u32 {
                 let mut sum = 0u32;
                 let mut base = y0 * stride + x0 - 1;

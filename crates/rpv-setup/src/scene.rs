@@ -603,7 +603,11 @@ impl Scene {
                 butt: true,
             },
         ];
-        d.op(Shape::Strokes(x), WHITE, if close_hover { 1.0 } else { 0.84 });
+        d.op(
+            Shape::Strokes(x),
+            WHITE,
+            if close_hover { 1.0 } else { 0.84 },
+        );
         if live {
             d.hits.push(([674.0, 16.0, 30.0, 30.0], Hit::Close));
         }

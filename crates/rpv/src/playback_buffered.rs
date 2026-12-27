@@ -1375,10 +1375,14 @@ impl Playback {
     /// Loads and displays the external subtitle at `index` in [`Self::sidecar_paths`].
     pub fn select_sidecar(&mut self, index: usize) -> Result<()> {
         if index >= self.sidecar_paths.len() {
-            return Err(Error::Invalid("external subtitle index out of range".into()));
+            return Err(Error::Invalid(
+                "external subtitle index out of range".into(),
+            ));
         }
         if !self.activate_sidecar(index) {
-            return Err(Error::Invalid("external subtitle could not be loaded".into()));
+            return Err(Error::Invalid(
+                "external subtitle could not be loaded".into(),
+            ));
         }
         if self.subtitle_index.is_some() {
             self.change_subtitle(None)?;
@@ -1516,13 +1520,17 @@ impl Playback {
     /// Loads and displays the external subtitle at `index` as the secondary subtitle.
     pub fn select_secondary_sidecar(&mut self, index: usize) -> Result<()> {
         if index >= self.sidecar_paths.len() {
-            return Err(Error::Invalid("external subtitle index out of range".into()));
+            return Err(Error::Invalid(
+                "external subtitle index out of range".into(),
+            ));
         }
         if self.sidecar_shown && self.sidecar_index == index {
             return self.clear_secondary_subtitle();
         }
         if !self.activate_secondary_sidecar(index) {
-            return Err(Error::Invalid("external subtitle could not be loaded".into()));
+            return Err(Error::Invalid(
+                "external subtitle could not be loaded".into(),
+            ));
         }
         if self.secondary_subtitle_index.is_some() {
             self.change_secondary_subtitle(None)?;
@@ -2667,7 +2675,11 @@ mod scan_over_tests {
                     index: idx,
                     kind: rpv_core::StreamKind::Subtitle,
                     codec: rpv_core::Codec::Srt,
-                    language: Some(if idx == 90 { "por".into() } else { "eng".into() }),
+                    language: Some(if idx == 90 {
+                        "por".into()
+                    } else {
+                        "eng".into()
+                    }),
                     title: None,
                     default: false,
                     forced: false,

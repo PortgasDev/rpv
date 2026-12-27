@@ -1384,7 +1384,12 @@ pub(super) fn tracks_one(
         let action = super::layout::pick(item, audio);
         let has_pill = show_secondary && !item.active && (item.id.is_some() || item.external);
         let rect_right = if has_pill { right - pill_hit_w } else { right };
-        let rect = p.rect(left - dot_x, y - gap / 2.0, rect_right, y + height + gap / 2.0);
+        let rect = p.rect(
+            left - dot_x,
+            y - gap / 2.0,
+            rect_right,
+            y + height + gap / 2.0,
+        );
         let (name_alpha, detail_alpha) = if item.active || item.secondary {
             (1.0, DIM)
         } else if rows.hovered(state, rect) {

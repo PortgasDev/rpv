@@ -2344,7 +2344,9 @@ fn h10_anti_pumping_hdr_fp16_and_soft_gamut() {
     assert_eq!(res.len(), 56);
     let mid_base = res[5].linear[0][0];
     // Print key frames so we verify real GPU peak tracking, cut snap, and midtone stability.
-    for i in [5, 11, 12, 13, 14, 29, 30, 31, 32, 38, 40, 42, 47, 48, 49, 55] {
+    for i in [
+        5, 11, 12, 13, 14, 29, 30, 31, 32, 38, 40, 42, 47, 48, 49, 55,
+    ] {
         eprintln!(
             "H10 f{i:02}: peak={:?} ref_rgb={:?}",
             res[i].peak.unwrap(),
@@ -2364,10 +2366,18 @@ fn h10_anti_pumping_hdr_fp16_and_soft_gamut() {
         let pk = res[i].peak.unwrap()[0];
         assert!(pk > 203.0 && pk < 700.0, "flash f{i} peak={pk}");
         let drift = (res[i].linear[0][0] - mid_base).abs() / mid_base.max(1e-3);
-        assert!(drift < 0.05, "flash f{i} midtone drift={drift:.4} ({} vs {mid_base})", res[i].linear[0][0]);
+        assert!(
+            drift < 0.05,
+            "flash f{i} midtone drift={drift:.4} ({} vs {mid_base})",
+            res[i].linear[0][0]
+        );
     }
     // Hard cut dark -> bright (frame 48): snaps immediately on frame 1.
-    assert!(res[48].peak.unwrap()[0] >= 1100.0, "cut f48 peak={:?}", res[48].peak);
+    assert!(
+        res[48].peak.unwrap()[0] >= 1100.0,
+        "cut f48 peak={:?}",
+        res[48].peak
+    );
 
     // 3. Out-of-gamut BT.2020->BT.709 red, green (Y>203), and cyan ramps under measure_peak=true.
     // Keep super-white in a separate frame so 9000-nit pixels do not push p99.8 above the bars.
@@ -2381,9 +2391,21 @@ fn h10_anti_pumping_hdr_fp16_and_soft_gamut() {
     sg.source_peak_nits = 203.0;
     let ramp_rgb = |y: usize, t: f64| -> (f64, f64, f64) {
         match y / 8 {
-            0 => (20.0 + t * 180.0, 20.0 * (1.0 - t * 0.9), 20.0 * (1.0 - t * 0.9)),
-            1 => (20.0 + t * (2.7 - 20.0), 20.0 + t * (315.0 - 20.0), 20.0 + t * (2.8 - 20.0)),
-            _ => (20.0 + t * (2.7 - 20.0), 20.0 + t * (233.0 - 20.0), 20.0 + t * (190.0 - 20.0)),
+            0 => (
+                20.0 + t * 180.0,
+                20.0 * (1.0 - t * 0.9),
+                20.0 * (1.0 - t * 0.9),
+            ),
+            1 => (
+                20.0 + t * (2.7 - 20.0),
+                20.0 + t * (315.0 - 20.0),
+                20.0 + t * (2.8 - 20.0),
+            ),
+            _ => (
+                20.0 + t * (2.7 - 20.0),
+                20.0 + t * (233.0 - 20.0),
+                20.0 + t * (190.0 - 20.0),
+            ),
         }
     };
     let mut gbuf = vec![0u8; (gw * gh + 2 * (gw / 2) * (gh / 2)) * 2];
@@ -2410,8 +2432,14 @@ fn h10_anti_pumping_hdr_fp16_and_soft_gamut() {
             let eg = rpv_image::color::pq_encode(g_n);
             let eb = rpv_image::color::pq_encode(b_n);
             let yv = 0.2627 * er + 0.6780 * eg + 0.0593 * eb;
-            let u = ((512.0 + ((eb - yv) / 1.8814) * 896.0).round().clamp(64.0, 960.0) as u16) << 6;
-            let v = ((512.0 + ((er - yv) / 1.4746) * 896.0).round().clamp(64.0, 960.0) as u16) << 6;
+            let u = ((512.0 + ((eb - yv) / 1.8814) * 896.0)
+                .round()
+                .clamp(64.0, 960.0) as u16)
+                << 6;
+            let v = ((512.0 + ((er - yv) / 1.4746) * 896.0)
+                .round()
+                .clamp(64.0, 960.0) as u16)
+                << 6;
             // P010 stores interleaved Cb, Cr pairs.
             let ci = (cy * (gw / 2) + cx) * 4;
             gbuf[uv_off + ci..uv_off + ci + 2].copy_from_slice(&u.to_le_bytes());
@@ -2469,12 +2497,23 @@ fn h10_anti_pumping_hdr_fp16_and_soft_gamut() {
                 prev = p[dom];
             }
         }
-        assert!(row[gw - 2][dom] > row[0][dom] + 100.0, "{name}: {:?} -> {:?}", row[0], row[gw - 2]);
+        assert!(
+            row[gw - 2][dom] > row[0][dom] + 100.0,
+            "{name}: {:?} -> {:?}",
+            row[0],
+            row[gw - 2]
+        );
     }
     let g_end = bands[1].1[gw - 2];
     let c_end = bands[2].1[gw - 2];
-    assert!(g_end[1] > 190.0 && g_end[0] < 25.0, "vivid green blowout: {g_end:?}");
-    assert!(c_end[1] > 190.0 && c_end[2] > 150.0 && c_end[0] < 25.0, "vivid cyan blowout: {c_end:?}");
+    assert!(
+        g_end[1] > 190.0 && g_end[0] < 25.0,
+        "vivid green blowout: {g_end:?}"
+    );
+    assert!(
+        c_end[1] > 190.0 && c_end[2] > 150.0 && c_end[0] < 25.0,
+        "vivid cyan blowout: {c_end:?}"
+    );
 
     // 4. Separate super-white (9000 nits) frame check in RGBA16F: no NaN/Inf/black.
     let (sw_w, sw_h) = (16usize, 16usize);
@@ -2516,5 +2555,8 @@ fn h10_anti_pumping_hdr_fp16_and_soft_gamut() {
         gres[0].peak,
         bands[0].1[gw - 2]
     );
-    assert!(sw[0] > 195.0 && sw[1] > 195.0 && sw[2] > 195.0, "super-white must not turn black/NaN: {sw:?}");
+    assert!(
+        sw[0] > 195.0 && sw[1] > 195.0 && sw[2] > 195.0,
+        "super-white must not turn black/NaN: {sw:?}"
+    );
 }

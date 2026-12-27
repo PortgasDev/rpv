@@ -513,12 +513,7 @@ struct ClippedEdge {
     slope: f64,
 }
 
-fn collect_clipped_edges(
-    polylines: &[Vec<Point>],
-    x0: i32,
-    y0: i32,
-    h: usize,
-) -> Vec<ClippedEdge> {
+fn collect_clipped_edges(polylines: &[Vec<Point>], x0: i32, y0: i32, h: usize) -> Vec<ClippedEdge> {
     let mut edges = Vec::new();
     let h_f = h as f64;
     for points in polylines {
@@ -888,9 +883,8 @@ where
             let func = Arc::clone(&func);
             let state = Arc::clone(&state);
             pending.push_back(Box::new(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    func(start, end)
-                }));
+                let res =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| func(start, end)));
                 let (lock, done) = &*state;
                 let mut guard = lock.lock().unwrap();
                 if let Ok(part) = res {
@@ -1748,7 +1742,8 @@ mod tests {
         }
         let hole = rect(160.0, 120.0, 240.0, 200.0);
         let bounds = Some((0, 0, 400, 320));
-        let serial = with_single_thread(|| rasterize_within(&[poly.clone(), hole.clone()], 0, bounds));
+        let serial =
+            with_single_thread(|| rasterize_within(&[poly.clone(), hole.clone()], 0, bounds));
         let parallel = rasterize_within(&[poly, hole], 0, bounds);
         assert_eq!(serial.x, parallel.x);
         assert_eq!(serial.y, parallel.y);

@@ -2613,7 +2613,8 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
                 };
                 p.shape(Shape::solid(dot, dot.h as f32 / 2.0, dot_color));
             }
-            let row_room = if show_secondary && !item.active && (item.id.is_some() || item.external) {
+            let row_room = if show_secondary && !item.active && (item.id.is_some() || item.external)
+            {
                 (column - pill_reserve).max(0.0)
             } else {
                 column
@@ -2834,12 +2835,12 @@ fn tracks_compact(
                 };
                 p.shape(Shape::solid(dot, dot.h as f32 / 2.0, dot_color));
             }
-            let row_right = if show_secondary && !item.active && (item.id.is_some() || item.external)
-            {
-                left + column - pill_reserve
-            } else {
-                left + column
-            };
+            let row_right =
+                if show_secondary && !item.active && (item.id.is_some() || item.external) {
+                    left + column - pill_reserve
+                } else {
+                    left + column
+                };
             let row_room = (row_right - left).max(0.0);
             let name_style = p.style(NAME, 350.0, white(name_alpha)).opsz(NAME);
             let name_baseline = name_top + p.v(baseline_in(0.0, NAME * 1.02, NAME));
@@ -5396,7 +5397,12 @@ mod tests {
         }
         assert_eq!(
             labels,
-            ["Legenda secundária", "Secondary subtitle", "副字幕", "副字幕"]
+            [
+                "Legenda secundária",
+                "Secondary subtitle",
+                "副字幕",
+                "副字幕"
+            ]
         );
     }
 }

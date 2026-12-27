@@ -554,9 +554,7 @@ fn deband_guarded_chroma_impl(
                 let lx1 = (lx0 + fx - 1).min(lw - 1);
                 red[(cy * cw + cx) as usize] = match (fx, fy) {
                     (1, 1) => y[(ly0 * lw + lx0) as usize],
-                    (2, 1) => {
-                        0.5 * (y[(ly0 * lw + lx0) as usize] + y[(ly0 * lw + lx1) as usize])
-                    }
+                    (2, 1) => 0.5 * (y[(ly0 * lw + lx0) as usize] + y[(ly0 * lw + lx1) as usize]),
                     _ => {
                         0.25 * (y[(ly0 * lw + lx0) as usize]
                             + y[(ly0 * lw + lx1) as usize]
@@ -975,8 +973,8 @@ mod deband_guarded_tests {
 
         let steps = vec![8.0; 4];
         let strengths = vec![0.75; 4];
-        let cqp = clean_qp::clean_qp_rect(&luma, w, h, 12, &steps, [2, 2], [16, 16], &strengths)
-            .unwrap();
+        let cqp =
+            clean_qp::clean_qp_rect(&luma, w, h, 12, &steps, [2, 2], [16, 16], &strengths).unwrap();
         assert_eq!(cqp, cleaned);
 
         let dl = deblock_luma(&luma, w, h, 12, &[0.5; 8]).unwrap();
@@ -989,7 +987,10 @@ mod deband_guarded_tests {
         assert!(dn.iter().all(|v| (0.0..=max12).contains(v)));
 
         let gd = guard(&luma, &dn, w, h, 12, &[1.0; 8]).unwrap();
-        assert!(gd.iter().all(|v| v.is_finite() && (0.0..=max12).contains(v)));
+        assert!(
+            gd.iter()
+                .all(|v| v.is_finite() && (0.0..=max12).contains(v))
+        );
 
         let dm = detail_mask(&luma, w, h, 12).unwrap();
         assert_eq!(dm.len(), luma.len());

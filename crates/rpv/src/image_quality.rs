@@ -436,7 +436,10 @@ pub fn request_with(
                 && options.target.black_nits < 1.0,
             soft_gamut: matches!(color.transfer, 16 | 18)
                 && color.primaries != options.target.primaries
-                && !matches!(options.target.transfer, rpv_image::OutputTransfer::H273(16 | 18))
+                && !matches!(
+                    options.target.transfer,
+                    rpv_image::OutputTransfer::H273(16 | 18)
+                )
                 && options.target.primaries == 1,
             linear_fp16: false,
         },

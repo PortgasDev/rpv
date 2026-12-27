@@ -1003,7 +1003,9 @@ pub fn track_items(
                 name,
                 detail,
                 active: active == Some(s.index) && !any_sidecar_active,
-                secondary: subtitle && secondary_active == Some(s.index) && secondary_sidecar.is_none(),
+                secondary: subtitle
+                    && secondary_active == Some(s.index)
+                    && secondary_sidecar.is_none(),
                 external: false,
             };
             (rank, item)
@@ -1922,7 +1924,16 @@ mod tests {
             ),
             fixture.subtitles
         );
-        let off = track_items(&streams, StreamKind::Subtitle, None, None, &[], &[], None, UiLang::Pt);
+        let off = track_items(
+            &streams,
+            StreamKind::Subtitle,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            UiLang::Pt,
+        );
         assert_eq!(
             off.iter()
                 .filter(|t| t.active)
@@ -1938,7 +1949,16 @@ mod tests {
             None,
             None,
         )];
-        let items = track_items(&bare, StreamKind::Audio, None, None, &[], &[], None, UiLang::Pt);
+        let items = track_items(
+            &bare,
+            StreamKind::Audio,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            UiLang::Pt,
+        );
         assert_eq!(items[0].name, "Faixa 1");
         assert_eq!(items[0].detail.as_deref(), Some("Opus 2.0"));
         assert!(!items[0].active);
@@ -2533,7 +2553,10 @@ mod tests {
         for lang in [UiLang::Pt, UiLang::Zh, UiLang::Ja] {
             assert_ne!(Msg::HelpSubSecondary.text(lang), en_sec);
             assert_ne!(Msg::NoSecondarySubtitle.text(lang), en_none);
-            assert_ne!(Msg::SecondarySubtitle.text(lang), Msg::SecondarySubtitle.text(UiLang::En));
+            assert_ne!(
+                Msg::SecondarySubtitle.text(lang),
+                Msg::SecondarySubtitle.text(UiLang::En)
+            );
         }
     }
 }

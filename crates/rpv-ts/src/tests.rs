@@ -1001,7 +1001,10 @@ fn growing_file_resumes_and_flushes_on_finalize_eof() {
         count += 1;
     }
     {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         f.write_all(&full[cut..]).unwrap();
     }
     assert!(demux.refresh_growing().unwrap());

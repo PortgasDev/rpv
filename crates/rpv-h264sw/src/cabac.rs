@@ -471,13 +471,9 @@ const SIG8: [usize; 63] = [
 /// ctxIdxInc of `significant_coeff_flag` per scan position of an 8x8
 /// luma block, field coded (Table 9-43).
 const SIG8_FIELD: [usize; 63] = [
-    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5, 6, 9, 10, 10,
-    8, 11, 12, 11, 9, 9, 10, 10,
-    8, 11, 12, 11, 9, 9, 10, 10,
-    8, 11, 12, 11, 9, 9, 10, 10,
-    8, 13, 13, 9, 9, 10, 10,
-    8, 13, 13, 9, 9, 10, 10,
-    14, 14, 14, 14, 14,
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5, 6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8,
+    11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 8, 13, 13, 9,
+    9, 10, 10, 14, 14, 14, 14, 14,
 ];
 
 /// ctxIdxInc of `last_significant_coeff_flag` per scan position.
@@ -711,9 +707,7 @@ impl Entropy for Cabac<'_> {
     ) -> Result<bool> {
         let mb_x = top_mb % pic.width_mbs;
         let pair_y = (top_mb / pic.width_mbs) >> 1;
-        let left = mb_x > 0
-            && pic.mb[top_mb - 1].slice == slice_idx
-            && pic.mb[top_mb - 1].field_mb;
+        let left = mb_x > 0 && pic.mb[top_mb - 1].slice == slice_idx && pic.mb[top_mb - 1].field_mb;
         let above = pair_y > 0
             && pic.mb[top_mb - 2 * pic.width_mbs].slice == slice_idx
             && pic.mb[top_mb - 2 * pic.width_mbs].field_mb;
@@ -933,10 +927,7 @@ impl Entropy for Cabac<'_> {
             self,
             usize::from(cbp_luma & 0x01 == 0) + 2 * usize::from(b & 0x08 == 0),
         ) << 1;
-        cbp_luma |= bit(
-            self,
-            left_bot_bit + 2 * usize::from(cbp_luma & 0x01 == 0),
-        ) << 2;
+        cbp_luma |= bit(self, left_bot_bit + 2 * usize::from(cbp_luma & 0x01 == 0)) << 2;
         cbp_luma |= bit(
             self,
             usize::from(cbp_luma & 0x04 == 0) + 2 * usize::from(cbp_luma & 0x02 == 0),

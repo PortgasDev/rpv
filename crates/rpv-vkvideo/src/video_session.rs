@@ -282,7 +282,10 @@ impl VideoSession {
         if self.is_distinct() {
             self.dpb_slots.get(slot).and_then(Option::as_ref)
         } else {
-            self.slots.get(slot).and_then(Option::as_ref).map(|f| &f.lease.image)
+            self.slots
+                .get(slot)
+                .and_then(Option::as_ref)
+                .map(|f| &f.lease.image)
         }
     }
     pub fn clear_slot(&mut self, slot: usize) {
@@ -359,7 +362,11 @@ impl VideoSession {
     }
     pub fn acquire_dpb(&mut self) -> Result<Arc<Image>> {
         self.reclaim_completed()?;
-        let dpb_layers = self.caps.max_dpb_slots.saturating_add(RING_LEN as u32).min(32);
+        let dpb_layers = self
+            .caps
+            .max_dpb_slots
+            .saturating_add(RING_LEN as u32)
+            .min(32);
         let mut external_waits = 0u32;
         loop {
             let oldest_in_flight = {

@@ -578,9 +578,8 @@ impl PanDetector {
                     }
                 }
                 let hi_quad_count = hi_q.iter().filter(|&&c| c >= 3).count() as u8;
-                let grain_flood = grain_pre
-                    && self.hi_tex_buf.len() >= 48
-                    && self.hi_tex_buf.len() * 2 <= n_tex;
+                let grain_flood =
+                    grain_pre && self.hi_tex_buf.len() >= 48 && self.hi_tex_buf.len() * 2 <= n_tex;
                 let flat_void_ready = flat_void_pre && self.hi_tex_buf.len() >= 20;
                 if hi_quad_count >= 3 && (grain_flood || flat_void_ready) {
                     let hi = self.fit_sim_and_metrics(true, cx0, cy0, inv_hx, inv_hy, flow_scale);
@@ -1735,7 +1734,11 @@ mod tests {
                 c.tex_grad = 12.0;
                 c
             } else {
-                let sign = if (cx * 7 + cy * 13) % 2 == 0 { 1.0 } else { -1.0 };
+                let sign = if (cx * 7 + cy * 13) % 2 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                };
                 let mut c = sim_cell(18.0 * sign, -14.0 * sign, 0.0, 0.0, xn, yn, 9.5, 2.2);
                 c.tex_grad = 3.5;
                 c
@@ -1848,7 +1851,10 @@ mod tests {
         det.reset();
         let _ = det.detect_pair(&static_cu, gw, gh, iw, ih);
         let es = det.detect_pair(&static_cu, gw, gh, iw, ih);
-        assert!(!es.pair_pan && !es.is_pan, "static closeup must fail: {es:?}");
+        assert!(
+            !es.pair_pan && !es.is_pan,
+            "static closeup must fail: {es:?}"
+        );
     }
 
     #[test]
@@ -1862,7 +1868,10 @@ mod tests {
             sim_cell(0.25, -0.10, 0.0, 0.0, xn, yn, 0.40, 0.20)
         });
         let es = det.detect_pair(&subpx, gw, gh, iw, ih);
-        assert!(!es.is_pan && !es.pair_pan, "sub-pixel float must stay non-pan");
+        assert!(
+            !es.is_pan && !es.pair_pan,
+            "sub-pixel float must stay non-pan"
+        );
         assert!(
             (es.global_xy[0] - 0.25).abs() < 0.05 && (es.global_xy[1] + 0.10).abs() < 0.05,
             "unexpected sub-pixel global_xy: {:?}",

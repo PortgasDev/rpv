@@ -110,10 +110,8 @@ mod win {
             file: *mut c_void,
             flags: u32,
         ) -> *mut c_void;
-        fn GetProcAddress(
-            module: *mut c_void,
-            proc_name: *const std::ffi::c_char,
-        ) -> *const c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const std::ffi::c_char)
+        -> *const c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
     }
 
@@ -150,12 +148,8 @@ mod win {
         get_iids: usize,
         get_runtime_class_name: usize,
         get_trust_level: usize,
-        get_for_window: unsafe extern "system" fn(
-            *mut c_void,
-            isize,
-            *const Guid,
-            *mut *mut c_void,
-        ) -> i32,
+        get_for_window:
+            unsafe extern "system" fn(*mut c_void, isize, *const Guid, *mut *mut c_void) -> i32,
     }
 
     // Verified against mingw windows.media.h ISystemMediaTransportControlsVtbl slots 0..=33.
@@ -193,8 +187,7 @@ mod win {
         put_is_channel_up_enabled: usize,
         get_is_channel_down_enabled: usize,
         put_is_channel_down_enabled: usize,
-        add_button_pressed:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> i32,
+        add_button_pressed: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> i32,
         remove_button_pressed: unsafe extern "system" fn(*mut c_void, i64) -> i32,
     }
 
@@ -264,8 +257,11 @@ mod win {
 
     #[repr(C)]
     struct ButtonPressedHandlerVtbl {
-        query_interface:
-            unsafe extern "system" fn(*mut ButtonPressedHandler, *const Guid, *mut *mut c_void) -> i32,
+        query_interface: unsafe extern "system" fn(
+            *mut ButtonPressedHandler,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32,
         add_ref: unsafe extern "system" fn(*mut ButtonPressedHandler) -> u32,
         release: unsafe extern "system" fn(*mut ButtonPressedHandler) -> u32,
         invoke:
@@ -395,8 +391,9 @@ mod win {
                     core::mem::transmute(create_str_sym);
 
                 let _ = ro_initialize(0); // RO_INIT_SINGLETHREADED (may already be initialized)
-                let class_name: Vec<u16> =
-                    "Windows.Media.SystemMediaTransportControls\0".encode_utf16().collect();
+                let class_name: Vec<u16> = "Windows.Media.SystemMediaTransportControls\0"
+                    .encode_utf16()
+                    .collect();
                 let mut header = HStringHeader { reserved: [0; 24] };
                 let mut hstr: *mut c_void = core::ptr::null_mut();
                 let hr = create_string_ref(
@@ -467,11 +464,7 @@ mod win {
             buf.push(0);
             let mut hstr: *mut c_void = core::ptr::null_mut();
             let hr = unsafe { create(buf.as_ptr(), (buf.len() - 1) as u32, header, &mut hstr) };
-            if hr >= 0 {
-                hstr
-            } else {
-                core::ptr::null_mut()
-            }
+            if hr >= 0 { hstr } else { core::ptr::null_mut() }
         }
 
         pub fn update(&self, snapshot: &MediaSnapshot) {
@@ -516,8 +509,12 @@ mod win {
                 let mut h_sub = HStringHeader { reserved: [0; 24] };
                 let mut b_title = Vec::new();
                 let mut b_sub = Vec::new();
-                let title_h =
-                    Self::make_hstr(self.create_string_ref, &snapshot.title, &mut h_title, &mut b_title);
+                let title_h = Self::make_hstr(
+                    self.create_string_ref,
+                    &snapshot.title,
+                    &mut h_title,
+                    &mut b_title,
+                );
                 let sub_text = snapshot.subtitle.as_deref().unwrap_or("");
                 let sub_h =
                     Self::make_hstr(self.create_string_ref, sub_text, &mut h_sub, &mut b_sub);
@@ -525,7 +522,8 @@ mod win {
                 if snapshot.is_audio {
                     let _ = (up_vtbl.put_type)(updater, 1); // MediaPlaybackType::Music
                     let mut props: *mut c_void = core::ptr::null_mut();
-                    if (up_vtbl.get_music_properties)(updater, &mut props) >= 0 && !props.is_null() {
+                    if (up_vtbl.get_music_properties)(updater, &mut props) >= 0 && !props.is_null()
+                    {
                         let pv = &*(*(props as *const *const MusicPropsVtbl));
                         if !title_h.is_null() {
                             let _ = (pv.put_title)(props, title_h);
@@ -538,7 +536,8 @@ mod win {
                 } else {
                     let _ = (up_vtbl.put_type)(updater, 2); // MediaPlaybackType::Video
                     let mut props: *mut c_void = core::ptr::null_mut();
-                    if (up_vtbl.get_video_properties)(updater, &mut props) >= 0 && !props.is_null() {
+                    if (up_vtbl.get_video_properties)(updater, &mut props) >= 0 && !props.is_null()
+                    {
                         let pv = &*(*(props as *const *const VideoPropsVtbl));
                         if !title_h.is_null() {
                             let _ = (pv.put_title)(props, title_h);
@@ -586,9 +585,18 @@ mod tests {
 
     #[test]
     fn maps_buttons_and_status_accurately() {
-        assert_eq!(map_playback_status(PlaybackStatus::Stopped), WinRtPlaybackStatus::Stopped);
-        assert_eq!(map_playback_status(PlaybackStatus::Playing), WinRtPlaybackStatus::Playing);
-        assert_eq!(map_playback_status(PlaybackStatus::Paused), WinRtPlaybackStatus::Paused);
+        assert_eq!(
+            map_playback_status(PlaybackStatus::Stopped),
+            WinRtPlaybackStatus::Stopped
+        );
+        assert_eq!(
+            map_playback_status(PlaybackStatus::Playing),
+            WinRtPlaybackStatus::Playing
+        );
+        assert_eq!(
+            map_playback_status(PlaybackStatus::Paused),
+            WinRtPlaybackStatus::Paused
+        );
         assert_eq!(map_smtc_button(0), Some(MediaCommand::Play));
         assert_eq!(map_smtc_button(1), Some(MediaCommand::Pause));
         assert_eq!(map_smtc_button(2), Some(MediaCommand::Stop));

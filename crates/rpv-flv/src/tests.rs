@@ -475,7 +475,10 @@ fn growing_file_resumes_partial_tail_after_refresh() {
     assert_eq!(demux.read_packet().unwrap().unwrap().data, vec![1, 2]);
     assert!(demux.read_packet().unwrap().is_none());
     {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         f.write_all(&full[full.len() - 6..]).unwrap();
     }
     assert!(demux.refresh_growing().unwrap());

@@ -96,8 +96,8 @@ pub fn clean_qp_rect(
     let axis = |n: u32, blocks: u32, blk: u32| -> Vec<(usize, usize, f64)> {
         (0..n)
             .map(|p| {
-                let u = ((f64::from(p) + 0.5) / f64::from(blk) - 0.5)
-                    .clamp(0.0, f64::from(blocks - 1));
+                let u =
+                    ((f64::from(p) + 0.5) / f64::from(blk) - 0.5).clamp(0.0, f64::from(blocks - 1));
                 let i = u.floor() as usize;
                 (i, (i + 1).min(blocks as usize - 1), u - i as f64)
             })

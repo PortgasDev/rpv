@@ -207,9 +207,7 @@ impl<'a> RefPic<'a> {
         let last = (cy + (mv >> 3) + h as i32).clamp(0, self.chroma_height as i32 - 1) as usize;
         match (self.planes, self.view) {
             (Planes::Flat { .. }, _) => Ok(()),
-            (Planes::Banded(d), FieldView::Frame) => {
-                d.wait_rows((last >> d.chroma_mb_shift()) + 1)
-            }
+            (Planes::Banded(d), FieldView::Frame) => d.wait_rows((last >> d.chroma_mb_shift()) + 1),
             (Planes::Banded(d), FieldView::TopField) => {
                 d.wait_rows(((last * 2) >> d.chroma_mb_shift()) + 1)
             }

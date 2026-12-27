@@ -196,25 +196,26 @@ impl PipelineBank {
                     return Err(e.into());
                 }
             };
-            let pipeline = match rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
-                &*self.owner,
-                &[rpv_image_vk::production::ComputePipelineSpec {
-                    layout,
-                    words: &words,
-                    entry: c"main",
-                    flags: vk::PipelineCreateFlags::empty(),
-                    required_subgroup_size: None,
-                }],
-                false,
-                stop,
-            ) {
-                Ok(v) => v[0],
-                Err(e) => {
-                    d.destroy_pipeline_layout(layout, None);
-                    d.destroy_descriptor_set_layout(set_layout, None);
-                    return Err(e.into());
-                }
-            };
+            let pipeline =
+                match rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+                    &*self.owner,
+                    &[rpv_image_vk::production::ComputePipelineSpec {
+                        layout,
+                        words: &words,
+                        entry: c"main",
+                        flags: vk::PipelineCreateFlags::empty(),
+                        required_subgroup_size: None,
+                    }],
+                    false,
+                    stop,
+                ) {
+                    Ok(v) => v[0],
+                    Err(e) => {
+                        d.destroy_pipeline_layout(layout, None);
+                        d.destroy_descriptor_set_layout(set_layout, None);
+                        return Err(e.into());
+                    }
+                };
             let gp = GatePipeline {
                 set_layout,
                 layout,
@@ -243,7 +244,9 @@ impl PipelineBank {
                 need_sg32,
                 true,
             ),
-            PipelineId::ConvFp16NonCoop => (crate::decode_spv(CONV_FP16_NON_COOP_SPV)?, false, true),
+            PipelineId::ConvFp16NonCoop => {
+                (crate::decode_spv(CONV_FP16_NON_COOP_SPV)?, false, true)
+            }
             PipelineId::Fused2(ch, k_tile, neg1_a, neg1_b) => (
                 coop_spv::emit_conv2_fused(ch, k_tile, neg1_a, neg1_b),
                 need_sg32,
@@ -1809,8 +1812,10 @@ impl Plan {
         plan.bank.precompile_cancellable(&needed_ids, stop)?;
         for (idx, &needed) in base_used.iter().enumerate() {
             if needed {
-                plan.pipelines
-                    .push(plan.bank.get_or_create_cancellable(PipelineId::Base(idx), stop)?);
+                plan.pipelines.push(
+                    plan.bank
+                        .get_or_create_cancellable(PipelineId::Base(idx), stop)?,
+                );
             } else {
                 plan.pipelines.push(vk::Pipeline::null());
             }
@@ -2955,15 +2960,7 @@ impl Plan {
         let model = Model::parse(model_bytes, &crate::sha256(model_bytes))?;
         let bank = Arc::new(PipelineBank::new(owner.clone())?);
         let mut plan = Plan::new_with_bank_options_cancellable(
-            owner,
-            &model,
-            size,
-            precision,
-            NN_BUDGET,
-            bank,
-            false,
-            false,
-            stop,
+            owner, &model, size, precision, NN_BUDGET, bank, false, false, stop,
         )?;
         if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(Error::Cancelled);

@@ -896,14 +896,7 @@ struct Converter {
 }
 impl Converter {
     /// Starts a segment, reusing the spare converter's filter table and WSOLA when they match.
-    fn start(
-        &mut self,
-        generation: u64,
-        in_rate: u32,
-        out_rate: u32,
-        channels: usize,
-        speed: f64,
-    ) {
+    fn start(&mut self, generation: u64, in_rate: u32, out_rate: u32, channels: usize, speed: f64) {
         let kind = if in_rate == out_rate {
             Kind::Identity { output_frames: 0 }
         } else {
@@ -927,9 +920,10 @@ impl Converter {
             }
         };
         let wsola = if (speed - 1.0).abs() >= 1e-4 {
-            let reused = self.spare_wsola.take().filter(|spare| {
-                spare.sample_rate() == out_rate && spare.channels() == channels
-            });
+            let reused = self
+                .spare_wsola
+                .take()
+                .filter(|spare| spare.sample_rate() == out_rate && spare.channels() == channels);
             match reused {
                 Some(mut w) => {
                     w.reset();
@@ -1000,7 +994,9 @@ struct Segment {
 }
 enum Kind {
     /// Same input and output sample rate (used when WSOLA runs without rate conversion).
-    Identity { output_frames: u64 },
+    Identity {
+        output_frames: u64,
+    },
     Sinc(Resampler),
     /// Rates or channel counts outside the windowed-sinc design keep linear interpolation.
     Linear {
@@ -1042,8 +1038,8 @@ impl Segment {
                 Kind::Linear { output_frames } => {
                     self.resamp_buf.clear();
                     let previous = self.input_frames;
-                    let end = (previous + frames as u64) * u64::from(out_rate)
-                        / u64::from(self.in_rate);
+                    let end =
+                        (previous + frames as u64) * u64::from(out_rate) / u64::from(self.in_rate);
                     for index in *output_frames..end {
                         let pos = (index as f64 * f64::from(self.in_rate) / f64::from(out_rate)
                             - previous as f64)
@@ -1436,7 +1432,10 @@ impl Audio {
         self.simulated
     }
     pub fn had_audio(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).had_audio
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .had_audio
     }
     pub fn stalled(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stalled
@@ -2941,7 +2940,10 @@ impl AudioControl {
         self.simulated
     }
     pub fn had_audio(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).had_audio
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .had_audio
     }
     pub fn stalled(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stalled
@@ -3102,7 +3104,10 @@ mod gain_slew_tests {
             assert_eq!(s.gain, 0.0);
         }
         let first_l = out[0];
-        assert!(first_l > 0.9 && first_l < 1.0, "expected gradual slew, got {first_l}");
+        assert!(
+            first_l > 0.9 && first_l < 1.0,
+            "expected gradual slew, got {first_l}"
+        );
         let max_step = out
             .chunks_exact(ch)
             .map(|f| f[0])
@@ -3110,7 +3115,10 @@ mod gain_slew_tests {
             .windows(2)
             .map(|w| (w[0] - w[1]).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_step <= (1.0 / steps as f32) + 1e-4, "max step {max_step}");
+        assert!(
+            max_step <= (1.0 / steps as f32) + 1e-4,
+            "max step {max_step}"
+        );
         assert_eq!(out[(steps + 10) * ch], 0.0);
 
         // Rapid resume keeps partial ramp instead of dropping abruptly to 0.

@@ -428,9 +428,7 @@ impl Image {
         if extent.width > properties.image_format_properties.max_extent.width
             || extent.height > properties.image_format_properties.max_extent.height
         {
-            return Err(Error::Unsupported(
-                "DPB extent exceeds image limits".into(),
-            ));
+            return Err(Error::Unsupported("DPB extent exceeds image limits".into()));
         }
         let (allocs, per_alloc_layers) = if separate_reference_images && layers > max_layers {
             (layers, 1)

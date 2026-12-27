@@ -4020,9 +4020,9 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,second\n"
 
         // L1 trailing tab/whitespace resets to paragraph base level in place_line.
         let line_text = "שלום abc\t ";
-        let face = fonts.select("Arial", 400, false, 'a').or_else(|| {
-            fonts.select("DejaVu Sans", 400, false, 'a')
-        });
+        let face = fonts
+            .select("Arial", 400, false, 'a')
+            .or_else(|| fonts.select("DejaVu Sans", 400, false, 'a'));
         if let Some(face) = face {
             let mut fm = FontManager::new(fonts.clone());
             let styled: Vec<StyledChar> = line_text
@@ -4031,7 +4031,9 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,second\n"
                     ch,
                     style: style.clone(),
                     starts_new_run: false,
-                    face: fonts.select("DejaVu Sans", 400, false, ch).or_else(|| Some(face.clone())),
+                    face: fonts
+                        .select("DejaVu Sans", 400, false, ch)
+                        .or_else(|| Some(face.clone())),
                     size: 20.0,
                     drawing: None,
                     drawing_scale: 0,

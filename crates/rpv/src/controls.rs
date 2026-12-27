@@ -230,7 +230,11 @@ mod tests {
             sub_idx: 1,
             up_next: false,
         };
-        assert!(save_playback_position(&store, &p_short, Some(100.0)).unwrap().is_none());
+        assert!(
+            save_playback_position(&store, &p_short, Some(100.0))
+                .unwrap()
+                .is_none()
+        );
         assert!(load_position(&store, &ep1).unwrap().is_none());
 
         // >= 10 s saved normally.
@@ -238,7 +242,11 @@ mod tests {
             seconds: 30.0,
             ..p_short.clone()
         };
-        assert!(save_playback_position(&store, &p_mid, Some(100.0)).unwrap().is_none());
+        assert!(
+            save_playback_position(&store, &p_mid, Some(100.0))
+                .unwrap()
+                .is_none()
+        );
         let mid_pos = load_position(&store, &ep1).unwrap().unwrap();
         assert!(!mid_pos.up_next);
 
@@ -327,9 +335,33 @@ mod tests {
             4320
         );
         let monitors = [(0, 0, 2560u32, 1440u32)];
-        assert!(WindowGeometry { width: 1280, height: 720, x: Some(2490), y: Some(100) }.intersects_any(&monitors));
-        assert!(!WindowGeometry { width: 1280, height: 720, x: Some(2500), y: Some(100) }.intersects_any(&monitors));
-        assert!(!WindowGeometry { width: 1280, height: 720, x: Some(5000), y: Some(100) }.intersects_any(&monitors));
+        assert!(
+            WindowGeometry {
+                width: 1280,
+                height: 720,
+                x: Some(2490),
+                y: Some(100)
+            }
+            .intersects_any(&monitors)
+        );
+        assert!(
+            !WindowGeometry {
+                width: 1280,
+                height: 720,
+                x: Some(2500),
+                y: Some(100)
+            }
+            .intersects_any(&monitors)
+        );
+        assert!(
+            !WindowGeometry {
+                width: 1280,
+                height: 720,
+                x: Some(5000),
+                y: Some(100)
+            }
+            .intersects_any(&monitors)
+        );
     }
 }
 
@@ -629,7 +661,8 @@ pub fn save_playback_position(
         return Ok(None);
     }
     save_position(store, position, duration)?;
-    if finished && let Ok(list) = siblings(&position.path)
+    if finished
+        && let Ok(list) = siblings(&position.path)
         && let Some(idx) = list.iter().position(|p| p == &position.path)
         && let Some(next_path) = list.get(idx + 1).cloned()
     {
@@ -668,7 +701,13 @@ impl WindowGeometry {
 
     pub fn format(self) -> String {
         let fmt_opt = |v: Option<i32>| v.map_or_else(|| "-".into(), |n| n.to_string());
-        format!("{}\t{}\t{}\t{}", self.width, self.height, fmt_opt(self.x), fmt_opt(self.y))
+        format!(
+            "{}\t{}\t{}\t{}",
+            self.width,
+            self.height,
+            fmt_opt(self.x),
+            fmt_opt(self.y)
+        )
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -702,7 +741,10 @@ impl WindowGeometry {
         let (Some(x), Some(y)) = (self.x, self.y) else {
             return true;
         };
-        let (x2, y2) = (x.saturating_add(self.width as i32), y.saturating_add(self.height as i32));
+        let (x2, y2) = (
+            x.saturating_add(self.width as i32),
+            y.saturating_add(self.height as i32),
+        );
         monitors.iter().any(|&(mx, my, mw, mh)| {
             let ox = x2.min(mx.saturating_add(mw as i32)) - x.max(mx);
             let oy = y2.min(my.saturating_add(mh as i32)) - y.max(my);

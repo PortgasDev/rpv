@@ -177,9 +177,8 @@ impl OsdAnim {
     /// True while at least one layer is fading out and none is fading in.
     /// When true, callers may skip repacking the OSD text buffer and animate purely on GPU.
     pub fn pure_fade_out(&self) -> bool {
-        let out = self.hud.is_fading_out()
-            || self.panel.is_fading_out()
-            || self.notice.is_fading_out();
+        let out =
+            self.hud.is_fading_out() || self.panel.is_fading_out() || self.notice.is_fading_out();
         let enter =
             self.hud.is_fading_in() || self.panel.is_fading_in() || self.notice.is_fading_in();
         out && !enter

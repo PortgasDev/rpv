@@ -6,10 +6,7 @@ use crate::{
     motion_path::CameraPath,
     playback::{Frame, Playback, seconds},
 };
-use std::{
-    path::PathBuf,
-    sync::OnceLock,
-};
+use std::{path::PathBuf, sync::OnceLock};
 
 /// Whether pre-OSD screen-sized caching (`SavedCanvas`) and post-chain synthesis run.
 /// Set `RPV_CHAIN_AHEAD=0` in the environment to revert to synchronous drawing for A/B proofs.
@@ -1142,11 +1139,23 @@ mod tests {
             shift: None,
         };
         let last = Some((cs, 1, (0.5, [0.0, 0.0])));
-        assert!(camera_rife_try_reuse(last.as_ref(), 2, Some(1), 2, false, false, false, false).is_some());
-        assert!(camera_rife_try_reuse(last.as_ref(), 2, Some(1), 2, false, false, true, false).is_none());
-        assert!(camera_rife_try_reuse(last.as_ref(), 2, Some(1), 2, false, false, true, true).is_some());
-        assert!(camera_rife_try_reuse(last.as_ref(), 1, Some(1), 2, true, false, true, true).is_none());
-        assert!(camera_rife_try_reuse(last.as_ref(), 1, Some(1), 2, false, true, true, true).is_none());
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 2, Some(1), 2, false, false, false, false)
+                .is_some()
+        );
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 2, Some(1), 2, false, false, true, false)
+                .is_none()
+        );
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 2, Some(1), 2, false, false, true, true).is_some()
+        );
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 1, Some(1), 2, true, false, true, true).is_none()
+        );
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 1, Some(1), 2, false, true, true, true).is_none()
+        );
     }
 
     #[test]
@@ -1270,9 +1279,19 @@ mod tests {
             );
             assert_eq!(kind, Kind::Interp, "refresh {i}");
             let cs = cs_opt.expect("CameraRifeSynth");
-            assert!(cs.pts > last_pts, "refresh {i}: pts {} <= {}", cs.pts, last_pts);
+            assert!(
+                cs.pts > last_pts,
+                "refresh {i}: pts {} <= {}",
+                cs.pts,
+                last_pts
+            );
             if idx == last_idx {
-                assert!(cs.t > last_t_in_pair, "refresh {i}: t {} <= {}", cs.t, last_t_in_pair);
+                assert!(
+                    cs.t > last_t_in_pair,
+                    "refresh {i}: t {} <= {}",
+                    cs.t,
+                    last_t_in_pair
+                );
             }
             let cont_ms = (a_ns as f64 + f64::from(cs.t) * (b_ns - a_ns) as f64) / 1e6;
             if i > 0 {
@@ -1291,7 +1310,16 @@ mod tests {
 
         let p = (500, 501);
         let (o, k) = interp.poll_and_pick_camera_rife_pair(
-            0, frame_ns, p, 1920, 1080, tb, 0.01, refresh_ns, true, base_input(p),
+            0,
+            frame_ns,
+            p,
+            1920,
+            1080,
+            tb,
+            0.01,
+            refresh_ns,
+            true,
+            base_input(p),
         );
         assert!(o.is_none() && k == Kind::HoldOff);
 
@@ -1327,21 +1355,48 @@ mod tests {
         let mut s2_in = base_input((900, 901));
         s2_in.no_coop = true;
         let (f1, k1) = s2.poll_and_pick_camera_rife_pair(
-            0, frame_ns, (900, 901), 1920, 1080, tb, 0.006, refresh_ns, false, s2_in,
+            0,
+            frame_ns,
+            (900, 901),
+            1920,
+            1080,
+            tb,
+            0.006,
+            refresh_ns,
+            false,
+            s2_in,
         );
         let f1 = f1.expect("first stride-2 synth");
         assert_eq!(k1, Kind::Interp);
         assert_eq!(f1.stride, 2);
 
         let (f2, k2) = s2.poll_and_pick_camera_rife_pair(
-            0, frame_ns, (900, 901), 1920, 1080, tb, 0.012, refresh_ns, false, s2_in,
+            0,
+            frame_ns,
+            (900, 901),
+            1920,
+            1080,
+            tb,
+            0.012,
+            refresh_ns,
+            false,
+            s2_in,
         );
         let f2 = f2.expect("reused stride-2 synth");
         assert_eq!(k2, Kind::Interp);
         assert_eq!(f2.id, f1.id);
 
         let (f3, k3) = s2.poll_and_pick_camera_rife_pair(
-            0, frame_ns, (900, 901), 1920, 1080, tb, 0.018, refresh_ns, false, s2_in,
+            0,
+            frame_ns,
+            (900, 901),
+            1920,
+            1080,
+            tb,
+            0.018,
+            refresh_ns,
+            false,
+            s2_in,
         );
         let f3 = f3.expect("rebuilt stride-2 synth");
         assert_eq!(k3, Kind::Interp);
@@ -1366,7 +1421,16 @@ mod tests {
             ..Default::default()
         };
         let (cs, kind) = interp.poll_and_pick_camera_rife_pair(
-            0, STEP, (10, 11), 1280, 720, tb, 0.02, 6_060_606, false, input,
+            0,
+            STEP,
+            (10, 11),
+            1280,
+            720,
+            tb,
+            0.02,
+            6_060_606,
+            false,
+            input,
         );
         assert_eq!(kind, Kind::Interp);
         let cs = cs.unwrap();
@@ -1374,14 +1438,32 @@ mod tests {
 
         input.is_cut = true;
         let (cs, kind) = interp.poll_and_pick_camera_rife_pair(
-            0, STEP, (10, 11), 1280, 720, tb, 0.02, 6_060_606, false, input,
+            0,
+            STEP,
+            (10, 11),
+            1280,
+            720,
+            tb,
+            0.02,
+            6_060_606,
+            false,
+            input,
         );
         assert!(cs.is_none() && kind == Kind::HoldCut);
 
         input.is_cut = false;
         input.is_dup = true;
         let (cs, kind) = interp.poll_and_pick_camera_rife_pair(
-            0, STEP, (10, 11), 1280, 720, tb, 0.02, 6_060_606, false, input,
+            0,
+            STEP,
+            (10, 11),
+            1280,
+            720,
+            tb,
+            0.02,
+            6_060_606,
+            false,
+            input,
         );
         assert!(cs.is_none() && kind == Kind::HoldDup);
     }
@@ -1614,16 +1696,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = interp.poll_and_pick_camera_rife_pair(
-                0,
-                STEP,
-                raw_pair,
-                1920,
-                1080,
-                tb,
-                0.02,
-                6_060_606,
-                false,
-                input,
+                0, STEP, raw_pair, 1920, 1080, tb, 0.02, 6_060_606, false, input,
             );
         }
         drop(interp);

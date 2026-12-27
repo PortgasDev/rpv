@@ -596,7 +596,10 @@ fn colocated<'c>(ctx: &'c InterCtx<'c>, pic: &Picture, mb: usize) -> Result<ColT
         }
         Ok(())
     };
-    if pic.mbaff && cur_field_mb && let (Some(fsrc), Some(flists)) = (&col.field_source, &col.field_lists) {
+    if pic.mbaff
+        && cur_field_mb
+        && let (Some(fsrc), Some(flists)) = (&col.field_source, &col.field_lists)
+    {
         let b = usize::from(cur_bottom);
         wait_src(&fsrc[b], mb_y / 2 + 1)?;
         return Ok(ColTarget {
@@ -1687,7 +1690,12 @@ fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Re
 /// Temporal B_Direct (clause 8.4.1.2.1): the colocated vector is scaled by
 /// the ratio of the picture order count distances and the current list 0
 /// reference is the picture the colocated block referenced.
-fn direct_temporal(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Result<DirectBlocks> {
+fn direct_temporal(
+    ctx: &InterCtx,
+    pic: &Picture,
+    mb: usize,
+    is_b8x8: bool,
+) -> Result<DirectBlocks> {
     let target = colocated(ctx, pic, mb)?;
     let col_poc = target.poc;
     let cur_field_mb = pic.is_field_mb(mb);
@@ -2647,9 +2655,15 @@ mod tests {
         pic.mb[0].field_mb = true; // top field MB (mb_y = 0)
         pic.mb[2].field_mb = true; // bottom field MB (mb_y = 1)
         let t_top = colocated(&ctx_frame, &pic, 0).unwrap();
-        assert_eq!((t_top.poc, t_top.long_term, t_top.col_mb_bot), (10, false, false));
+        assert_eq!(
+            (t_top.poc, t_top.long_term, t_top.col_mb_bot),
+            (10, false, false)
+        );
         let t_bot = colocated(&ctx_frame, &pic, 2).unwrap();
-        assert_eq!((t_bot.poc, t_bot.long_term, t_bot.col_mb_bot), (20, true, true));
+        assert_eq!(
+            (t_bot.poc, t_bot.long_term, t_bot.col_mb_bot),
+            (20, true, true)
+        );
 
         // (b) Table 8-8 mbAddrCol6: equal POC distance picks bottom field (>=).
         let col_dec = crate::Decoded::new(

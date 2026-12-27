@@ -66,7 +66,9 @@ impl VrrWatch {
         } else {
             #[cfg(target_os = "linux")]
             {
-                Path::new("/sys/class/drm").is_dir().then_some(Backend::Drm)?
+                Path::new("/sys/class/drm")
+                    .is_dir()
+                    .then_some(Backend::Drm)?
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -476,7 +478,10 @@ fn drm_connector_for_name(sysfs_root: &Path, monitor: &str) -> Option<(PathBuf, 
         }
         let raw_id = std::fs::read_to_string(entry.path().join("connector_id")).ok()?;
         let connector_id: u32 = raw_id.trim().parse().ok()?;
-        return Some((PathBuf::from(format!("/dev/dri/card{card_num}")), connector_id));
+        return Some((
+            PathBuf::from(format!("/dev/dri/card{card_num}")),
+            connector_id,
+        ));
     }
     None
 }
@@ -561,11 +566,7 @@ mod drm_ioctl {
         std::str::from_utf8(&raw[..len]).unwrap_or("")
     }
 
-    fn obj_properties(
-        fd: libc::c_int,
-        obj_id: u32,
-        obj_type: u32,
-    ) -> Option<(Vec<u32>, Vec<u64>)> {
+    fn obj_properties(fd: libc::c_int, obj_id: u32, obj_type: u32) -> Option<(Vec<u32>, Vec<u64>)> {
         let mut req = DrmModeObjGetProperties {
             obj_id,
             obj_type,
@@ -633,8 +634,8 @@ mod drm_ioctl {
         else {
             return DrmVrrStatus::default();
         };
-        let capable = find_prop_value(fd.0, &conn_ids, &conn_vals, "vrr_capable")
-            .is_some_and(|v| v != 0);
+        let capable =
+            find_prop_value(fd.0, &conn_ids, &conn_vals, "vrr_capable").is_some_and(|v| v != 0);
         let Some(crtc_id) = find_prop_value(fd.0, &conn_ids, &conn_vals, "CRTC_ID")
             .filter(|&id| id > 0 && id <= u32::MAX as u64)
             .map(|id| id as u32)
@@ -801,10 +802,7 @@ mod tests {
         );
         assert_eq!(std::mem::size_of::<drm_ioctl::DrmModeGetProperty>(), 64);
         assert_eq!(drm_ioctl::DRM_IOCTL_SET_CLIENT_CAP, 0x4010_640d);
-        assert_eq!(
-            drm_ioctl::DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
-            0xc020_64b9
-        );
+        assert_eq!(drm_ioctl::DRM_IOCTL_MODE_OBJ_GETPROPERTIES, 0xc020_64b9);
         assert_eq!(drm_ioctl::DRM_IOCTL_MODE_GETPROPERTY, 0xc040_64aa);
     }
 }

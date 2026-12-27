@@ -478,10 +478,7 @@ impl PreparedShaders {
         shaders.compile_cancellable(stop)?;
         Ok(shaders)
     }
-    fn compile_cancellable(
-        &mut self,
-        stop: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<()> {
+    fn compile_cancellable(&mut self, stop: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
         let d = self.owner.device();
         let bindings: Vec<_> = (0..13)
             .map(|i| {
@@ -703,12 +700,8 @@ impl PreparedShaders {
                     required_subgroup_size: None,
                 })
                 .collect();
-            let built = compile_compute_pipelines_cached_cancellable(
-                &*self.owner,
-                &specs,
-                false,
-                stop,
-            )?;
+            let built =
+                compile_compute_pipelines_cached_cancellable(&*self.owner, &specs, false, stop)?;
             for ((index, _), pipeline) in prepared.into_iter().zip(built) {
                 self.pipelines[index] = pipeline;
             }
@@ -3416,7 +3409,11 @@ impl Pipeline {
             self.encode_ab_views[self.slot] = vk::ImageView::null();
         }
         if n > 0 {
-            unsafe { self.owner.device().update_descriptor_sets(&writes[..n], &[]) };
+            unsafe {
+                self.owner
+                    .device()
+                    .update_descriptor_sets(&writes[..n], &[])
+            };
         }
         unsafe {
             self.encoded_barrier(cb);
@@ -3470,7 +3467,11 @@ impl Pipeline {
             self.encode_ab_views[self.slot] = baseline_view;
         }
         if n > 0 {
-            unsafe { self.owner.device().update_descriptor_sets(&writes[..n], &[]) };
+            unsafe {
+                self.owner
+                    .device()
+                    .update_descriptor_sets(&writes[..n], &[])
+            };
         }
         let canvas = self.plan.settings.canvas;
         let pad = split_x_px.min(canvas[0]).saturating_add(1);
@@ -3983,7 +3984,9 @@ pub unsafe fn compile_compute_pipelines_cached(
     specs: &[ComputePipelineSpec<'_>],
     lower_worker_priority: bool,
 ) -> Result<Vec<vk::Pipeline>> {
-    unsafe { compile_compute_pipelines_cached_cancellable(owner, specs, lower_worker_priority, None) }
+    unsafe {
+        compile_compute_pipelines_cached_cancellable(owner, specs, lower_worker_priority, None)
+    }
 }
 
 /// Same as [`compile_compute_pipelines_cached`], checking `stop` between stages/workers so a
@@ -4041,31 +4044,87 @@ pub unsafe fn compile_compute_pipelines_cached_cancellable(
     });
 
     // Compiles one pipeline into a private temp cache (optionally seeded) without holding `cache_lock`.
-    let compile_single_temp =
-        |idx: usize,
-         out: &mut [vk::Pipeline],
-         mods: &[vk::ShaderModule],
-         seed: &[u8]|
-         -> Result<()> {
-            if cancelled() {
-                return Err(Error::Cancelled);
+    let compile_single_temp = |idx: usize,
+                               out: &mut [vk::Pipeline],
+                               mods: &[vk::ShaderModule],
+                               seed: &[u8]|
+     -> Result<()> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let spec = &specs[idx];
+        let mut sg_info = spec.required_subgroup_size.map(|sz| {
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(sz)
+        });
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(mods[idx])
+            .name(spec.entry);
+        if let Some(sg) = sg_info.as_mut() {
+            stage = stage.push(sg);
+        }
+        let info = vk::ComputePipelineCreateInfo::default()
+            .flags(spec.flags)
+            .layout(spec.layout)
+            .stage(stage);
+        let cache_ci = if seed.is_empty() {
+            vk::PipelineCacheCreateInfo::default()
+        } else {
+            vk::PipelineCacheCreateInfo::default().initial_data(seed)
+        };
+        let temp = unsafe { d.create_pipeline_cache(&cache_ci, None) }
+            .unwrap_or(vk::PipelineCache::null());
+        let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
+        let pipe = match built {
+            Ok(p) => p[0],
+            Err((partial, err)) => {
+                destroy_pipes(&partial);
+                if temp != vk::PipelineCache::null() {
+                    unsafe { d.destroy_pipeline_cache(temp, None) };
+                }
+                return Err(err.into());
             }
-            let spec = &specs[idx];
-            let mut sg_info = spec.required_subgroup_size.map(|sz| {
-                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                    .required_subgroup_size(sz)
-            });
-            let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(mods[idx])
-                .name(spec.entry);
-            if let Some(sg) = sg_info.as_mut() {
-                stage = stage.push(sg);
+        };
+        if cancelled() {
+            unsafe { d.destroy_pipeline(pipe, None) };
+            if temp != vk::PipelineCache::null() {
+                unsafe { d.destroy_pipeline_cache(temp, None) };
             }
-            let info = vk::ComputePipelineCreateInfo::default()
-                .flags(spec.flags)
-                .layout(spec.layout)
-                .stage(stage);
+            return Err(Error::Cancelled);
+        }
+        if temp != vk::PipelineCache::null() {
+            if let Some(lock) = cache_lock {
+                let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+                if *guard != vk::PipelineCache::null() {
+                    let _ = unsafe { d.merge_pipeline_caches(*guard, &[temp]) };
+                }
+            }
+            unsafe { d.destroy_pipeline_cache(temp, None) };
+        }
+        out[idx] = pipe;
+        Ok(())
+    };
+
+    // Parallel compilation of `indices` into per-worker temporary caches (optionally seeded),
+    // merged into `shared` after all workers finish.
+    let compile_parallel_temps = |indices: &[usize],
+                                  out: &mut [vk::Pipeline],
+                                  mods: &[vk::ShaderModule],
+                                  seed: &[u8]|
+     -> Result<()> {
+        let workers = indices.len().min(4);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Result<vk::Pipeline>>>> = (0..indices.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        let temps = std::sync::Mutex::new(Vec::new());
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let panicked = std::sync::atomic::AtomicBool::new(false);
+        let run_worker = |is_worker: bool| {
+            if is_worker && lower_worker_priority {
+                lower_priority();
+            }
             let cache_ci = if seed.is_empty() {
                 vk::PipelineCacheCreateInfo::default()
             } else {
@@ -4073,179 +4132,121 @@ pub unsafe fn compile_compute_pipelines_cached_cancellable(
             };
             let temp = unsafe { d.create_pipeline_cache(&cache_ci, None) }
                 .unwrap_or(vk::PipelineCache::null());
-            let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
-            let pipe = match built {
-                Ok(p) => p[0],
-                Err((partial, err)) => {
-                    destroy_pipes(&partial);
-                    if temp != vk::PipelineCache::null() {
-                        unsafe { d.destroy_pipeline_cache(temp, None) };
-                    }
-                    return Err(err.into());
-                }
-            };
-            if cancelled() {
-                unsafe { d.destroy_pipeline(pipe, None) };
-                if temp != vk::PipelineCache::null() {
-                    unsafe { d.destroy_pipeline_cache(temp, None) };
-                }
-                return Err(Error::Cancelled);
-            }
             if temp != vk::PipelineCache::null() {
-                if let Some(lock) = cache_lock {
-                    let guard = lock.write().unwrap_or_else(|e| e.into_inner());
-                    if *guard != vk::PipelineCache::null() {
-                        let _ = unsafe { d.merge_pipeline_caches(*guard, &[temp]) };
-                    }
-                }
-                unsafe { d.destroy_pipeline_cache(temp, None) };
+                temps.lock().unwrap_or_else(|e| e.into_inner()).push(temp);
             }
-            out[idx] = pipe;
-            Ok(())
-        };
-
-    // Parallel compilation of `indices` into per-worker temporary caches (optionally seeded),
-    // merged into `shared` after all workers finish.
-    let compile_parallel_temps =
-        |indices: &[usize],
-         out: &mut [vk::Pipeline],
-         mods: &[vk::ShaderModule],
-         seed: &[u8]|
-         -> Result<()> {
-            let workers = indices.len().min(4);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<Result<vk::Pipeline>>>> = (0..indices.len())
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-            let temps = std::sync::Mutex::new(Vec::new());
-            let aborted = std::sync::atomic::AtomicBool::new(false);
-            let panicked = std::sync::atomic::AtomicBool::new(false);
-            let run_worker = |is_worker: bool| {
-                if is_worker && lower_worker_priority {
-                    lower_priority();
+            loop {
+                if cancelled() || aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                    aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
                 }
-                let cache_ci = if seed.is_empty() {
-                    vk::PipelineCacheCreateInfo::default()
-                } else {
-                    vk::PipelineCacheCreateInfo::default().initial_data(seed)
-                };
-                let temp = unsafe { d.create_pipeline_cache(&cache_ci, None) }
-                    .unwrap_or(vk::PipelineCache::null());
-                if temp != vk::PipelineCache::null() {
-                    temps.lock().unwrap_or_else(|e| e.into_inner()).push(temp);
+                let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if pos >= indices.len() {
+                    break;
                 }
-                loop {
-                    if cancelled() || aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                let idx = indices[pos];
+                let spec = &specs[idx];
+                let mut sg_info = spec.required_subgroup_size.map(|sz| {
+                    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                        .required_subgroup_size(sz)
+                });
+                let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(mods[idx])
+                    .name(spec.entry);
+                if let Some(sg) = sg_info.as_mut() {
+                    stage = stage.push(sg);
+                }
+                let info = vk::ComputePipelineCreateInfo::default()
+                    .flags(spec.flags)
+                    .layout(spec.layout)
+                    .stage(stage);
+                let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
+                let mapped = match built {
+                    Ok(p) => Ok(p[0]),
+                    Err((partial, e)) => {
+                        destroy_pipes(&partial);
                         aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                        break;
+                        Err(e.into())
                     }
-                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if pos >= indices.len() {
-                        break;
-                    }
-                    let idx = indices[pos];
-                    let spec = &specs[idx];
-                    let mut sg_info = spec.required_subgroup_size.map(|sz| {
-                        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                            .required_subgroup_size(sz)
-                    });
-                    let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                        .stage(vk::ShaderStageFlags::COMPUTE)
-                        .module(mods[idx])
-                        .name(spec.entry);
-                    if let Some(sg) = sg_info.as_mut() {
-                        stage = stage.push(sg);
-                    }
-                    let info = vk::ComputePipelineCreateInfo::default()
-                        .flags(spec.flags)
-                        .layout(spec.layout)
-                        .stage(stage);
-                    let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
-                    let mapped = match built {
-                        Ok(p) => Ok(p[0]),
-                        Err((partial, e)) => {
-                            destroy_pipes(&partial);
-                            aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                            Err(e.into())
-                        }
-                    };
-                    *slots[pos].lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped);
-                }
-            };
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        std::thread::Builder::new()
-                            .stack_size(8 << 20)
-                            .spawn_scoped(scope, || run_worker(true))
-                    })
-                    .collect();
-                for handle in handles {
-                    match handle {
-                        Ok(h) => {
-                            if h.join().is_err() {
-                                panicked.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        Err(_) => {
-                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                run_worker(false)
-                            }))
-                            .is_err()
-                            {
-                                panicked.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-            });
-            let temps = temps.into_inner().unwrap_or_else(|e| e.into_inner());
-            let was_cancelled = cancelled();
-            let mut first_err: Option<Error> = if was_cancelled {
-                Some(Error::Cancelled)
-            } else {
-                None
-            };
-            for (pos, slot) in slots.into_iter().enumerate() {
-                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    Some(Ok(pipe)) => {
-                        if first_err.is_none() {
-                            out[indices[pos]] = pipe;
-                        } else if pipe != vk::Pipeline::null() {
-                            unsafe { d.destroy_pipeline(pipe, None) };
-                        }
-                    }
-                    Some(Err(e)) => {
-                        first_err.get_or_insert(e);
-                    }
-                    None if !was_cancelled && first_err.is_none() => {
-                        first_err.get_or_insert(Error::Invalid("pipeline worker incomplete"));
-                    }
-                    None => {}
-                }
+                };
+                *slots[pos].lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped);
             }
-            if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-                first_err.get_or_insert(Error::Invalid("pipeline build panicked"));
-            }
-            if let Some(err) = first_err {
-                for &t in &temps {
-                    unsafe { d.destroy_pipeline_cache(t, None) };
-                }
-                return Err(err);
-            }
-            if !temps.is_empty() {
-                if let Some(lock) = cache_lock {
-                    let guard = lock.write().unwrap_or_else(|e| e.into_inner());
-                    if *guard != vk::PipelineCache::null() {
-                        let _ = unsafe { d.merge_pipeline_caches(*guard, &temps) };
-                    }
-                }
-                for t in temps {
-                    unsafe { d.destroy_pipeline_cache(t, None) };
-                }
-            }
-            Ok(())
         };
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    std::thread::Builder::new()
+                        .stack_size(8 << 20)
+                        .spawn_scoped(scope, || run_worker(true))
+                })
+                .collect();
+            for handle in handles {
+                match handle {
+                    Ok(h) => {
+                        if h.join().is_err() {
+                            panicked.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_worker(false)
+                        }))
+                        .is_err()
+                        {
+                            panicked.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        });
+        let temps = temps.into_inner().unwrap_or_else(|e| e.into_inner());
+        let was_cancelled = cancelled();
+        let mut first_err: Option<Error> = if was_cancelled {
+            Some(Error::Cancelled)
+        } else {
+            None
+        };
+        for (pos, slot) in slots.into_iter().enumerate() {
+            match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                Some(Ok(pipe)) => {
+                    if first_err.is_none() {
+                        out[indices[pos]] = pipe;
+                    } else if pipe != vk::Pipeline::null() {
+                        unsafe { d.destroy_pipeline(pipe, None) };
+                    }
+                }
+                Some(Err(e)) => {
+                    first_err.get_or_insert(e);
+                }
+                None if !was_cancelled && first_err.is_none() => {
+                    first_err.get_or_insert(Error::Invalid("pipeline worker incomplete"));
+                }
+                None => {}
+            }
+        }
+        if panicked.load(std::sync::atomic::Ordering::Relaxed) {
+            first_err.get_or_insert(Error::Invalid("pipeline build panicked"));
+        }
+        if let Some(err) = first_err {
+            for &t in &temps {
+                unsafe { d.destroy_pipeline_cache(t, None) };
+            }
+            return Err(err);
+        }
+        if !temps.is_empty() {
+            if let Some(lock) = cache_lock {
+                let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+                if *guard != vk::PipelineCache::null() {
+                    let _ = unsafe { d.merge_pipeline_caches(*guard, &temps) };
+                }
+            }
+            for t in temps {
+                unsafe { d.destroy_pipeline_cache(t, None) };
+            }
+        }
+        Ok(())
+    };
 
     // Path 1: Vulkan 1.3 two-phase probe + lock-free temp compile (Linux and Windows).
     if has_cache && owner.pipeline_creation_cache_control() {
@@ -6341,8 +6342,9 @@ mod tests {
             compile_compute_pipelines_cached_cancellable(&owner, &[spec], false, Some(&stop))
         };
         assert!(matches!(res, Err(Error::Cancelled)));
-        let empty_res =
-            unsafe { compile_compute_pipelines_cached_cancellable(&owner, &[], false, Some(&stop)) };
+        let empty_res = unsafe {
+            compile_compute_pipelines_cached_cancellable(&owner, &[], false, Some(&stop))
+        };
         assert!(empty_res.unwrap().is_empty());
     }
 }

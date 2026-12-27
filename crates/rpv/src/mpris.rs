@@ -1,8 +1,6 @@
 //! Pure-Rust MPRIS2 D-Bus service (`org.mpris.MediaPlayer2.rpv`) built over [`crate::dbus`].
 
-use crate::dbus::{
-    self, Decoder, Encoder, MSG_ERROR, MSG_METHOD_CALL, MSG_METHOD_RETURN, Message,
-};
+use crate::dbus::{self, Decoder, Encoder, MSG_ERROR, MSG_METHOD_CALL, MSG_METHOD_RETURN, Message};
 use crate::media_control::{MediaCommand, MediaSnapshot};
 use std::{
     io::{self, Write},
@@ -406,7 +404,11 @@ fn handle_call(
                 );
                 return;
             };
-            let snap = shared.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone();
+            let snap = shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot
+                .clone();
             let mut body = Encoder::new();
             let ok = match iface {
                 IFACE_ROOT => write_root_prop(&mut body, prop),
@@ -439,7 +441,11 @@ fn handle_call(
                 );
                 return;
             };
-            let snap = shared.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone();
+            let snap = shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot
+                .clone();
             let mut body = Encoder::new();
             match iface {
                 IFACE_ROOT => body.array(8, |a| {
@@ -656,11 +662,13 @@ fn run_loop(
             body.i64(pos_us);
             let s = serial;
             serial = serial.wrapping_add(1).max(1);
-            let wire = dbus::build_signal(s, OBJECT_PATH, IFACE_PLAYER, "Seeked", Some("x"), &body.buf);
+            let wire =
+                dbus::build_signal(s, OBJECT_PATH, IFACE_PLAYER, "Seeked", Some("x"), &body.buf);
             let _ = stream.write_all(&wire);
             let _ = stream.flush();
         }
-        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 && pfds[0].revents & libc::POLLIN == 0
+        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0
+            && pfds[0].revents & libc::POLLIN == 0
         {
             break;
         }
@@ -673,7 +681,9 @@ fn run_loop(
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
                     ) => {}
                 Err(_) => break,
             }
@@ -714,16 +724,28 @@ mod tests {
             let hello = dbus::read_message(&mut s).unwrap();
             let mut b = Encoder::new();
             b.string(":1.99");
-            s.write_all(&dbus::build_method_return(1, hello.serial, None, Some("s"), &b.buf))
-                .unwrap();
+            s.write_all(&dbus::build_method_return(
+                1,
+                hello.serial,
+                None,
+                Some("s"),
+                &b.buf,
+            ))
+            .unwrap();
 
             // Answer RequestName with PRIMARY_OWNER (1)
             let req = dbus::read_message(&mut s).unwrap();
             assert_eq!(req.member.as_deref(), Some("RequestName"));
             let mut b = Encoder::new();
             b.u32(1);
-            s.write_all(&dbus::build_method_return(2, req.serial, None, Some("u"), &b.buf))
-                .unwrap();
+            s.write_all(&dbus::build_method_return(
+                2,
+                req.serial,
+                None,
+                Some("u"),
+                &b.buf,
+            ))
+            .unwrap();
 
             // Send GetAll(Player)
             let mut b = Encoder::new();

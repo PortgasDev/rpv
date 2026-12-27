@@ -172,18 +172,8 @@ pub(crate) fn bidi_class(ch: char) -> BidiClass {
         | 0xFF10..=0xFF19 => BidiClass::En,
 
         // European number separators.
-        0x002B
-        | 0x002D
-        | 0x207A
-        | 0x207B
-        | 0x208A
-        | 0x208B
-        | 0x2212
-        | 0xFB29
-        | 0xFE62
-        | 0xFE63
-        | 0xFF0B
-        | 0xFF0D => BidiClass::Es,
+        0x002B | 0x002D | 0x207A | 0x207B | 0x208A | 0x208B | 0x2212 | 0xFB29 | 0xFE62 | 0xFE63
+        | 0xFF0B | 0xFF0D => BidiClass::Es,
 
         // European number terminators.
         0x0023
@@ -217,31 +207,13 @@ pub(crate) fn bidi_class(ch: char) -> BidiClass {
         | 0xFFE6 => BidiClass::Et,
 
         // Common number separators (includes NBSP 0x00A0 and NNBSP 0x202F).
-        0x002C
-        | 0x002E
-        | 0x002F
-        | 0x003A
-        | 0x00A0
-        | 0x060C
-        | 0x202F
-        | 0x2044
-        | 0xFE50
-        | 0xFE52
-        | 0xFE55
-        | 0xFF0C
-        | 0xFF0E
-        | 0xFF0F
-        | 0xFF1A => BidiClass::Cs,
+        0x002C | 0x002E | 0x002F | 0x003A | 0x00A0 | 0x060C | 0x202F | 0x2044 | 0xFE50 | 0xFE52
+        | 0xFE55 | 0xFF0C | 0xFF0E | 0xFF0F | 0xFF1A => BidiClass::Cs,
 
         // Arabic numbers.
-        0x0600..=0x0605
-        | 0x0660..=0x0669
-        | 0x066B
-        | 0x066C
-        | 0x06DD
-        | 0x0890
-        | 0x0891
-        | 0x08E2 => BidiClass::An,
+        0x0600..=0x0605 | 0x0660..=0x0669 | 0x066B | 0x066C | 0x06DD | 0x0890 | 0x0891 | 0x08E2 => {
+            BidiClass::An
+        }
 
         // Arabic letters (0xFD3E, 0xFD3F, and 0xFDFD are intentionally ON).
         0x0608
@@ -1141,12 +1113,18 @@ mod tests {
         // PDF must NOT pop an open isolate (LRI).
         let pdf_no_pop = levels_of("\u{2066}a\u{202C}b\u{2069}", true);
         assert_eq!(pdf_no_pop[1], 2, "PDF must not pop LRI: {pdf_no_pop:?}");
-        assert_eq!(pdf_no_pop[3], 2, "still inside LRI after PDF: {pdf_no_pop:?}");
+        assert_eq!(
+            pdf_no_pop[3], 2,
+            "still inside LRI after PDF: {pdf_no_pop:?}"
+        );
 
         // PDI pops any unclosed embeddings inside the isolate (LRI pushes 2, RLE pushes 3).
         let pdi_pops = levels_of("\u{2066}\u{202B}ש\u{2069}a", false);
         assert_eq!(pdi_pops[2], 3, "RLE inside LRI raises 2 -> 3: {pdi_pops:?}");
-        assert_eq!(pdi_pops[4], 0, "PDI closes LRI and unclosed RLE: {pdi_pops:?}");
+        assert_eq!(
+            pdi_pops[4], 0,
+            "PDI closes LRI and unclosed RLE: {pdi_pops:?}"
+        );
 
         // Depth 125 accepted, overflow handled cleanly.
         let mut s = String::new();

@@ -617,7 +617,11 @@ impl Picture {
         let mb_y = mb / self.width_mbs;
         let (cw, ch) = (self.chroma_mb_width, self.chroma_mb_height);
         if self.mbaff && self.mb[mb].field_mb {
-            (mb_x * cw, (mb_y & !1) * ch + (mb_y & 1), self.chroma_stride * 2)
+            (
+                mb_x * cw,
+                (mb_y & !1) * ch + (mb_y & 1),
+                self.chroma_stride * 2,
+            )
         } else {
             (mb_x * cw, mb_y * ch, self.chroma_stride)
         }
@@ -780,7 +784,9 @@ impl Picture {
         // when they are inter macroblocks of another slice or, with
         // constrained_intra_pred_flag, inter macroblocks at all.
         let ok = |a: usize| {
-            a < self.mb.len() && self.mb[a].slice == cur && (self.mb[a].intra || !self.constrained())
+            a < self.mb.len()
+                && self.mb[a].slice == cur
+                && (self.mb[a].intra || !self.constrained())
         };
         if !self.mbaff {
             let left = mb_x > 0 && ok(mb - 1);
@@ -1316,8 +1322,8 @@ pub fn decode_picture(
     let field_pic = parsed.header.flags.field_pic_flag() != 0;
     let bottom_field = parsed.header.flags.bottom_field_flag() != 0;
     let mbaff = sps.mbaff && !field_pic;
-    let height_mbs = sps.height_map_units as usize
-        * if sps.frame_only || field_pic { 1 } else { 2 };
+    let height_mbs =
+        sps.height_map_units as usize * if sps.frame_only || field_pic { 1 } else { 2 };
     let bounds = slice_bounds(&parsed.slices, sps.width_mbs as usize * height_mbs, mbaff)?;
     let mut pic = Picture::shaped_with_pool(sps, Some(pool.take()), Some(pool));
     if field_pic && pic.height_mbs != height_mbs {
@@ -1328,8 +1334,10 @@ pub fn decode_picture(
         pic.motion.truncate(mb_count * 16);
         pic.mvd.truncate(mb_count * 16);
         pic.luma.truncate(pic.stride * height_mbs * 16);
-        pic.cb.truncate(pic.chroma_stride * height_mbs * pic.chroma_mb_height);
-        pic.cr.truncate(pic.chroma_stride * height_mbs * pic.chroma_mb_height);
+        pic.cb
+            .truncate(pic.chroma_stride * height_mbs * pic.chroma_mb_height);
+        pic.cr
+            .truncate(pic.chroma_stride * height_mbs * pic.chroma_mb_height);
     }
     pic.constrained = pps.constrained_intra;
     pic.field_pic = field_pic;
@@ -1701,8 +1709,7 @@ fn decode_slice(
     let mut qp = (slice_qp + bd) as u8;
     if pic.mbaff {
         return decode_slice_mbaff(
-            pic, pps, &mut front, slice_idx, kind, cabac, bound, mb_addr, qp, &scaling, inter,
-            sink,
+            pic, pps, &mut front, slice_idx, kind, cabac, bound, mb_addr, qp, &scaling, inter, sink,
         );
     }
     if kind == 2 {
@@ -3511,8 +3518,9 @@ fn reconstruct_chroma_with_avail(
         ) as u32;
         let mut block = intra::predict_chroma_with_avail(pic, mb_x, mb_y, comp, chroma_mode, avail);
         if cbp_chroma > 0 && bypass && matches!(chroma_mode, 1 | 2) {
-            let mut r =
-                chroma_residual(pic, residual, comp, cbp_chroma, qp_c, scale, bypass, field_mb)?;
+            let mut r = chroma_residual(
+                pic, residual, comp, cbp_chroma, qp_c, scale, bypass, field_mb,
+            )?;
             // Clause 8.5.4 step 3: horPredFlag is 2 - intra_chroma_pred_mode.
             transform::bypass_dpcm(&mut r[..height], chroma_mode == 1);
             add_residual(block.as_flattened_mut(), 8, &r[..height], max);
@@ -3564,7 +3572,11 @@ fn unfiltered_8x8(
     let samples = pic.plane(plane);
     let mut out = [[0u16; 8]; 8];
     if mode == 0 && (by > 0 || avail.top) {
-        let top_y = if by > 0 { y0 - step_y } else { my - avail.top_dy };
+        let top_y = if by > 0 {
+            y0 - step_y
+        } else {
+            my - avail.top_dy
+        };
         let at = top_y * pic.stride + x0;
         for row in out.iter_mut() {
             row.copy_from_slice(&samples[at..at + 8]);

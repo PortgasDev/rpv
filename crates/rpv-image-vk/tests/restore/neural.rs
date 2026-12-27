@@ -1687,13 +1687,12 @@ fn neural_2x_fused_scale_h_matches_reference_and_cuts_vram() {
                 );
                 ctx.device.cmd_pipeline_barrier2(
                     cb,
-                    &vk::DependencyInfo::default().memory_barriers(&[
-                        vk::MemoryBarrier2::default()
-                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                            .dst_access_mask(vk::AccessFlags2::HOST_READ),
-                    ]),
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
                 );
             });
             st.pipeline.neural_committed();

@@ -97,11 +97,7 @@ mod linux {
     use super::KeepAwakeLevel;
     use crate::dbus::{self, Decoder, Encoder, MSG_ERROR, MSG_METHOD_RETURN};
     use std::{
-        io::Write,
-        os::unix::net::UnixStream,
-        sync::mpsc,
-        thread::JoinHandle,
-        time::Duration,
+        io::Write, os::unix::net::UnixStream, sync::mpsc, thread::JoinHandle, time::Duration,
     };
 
     pub(super) enum Cmd {
@@ -184,7 +180,7 @@ mod linux {
     ) -> Option<ActiveHold> {
         let flags: u32 = match level {
             KeepAwakeLevel::None => return None,
-            KeepAwakeLevel::System => 4,           // Suspend
+            KeepAwakeLevel::System => 4,            // Suspend
             KeepAwakeLevel::DisplayAndSystem => 12, // Suspend | Idle
         };
         let mut body = Encoder::new();
@@ -213,10 +209,7 @@ mod linux {
         Some(ActiveHold::Portal(handle))
     }
 
-    fn acquire_screensaver(
-        stream: &mut UnixStream,
-        serial: &mut u32,
-    ) -> Option<ActiveHold> {
+    fn acquire_screensaver(stream: &mut UnixStream, serial: &mut u32) -> Option<ActiveHold> {
         let mut body = Encoder::new();
         body.string("rpv");
         body.string("Playing media in rpv");
@@ -681,13 +674,8 @@ mod tests {
                         let _ = stream.write_all(&r);
                     }
                     Some("Close") => {
-                        let r = dbus::build_method_return(
-                            reply_serial,
-                            msg.serial,
-                            None,
-                            None,
-                            &[],
-                        );
+                        let r =
+                            dbus::build_method_return(reply_serial, msg.serial, None, None, &[]);
                         let _ = stream.write_all(&r);
                         break;
                     }

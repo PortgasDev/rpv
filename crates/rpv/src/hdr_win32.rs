@@ -322,7 +322,13 @@ mod win_dxgi {
         let factory = ComPtr(factory_raw);
         let qi: QueryInterfaceFn = unsafe { std::mem::transmute(factory.vtable_entry(0)) };
         let mut factory5_raw: *mut c_void = null_mut();
-        if unsafe { qi(factory.0, &raw const IID_IDXGIFACTORY5, &raw mut factory5_raw) } < 0
+        if unsafe {
+            qi(
+                factory.0,
+                &raw const IID_IDXGIFACTORY5,
+                &raw mut factory5_raw,
+            )
+        } < 0
             || factory5_raw.is_null()
         {
             return false;

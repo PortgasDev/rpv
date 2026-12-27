@@ -505,10 +505,9 @@ fn history_check(
         &frames,
         &positions,
     )?;
-    let mut state =
-        rpv_image::tone::PeakState::new(rpv_image::tone::PeakConfig::for_target(
-            s.target.peak_nits,
-        ))?;
+    let mut state = rpv_image::tone::PeakState::new(rpv_image::tone::PeakConfig::for_target(
+        s.target.peak_nits,
+    ))?;
     let mut pts = 0i64;
     let mut equal = 0;
     let mut different = 0;

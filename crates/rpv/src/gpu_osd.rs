@@ -585,15 +585,15 @@ impl Gpu {
         let e = self.sc.extent;
         let video_height =
             if let Some(q) = self.quality.as_ref().filter(|_| self.uses_linear_overlay()) {
-            q.pipeline.settings().output[1] as f32
-        } else {
-            self.video.as_ref().map_or(e.height as f32, |v| {
-                // The picture's shown height, in today's float arithmetic for square pixels.
-                let shape = self.aspect_override.resolve(v.shape);
-                let [w, h] = rpv::display_shape::shape([v.width, v.height], shape);
-                h as f32 * (e.width as f32 / w as f32).min(e.height as f32 / h as f32)
-            })
-        };
+                q.pipeline.settings().output[1] as f32
+            } else {
+                self.video.as_ref().map_or(e.height as f32, |v| {
+                    // The picture's shown height, in today's float arithmetic for square pixels.
+                    let shape = self.aspect_override.resolve(v.shape);
+                    let [w, h] = rpv::display_shape::shape([v.width, v.height], shape);
+                    h as f32 * (e.width as f32 / w as f32).min(e.height as f32 / h as f32)
+                })
+            };
         let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);
         let l = self.osd_layers;
         [

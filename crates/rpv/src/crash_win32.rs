@@ -642,7 +642,8 @@ pub fn install() {
         };
         libc::sigaltstack(&ss, std::ptr::null_mut()) == 0
     };
-    let flags = libc::SA_SIGINFO | libc::SA_RESETHAND | if has_alt_stack { libc::SA_ONSTACK } else { 0 };
+    let flags =
+        libc::SA_SIGINFO | libc::SA_RESETHAND | if has_alt_stack { libc::SA_ONSTACK } else { 0 };
     for sig in [
         libc::SIGSEGV,
         libc::SIGBUS,
@@ -989,7 +990,10 @@ mod tests {
     fn unix_state_dir_prefers_xdg_state_home_and_falls_back_to_home() {
         use std::ffi::OsStr;
         assert_eq!(
-            state_dir_from(Some(OsStr::new("/tmp/xdg-state")), Some(OsStr::new("/home/u"))),
+            state_dir_from(
+                Some(OsStr::new("/tmp/xdg-state")),
+                Some(OsStr::new("/home/u"))
+            ),
             Some(PathBuf::from("/tmp/xdg-state/rpv"))
         );
         assert_eq!(
@@ -1001,12 +1005,16 @@ mod tests {
             Some(PathBuf::from("/home/u/.local/state/rpv"))
         );
         assert_eq!(state_dir_from(None, None), None);
-        assert_eq!(state_dir_from(Some(OsStr::new("")), Some(OsStr::new(""))), None);
+        assert_eq!(
+            state_dir_from(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
     }
 
     #[test]
     fn sentinel_and_saved_safe_mode_persist_and_escalate_in_dir() {
-        let base = std::env::temp_dir().join(format!("rpv-sentinel-dir-test-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("rpv-sentinel-dir-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         // First startup writes sentinel at level 0.
@@ -1077,7 +1085,10 @@ mod tests {
         let mut tiny = [0u8; 20];
         let m = format_unix_crash_report(&mut tiny, libc::SIGABRT, 0x10, 0);
         assert_eq!(m, 20);
-        assert_eq!(std::str::from_utf8(&tiny[..m]).unwrap(), "rpv: FATAL native cr");
+        assert_eq!(
+            std::str::from_utf8(&tiny[..m]).unwrap(),
+            "rpv: FATAL native cr"
+        );
     }
 
     #[test]

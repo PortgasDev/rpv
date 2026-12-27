@@ -40,10 +40,7 @@ fn quantizer_follows_every_decoded_picture() {
         decoder.drain().unwrap();
         while let Some(frame) = decoder.receive().unwrap() {
             let meta = frame.metadata();
-            assert_eq!(
-                meta.quantizer.unwrap().codec,
-                rpv_core::QuantizerCodec::Av1
-            );
+            assert_eq!(meta.quantizer.unwrap().codec, rpv_core::QuantizerCodec::Av1);
             assert_eq!(
                 meta.cleanup_codec,
                 Some(rpv_core::video_metadata::CleanupCodec::Av1)
