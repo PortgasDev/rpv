@@ -6,16 +6,16 @@
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   IgnorableNamespaces="uap uap3 rescap">
 
-  <!-- Replace Identity Name and Publisher with the exact values from Microsoft Partner Center before Store submission. -->
+  <!-- Identity values match Microsoft Partner Center Store ID 9NGRKFDMGC6B. -->
   <Identity
-    Name="pedronalis.rpv"
-    Publisher="CN=PLACEHOLDER-PARTNER-CENTER-PUBLISHER"
+    Name="PedroNalis.rpv"
+    Publisher="CN=D4A2DE2C-3F17-483A-9C70-E5E550F80B37"
     Version="1.0.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>rpv</DisplayName>
-    <PublisherDisplayName>Pedro Guina Saltareli</PublisherDisplayName>
+    <PublisherDisplayName>Pedro Nalis</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <Description>Local desktop video player for movies, series, and anime, built in Rust and Vulkan 1.3 without FFmpeg. Restores compressed anime with grain preserved and runs camera-aware frame interpolation.</Description>
   </Properties>
