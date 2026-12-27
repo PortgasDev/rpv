@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0"><img alt="最新版本" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
-  <a href="#从零构建无-ffmpeg-依赖"><img alt="Rust — 无 FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="#从零构建无-ffmpeg-依赖"><img alt="Rust: 无 FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#系统要求"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 开源协议" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
   <a href="https://ko-fi.com/pedronalis"><img alt="在 Ko-fi 上支持 rpv" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8C%81%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
@@ -32,9 +32,9 @@ Windows 10/11 只需一个 39.7 MiB 的安装程序（另提供 34.6 MiB 便携�
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/zh-CN/">1440p 交互式前后对比滑块</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">YouTube 演示视频</a> · <a href="https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html">1440p 看 480p 指南</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
 
-<p align="center"><img alt="60 fps 运动对比：原片 24 fps vs RIFE 4.26 手部重影 vs rpv 运镜模式" src="site/assets/vs-motion-camera.png" width="900"></p>
+<p align="center"><img alt="60 fps 运动对比：原片 24 fps vs RIFE 4.26 抹糊 vs rpv 运镜模式 RIFE-Canvas" src="site/assets/vs-motion-camera.png" width="900"></p>
 
-<p align="center"><sub>rpv v0.3.0 引擎中间帧（t = 0.5）：完整 RIFE 4.26 会在 12 fps 角色换帧时把手指拉成重影，而运镜模式保持作画清晰，同时让 7.1 px/帧的斜向平移平滑推进。自 v0.5.0 起，运镜模式已统一为 RIFE-Canvas（RIFE 4.26，1080p 热态 1.63 ms）。</sub></p>
+<p align="center"><sub>1080p Orb EP1 引擎中间帧（t = 0.5，基于 RIFE 4.26 的 RIFE-Canvas，热态 1.63 ms）：完整 RIFE 4.26 会抹糊 12 fps 的口型原画，而运镜模式保持作画清晰，同时让 8.0 px/帧的斜向平移平滑推进（虚线 X 参考标示位移）。</sub></p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -59,7 +59,7 @@ rpv 能播放电脑里的任何视频，并会自动判断文件是不是动画�
 
 ## rpv 与 mpv + Anime4K、SVP、madVR 对比
 
-rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。Anime4K 是一组加载进 mpv 的 GLSL 着色器。SVP 为你已有的播放器加上插帧，madVR 则是一个 DirectShow 渲染器，运行在 MPC-HC 或其他支持它的播放器里。下方是 2026-12-17 在 1440p 下同时间戳截取的实拍对比：原片、`mpv 0.41` + 官方 Anime4K v4 Mode A (HQ) 与 `rpv v0.3.0`，以及 60 fps 中间帧对比：原片 24 fps、完整插帧（RIFE 4.26）与 rpv 运镜模式（`CamFlow v1`）。SVP 与 madVR 未运行实机画面对比，表格中沿用其官方页面文档（查阅于 2026-12-14）。
+rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。Anime4K 是一组加载进 mpv 的 GLSL 着色器。SVP 为你已有的播放器加上插帧，madVR 则是一个 DirectShow 渲染器，运行在 MPC-HC 或其他支持它的播放器里。下方是 2026-12-17 在 1440p 下同时间戳截取的实拍对比：原片、`mpv 0.41` + 官方 Anime4K v4 Mode A (HQ) 与 `rpv v0.3.0`，以及 60 fps 中间帧对比：原片 24 fps、完整插帧（RIFE 4.26）与 rpv 运镜模式（`RIFE-Canvas`）。SVP 与 madVR 未运行实机画面对比，表格中沿用其官方页面文档（查阅于 2026-12-14）。
 
 <p align="center"><img alt="1440p 实拍对比：原片 vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 2 倍重绘" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
 
@@ -83,7 +83,7 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 
 ## 功能
 
-- **几乎什么都能播，不用 FFmpeg。** 原生 Rust 解复用器与解码器无需捆绑 FFmpeg，即可处理主流与早期各类视频封装和音视频编码。音乐文件也能播放，并显示专辑封面。
+- **无 FFmpeg，支持 41 种扩展名。** 原生 Rust 解复用器与解码器无需捆绑 FFmpeg，即可处理 41 种扩展名（17 种视频、24 种音频）。音乐文件也能播放，并显示专辑封面。
 - **在显卡上解码。** 优先使用 Vulkan Video 硬件解码，显卡不支持的片源自动回落到 rpv 自研的软件解码器。
 - **任何视频都能清理。** 着色器会减轻色块、色带和振铃并保留颗粒，电影、剧集和动画都适用。
 - **修复动画画面。** 自研神经网络去除压缩视频中的色块、色带和振铃，保留颗粒感，还能以两倍尺寸重绘画面。
@@ -166,6 +166,7 @@ cargo build --release -p rpv
 - **[字幕与样式](docs/guide/subtitles.md)** · 音轨字幕面板（`Tab`）、字体与样式编辑。
 - **[快捷键、`rpv.conf` 与自动更新](docs/guide/shortcuts-and-config.md)** · 操作快捷键、配置文件与更新机制。
 - **[信息面板（`I`）与排查](docs/guide/troubleshooting.md)** · 状态提示解读与日志路径。
+- **[Kodi 外部播放器配置（本地文件）](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · 覆盖 17 种视频扩展名、传入 `"{1}" --fullscreen` 的 `playercorefactory.xml`（英文）。
 
 ## 路线图
 
@@ -185,15 +186,16 @@ cargo build --release -p rpv
 ## 致谢
 
 - “完整”运动模式在 rpv 自己的显卡代码上运行 [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) 的权重（MIT）。
-- 界面使用 [Newsreader](https://github.com/productiontype/Newsreader) 字体（SIL Open Font License）。
+- `rpv-restore2x-anime-v2` 权重由内部训练；离线蒸馏使用了 [AnimeJaNai](https://github.com/the-database/mpv-upscale-2x_animejanai)（CC BY-NC-SA 4.0）和 [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)（BSD-3-Clause）作为教师模型。这两个教师模型的代码与权重均未随 rpv 分发。
+- 界面使用 [Newsreader](https://github.com/productiontype/Newsreader) 字体（SIL Open Font License 1.1）。
 - Windows 安装程序使用 [Inno Setup](https://jrsoftware.org/isinfo.php) 编译（Inno Setup License）。
 
 ## 许可与贡献
 
-`rpv`（包括 Rust 引擎、WGSL 着色器以及发布包中附带的画质修复模型权重）是基于 **GNU General Public License v3.0 或更高版本**（[LICENSE](LICENSE)，`GPL-3.0-or-later`）发布的自由开源软件，Copyright (c) 2026 Pedro Guina Saltareli。致谢中列出的第三方组件仍适用各自原许可协议（`RIFE 4.26` 为 MIT，`Newsreader` 字体为 SIL Open Font License 1.1）。问题报告与贡献规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+`rpv` 的 Rust 引擎、WGSL 着色器和文档是基于 **GNU General Public License v3.0 或更高版本**（[LICENSE](LICENSE)，`GPL-3.0-or-later`）发布的自由开源软件，Copyright (c) 2026 Pedro Guina Saltareli。模型权重与第三方组件的来源说明记录在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 中：`RIFE 4.26` 为 MIT，`Newsreader` 字体为 SIL OFL 1.1，`rpv-restore2x-anime-v2` 使用了 CC BY-NC-SA 4.0 / BSD-3-Clause 教师模型的输出进行离线训练。问题报告与贡献规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 Windows 版的代码签名政策（谁批准每个版本、文件如何构建、rpv 会连接哪些网络地址）见 [Code signing policy](README.md#code-signing-policy)。
 
 ## AI 辅助开发
 
-rpv 的大部分 Rust 代码、WGSL 着色器和测试由 AI 编程代理在人工审查与指导下编写。每个版本发布前都会经过 Vulkan 验证层（`VK_LAYER_KHRONOS_validation`）、CPU/GPU 自动化测试、隔离 Wayland 合成器中的帧节奏检查，以及两阶段人工盲测画面对比（3 倍放大的线条裁切与完整 1440p 画面）。本仓库中的全部代码、着色器和修复权重均以 GPL-3.0-or-later 授权，除致谢中列出的 MIT 授权 RIFE 4.26 权重外，不含任何第三方修复代码或模型。
+rpv 的大部分 Rust 代码、WGSL 着色器和测试由 AI 编程代理在人工审查与指导下编写。每个版本发布前都会经过 Vulkan 验证层（`VK_LAYER_KHRONOS_validation`）、CPU/GPU 自动化测试、隔离 Wayland 合成器中的帧节奏检查，以及两阶段人工盲测画面对比（3 倍放大的线条裁切与完整 1440p 画面）。分发的代码与 WGSL 着色器均为自研 Rust/WGSL 并以 GPL-3.0-or-later 授权；模型权重与离线训练来源列于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -3,23 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Why PSNR Lied on 2x Anime Restoration | rpv Engineering</title>
-  <meta name="description" content="Post-mortem from building rpv in Rust and Vulkan 1.3 without FFmpeg: PSNR oil-paint traps, boiling-fur motion bugs, idle clocks, and queries.">
+  <title>Why PSNR Lied on 2x Restoration | rpv Engineering</title>
+  <meta name="description" content="Post-mortem from building rpv, a local video player in Rust and Vulkan 1.3 without FFmpeg: PSNR oil-paint traps, boiling-fur motion bugs, idle clocks, and queries.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
   <link rel="icon" href="../favicon.ico" sizes="any">
   <meta property="og:site_name" content="rpv">
   <meta property="og:locale" content="en_US">
-  <meta property="og:title" content="Why PSNR Lied on 2x Anime Restoration | rpv Engineering">
-  <meta property="og:description" content="Engineering notes from building rpv in Rust and Vulkan 1.3 without FFmpeg: blind visual gates, fur-coat motion tears, idle GPU clock drops, and unwritten timer queries.">
+  <meta property="og:title" content="Why PSNR Lied on 2x Restoration | rpv Engineering">
+  <meta property="og:description" content="Engineering notes from building rpv, a local video player in Rust and Vulkan 1.3 without FFmpeg: blind visual gates, fur-coat motion tears, idle GPU clock drops, and unwritten timer queries.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html">
   <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png">
   <meta property="og:image:width" content="1000">
   <meta property="og:image:height" content="420">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught">
-  <meta name="twitter:description" content="Engineering notes from building rpv in Rust and Vulkan 1.3 without FFmpeg: blind visual gates, fur-coat motion tears, idle GPU clock drops, and unwritten Vulkan timer queries.">
+  <meta name="twitter:title" content="Why PSNR Lied on 2x Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught">
+  <meta name="twitter:description" content="Engineering notes from building rpv, a local video player in Rust and Vulkan 1.3 without FFmpeg: blind visual gates, fur-coat motion tears, idle GPU clock drops, and unwritten Vulkan timer queries.">
   <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png">
   <script type="application/ld+json">
   {
@@ -27,14 +27,14 @@
     "@graph": [
       {
         "@type": "TechArticle",
-        "headline": "Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught",
-        "description": "Engineering post-mortem from building rpv, a GPL-3.0-or-later Rust and Vulkan 1.3 anime video player without FFmpeg.",
+        "headline": "Why PSNR Lied on 2x Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught",
+        "description": "Engineering post-mortem from building rpv, a GPL-3.0-or-later Rust and Vulkan 1.3 local video player for movies, series, and anime without FFmpeg.",
         "author": {
           "@type": "Person",
           "name": "Pedro Guina Saltareli"
         },
         "datePublished": "2026-12-14",
-        "dateModified": "2026-12-24",
+        "dateModified": "2026-12-25",
         "image": "https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png",
         "mainEntityOfPage": "https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html",
         "url": "https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html"
@@ -92,6 +92,7 @@
     <nav aria-label="Breadcrumb">
       <a href="../">rpv Home</a>
       <a href="../guide/480p-anime-on-1440p-monitor.html">480p Guide</a>
+      <a href="../guide/kodi-external-player.html">Kodi Setup</a>
       <a href="../vs/anime4k.html">vs Anime4K</a>
       <a href="../vs/svp.html">vs SVP</a>
       <a href="../vs/lossless-scaling.html">vs Lossless Scaling</a>
@@ -102,9 +103,9 @@
 
     <main>
     <article>
-      <div class="meta">2026-12-14 · Updated 2026-12-24 · Pedro Guina Saltareli · rpv v2026.12.12 → v0.5.0 (GPL-3.0-or-later)</div>
-      <h1>Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught</h1>
-      <p class="lead">Building rpv, a local desktop anime player in Rust and Vulkan 1.3 with no FFmpeg, turned up four bugs that automated metrics and warm microbenchmarks completely missed.</p>
+      <div class="meta">2026-12-14 · Updated 2026-12-25 · Pedro Guina Saltareli · rpv v2026.12.12 → v0.5.0 (GPL-3.0-or-later)</div>
+      <h1>Why PSNR Lied on 2x Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught</h1>
+      <p class="lead">Building rpv, a local desktop video player for movies, series, and anime in Rust and Vulkan 1.3 with no FFmpeg, turned up four bugs that automated metrics and warm microbenchmarks completely missed.</p>
 
       <figure>
         <img src="../assets/devto-cover-1000x420.webp" alt="480p original anime frame compared to rpv 2x restoration with native grain preserved" width="1000" height="420" fetchpriority="high">
@@ -130,7 +131,7 @@
       </figure>
 
       <h2>2. Redrawn fur on a camera pan froze like a stationary object</h2>
-      <p>Anime characters are often animated on twos or threes (8 to 12 fps) over a 24 fps camera pan. rpv's Camera mode (<code>CamFlow v1</code>, 1.19 ms at 1080p on an RTX 3080 Ti) moves only what tracks the camera between frames and leaves character drawings stepping on their authored beats.</p>
+      <p>rpv plays local videos across 41 extensions (17 video, 24 audio) with shader cleanup on any video and neural 2x redraw on anime. Animated characters are often drawn on twos or threes (8 to 12 fps) over a 24 fps camera pan. At the time of this December 12 post-mortem, rpv's Camera mode (<code>CamFlow v1</code>, 1.19 ms at 1080p on an RTX 3080 Ti; since replaced by unified <code>RIFE-Canvas</code> on RIFE 4.26 in v0.5.0) moved only what tracked the camera between frames and left character drawings stepping on their authored beats.</p>
       <p>In a vertical pan over a character wearing a white fur-lined coat, the fur was redrawn slightly every frame, boiling by 15 to 19 code levels while riding the camera. In <code>motion.wgsl</code>, <code>match_bits</code> seeded stationary-object evidence wherever frame <code>a</code> did not match frame <code>b</code> shifted by one camera step. Because the boiling fur failed that shifted match, the warp mask grew around the collar and froze the patch at frame <code>a</code>, tearing the fur tips with a local error of 36 code levels.</p>
       <p>The fix was one geometric check: a tile counts as stationary evidence only when frame <code>a</code> differs from frame <code>b</code> in place <em>less</em> than it differs from frame <code>b</code> shifted by one camera step (<code>stayed &lt; moved</code>). A drawing that boils while moving with the camera explains neither and rides the pan; a genuinely fixed object stays put. That dropped the local error on the coat from 36 levels to 0.2 while keeping stationary thin strokes at 20 torn pixels out of 8,184 (well under the 40-pixel test ceiling).</p>
 
@@ -138,8 +139,9 @@
       <p>Microbenchmarks keep the GPU in its P0 performance state. Real video playback does not: while paused, or on lighter scenes where decode and shaders finish well below budget, the GPU drops into low-power clocks. When a heavy 2x restoration plus interpolation scene resumes, the card runs 2 to 3x slower for 0.30 to 0.45 seconds before boosting back up.</p>
       <p>Moving frame-pacing verification into an isolated Hyprland compositor session caught this immediately. On an RTX 3080 Ti:</p>
       <ul>
-        <li>The 1080p full restoration pass measured <code>7.25 ms</code> warm, but <code>28.59 ms</code> cold right after idle.</li>
+        <li>The Dec 12 pre-INT8 1080p full restoration pass measured <code>7.25 ms</code> warm, but <code>28.59 ms</code> cold right after idle (subsequent INT8 cooperative-matrix optimization reduced the warm pass to <code>4.30 ms</code>).</li>
         <li>The non-neural Restored pipeline measured <code>1.77 ms</code> warm at 1080p, versus <code>9.23 ms</code> after a 2-second idle pause.</li>
+        <li>Unified <code>RIFE-Canvas</code> Camera mode (measured later on RTX 3080 Ti, 1080p FP16) ran at <code>1.63 to 2.13 ms</code> warm and <code>5.28 ms</code> cold right after idle (<code>330.5 ms</code> across 66 frames, 0 frames over 9 ms).</li>
       </ul>
       <p>Warm benchmarks alone would have approved frame budgets that drop frames right after unpausing. Automated cold-idle pacing gates and adaptive quality fallback keep restoration active and step heavy interpolation down first when GPU headroom tightens.</p>
 
@@ -148,23 +150,25 @@
       <p>The root cause was a batched <code>get_query_pool_results</code> call reading queries <code>0..=5</code> without <code>VK_QUERY_RESULT_WAIT_BIT</code>. When the optional stage profiler was off, the draw only wrote timestamps <code>0</code> and <code>3..=5</code>. Queries <code>1..=2</code> stayed unwritten and returned <code>VK_NOT_READY</code>, which <code>ash</code> turned into <code>Err</code> and caused the whole timing read to abort quietly every frame. Restricting the read range to only the timestamps written in the active mode fixed both adaptive pacing and first-video card fitting.</p>
 
       <div class="box">
-        <h2>Update for v0.5.0 (2026-12-22) and disclosure</h2>
+        <h2>Current status (v0.5.0, preparing v0.5.1) and disclosure</h2>
         <p>The post-mortem above describes the fixes that shipped in <code>v2026.12.12</code>. Since then, <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">rpv v0.5.0</a> replaced CamFlow v1 with unified <code>RIFE-Canvas</code> Camera mode on RIFE 4.26 and ships under <code>GPL-3.0-or-later</code> (with Ed25519-signed <code>SHA256SUMS.txt</code>):</p>
         <div class="table-wrap"><table>
           <thead>
-            <tr><th>Metric (RTX 3080 Ti, Linux Wayland)</th><th>v2026.12.12 (article)</th><th>v0.5.0 (current)</th></tr>
+            <tr><th>Metric (RTX 3080 Ti, Linux Wayland)</th><th>v2026.12.12 (article)</th><th>Current (v0.5.0 / RIFE-Canvas)</th></tr>
           </thead>
           <tbody>
-            <tr><td>Camera mode (1080p warm)</td><td>CamFlow v1, 1.19 ms</td><td>RIFE-Canvas (RIFE 4.26), 1.63 ms per instant</td></tr>
+            <tr><td>2x neural restore (1080p warm)</td><td>7.25 ms (pre-INT8)</td><td>4.30 ms (INT8 cooperative matrix)</td></tr>
+            <tr><td>Camera mode (1080p)</td><td>CamFlow v1, 1.19 ms warm</td><td>RIFE-Canvas (RIFE 4.26), 1.63 to 2.13 ms warm / 5.28 ms cold (330.5 ms over 66 frames, 0 frames &gt; 9 ms)</td></tr>
             <tr><td>Windows installer (<code>rpv-setup.exe</code>)</td><td>49.0 MiB</td><td>39.7 MiB</td></tr>
             <tr><td>Windows portable zip</td><td>42.0 MiB</td><td>34.6 MiB</td></tr>
             <tr><td>Linux AppImage</td><td>41.3 MiB</td><td>35.9 MiB</td></tr>
           </tbody>
         </table></div>
-        <p>Disclosure: a large share of the Rust and WGSL code was written with AI coding agent assistance, verified against <code>VK_LAYER_KHRONOS_validation</code>, isolated Wayland compositor pacing runs, and manual blind 1440p visual gates. I read and answer all feedback and bug reports myself.</p>
+        <p>Disclosure: 1,191 of 1,940 commits (61.4%) were written with AI coding agent assistance under human review and direction, verified against <code>VK_LAYER_KHRONOS_validation</code>, isolated Wayland compositor pacing runs, and manual blind 1440p visual gates. I read and answer all feedback and bug reports myself. Offline distillation of <code>rpv-restore2x-anime-v2</code> used <a href="https://github.com/the-database/mpv-upscale-2x_animejanai">AnimeJaNai</a> (CC BY-NC-SA 4.0) and <a href="https://github.com/xinntao/Real-ESRGAN">Real-ESRGAN</a> (BSD-3-Clause) as teacher models; neither teacher's code nor weights ship with rpv (see <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>).</p>
         <div class="cta-row">
           <a class="btn primary" href="../">Try the 1440p before/after slider</a>
-          <a class="btn" href="zero-ffmpeg-rust-vulkan-anime-pans.html">Read Zero-FFmpeg &amp; Anime Pans</a>
+          <a class="btn" href="zero-ffmpeg-rust-vulkan-anime-pans.html">Read Zero-FFmpeg &amp; Pans</a>
+          <a class="btn" href="../guide/kodi-external-player.html">Kodi external player guide</a>
           <a class="btn" href="../guide/480p-anime-on-1440p-monitor.html">480p on a 1440p monitor guide</a>
           <a class="btn" href="../vs/lossless-scaling.html">Compare with Lossless Scaling</a>
           <a class="btn" href="../vs/anime4k.html">Compare with Anime4K</a>

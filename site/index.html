@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>rpv video player | GPU Upscaler &amp; Frame Interpolation for Movies, Series &amp; Anime</title>
-  <meta name="description" content="Free GPL-3.0 video player, GPU anime upscaler &amp; frame interpolation for Windows and Linux. Cleans compression, keeps grain, redraws anime 2x.">
+  <meta name="description" content="Free GPL-3.0 local video player for movies, series &amp; anime on Windows and Linux. Shader cleanup keeps grain; 2x neural redraw on anime; camera-pan interpolation.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/">
   <link rel="alternate" hreflang="en" href="https://pedronalis.github.io/rpv/">
   <link rel="alternate" hreflang="pt-BR" href="https://pedronalis.github.io/rpv/pt-BR/">
@@ -480,7 +480,7 @@
             <path d="M79.4027558347676 14.668356613494456 74.66883593037352 26.29699835205078H74.15197056223266L68.79814311318844 14.783068367172033L67.06723643849976 14.224026073707268V13.724047241210938H72.81799017937482V14.224026073707268L70.96899160066434 14.735270287062972L75.17836219443754 23.871433569142596L74.83747507304885 23.901317029513418L78.37467533262446 14.672856338836253L76.53749539897218 14.224026073707268V13.724047241210938H80.9429791968204V14.224026073707268Z" fill="#F3F1EC"/>
           </svg>
         </div>
-        <h1 class="tagline">Local video player, anime upscaler, and camera frame interpolation for Windows and Linux, built on Vulkan 1.3.</h1>
+        <h1 class="tagline">Local video player for movies, series, and anime, with GPU cleanup, 2x anime redraw, and camera interpolation.</h1>
       </div>
       <div class="actions">
         <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe">Windows installer</a>
@@ -488,6 +488,7 @@
         <a class="btn" href="https://github.com/pedronalis/rpv">GitHub repository</a>
         <a class="btn" href="https://ko-fi.com/pedronalis">Support on Ko-fi</a>
       </div>
+      <p id="mobile-note" hidden style="width:100%;font-size:12px;color:var(--muted);margin-top:-6px">Desktop build only: Windows 10/11 (64-bit) or Linux x86_64 with a Vulkan 1.3 GPU.</p>
     </header>
 
     <main>
@@ -499,12 +500,12 @@
         <button type="button" data-scene="a4k-480p" aria-pressed="false">480p: Anime4K vs rpv</button>
       </div>
       <div class="seg" role="group" aria-label="Zoom mode">
-        <button type="button" data-zoom="fit" aria-pressed="true">Fit 1440p</button>
-        <button type="button" data-zoom="2x" aria-pressed="false">2.4x Pixel Zoom</button>
+        <button type="button" data-zoom="fit" aria-pressed="false">Fit 1440p</button>
+        <button type="button" data-zoom="2x" aria-pressed="true">2.4x Pixel Zoom</button>
       </div>
     </div>
 
-    <div class="compare" id="compare" tabindex="0" role="slider" aria-label="Before and after slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+    <div class="compare zoomed" id="compare" tabindex="0" role="slider" aria-label="Before and after slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
       <div class="layer after"><img id="img-after" src="assets/480p-rpv.webp" alt="rpv Redrawn 1440p frame" width="2560" height="1440" draggable="false"></div>
       <div class="layer before"><img id="img-before" src="assets/480p-orig.webp" alt="Original linear upscale 1440p frame" width="2560" height="1440" draggable="false"></div>
       <div class="handle"><div class="knob">&harr;</div></div>
@@ -539,8 +540,8 @@
         </article>
         <article class="proof-card">
           <h3>24 fps vs Full RIFE 4.26 vs rpv Camera mode</h3>
-          <a href="vs/svp.html"><img src="assets/vs-motion-camera.webp" alt="Side-by-side comparison of Original 24 fps, Full RIFE 4.26 smearing a 12 fps hand drawing, and rpv Camera mode keeping drawings crisp while smoothing a 7.1 px/frame pan" width="1920" height="1180" loading="lazy"></a>
-          <p>Full interpolation smears 12 fps hand drawings into ghost fingers; Camera mode (RIFE-Canvas on RIFE 4.26, 1.63 ms warm per instant at 1080p) glides pans smoothly and leaves drawings untouched. <a href="vs/svp.html">Full SVP &amp; motion comparison</a></p>
+          <a href="vs/svp.html"><img src="assets/vs-motion-camera.webp" alt="Side-by-side comparison of Original 24 fps, Full RIFE 4.26 smearing a 12 fps lip-flap drawing, and rpv Camera mode RIFE-Canvas keeping drawings crisp while smoothing an 8.0 px/frame pan" width="1920" height="1180" loading="lazy"></a>
+          <p>Full interpolation smears 12 fps lip-flap drawings; Camera mode (RIFE-Canvas on RIFE 4.26, 1.63 ms warm per instant at 1080p) glides 8.0 px/frame pans smoothly (dashed X-guides show displacement) and leaves drawings untouched. <a href="vs/svp.html">Full SVP &amp; motion comparison</a></p>
         </article>
       </div>
     </section>
@@ -607,11 +608,19 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         </article>
       </div>
     </section>
+    <section class="panel-section" aria-labelledby="limits-heading">
+      <h2 class="section-title" id="limits-heading">When NOT to use rpv</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <p>Skip rpv if you are on macOS, mobile, or a GPU without Vulkan 1.3; if you need network streaming (HTTP/SMB/RTSP), DVD/Blu-ray disc menus, or video export; if you rely on per-frame dynamic HDR tone mapping or 3DLUT calibration (rpv has static BT.2390 HDR-to-SDR only); or if you need Full RIFE interpolation or 2x neural redraw on live-action movies (both are anime-only for now; shader cleanup and Camera pans run on all video). On Windows, the GitHub installer is not code-signed yet, so SmartScreen warns until you verify Ed25519 checksums or install via Scoop.</p>
+        </article>
+      </div>
+    </section>
     </main>
 
     <footer>
-      <span>Open source under GPL-3.0-or-later. Frames captured directly from 1440p Vulkan output (rpv v0.3.0 and mpv 0.41 + Anime4K Mode A) for demonstration.</span>
-      <span><a href="https://github.com/pedronalis/rpv/releases">Releases &amp; SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">Guide</a> · <a href="blog/zero-ffmpeg-rust-vulkan-anime-pans.html">Zero-FFmpeg Essay</a> · <a href="blog/psnr-and-gpu-clocks.html">PSNR &amp; Clocks</a> · <a href="vs/svp.html">vs SVP</a> · <a href="vs/anime4k.html">vs Anime4K</a> · <a href="vs/lossless-scaling.html">vs Lossless Scaling</a> · <a href="vs/madvr.html">vs madVR</a> · <a href="vs/vlc-mpv.html">vs VLC &amp; mpv</a> · <a href="guide/480p-anime-on-1440p-monitor.html">480p on a 1440p monitor</a> · <a href="privacy.html">Privacy</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussions</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+      <span>Open source under GPL-3.0-or-later. Anime4K comparison captured at 1440p (rpv v0.3.0 and mpv 0.41 + Anime4K Mode A); motion comparison uses RIFE-Canvas on RIFE 4.26 (MIT). 2x weights trained offline from AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3); see <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md" style="color: var(--accent)">THIRD_PARTY_NOTICES.md</a>.</span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">Releases &amp; SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">Guide</a> · <a href="guide/kodi-external-player.html">Kodi setup</a> · <a href="blog/zero-ffmpeg-rust-vulkan-anime-pans.html">Zero-FFmpeg Essay</a> · <a href="blog/psnr-and-gpu-clocks.html">PSNR &amp; Clocks</a> · <a href="vs/svp.html">vs SVP</a> · <a href="vs/anime4k.html">vs Anime4K</a> · <a href="vs/lossless-scaling.html">vs Lossless Scaling</a> · <a href="vs/madvr.html">vs madVR</a> · <a href="vs/vlc-mpv.html">vs VLC &amp; mpv</a> · <a href="guide/480p-anime-on-1440p-monitor.html">480p on a 1440p monitor</a> · <a href="privacy.html">Privacy</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussions</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
     </footer>
   </div>
 
@@ -693,9 +702,18 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
     (function promoteOsButton() {
       const ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
-      if (/linux/i.test(ua) && !/android/i.test(ua)) {
-        const winBtn = document.querySelector(".actions a[href$='rpv-setup.exe']");
-        const linuxBtn = document.querySelector(".actions a[href$='rpv-x86_64.AppImage']");
+      const winBtn = document.querySelector(".actions a[href$='rpv-setup.exe']");
+      const linuxBtn = document.querySelector(".actions a[href$='rpv-x86_64.AppImage']");
+      const ghBtn = document.querySelector(".actions a[href='https://github.com/pedronalis/rpv']");
+      const mobileNote = document.getElementById("mobile-note");
+      if (/android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || "")) {
+        if (winBtn) winBtn.classList.remove("primary");
+        if (linuxBtn) linuxBtn.classList.remove("primary");
+        if (ghBtn) ghBtn.classList.add("primary");
+        if (mobileNote) mobileNote.hidden = false;
+        return;
+      }
+      if (/linux/i.test(ua)) {
         if (winBtn && linuxBtn && linuxBtn.parentElement === winBtn.parentElement) {
           winBtn.classList.remove("primary");
           linuxBtn.classList.add("primary");

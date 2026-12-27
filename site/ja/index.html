@@ -488,6 +488,7 @@
         <a class="btn" href="https://github.com/pedronalis/rpv">GitHub リポジトリ</a>
         <a class="btn" href="https://ko-fi.com/pedronalis">Ko-fi で支援</a>
       </div>
+      <p id="mobile-note" hidden style="width:100%;font-size:12px;color:var(--muted);margin-top:-6px">デスクトップ専用：Vulkan 1.3 対応 GPU を搭載した Windows 10/11（64 bit）または Linux x86_64。</p>
     </header>
 
     <main>
@@ -499,12 +500,12 @@
         <button type="button" data-scene="a4k-480p" aria-pressed="false">480p：Anime4K vs rpv</button>
       </div>
       <div class="seg" role="group" aria-label="ズーム">
-        <button type="button" data-zoom="fit" aria-pressed="true">1440p 全体</button>
-        <button type="button" data-zoom="2x" aria-pressed="false">2.4 倍ピクセルズーム</button>
+        <button type="button" data-zoom="fit" aria-pressed="false">1440p 全体</button>
+        <button type="button" data-zoom="2x" aria-pressed="true">2.4 倍ピクセルズーム</button>
       </div>
     </div>
 
-    <div class="compare" id="compare" tabindex="0" role="slider" aria-label="ビフォー・アフター比較スライダー" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+    <div class="compare zoomed" id="compare" tabindex="0" role="slider" aria-label="ビフォー・アフター比較スライダー" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
       <div class="layer after"><img id="img-after" src="../assets/480p-rpv.webp" alt="rpv で再描画した 1440p フレーム" width="2560" height="1440" draggable="false"></div>
       <div class="layer before"><img id="img-before" src="../assets/480p-orig.webp" alt="線形拡大した元の 1440p フレーム" width="2560" height="1440" draggable="false"></div>
       <div class="handle"><div class="knob">&harr;</div></div>
@@ -539,8 +540,8 @@
         </article>
         <article class="proof-card">
           <h3>24 fps 元映像 vs RIFE 4.26 全面補間 vs rpv カメラワーク</h3>
-          <a href="../vs/svp.html" hreflang="en"><img src="../assets/vs-motion-camera.webp" alt="フレーム補間比較：24 fps 元映像、12 fps 作画が滲む RIFE 4.26、作画を保ったままパンを滑らかにする rpv カメラワーク" width="1920" height="1180" loading="lazy"></a>
-          <p>全面補間では 12 fps の手元の作画が二重に滲みます。カメラワークモード（RIFE 4.26 上の RIFE-Canvas、1080p ウォーム時 1 補間あたり 1.63 ms）はパンだけを滑らかにし、作画はそのまま残します。<a href="../vs/svp.html" hreflang="en">SVP・補間の詳細比較</a></p>
+          <a href="../vs/svp.html" hreflang="en"><img src="../assets/vs-motion-camera.webp" alt="フレーム補間比較：24 fps 元映像、12 fps 口パク作画が滲む RIFE 4.26、作画を保ったまま 8.0 px/フレームのパンを滑らかにする rpv RIFE-Canvas" width="1920" height="1180" loading="lazy"></a>
+          <p>全面補間では 12 fps の口パク作画が滲みます。カメラワークモード（RIFE 4.26 上の RIFE-Canvas、1080p ウォーム時 1 補間あたり 1.63 ms）は 8.0 px/フレームのパンだけを滑らかにし（破線 X ガイドで移動量を表示）、作画はそのまま残します。<a href="../vs/svp.html" hreflang="en">SVP・補間の詳細比較</a></p>
         </article>
       </div>
     </section>
@@ -607,11 +608,19 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         </article>
       </div>
     </section>
+    <section class="panel-section" aria-labelledby="limits-heading">
+      <h2 class="section-title" id="limits-heading">rpv が向いていないケース</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <p>macOS・モバイル・Vulkan 1.3 非対応 GPU の環境、HTTP/SMB/RTSP ストリーミングや DVD/Blu-ray メニュー・動画書き出しが必要な場合、動的 HDR トーンマッピングや 3DLUT 校正が必要な場合（rpv は静的 BT.2390 HDR→SDR のみ）、実写で RIFE 全面補間や 2 倍ニューラル再描画が必要な場合（現時点ではアニメ専用、シェーダー修復とカメラワーク補間は全動画対応）は他のプレーヤーを選んでください。Windows の GitHub インストーラーは未署名のため、Ed25519 署名の検証か Scoop 経由の導入をおすすめします。</p>
+        </article>
+      </div>
+    </section>
     </main>
 
     <footer>
-      <span>GPL-3.0-or-later のオープンソースソフトウェア。フレームはデモ用に 1440p Vulkan 出力（rpv v0.3.0 および mpv 0.41 + Anime4K Mode A）から直接キャプチャしたものです。</span>
-      <span><a href="https://github.com/pedronalis/rpv/releases">リリースと SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">ガイド（英語）</a> · <a href="../blog/zero-ffmpeg-rust-vulkan-anime-pans.html" hreflang="en">技術記事（FFmpeg なし）</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">PSNR とクロック</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC・mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">480pを1440pで見る</a> · <a href="../privacy.html" hreflang="en">プライバシー</a> · <a href="https://github.com/pedronalis/rpv/discussions">ディスカッション</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+      <span>GPL-3.0-or-later のオープンソースソフトウェア。Anime4K 比較は 1440p Vulkan 出力（rpv v0.3.0 / mpv 0.41 + Anime4K Mode A）、動き比較は RIFE-Canvas（RIFE 4.26, MIT）。2x 重みは AnimeJaNai SD Compact（CC BY-NC-SA 4.0）と Real-ESRGAN animevideov3（BSD-3）をオフライン学習に使用。詳細は <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md" style="color: var(--accent)">THIRD_PARTY_NOTICES.md</a>。</span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">リリースと SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">ガイド（英語）</a> · <a href="../guide/kodi-external-player.html" hreflang="en">Kodi</a> · <a href="../blog/zero-ffmpeg-rust-vulkan-anime-pans.html" hreflang="en">技術記事（FFmpeg なし）</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">PSNR とクロック</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC・mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">480pを1440pで見る</a> · <a href="../privacy.html" hreflang="en">プライバシー</a> · <a href="https://github.com/pedronalis/rpv/discussions">ディスカッション</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
     </footer>
   </div>
 
@@ -693,9 +702,18 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
     (function promoteOsButton() {
       const ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
-      if (/linux/i.test(ua) && !/android/i.test(ua)) {
-        const winBtn = document.querySelector(".actions a[href$='rpv-setup.exe']");
-        const linuxBtn = document.querySelector(".actions a[href$='rpv-x86_64.AppImage']");
+      const winBtn = document.querySelector(".actions a[href$='rpv-setup.exe']");
+      const linuxBtn = document.querySelector(".actions a[href$='rpv-x86_64.AppImage']");
+      const ghBtn = document.querySelector(".actions a[href='https://github.com/pedronalis/rpv']");
+      const mobileNote = document.getElementById("mobile-note");
+      if (/android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || "")) {
+        if (winBtn) winBtn.classList.remove("primary");
+        if (linuxBtn) linuxBtn.classList.remove("primary");
+        if (ghBtn) ghBtn.classList.add("primary");
+        if (mobileNote) mobileNote.hidden = false;
+        return;
+      }
+      if (/linux/i.test(ua)) {
         if (winBtn && linuxBtn && linuxBtn.parentElement === winBtn.parentElement) {
           winBtn.classList.remove("primary");
           linuxBtn.classList.add("primary");

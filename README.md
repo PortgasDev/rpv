@@ -32,9 +32,9 @@ It's one 39.7 MiB installer for Windows 10/11 or a 35.9 MiB AppImage for Linux, 
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/">Interactive 1440p before/after slider</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">Demo video on YouTube</a> · <a href="https://pedronalis.github.io/rpv/guide/480p-anime-on-1440p-monitor.html">480p on 1440p guide</a> · Captured from rpv's 1440p GPU output for demonstration.</p>
 
-<p align="center"><img alt="60 fps motion comparison of Original 24 fps vs Full RIFE 4.26 smearing 12 fps drawings vs rpv Camera mode CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
+<p align="center"><img alt="60 fps motion comparison of Original 24 fps vs Full RIFE 4.26 smearing 12 fps drawings vs rpv Camera mode RIFE-Canvas" src="site/assets/vs-motion-camera.png" width="900"></p>
 
-<p align="center"><sub>Engine midpoint dumps (t = 0.5) captured on rpv v0.3.0: Full RIFE 4.26 smears a 12 fps character hand into double ghost fingers, while Camera mode keeps drawings crisp and advances a 7.1 px/frame diagonal pan smoothly. Starting in v0.5.0, Camera mode runs on unified RIFE-Canvas (RIFE 4.26, 1.63 ms warm per interpolated instant at 1080p).</sub></p>
+<p align="center"><sub>Engine midpoint dumps (t = 0.5) on 1080p Orb EP1 (RIFE-Canvas on RIFE 4.26, 1.63 ms warm per interpolated instant): Full RIFE 4.26 smears a 12 fps lip-flap drawing, while Camera mode holds the drawing crisp and advances the 8.0 px/frame diagonal pan smoothly (dashed X-guides show pan displacement).</sub></p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -59,7 +59,7 @@ rpv plays any video on your computer and checks on its own whether a file is ani
 
 ## rpv vs mpv + Anime4K, SVP and madVR
 
-rpv is a complete player with 2x restoration and frame interpolation built in. Anime4K is a set of GLSL shaders that you load into mpv. SVP adds frame interpolation to a player you already have, and madVR is a DirectShow renderer that runs inside MPC-HC or another player that supports it. Below are aligned 1440p captures from 2026-12-17 comparing Original, `mpv 0.41` + official Anime4K v4 Mode A (HQ), and `rpv v0.3.0`, plus 60 fps midpoint dumps comparing Original 24 fps, Full interpolation (RIFE 4.26), and rpv Camera mode (captured on `v0.3.0` with `CamFlow v1`, while `v0.5.0` unifies Camera mode onto `RIFE-Canvas` on RIFE 4.26). For SVP and madVR we did not run comparative captures, so those columns stick to their official documentation (read on 2026-12-14).
+rpv is a complete player with 2x restoration and frame interpolation built in. Anime4K is a set of GLSL shaders that you load into mpv. SVP adds frame interpolation to a player you already have, and madVR is a DirectShow renderer that runs inside MPC-HC or another player that supports it. Below are aligned 1440p captures from 2026-12-17 comparing Original, `mpv 0.41` + official Anime4K v4 Mode A (HQ), and `rpv v0.3.0`, plus 60 fps midpoint dumps comparing Original 24 fps, Full interpolation (RIFE 4.26), and rpv Camera mode (`RIFE-Canvas` on RIFE 4.26). For SVP and madVR we did not run comparative captures, so those columns stick to their official documentation (read on 2026-12-14).
 
 <p align="center"><img alt="1440p comparison of Original 720p and 480p anime vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redrawn 2x" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
 
@@ -83,7 +83,7 @@ rpv is a complete player with 2x restoration and frame interpolation built in. A
 
 ## What it does
 
-- **Plays local video files without FFmpeg.** Native Rust demuxers and decoders handle modern and legacy containers, video and audio, with no FFmpeg bundled. Music files play too, with their cover art.
+- **Plays local video files without FFmpeg.** Native Rust demuxers and decoders handle 41 playable extensions (17 video, 24 audio) with no FFmpeg bundled. Music files play too, with their cover art.
 - **Decodes on the graphics card.** Uses Vulkan Video hardware decoding when available, falling back automatically to rpv's own software decoders.
 - **Cleans any video.** Shader passes reduce blocks, banding and ringing and keep the grain, whether it's a movie, a series or anime.
 - **Restores anime.** Its own neural networks remove blocks, banding and ringing from compressed episodes, keep the grain, and can redraw the picture at twice the size. One 2x pass takes 4.3 ms on an RTX 3080 Ti, and a warm start takes 0.6 to 1.0 s.
@@ -165,6 +165,7 @@ Detailed walkthroughs with English UI screenshots live in **[docs/guide/](docs/g
 - **[Subtitles and styles](docs/guide/subtitles.md)** · Tracks panel (`Tab`), custom fonts, and copying ASS styles.
 - **[Shortcuts, config, and auto-update](docs/guide/shortcuts-and-config.md)** · Keybindings, `rpv.conf`, and updates.
 - **[Info overlay (`I`) and troubleshooting](docs/guide/troubleshooting.md)** · Status messages and logs.
+- **[Kodi external player (local files)](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · Ready-to-use `playercorefactory.xml` passing `"{1}" --fullscreen` for all 17 video extensions.
 
 ## Roadmap
 
