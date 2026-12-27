@@ -1,4 +1,4 @@
-# Kits de Lançamento e Operação: Ondas `v0.5.1` (`25/12/2026` a `23/02/2027`)
+# Kits de Lançamento e Operação: Ondas `v1.0.0` (`25/12/2026` a `23/02/2027`)
 
 Base estratégica: [2026-12-25-plano-viral-divulgacao.md](../../plans/2026-12-25-plano-viral-divulgacao.md) (`D0 = 25/12/2026`, orçamento `R$ 0`, zero ação externa sem `"publica agora"`).
 
@@ -6,7 +6,7 @@ Este diretório reúne todos os textos, checklists, playbooks e arquivos de medi
 
 ## Invariantes usados em todos os textos
 
-- Produto: player de vídeo local geral (filmes, séries, anime e música) com **41 extensões** (`17` vídeo + `24` áudio em `crates/rpv/src/controls.rs:251-256`), Rust + Vulkan 1.3, zero FFmpeg, `GPL-3.0-or-later`.
+- Produto: player de vídeo local geral (filmes, séries, anime e música) com **43 extensões** (`17` vídeo + `24` áudio em `crates/rpv/src/controls.rs:251-256`), Rust + Vulkan 1.3, zero FFmpeg, `GPL-3.0-or-later`.
 - Proveniência de IA: **`1,191 / 1,940` commits (`61.4%`)** em `origin/main` com coautoria do Claude Code, sob direção arquitetural humana, validação Khronos Vulkan, capturas Wayland 165 Hz e revisão visual lado a lado.
 - Pesos e licenças: restauração 2x treinada offline sobre alvos de *AnimeJaNai SD Compact* (`CC BY-NC-SA 4.0`) e *Real-ESRGAN animevideov3* (`BSD-3`); código e shaders em `GPL-3.0-or-later`; `RIFE 4.26` em `MIT`.
 - Números de GPU: sempre rotulados como **`RTX 3080 Ti (Linux Wayland, 1440p 165 Hz)`** (`RIFE-Canvas` `1.63–2.13 ms` quente / `5.28 ms` após 2 s ociosa / `330.5 ms` em 66 quadros; `Redrawn 2x` `0.63 ms` 480p / `1.26 ms` 720p / `4.30 ms` 1080p INT8; `Restored` não-neural `1.77 → 9.23 ms` após 2 s ociosa).
@@ -29,7 +29,7 @@ Este diretório reúne todos os textos, checklists, playbooks e arquivos de medi
 
 | Faixa | Tempo estimado | Conteúdo | Portão de disparo |
 | :---: | :---: | :--- | :--- |
-| `P0` | `14 a 18 h` | Reset 21d, conta MS Store, Win11 real, release `v0.5.1`, MSIX + Winget `#497153`, YT 16:9, 8 e-mails, HN condicionado, Post #1 (`17/01`) | Cada ação externa exige `"publica agora"` do Pedro. |
+| `P0` | `14 a 18 h` | Reset 21d, conta MS Store, Win11 real, release `v1.0.0`, MSIX + Winget `#497153`, YT 16:9, 8 e-mails, HN condicionado, Post #1 (`17/01`) | Cada ação externa exige `"publica agora"` do Pedro. |
 | `P1` | `~3,5 a 4,5 h` | Reuso MP4 em X EN + X JP zero-URL, comentários `ruanyf#14290`/`HelloGitHub#4947` (`<= 20 min`) e Flathub 100% manual (`>= 24/01`) | Só inicia quando o `P0` da semana fechar. |
 | `P2` | `Fev/2027+` | `v0.5.2`, Bilibili UP主, 窓の杜, criadores Steam Deck, FMHY | Condicionado aos gatilhos da auditoria `D+30` (`24/01`). |
 
@@ -37,9 +37,9 @@ Este diretório reúne todos os textos, checklists, playbooks e arquivos de medi
 
 1. Login e verificação de identidade na conta gratuita da Microsoft Store (`https://storedeveloper.microsoft.com/`).
 2. Sessão guiada em Windows 11 real (João ou Cleitim) registrada na Discussion `#42`.
-3. Merge local + release pública `v0.5.1` (`git push`, PR, GitHub Release, Scoop bucket).
+3. Merge local + release pública `v1.0.0` (`git push`, PR, GitHub Release, Scoop bucket).
 4. Submissão MSIX na MS Store e atualização do PR `microsoft/winget-pkgs#497153`.
 5. Upload do vídeo YouTube EN 16:9 (60 fps, sem TTS) e `Edit:` em TabNews/Qiita/Zenn/YT (zero Reddit).
-6. Envio manual dos 8 e-mails (5 follow-ups + 3 novos) após `v0.5.1` + Win11 validado.
+6. Envio manual dos 8 e-mails (5 follow-ups + 3 novos) após `v1.0.0` + Win11 validado.
 7. Reescrita à mão + submissão do ensaio HN após os 4 portões (`>= 12 a 14/01`).
 8. Confirmação de Pedro para repetir `r/losslessscaling` em `17/01` (ou usar fallback `r/GraphicsProgramming`), `r/linux_gaming` (`>= 03/02`), `rpvplayer.com` opcional (~US$ 10–12/ano) e FMHY.

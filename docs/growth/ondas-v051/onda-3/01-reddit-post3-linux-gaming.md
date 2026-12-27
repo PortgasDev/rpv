@@ -18,7 +18,7 @@ Janela: **`>= 03/02/2027`** (`>= 2 meses` desde `repo_public_created_at = 2026-1
 
 On Linux Wayland at 165 Hz, frame-interpolating local video usually breaks in two places at once. Whole-frame RIFE smears 12 fps hand-drawn frames, and screen-level frame generation blurs ASS subtitles because it warps the already-composited window.
 
-In rpv v0.5.1 (a GPL-3.0-or-later local video player for Linux AppImage and Windows, 41 video and audio formats across movies, series, anime, and music, zero FFmpeg), Camera mode applies RIFE 4.26 only to detected camera pans (RIFE-Canvas) and rasterizes ASS subtitles on the GPU after interpolation so text stays sharp at native display resolution.
+In rpv v1.0.0 (a GPL-3.0-or-later local video player for Linux AppImage and Windows, 41 video and audio formats across movies, series, anime, and music, zero FFmpeg), Camera mode applies RIFE 4.26 only to detected camera pans (RIFE-Canvas) and rasterizes ASS subtitles on the GPU after interpolation so text stays sharp at native display resolution.
 
 On my RTX 3080 Ti under Linux Wayland (1440p at 165 Hz), RIFE-Canvas runs at 1.6 to 2.1 ms per frame warm and 5.28 ms on the first frame after a 2 s idle pause, recovering to 2.13 ms in about 331 ms (66 frames) with zero frames over 9 ms. The 2x restoration pass removes 480p and 720p compression blocks while keeping source grain at 0.63 ms (480p), 1.26 ms (720p), and 4.3 ms (1080p). For local-file Kodi setups on Linux, it also hooks into playercorefactory.xml using only the file path and --fullscreen.
 

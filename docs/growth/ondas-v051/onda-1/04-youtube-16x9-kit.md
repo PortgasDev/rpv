@@ -15,7 +15,7 @@ Janela: `04/01/2027` a `07/01/2027` · Prioridade: `P0` · Canal: `@pedronalis`.
 
 ## Opções de título (factual, sem hype, zero anime-only)
 
-1. `rpv v0.5.1: local Vulkan video player (live-action grain + pan-only 60 fps)` (recomendado)
+1. `rpv v1.0.0: local Vulkan video player (live-action grain + pan-only 60 fps)` (recomendado)
 2. `Cleaning compressed video without losing grain, and pan-only RIFE-Canvas (Vulkan)`
 
 ## Storyboard (0:00 a 1:15, zero TTS, texto em tela `<= 6` palavras)
@@ -32,7 +32,7 @@ Janela: `04/01/2027` a `07/01/2027` · Prioridade: `P0` · Canal: `@pedronalis`.
 ## Descrição do vídeo (EN, pronta para colar)
 
 ```text
-rpv v0.5.1 is a free, GPL-3.0-or-later local video player for movies, series, anime, and music (41 file extensions: 17 video, 24 audio), built in Rust and Vulkan 1.3 with zero FFmpeg.
+rpv v1.0.0 is a free, GPL-3.0-or-later local video player for movies, series, anime, and music (43 file extensions: 19 video, 24 audio), built in Rust and Vulkan 1.3 with zero FFmpeg.
 
 Download (Windows & Linux, Ed25519 SHA256SUMS.txt): https://github.com/pedronalis/rpv/releases/latest
 Interactive 1440p slider: https://pedronalis.github.io/rpv/
@@ -52,7 +52,7 @@ Live-action footage: Tears of Steel (1920x800 SDR H.264), Blender Foundation | m
 ## Comentário fixado (EN, pronto para colar)
 
 ```text
-rpv v0.5.1 (GPL-3.0-or-later, Rust + Vulkan 1.3, zero FFmpeg) plays local movies, series, anime, and music across 41 file extensions.
+rpv v1.0.0 (GPL-3.0-or-later, Rust + Vulkan 1.3, zero FFmpeg) plays local movies, series, anime, and music across 43 file extensions.
 
 Download (Windows & Linux, Ed25519 verified SHA256SUMS.txt): https://github.com/pedronalis/rpv/releases/latest
 Interactive 1440p slider: https://pedronalis.github.io/rpv/

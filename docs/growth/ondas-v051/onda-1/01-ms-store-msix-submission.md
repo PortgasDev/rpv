@@ -1,4 +1,4 @@
-# Onda 1 (01): Submissão MSIX `v0.5.1` na Microsoft Store
+# Onda 1 (01): Submissão MSIX `v1.0.0` na Microsoft Store
 
 Janela: `04/01/2027` a `06/01/2027` · Prioridade: `P0` · Portal: `https://storedeveloper.microsoft.com/` (conta individual gratuita, US$ 0, documento + selfie).
 
@@ -14,7 +14,7 @@ Janela: `04/01/2027` a `06/01/2027` · Prioridade: `P0` · Portal: `https://stor
 - [ ] **Capacidade `runFullTrust`:** justificada no Partner Center por ser app desktop Win32 em Rust + Vulkan 1.3 que lê arquivos de vídeo locais selecionados pelo usuário.
 - [ ] **Licença e créditos:** código e shaders `GPL-3.0-or-later`; `RIFE 4.26` `MIT`; pesos 2x treinados offline contra alvos de *AnimeJaNai SD Compact* (`CC BY-NC-SA 4.0`) e *Real-ESRGAN animevideov3* (`BSD-3`).
 - [ ] **Versão MSIX:** `0.5.1.0` (quatro octetos numéricos).
-- [ ] **Listagem geral:** filmes, séries, anime e música (41 extensões locais: 17 vídeo, 24 áudio), zero posicionamento anime-only.
+- [ ] **Listagem geral:** filmes, séries, anime e música (43 extensões locais: 17 vídeo, 24 áudio), zero posicionamento anime-only.
 
 ## Justificativa `runFullTrust` (EN, pronta para colar)
 

@@ -21,7 +21,7 @@ Base `D0` (`25/12/2026`): `68★` brutas (`67` externas), `775` downloads binár
 | :--- | :---: | :---: | :--- |
 | **Baixo** | `90 a 115★` (`+22 a +47`) | `1,025 a 1,225` (`+250 a +450`) | HN `< 25` pts, `0` criador YT, só cauda + 1 post Reddit. |
 | **Médio** | `130 a 220★` (`+62 a +152`) | `1,325 a 1,975` (`+550 a +1,200`) | `~400 a 950` únicos vindos de YT 16:9 + MS Store + HN `40–100` pts + `17/01`. |
-| **Alto** | `250 a 600★` (`+182 a +532`) | `2,275 a 5,275` (`+1,500 a +4,500`) | HN frontpage ou 1 criador médio/grande cobrindo `v0.5.1`. |
+| **Alto** | `250 a 600★` (`+182 a +532`) | `2,275 a 5,275` (`+1,500 a +4,500`) | HN frontpage ou 1 criador médio/grande cobrindo `v1.0.0`. |
 
 ## 3. Gatilhos desacoplados (Kill / Double-Down)
 

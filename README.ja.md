@@ -10,7 +10,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0"><img alt="最新リリース" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0"><img alt="最新リリース" src="https://img.shields.io/badge/Release-v1.0.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#ffmpeg-なしのゼロベース設計"><img alt="Rust: FFmpeg なし" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#動作環境"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 ライセンス" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
@@ -21,11 +21,11 @@
 
 rpv は、パソコンにある動画（映画、ドラマ、アニメ、古い DVD のリッピング）を再生し、圧縮で傷んだ画質をグラフィックカードできれいにします。ブロックノイズ、バンディング、リンギングを取り除き、グレインは残します。アニメではさらに、私たちが自分で学習させたネットワークで、画面を 2 倍のサイズに再描画できます。カメラワークモードはパンを滑らかにし、アニメでは作画が本来のタイミングのまま動きます。
 
-Windows 10/11 向けは 39.7 MiB のインストーラー 1 つ（34.6 MiB のポータブル zip あり）、Linux 向けは 35.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[v0.5.0 リリース](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
+Windows 10/11 向けは 39.7 MiB のインストーラー 1 つ（34.6 MiB のポータブル zip あり）、Linux 向けは 35.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[v1.0.0 リリース](https://github.com/pedronalis/rpv/releases/tag/v1.0.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
 <p align="center"><img alt="480p・720p アニメの GPU 修復ビフォー・アフター比較" src="docs/readme/before-after.png" width="900"></p>
@@ -83,7 +83,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 ## できること
 
-- **FFmpeg なしで、41 拡張子を再生。** 純 Rust 製デマルチプレクサーとデコーダーが、FFmpeg に頼らず 41 拡張子（動画 17 種・音声 24 種）を処理します。音楽ファイルもアルバムアートと一緒に再生できます。
+- **FFmpeg なしで、43 拡張子を再生。** 純 Rust 製デマルチプレクサーとデコーダーが、FFmpeg に頼らず 43 拡張子（動画 19 種・音声 24 種）を処理します。音楽ファイルもアルバムアートと一緒に再生できます。
 - **グラフィックカードでデコード。** 対応環境では Vulkan Video ハードウェアデコードを使用し、非対応時は独自のソフトウェアデコーダーへ自動で切り替わります。
 - **どんな動画もきれいに。** シェーダーがブロックノイズ、バンディング、リンギングを抑え、グレインは残します。映画でもドラマでもアニメでも使えます。
 - **アニメを修復。** 独自のニューラルネットワークが、圧縮された映像のブロックノイズ、バンディング、リンギングを取り除きます。グレインは残したまま、2 倍の大きさで描き直すこともできます。
@@ -164,7 +164,7 @@ cargo build --release -p rpv
 - **[字幕とスタイル](docs/guide/subtitles.md)** · トラックパネル（`Tab`）、フォント検索、ASS スタイル複製。
 - **[ショートカット・設定・自動更新](docs/guide/shortcuts-and-config.md)** · キー操作、`rpv.conf`、自動アップデート。
 - **[情報オーバーレイ（`I`）と診断](docs/guide/troubleshooting.md)** · 各ステータス表示の意味とログの場所。
-- **[Kodi 外部プレーヤー設定（ローカルファイル）](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · 動画 17 拡張子に `"{1}" --fullscreen` を渡す `playercorefactory.xml`（英語）。
+- **[Kodi 外部プレーヤー設定（ローカルファイル）](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · 動画 19 拡張子に `"{1}" --fullscreen` を渡す `playercorefactory.xml`（英語）。
 
 ## ロードマップ
 

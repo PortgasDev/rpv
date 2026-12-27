@@ -8,7 +8,7 @@
 <p align="center"><a href="README.md">English</a> · <b>Português</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0"><img alt="Última versão" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0"><img alt="Última versão" src="https://img.shields.io/badge/Release-v1.0.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#feito-do-zero-sem-ffmpeg"><img alt="Rust, sem FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#requisitos"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="Licença GPL-3.0" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
@@ -19,13 +19,13 @@
 
 O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes, rip de DVD antigo) e usa a placa de vídeo para limpar o estrago da compressão. Os blocos, as faixas e os halos diminuem, e o grão continua lá. Em anime ele vai além e pode redesenhar a imagem em 2x com uma rede que a gente mesmo treinou. O modo Câmera (`RIFE-Canvas` sobre RIFE 4.26, 1,63 ms aquecido por instante interpolado em 1080p) faz a interpolação de quadros só nas panorâmicas, e no anime o desenho continua trocando no tempo dele.
 
-É um instalador de 39,7 MiB para Windows 10/11 ou um AppImage de 35,9 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [versão v0.5.0](https://github.com/pedronalis/rpv/releases/tag/v0.5.0) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/pt-BR/).
+É um instalador de 39,7 MiB para Windows 10/11 ou um AppImage de 35,9 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [versão v1.0.0](https://github.com/pedronalis/rpv/releases/tag/v1.0.0) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/pt-BR/).
 
 ## Baixar e ver funcionando
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="Baixar para Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage"><img alt="Baixar para Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe"><img alt="Baixar para Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage"><img alt="Baixar para Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
 <p align="center"><img alt="Comparação antes e depois da restauração de anime 480p e 720p na placa de vídeo" src="docs/readme/before-after.png" width="900"></p>
@@ -83,7 +83,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 
 ## O que ele faz
 
-- **Toca arquivos de vídeo locais sem FFmpeg.** Demuxers e decodificadores próprios em Rust lidam com 41 extensões reproduzíveis (17 de vídeo e 24 de áudio) sem depender do FFmpeg. Música também toca, com a capa do álbum.
+- **Toca arquivos de vídeo locais sem FFmpeg.** Demuxers e decodificadores próprios em Rust lidam com 43 extensões reproduzíveis (19 de vídeo e 24 de áudio) sem depender do FFmpeg. Música também toca, com a capa do álbum.
 - **Decodifica na placa de vídeo.** Usa decodificação em hardware via Vulkan Video quando disponível, passando automaticamente para os decodificadores próprios quando necessário.
 - **Limpa qualquer vídeo.** Os shaders reduzem blocos, faixas e halos e mantêm o grão, seja filme, série ou anime.
 - **Restaura anime.** Redes neurais próprias reduzem blocos, faixas e halos de episódios comprimidos, mantêm o grão e podem redesenhar a imagem no dobro do tamanho. Uma passada 2x leva 4,3 ms numa RTX 3080 Ti, e a abertura a quente fica entre 0,6 e 1,0 s.
@@ -99,7 +99,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 | `Redesenhada 2x` (rede neural de 317 KB) | 0,63 ms | 1,26 ms | 4,30 ms | RTX 3080 Ti, Vulkan `rgba16f`, grão mantido |
 | `Câmera` (`RIFE-Canvas` 4.26) | - | - | 1,63 ms | GPU aquecida, pula quadros de personagem em 12 fps |
 | Abertura a quente | - | - | 0,6 a 1,0 s | Cache de shaders aquecido, zero dependência de FFmpeg |
-| Binários (`v0.5.0`) | - | - | 35,9 / 39,7 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
+| Binários (`v1.0.0`) | - | - | 35,9 / 39,7 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
 
 - **Demuxers e decodificadores próprios em Rust:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (incluindo Hi10p 10 bits), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA e outros.
 - **Decodificação em hardware via Vulkan Video:** H.264, HEVC, AV1 e VP9 passam pelo Vulkan Video (`ash`), com queda automática para os decodificadores próprios em Rust quando a placa não suporta.
@@ -165,7 +165,7 @@ Explicações detalhadas com capturas da interface em **[docs/guide/](docs/guide
 - **[Legendas e estilos](docs/guide/subtitles.md#português)** · Painel de faixas (`Tab`), fontes e cópia de estilos ASS.
 - **[Atalhos, `rpv.conf` e auto-update](docs/guide/shortcuts-and-config.md#português)** · Teclas, janela e atualizações.
 - **[Painel `I` e diagnóstico](docs/guide/troubleshooting.md#português)** · Avisos de estado e onde achar os logs.
-- **[Player externo no Kodi (arquivos locais)](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · Receita pronta de `playercorefactory.xml` (em inglês) passando `"{1}" --fullscreen` para as 17 extensões de vídeo.
+- **[Player externo no Kodi (arquivos locais)](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · Receita pronta de `playercorefactory.xml` (em inglês) passando `"{1}" --fullscreen` para as 19 extensões de vídeo.
 
 ## Próximos passos
 

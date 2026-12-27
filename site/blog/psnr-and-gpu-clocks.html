@@ -34,7 +34,7 @@
           "name": "Pedro Guina Saltareli"
         },
         "datePublished": "2026-12-14",
-        "dateModified": "2026-12-25",
+        "dateModified": "2026-12-27",
         "image": "https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png",
         "mainEntityOfPage": "https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html",
         "url": "https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html"
@@ -103,7 +103,7 @@
 
     <main>
     <article>
-      <div class="meta">2026-12-14 · Updated 2026-12-25 · Pedro Guina Saltareli · rpv v2026.12.12 → v0.5.0 (GPL-3.0-or-later)</div>
+      <div class="meta">2026-12-14 · Updated 2026-12-27 · Pedro Guina Saltareli · rpv v2026.12.12 → v1.0.0 (GPL-3.0-or-later)</div>
       <h1>Why PSNR Lied on 2x Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught</h1>
       <p class="lead">Building rpv, a local desktop video player for movies, series, and anime in Rust and Vulkan 1.3 with no FFmpeg, turned up four bugs that automated metrics and warm microbenchmarks completely missed.</p>
 
@@ -131,7 +131,7 @@
       </figure>
 
       <h2>2. Redrawn fur on a camera pan froze like a stationary object</h2>
-      <p>rpv plays local videos across 41 extensions (17 video, 24 audio) with shader cleanup on any video and neural 2x redraw on anime. Animated characters are often drawn on twos or threes (8 to 12 fps) over a 24 fps camera pan. At the time of this December 12 post-mortem, rpv's Camera mode (<code>CamFlow v1</code>, 1.19 ms at 1080p on an RTX 3080 Ti; since replaced by unified <code>RIFE-Canvas</code> on RIFE 4.26 in v0.5.0) moved only what tracked the camera between frames and left character drawings stepping on their authored beats.</p>
+      <p>rpv plays local videos across 43 extensions (19 video, 24 audio) with shader cleanup on any video and neural 2x redraw on anime. Animated characters are often drawn on twos or threes (8 to 12 fps) over a 24 fps camera pan. At the time of this December 12 post-mortem, rpv's Camera mode (<code>CamFlow v1</code>, 1.19 ms at 1080p on an RTX 3080 Ti; since replaced by unified <code>RIFE-Canvas</code> on RIFE 4.26 in v0.5.0) moved only what tracked the camera between frames and left character drawings stepping on their authored beats.</p>
       <p>In a vertical pan over a character wearing a white fur-lined coat, the fur was redrawn slightly every frame, boiling by 15 to 19 code levels while riding the camera. In <code>motion.wgsl</code>, <code>match_bits</code> seeded stationary-object evidence wherever frame <code>a</code> did not match frame <code>b</code> shifted by one camera step. Because the boiling fur failed that shifted match, the warp mask grew around the collar and froze the patch at frame <code>a</code>, tearing the fur tips with a local error of 36 code levels.</p>
       <p>The fix was one geometric check: a tile counts as stationary evidence only when frame <code>a</code> differs from frame <code>b</code> in place <em>less</em> than it differs from frame <code>b</code> shifted by one camera step (<code>stayed &lt; moved</code>). A drawing that boils while moving with the camera explains neither and rides the pan; a genuinely fixed object stays put. That dropped the local error on the coat from 36 levels to 0.2 while keeping stationary thin strokes at 20 torn pixels out of 8,184 (well under the 40-pixel test ceiling).</p>
 
@@ -150,11 +150,11 @@
       <p>The root cause was a batched <code>get_query_pool_results</code> call reading queries <code>0..=5</code> without <code>VK_QUERY_RESULT_WAIT_BIT</code>. When the optional stage profiler was off, the draw only wrote timestamps <code>0</code> and <code>3..=5</code>. Queries <code>1..=2</code> stayed unwritten and returned <code>VK_NOT_READY</code>, which <code>ash</code> turned into <code>Err</code> and caused the whole timing read to abort quietly every frame. Restricting the read range to only the timestamps written in the active mode fixed both adaptive pacing and first-video card fitting.</p>
 
       <div class="box">
-        <h2>Current status (v0.5.0, preparing v0.5.1) and disclosure</h2>
-        <p>The post-mortem above describes the fixes that shipped in <code>v2026.12.12</code>. Since then, <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">rpv v0.5.0</a> replaced CamFlow v1 with unified <code>RIFE-Canvas</code> Camera mode on RIFE 4.26 and ships under <code>GPL-3.0-or-later</code> (with Ed25519-signed <code>SHA256SUMS.txt</code>):</p>
+        <h2>Current status (v1.0.0) and disclosure</h2>
+        <p>The post-mortem above describes the fixes that shipped in <code>v2026.12.12</code>. Since then, <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0">rpv v1.0.0</a> replaced CamFlow v1 with unified <code>RIFE-Canvas</code> Camera mode on RIFE 4.26, packs RIFE blocks in FP16, adds dual subtitles, GPU BWDIF deinterlacing, AMD VCN fixes, and ships under <code>GPL-3.0-or-later</code> (with Ed25519-signed <code>SHA256SUMS.txt</code>):</p>
         <div class="table-wrap"><table>
           <thead>
-            <tr><th>Metric (RTX 3080 Ti, Linux Wayland)</th><th>v2026.12.12 (article)</th><th>Current (v0.5.0 / RIFE-Canvas)</th></tr>
+            <tr><th>Metric (RTX 3080 Ti, Linux Wayland)</th><th>v2026.12.12 (article)</th><th>Current (v1.0.0 / RIFE-Canvas)</th></tr>
           </thead>
           <tbody>
             <tr><td>2x neural restore (1080p warm)</td><td>7.25 ms (pre-INT8)</td><td>4.30 ms (INT8 cooperative matrix)</td></tr>

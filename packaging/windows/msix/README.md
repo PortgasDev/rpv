@@ -26,8 +26,8 @@ This folder holds the MSIX manifest, Store visual assets, and staging script for
 ```bash
 MSIX_NAME="your-identity-name" \
 MSIX_PUBLISHER="CN=your-partner-center-cn" \
-MSIX_VERSION="0.5.1.0" \
-./build-msix.sh /path/to/rpv.exe rpv-0.5.1.msix
+MSIX_VERSION="1.0.0.0" \
+./build-msix.sh /path/to/rpv.exe rpv-1.0.0.msix
 ```
 
 - On Windows, install the Windows SDK (`makeappx.exe` is included).

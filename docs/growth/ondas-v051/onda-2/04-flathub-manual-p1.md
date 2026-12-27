@@ -10,7 +10,7 @@ Referência do repositório: [packaging/linux/flatpak/SUBMISSION-NOTES.md](../..
 
 1. Escrever `io.github.pedronalis.rpv.yml` manualmente do zero (ID `io.github.pedronalis.rpv`), seguindo a documentação oficial do Flathub.
 2. Configurar compilação offline (`cargo-sources.json` gerado localmente via `flatpak-cargo-generator`), **sem** `--share=network` em tempo de build e com `auto-update=no` no build Flatpak (atualizações geridas exclusivamente pelo Flathub).
-3. Referenciar o AppData `io.github.pedronalis.rpv.metainfo.xml` já revisado no repositório, garantindo `GPL-3.0-or-later`, screenshots reais e notas de player geral (41 formatos).
+3. Referenciar o AppData `io.github.pedronalis.rpv.metainfo.xml` já revisado no repositório, garantindo `GPL-3.0-or-later`, screenshots reais e notas de player geral (43 formatos).
 4. Rodar `flatpak-builder-lint` localmente sobre o manifesto e o build até `0` erros.
 5. Abrir o PR manualmente no `flathub/flathub` e responder revisores 100% manualmente, sem ajuda de agente de IA.
 6. Incluir **disclosure granular** no PR sobre o histórico upstream do `rpv`:

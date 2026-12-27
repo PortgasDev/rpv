@@ -10,7 +10,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.pt-BR.md">Português</a> · <b>简体中文</b> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0"><img alt="最新版本" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0"><img alt="最新版本" src="https://img.shields.io/badge/Release-v1.0.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#从零构建无-ffmpeg-依赖"><img alt="Rust: 无 FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#系统要求"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 开源协议" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
@@ -21,11 +21,11 @@
 
 rpv 播放你电脑里已有的视频（电影、剧集、动画、老 DVD 压制版），并用显卡清除压缩造成的损伤。色块、色带和振铃会被去掉，颗粒会保留下来。在动画上它还能更进一步，用我们自己训练的网络把画面重绘到两倍尺寸。运镜模式让平移镜头更流畅，而在动画上，作画依然按原来的节拍变化。
 
-Windows 10/11 只需一个 39.7 MiB 的安装程序（另提供 34.6 MiB 便携版 zip），Linux 是一个 35.9 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[v0.5.0 版本](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/zh-CN/)。
+Windows 10/11 只需一个 39.7 MiB 的安装程序（另提供 34.6 MiB 便携版 zip），Linux 是一个 35.9 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[v1.0.0 版本](https://github.com/pedronalis/rpv/releases/tag/v1.0.0)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/zh-CN/)。
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="下载 Windows 版" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage"><img alt="下载 Linux 版" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe"><img alt="下载 Windows 版" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage"><img alt="下载 Linux 版" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
 <p align="center"><img alt="480p 与 720p 动画显卡画质修复前后对比" src="docs/readme/before-after.png" width="900"></p>
@@ -83,7 +83,7 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 
 ## 功能
 
-- **无 FFmpeg，支持 41 种扩展名。** 原生 Rust 解复用器与解码器无需捆绑 FFmpeg，即可处理 41 种扩展名（17 种视频、24 种音频）。音乐文件也能播放，并显示专辑封面。
+- **无 FFmpeg，支持 43 种扩展名。** 原生 Rust 解复用器与解码器无需捆绑 FFmpeg，即可处理 43 种扩展名（19 种视频、24 种音频）。音乐文件也能播放，并显示专辑封面。
 - **在显卡上解码。** 优先使用 Vulkan Video 硬件解码，显卡不支持的片源自动回落到 rpv 自研的软件解码器。
 - **任何视频都能清理。** 着色器会减轻色块、色带和振铃并保留颗粒，电影、剧集和动画都适用。
 - **修复动画画面。** 自研神经网络去除压缩视频中的色块、色带和振铃，保留颗粒感，还能以两倍尺寸重绘画面。
@@ -112,7 +112,7 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 
 ## 安装
 
-> **国内下载提示：** 如果直接访问 GitHub Releases 较慢，可先在第三方代理/镜像服务中粘贴 `v0.5.0` 发布文件地址下载，下载后务必用下方 Ed25519 公钥与 `SHA256SUMS.txt` 校验文件完整性。
+> **国内下载提示：** 如果直接访问 GitHub Releases 较慢，可先在第三方代理/镜像服务中粘贴 `v1.0.0` 发布文件地址下载，下载后务必用下方 Ed25519 公钥与 `SHA256SUMS.txt` 校验文件完整性。
 
 **Windows：** 下载 `rpv-setup.exe`（39.7 MiB）并打开，发布页也提供 34.6 MiB 便携版 zip，也可通过 Scoop 安装：
 
@@ -166,7 +166,7 @@ cargo build --release -p rpv
 - **[字幕与样式](docs/guide/subtitles.md)** · 音轨字幕面板（`Tab`）、字体与样式编辑。
 - **[快捷键、`rpv.conf` 与自动更新](docs/guide/shortcuts-and-config.md)** · 操作快捷键、配置文件与更新机制。
 - **[信息面板（`I`）与排查](docs/guide/troubleshooting.md)** · 状态提示解读与日志路径。
-- **[Kodi 外部播放器配置（本地文件）](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · 覆盖 17 种视频扩展名、传入 `"{1}" --fullscreen` 的 `playercorefactory.xml`（英文）。
+- **[Kodi 外部播放器配置（本地文件）](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · 覆盖 19 种视频扩展名、传入 `"{1}" --fullscreen` 的 `playercorefactory.xml`（英文）。
 
 ## 路线图
 

@@ -42,25 +42,25 @@ RTX 3080 Ti (Linux Wayland); Windows setup is unsigned (Scoop available). Clip: 
 映像出典: Tears of Steel (Blender Foundation, CC BY 3.0, mango.blender.org)
 ```
 
-## 3. Comentário curto `v0.5.1` em `ruanyf/weekly#14290` (já aberta)
+## 3. Comentário curto `v1.0.0` em `ruanyf/weekly#14290` (já aberta)
 
 ```text
-更新至 v0.5.1（GPL-3.0-or-later，Rust + Vulkan 1.3，无 FFmpeg）：
+更新至 v1.0.0（GPL-3.0-or-later，Rust + Vulkan 1.3，无 FFmpeg）：
 
 - 修复 Camera 模式（基于 RIFE 4.26 的 RIFE-Canvas）镜头平移时的局部抖动。
 - 新增 `--help`/`--version`（无 Vulkan 驱动时也能返回 0），并在 Windows 缺少 Vulkan 1.3 时弹出提示窗口。
-- 支持 41 种本地视频/音频格式（电影、剧集、动画、音乐），并补充 Kodi 本地播放器配置指南。
+- 支持 43 种本地视频/音频格式（电影、剧集、动画、音乐），并补充 Kodi 本地播放器配置指南。
 
 最新下载：https://github.com/pedronalis/rpv/releases/latest
 中文说明：https://github.com/pedronalis/rpv/blob/main/README.zh-CN.md
 ```
 
-## 4. Comentário curto `v0.5.1` em `521xueweihan/HelloGitHub#4947` (já aberta)
+## 4. Comentário curto `v1.0.0` em `521xueweihan/HelloGitHub#4947` (já aberta)
 
 ```text
-补充 v0.5.1 更新（GPL-3.0-or-later，Rust + Vulkan 1.3，零 FFmpeg）：
+补充 v1.0.0 更新（GPL-3.0-or-later，Rust + Vulkan 1.3，零 FFmpeg）：
 
-修复了 Camera 模式下（RIFE-Canvas，基于 RIFE 4.26）的画面抖动，增加了无需 Vulkan 即可返回 0 的 `--help`/`--version` 参数，以及 Windows 缺少 Vulkan 1.3 时的弹窗提示。支持 41 种本地音视频格式（电影、剧集、动画、音乐），目前实测硬件仍限于 RTX 3080 Ti（Linux Wayland）。
+修复了 Camera 模式下（RIFE-Canvas，基于 RIFE 4.26）的画面抖动，增加了无需 Vulkan 即可返回 0 的 `--help`/`--version` 参数，以及 Windows 缺少 Vulkan 1.3 时的弹窗提示。支持 43 种本地音视频格式（电影、剧集、动画、音乐），目前实测硬件仍限于 RTX 3080 Ti（Linux Wayland）。
 
 最新版：https://github.com/pedronalis/rpv/releases/latest
 中文 README：https://github.com/pedronalis/rpv/blob/main/README.zh-CN.md

@@ -4,7 +4,7 @@ Janela: `04/02/2027` a `20/02/2027` · Prioridade: **`P2`** · **Executar soment
 
 ---
 
-## (a) Escopo `v0.5.2` (pós-`D+30`, zero item inventado antes de fechar `v0.5.1`)
+## (a) Escopo `v0.5.2` (pós-`D+30`, zero item inventado antes de fechar `v1.0.0`)
 
 - Captura PNG antes/depois em 1 tecla (evidência rápida para comunidade e bug reports).
 - Exibir GPU/OS/driver no painel `I` + card de benchmark padronizado (elimina erro de relato na Discussion `#42`).
@@ -12,7 +12,7 @@ Janela: `04/02/2027` a `20/02/2027` · Prioridade: **`P2`** · **Executar soment
 
 ## (b) Bilibili UP主 (`CN`, 5 a 8 DMs manuais)
 
-- **Gatilho:** `v0.5.1` estável + vídeo-fonte livre *Tears of Steel* (`1920x800` SDR `CC BY 3.0`) para edição autoral **`自制`** (sem reupload de anime protegido).
+- **Gatilho:** `v1.0.0` estável + vídeo-fonte livre *Tears of Steel* (`1920x800` SDR `CC BY 3.0`) para edição autoral **`自制`** (sem reupload de anime protegido).
 - **Compliance China (`01/09/2025`):** incluir frase explícita de **`创作者声明`** sobre uso assistido de IA no repositório (`1,191 / 1,940`, `61.4%`) e crédito *Blender Foundation | mango.blender.org*.
 - **Template de DM manual (ZH):**
 
@@ -34,12 +34,12 @@ Camera 模式只在镜头平移时运行 RIFE 4.26 补帧（RIFE-Canvas），不
 - **Rascunho curto (JA):**
 
 ```text
-件名：無料・GPL-3.0 のローカル動画プレイヤー「rpv」v0.5.1（Rust + Vulkan 1.3、FFmpeg不要）
+件名：無料・GPL-3.0 のローカル動画プレイヤー「rpv」v1.0.0（Rust + Vulkan 1.3、FFmpeg不要）
 
 窓の杜 編集部 ご担当者様
 
-個人開発している Windows / Linux 向け無料動画プレイヤー「rpv」v0.5.1 のご紹介です。
-映画・ドラマ・アニメ・音楽の41拡張子に対応し、元の粒子感を残した圧縮ノイズ除去と、カメラパンだけを RIFE 4.26（RIFE-Canvas）で補間する機能、補間後に描く鮮明な ASS 字幕描画を特徴としています（Microsoft Store 版も対応済み）。
+個人開発している Windows / Linux 向け無料動画プレイヤー「rpv」v1.0.0 のご紹介です。
+映画・ドラマ・アニメ・音楽の43拡張子に対応し、元の粒子感を残した圧縮ノイズ除去と、カメラパンだけを RIFE 4.26（RIFE-Canvas）で補間する機能、補間後に描く鮮明な ASS 字幕描画を特徴としています（Microsoft Store 版も対応済み）。
 
 最新版：https://github.com/pedronalis/rpv/releases/latest
 日本語 README：https://github.com/pedronalis/rpv/blob/main/README.ja.md
@@ -67,5 +67,5 @@ Pedro
 - **Rascunho (EN):**
 
 ```text
-Quick update for the Video Tools list: rpv v0.5.1 is out (GPL-3.0-or-later, Rust + Vulkan 1.3, zero FFmpeg, 41 local video and audio formats). Fixes Camera-mode pan wobble (RIFE-Canvas), adds `--help`/`--version` without Vulkan, and shows a Windows dialog when Vulkan 1.3 is missing. Release and Ed25519 checksums: https://github.com/pedronalis/rpv/releases/latest
+Quick update for the Video Tools list: rpv v1.0.0 is out (GPL-3.0-or-later, Rust + Vulkan 1.3, zero FFmpeg, 43 local video and audio formats). Fixes Camera-mode pan wobble (RIFE-Canvas), adds `--help`/`--version` without Vulkan, and shows a Windows dialog when Vulkan 1.3 is missing. Release and Ed25519 checksums: https://github.com/pedronalis/rpv/releases/latest
 ```

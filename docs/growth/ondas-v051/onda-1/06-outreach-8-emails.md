@@ -1,6 +1,6 @@
 # Onda 1 (06): Outreach Cirúrgico (Teto de `8` E-mails)
 
-Janela: `06/01/2027` a `10/01/2027` · Prioridade: `P0` · **Só enviar após `v0.5.1` pública e Windows 11 validado na Discussion `#42`.**
+Janela: `06/01/2027` a `10/01/2027` · Prioridade: `P0` · **Só enviar após `v1.0.0` pública e Windows 11 validado na Discussion `#42`.**
 
 Regras:
 - Máximo `1` follow-up nos 5 criadores de `24/12` (`<= 70` palavras cada no corpo).
@@ -13,12 +13,12 @@ Regras:
 ## Parte A. 5 Follow-ups curtos (`<= 70` palavras no corpo)
 
 ### 1. Deck Wizard (follow-up do e-mail de `24/12/2026`)
-**Subject:** `Re: rpv v0.5.1 (camera-pan wobble fixed)`
+**Subject:** `Re: rpv v1.0.0 (camera-pan wobble fixed)`
 
 ```text
 Hi Deck Wizard,
 
-Quick update to my note from Dec 24. rpv v0.5.1 is now out, fixing the Camera-mode pan wobble and adding Windows startup checks for Vulkan 1.3.
+Quick update to my note from Dec 24. rpv v1.0.0 is now out, fixing the Camera-mode pan wobble and adding Windows startup checks for Vulkan 1.3.
 
 It is a free GPL-3.0 local player (41 video and audio formats, Rust + Vulkan, zero FFmpeg), still measured only on RTX 3080 Ti. No rush if it is not a fit.
 
@@ -27,12 +27,12 @@ Pedro
 ```
 
 ### 2. bycloud (follow-up do e-mail de `24/12/2026`)
-**Subject:** `Re: rpv v0.5.1 (fixed Camera pan wobble)`
+**Subject:** `Re: rpv v1.0.0 (fixed Camera pan wobble)`
 
 ```text
 Hi bycloud,
 
-Short follow-up on my Dec 24 email. I just shipped rpv v0.5.1 with the Camera-mode object wobble fixed (RIFE-Canvas on RIFE 4.26 FP16) and a clean CLI `--version` check.
+Short follow-up on my Dec 24 email. I just shipped rpv v1.0.0 with the Camera-mode object wobble fixed (RIFE-Canvas on RIFE 4.26 FP16) and a clean CLI `--version` check.
 
 It runs locally on Windows and Linux (GPL-3.0, zero FFmpeg), with warm and cold GPU numbers published openly. Feel free to ignore if covered already.
 
@@ -41,12 +41,12 @@ Pedro
 ```
 
 ### 3. DistroTube (follow-up do e-mail de `24/12/2026`)
-**Subject:** `Re: rpv v0.5.1 (Linux AppImage + Kodi local guide)`
+**Subject:** `Re: rpv v1.0.0 (Linux AppImage + Kodi local guide)`
 
 ```text
 Hi Derek,
 
-One quick update to my Dec 24 note. rpv v0.5.1 is live with the pan-wobble fix, `--help`/`--version` exiting 0 before Vulkan, and a local-file Kodi `playercorefactory.xml` guide.
+One quick update to my Dec 24 note. rpv v1.0.0 is live with the pan-wobble fix, `--help`/`--version` exiting 0 before Vulkan, and a local-file Kodi `playercorefactory.xml` guide.
 
 GPL-3.0-or-later Rust + Vulkan 1.3 player with zero FFmpeg (AppImage + Ed25519 checksums). No need to reply if it is not on your radar.
 
@@ -55,12 +55,12 @@ Pedro
 ```
 
 ### 4. TechHut (follow-up do e-mail de `24/12/2026`)
-**Subject:** `Re: rpv v0.5.1 (pan fix + 1440p slider)`
+**Subject:** `Re: rpv v1.0.0 (pan fix + 1440p slider)`
 
 ```text
 Hi Brandon,
 
-Following up once on my Dec 24 note. rpv v0.5.1 is out now, fixing Camera-mode wobble on pans and adding proper `--version` output plus a missing-Vulkan dialog on Windows.
+Following up once on my Dec 24 note. rpv v1.0.0 is out now, fixing Camera-mode wobble on pans and adding proper `--version` output plus a missing-Vulkan dialog on Windows.
 
 It plays 41 local formats on Linux and Windows (GPL-3.0, zero FFmpeg). Happy to share a short test clip if you ever cover it.
 
@@ -69,12 +69,12 @@ Pedro
 ```
 
 ### 5. Graphics Programming Weekly (follow-up do e-mail de `24/12/2026`)
-**Subject:** `Re: rpv v0.5.1 write-up (cold-GPU Vulkan clock ramps)`
+**Subject:** `Re: rpv v1.0.0 write-up (cold-GPU Vulkan clock ramps)`
 
 ```text
 Hi Jendrik,
 
-One quick update to my Dec 24 submission. The v0.5.1 write-up is updated with the RIFE-Canvas wobble fix, INT8 1080p numbers (4.30 ms), and the 2 s idle cold-GPU tail (2.13 to 5.28 ms, 330.5 ms recovery).
+One quick update to my Dec 24 submission. The v1.0.0 write-up is updated with the RIFE-Canvas wobble fix, INT8 1080p numbers (4.30 ms), and the 2 s idle cold-GPU tail (2.13 to 5.28 ms, 330.5 ms recovery).
 
 Sharing the link once in case it fits a future issue.
 

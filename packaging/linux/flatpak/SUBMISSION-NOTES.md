@@ -4,7 +4,7 @@
 
 Flathub's official policy strictly forbids AI-generated or AI-assisted Flatpak manifests, PR bodies, commit messages, review comments, and linter-exception replies (`docs.flathub.org/docs/for-app-authors/requirements`). Disclosure does **not** exempt the manifest itself.
 
-Because an earlier local draft manifest was created with AI assistance, it was intentionally deleted before release. Any future Flathub submission must be authored, committed, submitted, and discussed **100% by hand by Pedro** after `v0.5.1` and the `D+30` audit (`>= 2027-01-24`).
+Because an earlier local draft manifest was created with AI assistance, it was intentionally deleted before release. Any future Flathub submission must be authored, committed, submitted, and discussed **100% by hand by Pedro** after `v1.0.0` and the `D+30` audit (`>= 2027-01-24`).
 
 ## Upstream AI & license disclosure requirements
 

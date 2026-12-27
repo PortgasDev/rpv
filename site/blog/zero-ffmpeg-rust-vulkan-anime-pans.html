@@ -34,7 +34,7 @@
           "name": "Pedro Guina Saltareli"
         },
         "datePublished": "2026-12-24",
-        "dateModified": "2026-12-24",
+        "dateModified": "2026-12-27",
         "image": "https://pedronalis.github.io/rpv/assets/vs-motion-camera.png",
         "mainEntityOfPage": "https://pedronalis.github.io/rpv/blog/zero-ffmpeg-rust-vulkan-anime-pans.html",
         "url": "https://pedronalis.github.io/rpv/blog/zero-ffmpeg-rust-vulkan-anime-pans.html"
@@ -99,7 +99,7 @@
 
     <main>
       <article>
-        <div class="meta">2026-12-24 · Pedro Guina Saltareli · rpv v0.5.0 (GPL-3.0-or-later)</div>
+        <div class="meta">2026-12-24 · Updated 2026-12-27 · Pedro Guina Saltareli · rpv v1.0.0 (GPL-3.0-or-later)</div>
         <h1>Zero FFmpeg, Rust + Vulkan, and Fixing 12 fps Anime Hands in 24 fps Pans</h1>
         <p class="lead">Hand-drawn anime breaks the basic assumption behind every video interpolator: backgrounds pan at 24 fps while characters move at 12 fps or hold still. Here is how rpv avoids ghost fingers and why I dropped FFmpeg to keep the entire GPU pipeline under one roof.</p>
 
@@ -118,7 +118,7 @@
 
         <h2>Why zero FFmpeg?</h2>
         <p>Most desktop players wrap FFmpeg and tack restoration or interpolation on at the end via external scripts, VapourSynth, or screen capture. That works well for general media compatibility, though it creates two awkward boundaries: subtitles often get baked into the image before interpolation, and packaging drags dozens of shared libraries into every platform build.</p>
-        <p>rpv is a local video player for movies, series, anime, and music (41 playable extensions: 17 video and 24 audio). Native Rust demuxers and software decoders read MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, and Ogg (including 10-bit H.264 Hi10p, HEVC, AV1, VP9, MPEG-2, and DivX/Xvid), paired with Vulkan Video hardware decoding via <code>ash</code>. Video frames stay in linear <code>rgba16f</code> GPU images through restoration and motion interpolation, and ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB subtitles draw last as separate GPU overlays so dialogue stays razor sharp even during fast pans.</p>
+        <p>rpv is a local video player for movies, series, anime, and music (43 playable extensions: 19 video and 24 audio). Native Rust demuxers and software decoders read MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, and Ogg (including 10-bit H.264 Hi10p, HEVC, AV1, VP9, MPEG-2, and DivX/Xvid), paired with Vulkan Video hardware decoding via <code>ash</code>. Video frames stay in linear <code>rgba16f</code> GPU images through restoration and motion interpolation, and ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB subtitles draw last as separate GPU overlays so dialogue stays razor sharp even during fast pans.</p>
         <p>The result is a single 35.9 MiB Linux AppImage (with <code>.zsync</code> delta updates) or a 39.7 MiB Windows installer, with zero external codec packs and zero runtime ONNX dependency.</p>
 
         <div class="table-wrap"><table>
@@ -140,7 +140,7 @@
           <h2>Limits and transparency</h2>
           <p>rpv targets Windows 10/11 and Linux x86_64 with Vulkan 1.3 (no macOS build, local playback only with no export or streaming). 1,191 of 1,940 commits (61.4%) were written with AI coding agents under human review, checked against <code>VK_LAYER_KHRONOS_validation</code>, automated CPU/GPU test suites, and blind 1440p reviews. Shipped code and WGSL shaders are GPL-3.0-or-later; <code>RIFE 4.26</code> weights are MIT, and offline distillation of <code>rpv-restore2x-anime-v2</code> used AnimeJaNai (CC BY-NC-SA 4.0) and Real-ESRGAN (BSD-3-Clause) teachers without shipping their code or weights (see <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>).</p>
           <div class="cta-row">
-            <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">Download v0.5.0</a>
+            <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0">Download v1.0.0</a>
             <a class="btn" href="../">Interactive 1440p slider</a>
             <a class="btn" href="psnr-and-gpu-clocks.html">Read PSNR &amp; Clocks</a>
             <a class="btn" href="https://github.com/pedronalis/rpv">Source on GitHub</a>

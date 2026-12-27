@@ -4,7 +4,7 @@ Piso mínimo: `>= 12 a 14/01/2027` (por condição, não por data cega) · Prior
 
 ## Os 4 portões obrigatórios antes de submeter (todos verdes)
 
-- [ ] `v0.5.1` publicada no GitHub (`releases/latest` com fix de tremulação, `--version` e `MessageBoxW`).
+- [ ] `v1.0.0` publicada no GitHub (`releases/latest` com fix de tremulação, `--version` e `MessageBoxW`).
 - [ ] Windows 11 validado por usuário real na Discussion `#42` (`OS + GPU + driver` + print `I`).
 - [ ] MS Store MSIX aprovada **OU** Plano B (Scoop + Winget `#497153` + Ed25519) confirmado.
 - [ ] Conta HN fora do status verde após o aquecimento (`onda-0b/04-hn-warmup-d0-d9.md`).

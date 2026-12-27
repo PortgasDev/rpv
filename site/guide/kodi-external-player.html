@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Use rpv as an External Player in Kodi (Local Files) | rpv</title>
-  <meta name="description" content="Copy-paste playercorefactory.xml recipe to launch rpv as an external Kodi player for local video files on Windows and Linux across all 17 video extensions.">
+  <meta name="description" content="Copy-paste playercorefactory.xml recipe to launch rpv as an external Kodi player for local video files on Windows and Linux across all 19 video extensions.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/guide/kodi-external-player.html">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
   <link rel="icon" href="../favicon.ico" sizes="any">
@@ -35,7 +35,7 @@
           "name": "Pedro Guina Saltareli"
         },
         "datePublished": "2026-12-25",
-        "dateModified": "2026-12-25",
+        "dateModified": "2026-12-27",
         "image": "https://pedronalis.github.io/rpv/assets/og-preview.png",
         "mainEntityOfPage": "https://pedronalis.github.io/rpv/guide/kodi-external-player.html",
         "url": "https://pedronalis.github.io/rpv/guide/kodi-external-player.html"
@@ -98,7 +98,7 @@
       <p class="lead">Kodi can launch rpv for local movies, series, and anime on disk while keeping Kodi's built-in VideoPlayer for network streams. No Rust changes or wrapper scripts are needed.</p>
 
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">Download rpv v0.5.0</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0">Download rpv v1.0.0</a>
         <a class="btn" href="../#compare">Before/after slider</a>
         <a class="btn" href="../vs/vlc-mpv.html">Compare with VLC &amp; mpv</a>
       </div>
@@ -109,7 +109,7 @@
           <li><strong>Windows:</strong> <code>%APPDATA%\Kodi\userdata\playercorefactory.xml</code></li>
           <li><strong>Linux:</strong> <code>~/.kodi/userdata/playercorefactory.xml</code></li>
         </ul>
-        <p>Restart Kodi after saving the file. Kodi routes all 17 video extensions supported by rpv to the external player and sends network protocols back to its internal VideoPlayer.</p>
+        <p>Restart Kodi after saving the file. Kodi routes all 19 video extensions supported by rpv to the external player and sends network protocols back to its internal VideoPlayer.</p>
       </section>
 
       <section>
@@ -127,7 +127,7 @@
   &lt;/players&gt;
   &lt;rules action="prepend"&gt;
     &lt;rule protocols="smb|nfs|http|https|pvr|rtmp" player="VideoPlayer" /&gt;
-    &lt;rule filetypes="mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mts|mpg|mpeg|vob|wmv|asf|flv|ogv|3gp" player="rpv" /&gt;
+    &lt;rule filetypes="mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mts|mpg|mpeg|vob|wmv|asf|flv|ogv|3gp|f4v|3g2" player="rpv" /&gt;
   &lt;/rules&gt;
 &lt;/playercorefactory&gt;</code></pre>
       </section>
@@ -147,10 +147,10 @@
         <p>Before wiring Kodi, confirm the path you put in <code>&lt;filename&gt;</code> runs cleanly:</p>
         <pre><code>rpv --version
 rpv --help</code></pre>
-        <p>On releases starting from v0.5.1, <code>--version</code>, <code>-V</code>, <code>--help</code>, and <code>-h</code> print and exit <code>0</code> before Vulkan initializes. On Windows, you can still double-check the release hash with Ed25519 verification on the <a href="../#specs-heading">rpv home page</a>.</p>
+        <p>On releases starting from v1.0.0, <code>--version</code>, <code>-V</code>, <code>--help</code>, and <code>-h</code> print and exit <code>0</code> before Vulkan initializes. On Windows, you can still double-check the release hash with Ed25519 verification on the <a href="../#specs-heading">rpv home page</a>.</p>
       </section>
 
-      <p class="note">rpv is free and open source under GPL-3.0-or-later, with zero ads, telemetry, or account requirement. Total supported media extensions in rpv: 41 (17 video extensions listed above plus 24 audio extensions).</p>
+      <p class="note">rpv is free and open source under GPL-3.0-or-later, with zero ads, telemetry, or account requirement. Total supported media extensions in rpv: 43 (19 video extensions listed above plus 24 audio extensions).</p>
     </main>
   </div>
 </body>
