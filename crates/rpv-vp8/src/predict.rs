@@ -35,23 +35,29 @@ pub(crate) fn dc_n(buf: &mut [u8], stride: usize, base: usize, n: usize) {
 }
 
 pub(crate) fn v_n(buf: &mut [u8], stride: usize, base: usize, n: usize) {
+    let above = base - stride;
     for y in 0..n {
-        for x in 0..n {
-            buf[base + y * stride + x] = buf[base - stride + x];
-        }
+        let dst = base + y * stride;
+        buf.copy_within(above..above + n, dst);
     }
 }
 
 pub(crate) fn h_n(buf: &mut [u8], stride: usize, base: usize, n: usize) {
     for y in 0..n {
-        let v = buf[base - 1 + y * stride];
-        for x in 0..n {
-            buf[base + y * stride + x] = v;
-        }
+        let row = base + y * stride;
+        let v = buf[row - 1];
+        buf[row..row + n].fill(v);
     }
 }
 
 pub(crate) fn tm_n(buf: &mut [u8], stride: usize, base: usize, n: usize) {
+    if (n == 8 || n == 16) && crate::simd::tm_n(buf, stride, base, n) {
+        return;
+    }
+    tm_n_scalar(buf, stride, base, n);
+}
+
+pub(crate) fn tm_n_scalar(buf: &mut [u8], stride: usize, base: usize, n: usize) {
     let p = i32::from(buf[base - stride - 1]);
     for y in 0..n {
         let left = i32::from(buf[base - 1 + y * stride]);
@@ -288,6 +294,66 @@ pub(crate) fn inter_block(
             }
             return;
         }
+        if in_bounds(
+            sx,
+            sx + w as isize + isize::from(mx != 0),
+            sy,
+            sy + h as isize + isize::from(my != 0),
+        ) {
+            let bx = (sx + b) as usize;
+            let by = (sy + b) as usize;
+            let off = by * stride + bx;
+            if my == 0 {
+                if crate::simd::bilinear_h(&mut dst[..], dstride, &src[off..], stride, w, h, mx) {
+                    return;
+                }
+                for r in 0..h {
+                    let row = off + r * stride;
+                    for c in 0..w {
+                        let a = i32::from(src[row + c]);
+                        let bb = i32::from(src[row + c + 1]);
+                        dst[r * dstride + c] =
+                            (((8 - mx as i32) * a + mx as i32 * bb + 4) >> 3) as u8;
+                    }
+                }
+                return;
+            }
+            if mx == 0 {
+                if crate::simd::bilinear_v(&mut dst[..], dstride, &src[off..], stride, w, h, my) {
+                    return;
+                }
+                for r in 0..h {
+                    let row = off + r * stride;
+                    for c in 0..w {
+                        let a = i32::from(src[row + c]);
+                        let bb = i32::from(src[row + stride + c]);
+                        dst[r * dstride + c] =
+                            (((8 - my as i32) * a + my as i32 * bb + 4) >> 3) as u8;
+                    }
+                }
+                return;
+            }
+            if crate::simd::bilinear_hv(&mut dst[..], dstride, &src[off..], stride, w, h, mx, my) {
+                return;
+            }
+            let mut tmp = [[0u8; 16]; 17];
+            for r in 0..h + 1 {
+                let row = off + r * stride;
+                for c in 0..w {
+                    let a = i32::from(src[row + c]);
+                    let bb = i32::from(src[row + c + 1]);
+                    tmp[r][c] = (((8 - mx as i32) * a + mx as i32 * bb + 4) >> 3) as u8;
+                }
+            }
+            for r in 0..h {
+                for c in 0..w {
+                    let a = i32::from(tmp[r][c]);
+                    let bb = i32::from(tmp[r + 1][c]);
+                    dst[r * dstride + c] = (((8 - my as i32) * a + my as i32 * bb + 4) >> 3) as u8;
+                }
+            }
+            return;
+        }
         let mut tmp = [[0u8; 16]; 17];
         for r in 0..h + 1 {
             for c in 0..w {
@@ -320,6 +386,10 @@ pub(crate) fn inter_block(
         let bx = (sx + b) as usize;
         let by = (sy + b) as usize;
         if my == 0 {
+            let off = by * stride + bx - 2;
+            if crate::simd::sixtap_h(&mut dst[..], dstride, &src[off..], stride, w, h, mx) {
+                return;
+            }
             let fx = F[mx];
             for r in 0..h {
                 let row_off = (by + r) * stride + bx - 2;
@@ -338,6 +408,10 @@ pub(crate) fn inter_block(
             return;
         }
         if mx == 0 {
+            let off = (by - 2) * stride + bx;
+            if crate::simd::sixtap_v(&mut dst[..], dstride, &src[off..], stride, w, h, my) {
+                return;
+            }
             let fy = F[my];
             for r in 0..h {
                 let base = (by + r - 2) * stride + bx;
@@ -353,6 +427,10 @@ pub(crate) fn inter_block(
                     dst[r * dstride + c] = clamp(v >> 7);
                 }
             }
+            return;
+        }
+        let off = (by - 2) * stride + bx - 2;
+        if crate::simd::sixtap_hv(&mut dst[..], dstride, &src[off..], stride, w, h, mx, my) {
             return;
         }
         let fx = F[mx];

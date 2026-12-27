@@ -29,6 +29,7 @@ pub struct DsfDemuxer {
     input: Box<dyn Input>,
     streams: Vec<StreamInfo>,
     attachments: Vec<Attachment>,
+    channel_mask: Option<u64>,
     channels: u64,
     block_align: u64,
     audio_size: u64,
@@ -115,9 +116,20 @@ impl DsfDemuxer {
                 .into_iter()
                 .collect(),
         };
+        let channel_mask = match channel_type {
+            1 => Some(0x0004),
+            2 => Some(0x0003),
+            3 => Some(0x0007),
+            4 => Some(0x0033),
+            5 => Some(0x0107),
+            6 => Some(0x0037),
+            7 => Some(0x003f),
+            _ => None,
+        };
         Ok(Self {
             input,
             attachments,
+            channel_mask,
             streams: vec![StreamInfo {
                 index: 0,
                 kind: StreamKind::Audio,
@@ -202,6 +214,10 @@ impl Demuxer for DsfDemuxer {
 
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+
+    fn audio_channel_mask(&self, stream: u32) -> Option<u64> {
+        (stream == 0).then_some(self.channel_mask).flatten()
     }
 
     fn audio_coding(&self, _stream: u32) -> AudioCoding {

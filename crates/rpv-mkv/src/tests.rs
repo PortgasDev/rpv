@@ -1925,3 +1925,53 @@ fn linked_mkv_ordered_self_slices_cut_middle_range_and_respect_hidden_atoms() {
         .collect();
     assert_eq!(video_pts, [(0, 1000), (500, 1500), (1000, 0)]);
 }
+
+#[test]
+fn growing_unknown_size_cluster_resumes_after_refresh() {
+    use std::io::Write;
+    let ebml_head = el(
+        0x1a45dfa3,
+        &[u(0x4286, 1), u(0x42f7, 1), s(0x4282, "matroska")].concat(),
+    );
+    let info = info();
+    let tracks = el(
+        0x1654ae6b,
+        &track(
+            1,
+            1,
+            "V_VP9",
+            &[el(0xe0, &[u(0xb0, 64), u(0xba, 64)].concat())],
+        ),
+    );
+    let block1 = el(0xa3, &[0x81, 0x00, 0x00, 0x80, 1, 2, 3]);
+    let block2 = el(0xa3, &[0x81, 0x00, 0x21, 0x80, 4, 5, 6]);
+    let cluster_body_1 = [u(0xe7, 0), block1].concat();
+    let cluster = open_ended(CLUSTER, &[cluster_body_1.as_slice(), &block2].concat());
+    let seg_body_1 = [
+        info.as_slice(),
+        &tracks,
+        &open_ended(CLUSTER, &cluster_body_1),
+    ]
+    .concat();
+    let seg = open_ended(SEGMENT, &[info.as_slice(), &tracks, &cluster].concat());
+    let cut = ebml_head.len() + 12 + seg_body_1.len();
+    let full = [ebml_head, seg].concat();
+
+    let path = std::env::temp_dir().join(format!("rpv-mkv-grow-{}.mkv", std::process::id()));
+    std::fs::write(&path, &full[..cut + 2]).unwrap();
+    let mut demux = MkvDemuxer::open(&path).unwrap();
+    assert_eq!(demux.read_packet().unwrap().unwrap().data, vec![1, 2, 3]);
+    assert!(demux.read_packet().unwrap().is_none());
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&full[cut + 2..]).unwrap();
+    }
+    assert!(demux.refresh_growing().unwrap());
+    let p2 = demux.read_packet().unwrap().unwrap();
+    assert_eq!(p2.data, vec![4, 5, 6]);
+    assert_eq!(p2.pts, Some(33));
+    let _ = std::fs::remove_file(&path);
+}

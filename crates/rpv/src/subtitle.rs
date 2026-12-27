@@ -225,7 +225,7 @@ pub fn is_subtitle_path(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|e| {
         matches!(
             e.to_string_lossy().to_ascii_lowercase().as_str(),
-            "ass" | "ssa" | "srt" | "vtt" | "idx"
+            "ass" | "ssa" | "srt" | "vtt" | "idx" | "sup"
         )
     })
 }
@@ -242,6 +242,7 @@ fn sidecar_ext_rank(path: &std::path::Path) -> u8 {
         Some("srt") => 2,
         Some("vtt") => 3,
         Some("idx") => 4,
+        Some("sup") => 5,
         _ => 9,
     }
 }
@@ -265,8 +266,8 @@ pub(crate) fn discover_ordered(
         .to_string_lossy()
         .to_ascii_lowercase();
     let mut candidates: Vec<(u8, u8, std::path::PathBuf)> = Vec::new();
-    // 1. Exact stem matches beside the video (.ass/.ssa/.srt/.vtt/.idx).
-    for ext in ["ass", "ssa", "srt", "vtt", "idx"] {
+    // 1. Exact stem matches beside the video (.ass/.ssa/.srt/.vtt/.idx/.sup).
+    for ext in ["ass", "ssa", "srt", "vtt", "idx", "sup"] {
         let p = video_path.with_extension(ext);
         if p.is_file() {
             candidates.push((0, sidecar_ext_rank(&p), p));
@@ -363,7 +364,7 @@ pub(crate) fn discover_ordered(
     Default::default()
 }
 
-/// Loads an external subtitle file (`.ass`, `.ssa`, `.srt`, `.vtt`, or `.idx` + sibling `.sub`).
+/// Loads an external subtitle file (`.ass`, `.ssa`, `.srt`, `.vtt`, `.idx` + sibling `.sub`, or `.sup`).
 pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
     let ext = path
         .extension()
@@ -545,6 +546,59 @@ pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
             }
             Ok(SidecarTrack {
                 codec: rpv_core::Codec::VobSub,
+                header: String::new(),
+                cues,
+                version: 1,
+            })
+        }
+        "sup" => {
+            let bytes = std::fs::read(path)?;
+            let (sets, canvas) = rpv_pgs::decode_sup(&bytes);
+            let mut cues = Vec::new();
+            for i in 0..sets.len() {
+                if sets[i].rects.is_empty() {
+                    continue;
+                }
+                let start = sets[i].pts as f64 / 90_000.0;
+                let end = sets
+                    .get(i + 1)
+                    .map(|next| next.pts as f64 / 90_000.0)
+                    .filter(|&e| e > start)
+                    .unwrap_or(start + 5.0);
+                let images: Vec<crate::rich_subtitle::Image> = sets[i]
+                    .rects
+                    .iter()
+                    .filter(|r| r.width > 0 && r.height > 0)
+                    .map(|r| crate::rich_subtitle::Image {
+                        x: r.x as i32,
+                        y: r.y as i32,
+                        width: r.width,
+                        height: r.height,
+                        stride: r.width.saturating_mul(4),
+                        display: [r.width, r.height],
+                        bytes: std::sync::Arc::new(r.rgba.clone()),
+                        color: 0,
+                        format: crate::rich_subtitle::Format::Rgba,
+                    })
+                    .collect();
+                if images.is_empty() {
+                    continue;
+                }
+                cues.push(Cue {
+                    start,
+                    end,
+                    text: String::new(),
+                    styled_text: None,
+                    ass: None,
+                    webvtt: None,
+                    bitmap: Some(Bitmap {
+                        canvas,
+                        images: std::sync::Arc::new(images),
+                    }),
+                });
+            }
+            Ok(SidecarTrack {
+                codec: rpv_core::Codec::Pgs,
                 header: String::new(),
                 cues,
                 version: 1,
@@ -1201,5 +1255,75 @@ mod bitmap_budget_tests {
             cues.iter().any(|c| c.start == 0.0),
             "the active display set must be retained"
         );
+    }
+
+    #[test]
+    fn sup_sidecar_is_discovered_and_decoded_into_pgs_bitmap_cues() {
+        fn sup_rec(pts: u32, kind: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(13 + body.len());
+            out.extend_from_slice(b"PG");
+            out.extend_from_slice(&pts.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.push(kind);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+        let dir = std::env::temp_dir().join(format!("rpv-sup-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("movie.mkv");
+        let sup = dir.join("movie.sup");
+        std::fs::write(&video, b"").unwrap();
+        let mut bytes = Vec::new();
+        // PCS: 1920x1080, fps=0x10, id=1, state=0x80, update=0, pal=0, count=1, obj=1 at (10,20).
+        let mut pcs = vec![
+            0x07, 0x80, 0x04, 0x38, 0x10, 0x00, 0x01, 0x80, 0x00, 0x00, 0x01,
+        ];
+        pcs.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x14]);
+        bytes.extend(sup_rec(90_000, 0x16, &pcs));
+        // PDS: palette 0, version 0, entry 1 = white opaque (Y=235, Cr=128, Cb=128, A=255).
+        bytes.extend(sup_rec(
+            90_000,
+            0x14,
+            &[0x00, 0x00, 0x01, 235, 128, 128, 255],
+        ));
+        // ODS: object 1, version 0, first+last (0xc0), len=4+3=7, 2x1 bitmap.
+        bytes.extend(sup_rec(
+            90_000,
+            0x15,
+            &[
+                0x00, 0x01, 0x00, 0xc0, 0x00, 0x00, 0x07, 0x00, 0x02, 0x00, 0x01, 1, 1, 0,
+            ],
+        ));
+        bytes.extend(sup_rec(90_000, 0x80, &[]));
+        // Clear display set at 3.0s (270_000 ticks).
+        bytes.extend(sup_rec(
+            270_000,
+            0x16,
+            &[
+                0x07, 0x80, 0x04, 0x38, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+            ],
+        ));
+        bytes.extend(sup_rec(270_000, 0x80, &[]));
+        std::fs::write(&sup, &bytes).unwrap();
+
+        assert!(is_subtitle_path(&sup));
+        let (track, paths) = discover_ordered(&video, &[]);
+        assert_eq!(paths, vec![sup.clone()]);
+        let track = track.expect("discovered .sup sidecar");
+        assert_eq!(track.codec, rpv_core::Codec::Pgs);
+        assert_eq!(track.cues.len(), 1);
+        let cue = &track.cues[0];
+        assert!((cue.start - 1.0).abs() < 1e-6);
+        assert!((cue.end - 3.0).abs() < 1e-6);
+        let bm = cue.bitmap.as_ref().expect("bitmap cue");
+        assert_eq!(bm.canvas, [1920, 1080]);
+        assert_eq!(bm.images.len(), 1);
+        assert_eq!((bm.images[0].x, bm.images[0].y), (10, 20));
+        assert_eq!((bm.images[0].width, bm.images[0].height), (2, 1));
+        assert_eq!(bm.images[0].format, Format::Rgba);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,15 +1,121 @@
 //! Device-paced audio and an explicit silent clock when no output is available.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rpv_core::AudioFrame;
-use rpv_resample::{Remix, Resampler};
+use rpv_resample::{Remix, Resampler, Wsola};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
 /// Hard cap on queued audio duration so a stalled or slow consumer cannot exhaust RAM.
 const MAX_QUEUED_SECONDS: usize = 8;
+/// Maximum software volume multiplier (150%). Boost above 1.0 uses [`soft_limit`].
+pub const MAX_VOLUME: f32 = 1.5;
+
+/// Smooth knee soft limiter applied only when gain > 1.0 (bit-exact passthrough <= 1.0).
+pub fn soft_limit(sample: f32) -> f32 {
+    let abs = sample.abs();
+    if abs <= 0.85 {
+        sample
+    } else {
+        let compressed = 0.85 + 0.145 * (1.0 - (-(abs - 0.85) / 0.145).exp());
+        compressed.copysign(sample)
+    }
+}
+
+#[inline]
+fn apply_gain(sample: f32, gain: f32) -> f32 {
+    let out = sample * gain;
+    if gain > 1.0 { soft_limit(out) } else { out }
+}
+
+/// Zero-allocation linked RMS compressor for Night Mode.
+#[derive(Clone, Debug)]
+struct NightCompressor {
+    rms_sq: f32,
+    env_gain_db: f32,
+    sample_rate: u32,
+    alpha_rms: f32,
+    alpha_attack: f32,
+    alpha_release: f32,
+}
+
+impl Default for NightCompressor {
+    fn default() -> Self {
+        let mut c = Self {
+            rms_sq: 0.0,
+            env_gain_db: 0.0,
+            sample_rate: 0,
+            alpha_rms: 0.0,
+            alpha_attack: 0.0,
+            alpha_release: 0.0,
+        };
+        c.configure(48_000);
+        c
+    }
+}
+
+impl NightCompressor {
+    fn configure(&mut self, rate: u32) {
+        let rate = rate.max(1);
+        if self.sample_rate == rate {
+            return;
+        }
+        self.sample_rate = rate;
+        let r = rate as f32;
+        self.alpha_rms = 1.0 - (-1.0 / (0.050 * r)).exp();
+        self.alpha_attack = 1.0 - (-1.0 / (0.010 * r)).exp();
+        self.alpha_release = 1.0 - (-1.0 / (0.200 * r)).exp();
+    }
+
+    fn reset(&mut self) {
+        self.rms_sq = 0.0;
+        self.env_gain_db = 0.0;
+    }
+
+    /// Updates the linked envelope for one multi-channel frame and returns the linear gain.
+    fn next_gain(&mut self, mean_sq: f32, rate: u32) -> f32 {
+        self.configure(rate);
+        self.rms_sq += self.alpha_rms * (mean_sq - self.rms_sq);
+        let level_db = 10.0 * (self.rms_sq.max(1e-12)).log10();
+
+        const THRESH_DB: f32 = -24.0;
+        const RATIO: f32 = 4.0;
+        const KNEE_DB: f32 = 6.0;
+        const HALF_KNEE: f32 = KNEE_DB * 0.5;
+        let gr_db = if level_db <= THRESH_DB - HALF_KNEE {
+            0.0
+        } else if level_db < THRESH_DB + HALF_KNEE {
+            let x = level_db - (THRESH_DB - HALF_KNEE);
+            (1.0 / RATIO - 1.0) * x * x / (2.0 * KNEE_DB)
+        } else {
+            (1.0 / RATIO - 1.0) * (level_db - THRESH_DB)
+        };
+
+        // Smoothly gate the +6 dB makeup gain to 0 dB between -45 dBFS and -55 dBFS.
+        let makeup_db = if level_db <= -55.0 {
+            0.0
+        } else if level_db >= -45.0 {
+            6.0
+        } else {
+            6.0 * (level_db + 55.0) / 10.0
+        };
+
+        let target_db = gr_db + makeup_db;
+        let alpha = if target_db < self.env_gain_db {
+            self.alpha_attack
+        } else {
+            self.alpha_release
+        };
+        self.env_gain_db += alpha * (target_db - self.env_gain_db);
+        10.0_f32.powf(self.env_gain_db / 20.0)
+    }
+}
 
 struct State {
     samples: VecDeque<f32>,
@@ -28,7 +134,14 @@ struct State {
     has_output: bool,
     /// Playback speed factor (`0.25..=4.0`, `1.0` normal).
     speed: f64,
+    /// Dynamic range compression for late-night listening.
+    night_mode: bool,
+    /// Smoothed wet mix (`0.0..=1.0`) slewed over `ramp_frames(rate)`.
+    night_mix: f32,
+    night: NightCompressor,
     paused: bool,
+    stalled: bool,
+    had_audio: bool,
     stopping: bool,
     volume: f32,
     muted: bool,
@@ -41,6 +154,8 @@ struct State {
     /// Output gain in steps of [`ramp_frames`]: it rises one step per frame of real sound after
     /// silence and falls one per frame on pause or stop, so the sound never jumps mid-wave.
     ramp: u32,
+    /// Smoothed effective output gain (includes volume and mute) slewed over ~5 ms.
+    gain: f32,
     /// The sound under way when a seek or reset flushed the queue, already faded to silence and
     /// scaled by the volume: the callback plays it before anything else, so a flush never cuts
     /// the wave mid-way.
@@ -207,7 +322,7 @@ fn adapt_queued_samples(s: &mut State, new_rate: u32, new_channels: u16) {
 }
 
 fn advance_unbacked_clock(s: &mut State, now: Instant) {
-    if s.has_output || s.paused || !s.initialized {
+    if s.has_output || s.paused || s.stalled || !s.initialized {
         return;
     }
     let dt = now.saturating_duration_since(s.anchor).as_secs_f64();
@@ -320,22 +435,56 @@ fn finish_reconnected_stream(s: &mut State, now: Instant) {
     s.has_output = true;
 }
 
+fn pick_output_config(
+    device: &cpal::Device,
+) -> Result<(cpal::StreamConfig, cpal::SampleFormat), String> {
+    let supported_rank = |f: cpal::SampleFormat| match f {
+        cpal::SampleFormat::F32 => Some(5u8),
+        cpal::SampleFormat::I32 => Some(4),
+        cpal::SampleFormat::I24 => Some(3),
+        cpal::SampleFormat::I16 => Some(2),
+        cpal::SampleFormat::U16 => Some(1),
+        _ => None,
+    };
+    if let Ok(default) = device.default_output_config() {
+        let format = default.sample_format();
+        if supported_rank(format).is_some() {
+            return Ok((default.into(), format));
+        }
+    }
+    let ranges = device
+        .supported_output_configs()
+        .map_err(|e| e.to_string())?;
+    let mut best: Option<(u8, cpal::SupportedStreamConfigRange)> = None;
+    for range in ranges {
+        if let Some(rank) = supported_rank(range.sample_format())
+            && best.as_ref().is_none_or(|(r, _)| rank > *r)
+        {
+            best = Some((rank, range));
+        }
+    }
+    let (_, range) = best.ok_or_else(|| "no supported output format".to_string())?;
+    let format = range.sample_format();
+    let cfg = range.with_max_sample_rate();
+    Ok((cfg.into(), format))
+}
+
 fn reopen_stream(
     config: &mut cpal::StreamConfig,
     format: &mut cpal::SampleFormat,
     state: &Arc<Mutex<State>>,
-    wake: &Condvar,
+    wake: &Arc<Condvar>,
+    invalidated: &Arc<AtomicBool>,
 ) -> Option<cpal::Stream> {
     let mut failed = false;
     loop {
         let query = cpal::default_host()
             .default_output_device()
             .ok_or_else(|| "no default output".to_string())
-            .and_then(|d| d.default_output_config().map_err(|e| e.to_string()));
-        let attempt = query.and_then(|supported| {
-            let new_format = supported.sample_format();
-            let new_config: cpal::StreamConfig = supported.into();
-            let stream = build_stream(&new_config, new_format, state)?;
+            .and_then(|d| pick_output_config(&d));
+        let attempt = query.and_then(|(new_config, new_format)| {
+            invalidated.store(false, Ordering::Release);
+            let stream = build_stream(&new_config, new_format, state, wake, invalidated)?;
             {
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 prepare_reconnected_stream(
@@ -390,20 +539,25 @@ impl Output {
         let thread = std::thread::Builder::new()
             .name("rpv-audio".into())
             .spawn(move || {
+                let invalidated = Arc::new(AtomicBool::new(false));
                 let first = cpal::default_host()
                     .default_output_device()
                     .ok_or_else(|| "no default output".to_string())
-                    .and_then(|d| d.default_output_config().map_err(|e| e.to_string()))
-                    .and_then(|supported| {
-                        let format = supported.sample_format();
-                        let config: cpal::StreamConfig = supported.into();
+                    .and_then(|d| pick_output_config(&d))
+                    .and_then(|(config, format)| {
                         {
                             let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
                             s.rate = config.sample_rate;
                             s.channels = config.channels;
                             reserve_state_buffers(&mut s, config.sample_rate, config.channels);
                         }
-                        let stream = build_stream(&config, format, &thread_state)?;
+                        let stream = build_stream(
+                            &config,
+                            format,
+                            &thread_state,
+                            &thread_wake,
+                            &invalidated,
+                        )?;
                         Ok((stream, config, format))
                     });
                 let (mut stream, mut config, mut format) = match first {
@@ -481,6 +635,23 @@ impl Output {
                         }
                         (s.paused, s.fills)
                     };
+                    if invalidated.swap(false, Ordering::AcqRel) {
+                        drop(stream.take());
+                        mark_output_lost(&thread_state);
+                        if !is_paused {
+                            stream = reopen_stream(
+                                &mut config,
+                                &mut format,
+                                &thread_state,
+                                &thread_wake,
+                                &invalidated,
+                            );
+                            if stream.is_some() {
+                                (seen, played, silent) = (fills(), false, 0);
+                            }
+                        }
+                        continue;
+                    }
                     match pause_action(
                         stream.is_some(),
                         is_paused,
@@ -498,6 +669,7 @@ impl Output {
                                 &mut format,
                                 &thread_state,
                                 &thread_wake,
+                                &invalidated,
                             );
                             if stream.is_some() {
                                 (seen, played, silent) = (fills(), false, 0);
@@ -518,7 +690,13 @@ impl Output {
                     eprintln!("rpv: saída de áudio parada; reabrindo");
                     drop(stream.take());
                     mark_output_lost(&thread_state);
-                    stream = reopen_stream(&mut config, &mut format, &thread_state, &thread_wake);
+                    stream = reopen_stream(
+                        &mut config,
+                        &mut format,
+                        &thread_state,
+                        &thread_wake,
+                        &invalidated,
+                    );
                     if stream.is_some() {
                         eprintln!("rpv: saída de áudio reaberta");
                         (seen, played, silent) = (fills(), false, 0);
@@ -603,6 +781,8 @@ fn build_stream(
     config: &cpal::StreamConfig,
     format: cpal::SampleFormat,
     state: &Arc<Mutex<State>>,
+    wake: &Arc<Condvar>,
+    invalidated: &Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String> {
     let device = cpal::default_host()
         .default_output_device()
@@ -611,8 +791,20 @@ fn build_stream(
     let channels = config.channels;
     // A broken ALSA stream repeats its error in a tight loop until the watchdog replaces it.
     let mut reported = false;
+    let err_invalidated = invalidated.clone();
+    let err_wake = wake.clone();
     let error = move |e: cpal::Error| {
-        let underrun = matches!(e.kind(), cpal::ErrorKind::Xrun);
+        let kind = e.kind();
+        let underrun = matches!(kind, cpal::ErrorKind::Xrun);
+        if matches!(
+            kind,
+            cpal::ErrorKind::StreamInvalidated
+                | cpal::ErrorKind::DeviceNotAvailable
+                | cpal::ErrorKind::HostUnavailable
+        ) {
+            err_invalidated.store(true, Ordering::Release);
+            err_wake.notify_all();
+        }
         if underrun || !reported {
             reported |= !underrun;
             eprintln!("rpv: erro de áudio: {e}");
@@ -639,6 +831,8 @@ fn build_stream(
     }
     match format {
         cpal::SampleFormat::F32 => stream!(f32),
+        cpal::SampleFormat::I32 => stream!(i32),
+        cpal::SampleFormat::I24 => stream!(cpal::I24),
         cpal::SampleFormat::I16 => stream!(i16),
         cpal::SampleFormat::U16 => stream!(u16),
         other => return Err(format!("unsupported device format {other}")),
@@ -696,64 +890,113 @@ struct Converter {
     segments: u64,
     /// The last segment's converter, reset and reused when the next segment has the same rates.
     spare: Option<Resampler>,
+    /// The last segment's WSOLA stretcher, reset and reused when rate and channels match.
+    spare_wsola: Option<Wsola>,
+    resamp_tail: Vec<f32>,
 }
 impl Converter {
-    /// Starts a segment, reusing the spare converter's filter table when the rates match.
-    fn start(&mut self, generation: u64, in_rate: u32, out_rate: u32, channels: usize) {
-        let reused = self.spare.take().filter(|spare| {
-            spare.input_rate() == in_rate
-                && spare.output_rate() == out_rate
-                && spare.channels() == channels
-        });
-        let kind = match reused {
-            Some(mut resampler) => {
-                resampler.reset();
-                Kind::Sinc(resampler)
-            }
-            None => match Resampler::new(in_rate, out_rate, channels) {
-                Ok(resampler) => {
-                    self.designs += 1;
+    /// Starts a segment, reusing the spare converter's filter table and WSOLA when they match.
+    fn start(&mut self, generation: u64, in_rate: u32, out_rate: u32, channels: usize, speed: f64) {
+        let kind = if in_rate == out_rate {
+            Kind::Identity { output_frames: 0 }
+        } else {
+            let reused = self.spare.take().filter(|spare| {
+                spare.input_rate() == in_rate
+                    && spare.output_rate() == out_rate
+                    && spare.channels() == channels
+            });
+            match reused {
+                Some(mut resampler) => {
+                    resampler.reset();
                     Kind::Sinc(resampler)
                 }
-                Err(_) => Kind::Linear { output_frames: 0 },
-            },
+                None => match Resampler::new(in_rate, out_rate, channels) {
+                    Ok(resampler) => {
+                        self.designs += 1;
+                        Kind::Sinc(resampler)
+                    }
+                    Err(_) => Kind::Linear { output_frames: 0 },
+                },
+            }
+        };
+        let wsola = if (speed - 1.0).abs() >= 1e-4 {
+            let reused = self
+                .spare_wsola
+                .take()
+                .filter(|spare| spare.sample_rate() == out_rate && spare.channels() == channels);
+            match reused {
+                Some(mut w) => {
+                    w.reset();
+                    let _ = w.set_tempo(speed);
+                    Some(w)
+                }
+                None => Wsola::new(out_rate, channels, speed).ok(),
+            }
+        } else {
+            None
         };
         self.segments += 1;
         self.segment = Some(Segment {
             generation,
             in_rate,
+            speed,
             input_frames: 0,
             kind,
+            wsola,
+            resamp_buf: Vec::new(),
         });
     }
-    /// Ends the current segment and keeps its converter as the spare. With `flush`, first
+    /// Ends the current segment and keeps its converter/WSOLA as spares. With `flush`, first
     /// appends to `tail` the frames still owed for the input received, as if it fell silent.
     fn retire(&mut self, flush: bool) {
-        let Some(segment) = self.segment.take() else {
+        let Some(mut segment) = self.segment.take() else {
             return;
         };
+        self.resamp_tail.clear();
         if let Kind::Sinc(mut resampler) = segment.kind {
-            if flush && let Err(e) = resampler.finish(&mut self.tail) {
+            if flush && let Err(e) = resampler.finish(&mut self.resamp_tail) {
                 eprintln!("rpv: erro na conversão de taxa de áudio: {e}");
             }
             self.spare = Some(resampler);
         }
+        if let Some(mut wsola) = segment.wsola.take() {
+            if flush {
+                if !self.resamp_tail.is_empty()
+                    && let Err(e) = wsola.process(&self.resamp_tail, &mut self.tail)
+                {
+                    eprintln!("rpv: erro no ajuste de velocidade de áudio: {e}");
+                }
+                if let Err(e) = wsola.finish(&mut self.tail) {
+                    eprintln!("rpv: erro ao finalizar ajuste de velocidade de áudio: {e}");
+                }
+            }
+            self.spare_wsola = Some(wsola);
+        } else if flush && !self.resamp_tail.is_empty() {
+            self.tail.extend_from_slice(&self.resamp_tail);
+        }
     }
 }
 
-/// One continuous run of input at one sample rate, converted from a fresh filter state.
+/// One continuous run of input at one sample rate and speed, converted from a fresh state.
 ///
 /// Output frame `n` of a segment represents the same media time as input frame
-/// `n * in_rate / out_rate`: the windowed-sinc kernel is symmetric, so its lookahead delays when
-/// frames become available, never where they belong. The frames still owed for input already
-/// received are the segment's lag; `finish` or a flush emits them.
+/// `n * in_rate * speed / out_rate`: the windowed-sinc kernel is symmetric and WSOLA preserves
+/// pitch while stretching duration. The frames still owed for input already received are the
+/// segment's lag; `finish` or a flush emits them.
 struct Segment {
     generation: u64,
     in_rate: u32,
+    speed: f64,
     input_frames: u64,
     kind: Kind,
+    wsola: Option<Wsola>,
+    resamp_buf: Vec<f32>,
 }
 enum Kind {
+    /// Same input and output sample rate (used when WSOLA runs without rate conversion).
+    Identity {
+        output_frames: u64,
+    },
     Sinc(Resampler),
     /// Rates or channel counts outside the windowed-sinc design keep linear interpolation.
     Linear {
@@ -762,19 +1005,71 @@ enum Kind {
 }
 impl Segment {
     fn emitted(&self) -> u64 {
-        match &self.kind {
-            Kind::Sinc(resampler) => resampler.output_frames(),
-            Kind::Linear { output_frames } => *output_frames,
+        if let Some(wsola) = &self.wsola {
+            wsola.output_frames()
+        } else {
+            match &self.kind {
+                Kind::Identity { output_frames } => *output_frames,
+                Kind::Sinc(resampler) => resampler.output_frames(),
+                Kind::Linear { output_frames } => *output_frames,
+            }
         }
     }
     /// Device frames between the end of the converted output and the next input frame.
     fn lag(&self, out_rate: u32) -> f64 {
-        self.input_frames as f64 * f64::from(out_rate) / f64::from(self.in_rate)
+        self.input_frames as f64 * f64::from(out_rate) / (f64::from(self.in_rate) * self.speed)
             - self.emitted() as f64
     }
     fn process(&mut self, input: &[f32], channels: usize, out_rate: u32, output: &mut Vec<f32>) {
         let frames = input.len() / channels;
+        if let Some(wsola) = self.wsola.as_mut() {
+            let resamp_out = match &mut self.kind {
+                Kind::Identity { output_frames } => {
+                    *output_frames += frames as u64;
+                    input
+                }
+                Kind::Sinc(resampler) => {
+                    self.resamp_buf.clear();
+                    if let Err(e) = resampler.process(input, &mut self.resamp_buf) {
+                        eprintln!("rpv: erro na conversão de taxa de áudio: {e}");
+                    }
+                    &self.resamp_buf
+                }
+                Kind::Linear { output_frames } => {
+                    self.resamp_buf.clear();
+                    let previous = self.input_frames;
+                    let end =
+                        (previous + frames as u64) * u64::from(out_rate) / u64::from(self.in_rate);
+                    for index in *output_frames..end {
+                        let pos = (index as f64 * f64::from(self.in_rate) / f64::from(out_rate)
+                            - previous as f64)
+                            .max(0.0);
+                        let a = (pos as usize).min(frames.saturating_sub(1));
+                        let b = (a + 1).min(frames.saturating_sub(1));
+                        let t = (pos - a as f64).clamp(0.0, 1.0) as f32;
+                        for channel in 0..channels {
+                            let x = input[a * channels + channel];
+                            let y = input[b * channels + channel];
+                            self.resamp_buf.push(x + (y - x) * t);
+                        }
+                    }
+                    *output_frames = end;
+                    &self.resamp_buf
+                }
+            };
+            if !resamp_out.is_empty()
+                && let Err(e) = wsola.process(resamp_out, output)
+            {
+                eprintln!("rpv: erro no ajuste de velocidade de áudio: {e}");
+            }
+            self.input_frames += frames as u64;
+            return;
+        }
         match &mut self.kind {
+            Kind::Identity { output_frames } => {
+                output.extend_from_slice(input);
+                *output_frames += frames as u64;
+            }
             Kind::Sinc(resampler) => {
                 if let Err(e) = resampler.process(input, output) {
                     eprintln!("rpv: erro na conversão de taxa de áudio: {e}");
@@ -857,6 +1152,7 @@ fn push(s: &mut State, start: i64, samples: &[f32], channels: usize) {
     if count == 0 {
         return;
     }
+    s.had_audio = true;
     s.samples.extend(samples[..count * ch].iter().copied());
     if let Some(last) = s.blocks.back_mut()
         && last.0.saturating_add(last.1 as i64) == start
@@ -910,7 +1206,12 @@ impl Audio {
                 output_epoch: 0,
                 has_output: force_test,
                 speed: 1.0,
+                night_mode: false,
+                night_mix: 0.0,
+                night: NightCompressor::default(),
                 paused: false,
+                stalled: false,
+                had_audio: false,
                 stopping: false,
                 volume: 1.0,
                 muted: false,
@@ -919,6 +1220,7 @@ impl Audio {
                 generation: 0,
                 fills: 0,
                 ramp: 0,
+                gain: 1.0,
                 tail: Vec::new(),
             })),
             wake: Arc::new(Condvar::new()),
@@ -959,7 +1261,7 @@ impl Audio {
             return;
         }
         let converter = &mut self.converter;
-        let (generation, epoch, speed, eff_in_rate, aligned, restarted, continues) = {
+        let (generation, epoch, speed, in_rate, speed_active, aligned, restarted, continues) = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             advance_unbacked_clock(&mut s, Instant::now());
             if s.output_epoch != self.output_epoch {
@@ -969,13 +1271,8 @@ impl Audio {
                 converter.retire(false);
             }
             let speed = s.speed;
-            let eff_in_rate = if (speed - 1.0).abs() < 1e-4 {
-                frame.sample_rate
-            } else {
-                (f64::from(frame.sample_rate) * speed)
-                    .round()
-                    .clamp(1000.0, 1_536_000.0) as u32
-            };
+            let speed_active = (speed - 1.0).abs() >= 1e-4;
+            let in_rate = frame.sample_rate;
             let tolerance = f64::from(join_tolerance(self.rate));
             if !s.initialized {
                 s.start = pts;
@@ -997,7 +1294,7 @@ impl Audio {
             // One reference for every decision: the exact device frame where the running segment
             // expects this block, against the block's own frame-rounded pts.
             let desired = ((pts - s.start) * (f64::from(self.rate) / speed)).round();
-            if eff_in_rate == self.rate && speed == 1.0 {
+            if in_rate == self.rate && !speed_active {
                 join_transient_gap(&mut s, desired as i64);
             }
             let aligned = match (&converter.segment, s.queued_end) {
@@ -1007,16 +1304,16 @@ impl Audio {
                 _ => false,
             };
             let continues = aligned
-                && converter
-                    .segment
-                    .as_ref()
-                    .is_some_and(|segment| segment.in_rate == eff_in_rate);
+                && converter.segment.as_ref().is_some_and(|segment| {
+                    segment.in_rate == in_rate && (segment.speed - speed).abs() < 1e-4
+                });
             let restarted = converter.segment.is_some() && !continues;
             (
                 s.generation,
                 s.output_epoch,
                 speed,
-                eff_in_rate,
+                in_rate,
+                speed_active,
                 aligned,
                 restarted,
                 continues,
@@ -1043,7 +1340,7 @@ impl Audio {
             || (channels == 6 && matches!(mask, 0x3f | 0x60f))
             || (channels == 8 && mask == 0x63f)
             || (channels == 1 && source_channels == 1);
-        let bypass = eff_in_rate == self.rate;
+        let bypass = !speed_active && in_rate == self.rate;
         let zero_copy_passthrough = bypass && is_identity && source_channels == channels;
         if !zero_copy_passthrough {
             if is_identity && source_channels == channels {
@@ -1081,7 +1378,7 @@ impl Audio {
         }
         let fresh = !bypass && converter.segment.is_none();
         if fresh {
-            converter.start(generation, eff_in_rate, self.rate, channels);
+            converter.start(generation, in_rate, self.rate, channels, speed);
         }
         if let Some(segment) = converter.segment.as_mut().filter(|_| !bypass) {
             segment.process(
@@ -1129,6 +1426,37 @@ impl Audio {
             state: self.state.clone(),
             wake: self.wake.clone(),
             simulated: self.simulated,
+        }
+    }
+    pub fn simulated(&self) -> bool {
+        self.simulated
+    }
+    pub fn had_audio(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .had_audio
+    }
+    pub fn stalled(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stalled
+    }
+    pub fn set_stalled(&mut self, stalled: bool) {
+        let changed = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.stalled == stalled {
+                false
+            } else {
+                let now = Instant::now();
+                advance_unbacked_clock(&mut s, now);
+                let clock = clock_locked_state(&s, self.simulated);
+                s.at_anchor = clock;
+                s.anchor = now;
+                s.stalled = stalled;
+                true
+            }
+        };
+        if changed {
+            self.wake.notify_all();
         }
     }
     pub fn queued_duration(&self) -> f64 {
@@ -1190,12 +1518,19 @@ impl Audio {
     pub fn set_volume(&mut self, level: f32) {
         self.control().set_volume(level);
     }
-    /// Sets playback speed (`0.25..=4.0`), resampling audio via `rpv-resample`.
+    /// Sets playback speed (`0.25..=4.0`), time-stretching audio with pitch preservation via WSOLA.
     pub fn set_speed(&mut self, speed: f64) {
         self.control().set_speed(speed);
     }
     pub fn speed(&self) -> f64 {
         self.control().speed()
+    }
+    /// Enables or disables Night Mode dynamic range compression.
+    pub fn set_night_mode(&mut self, on: bool) {
+        self.control().set_night_mode(on);
+    }
+    pub fn night_mode(&self) -> bool {
+        self.control().night_mode()
     }
     /// Volume from 0 to 1, and whether the output is muted.
     pub fn level(&self) -> (f32, bool) {
@@ -1233,8 +1568,13 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
         return;
     }
     let steps = ramp_frames(rate);
+    let slew = 1.0 / steps as f32;
+    let target_gain = if s.muted { 0.0 } else { s.volume };
     s.ramp = s.ramp.min(steps);
-    if s.paused || s.stopping || (s.eof && s.samples.is_empty()) {
+    if s.ramp == 0 {
+        s.gain = target_gain;
+    }
+    if s.paused || s.stalled || s.stopping || (s.eof && s.samples.is_empty()) {
         fade_out(data, s, ch, steps);
         return;
     }
@@ -1262,25 +1602,41 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         }
         if s.ramp == steps
+            && (s.gain - target_gain).abs() < 1e-6
+            && !s.night_mode
+            && s.night_mix == 0.0
             && let Some(&(start, count)) = s.blocks.front()
             && start == played
         {
+            s.gain = target_gain;
             let run_frames = count
                 .min(total_out_frames - out_frame)
                 .min(s.samples.len() / ch);
             if run_frames > 0 {
                 let run_samples = run_frames * ch;
                 let dst = &mut data[out_frame * ch..(out_frame + run_frames) * ch];
-                let eff_vol = if s.muted { 0.0 } else { s.volume };
+                let eff_vol = s.gain;
                 let (first, second) = s.samples.as_slices();
                 let first_take = first.len().min(run_samples);
-                for (out, &value) in dst[..first_take].iter_mut().zip(&first[..first_take]) {
-                    *out = T::from_sample(value * eff_vol);
-                }
-                if first_take < run_samples {
-                    let rem = run_samples - first_take;
-                    for (out, &value) in dst[first_take..].iter_mut().zip(&second[..rem]) {
+                if eff_vol > 1.0 {
+                    for (out, &value) in dst[..first_take].iter_mut().zip(&first[..first_take]) {
+                        *out = T::from_sample(soft_limit(value * eff_vol));
+                    }
+                    if first_take < run_samples {
+                        let rem = run_samples - first_take;
+                        for (out, &value) in dst[first_take..].iter_mut().zip(&second[..rem]) {
+                            *out = T::from_sample(soft_limit(value * eff_vol));
+                        }
+                    }
+                } else {
+                    for (out, &value) in dst[..first_take].iter_mut().zip(&first[..first_take]) {
                         *out = T::from_sample(value * eff_vol);
+                    }
+                    if first_take < run_samples {
+                        let rem = run_samples - first_take;
+                        for (out, &value) in dst[first_take..].iter_mut().zip(&second[..rem]) {
+                            *out = T::from_sample(value * eff_vol);
+                        }
                     }
                 }
                 s.samples.drain(..run_samples);
@@ -1297,20 +1653,54 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
         }
         let frame = &mut data[out_frame * ch..(out_frame + 1) * ch];
         let ready = s.blocks.front().is_some_and(|&(start, _)| start == played);
-        // Sound after silence rises from zero; the gain is exactly 1 once the ramp is done.
+        // Sound after silence rises from zero; volume/mute changes slew over ~5 ms.
         s.ramp = if ready { (s.ramp + 1).min(steps) } else { 0 };
-        let gain = s.ramp as f32 / steps as f32;
-        for out in frame {
-            let value = if ready {
-                s.samples.pop_front().unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            *out = T::from_sample(if s.muted {
-                0.0
-            } else {
-                value * s.volume * gain
-            });
+        let ramp_gain = s.ramp as f32 / steps as f32;
+        if s.gain < target_gain {
+            s.gain = (s.gain + slew).min(target_gain);
+        } else if s.gain > target_gain {
+            s.gain = (s.gain - slew).max(target_gain);
+        }
+        let gain = s.gain * ramp_gain;
+        let night_target = if s.night_mode { 1.0 } else { 0.0 };
+        if s.night_mix < night_target {
+            s.night_mix = (s.night_mix + slew).min(night_target);
+        } else if s.night_mix > night_target {
+            s.night_mix = (s.night_mix - slew).max(night_target);
+        }
+        let night_active = s.night_mode || s.night_mix > 0.0;
+        if night_active {
+            let mut mean_sq = 0.0f32;
+            if ready {
+                for c in 0..ch {
+                    let v = s.samples.get(c).copied().unwrap_or(0.0);
+                    mean_sq += v * v;
+                }
+                mean_sq /= ch as f32;
+            }
+            let comp_gain = s.night.next_gain(mean_sq, rate);
+            let mix = s.night_mix;
+            let blended_gain = 1.0 - mix + comp_gain * mix;
+            for out in frame {
+                let value = if ready {
+                    s.samples.pop_front().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                *out = T::from_sample(soft_limit(value * blended_gain * gain));
+            }
+            if !s.night_mode && s.night_mix == 0.0 {
+                s.night.reset();
+            }
+        } else {
+            for out in frame {
+                let value = if ready {
+                    s.samples.pop_front().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                *out = T::from_sample(apply_gain(value, gain));
+            }
         }
         if ready {
             let block = s.blocks.front_mut().unwrap();
@@ -1380,11 +1770,7 @@ fn fade_out<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 .and_then(|i| s.samples.get(i + c))
                 .copied()
                 .unwrap_or(0.0);
-            *out = T::from_sample(if s.muted {
-                0.0
-            } else {
-                value * s.volume * gain
-            });
+            *out = T::from_sample(apply_gain(value, s.gain * gain));
         }
     }
 }
@@ -1517,9 +1903,21 @@ mod tests {
         assert!((volume - 0.65).abs() < 1e-6 && muted);
         a.set_volume(1.7);
         a.mute();
-        assert_eq!(a.level(), (1.0, false));
+        assert_eq!(a.level(), (MAX_VOLUME, false));
         a.set_volume(f32::NAN);
-        assert_eq!(a.level().0, 1.0);
+        assert_eq!(a.level().0, MAX_VOLUME);
+    }
+
+    #[test]
+    fn soft_limiter_is_exact_up_to_unity_and_caps_boost() {
+        assert_eq!(apply_gain(0.95, 1.0), 0.95);
+        assert_eq!(apply_gain(-0.98, 0.8), -0.98 * 0.8);
+        assert_eq!(soft_limit(0.5), 0.5);
+        assert_eq!(soft_limit(-0.85), -0.85);
+        let pos = apply_gain(1.0, 1.5);
+        let neg = apply_gain(-1.0, 1.5);
+        assert!(pos > 0.85 && pos < 1.0, "expected soft ceiling, got {pos}");
+        assert!((pos + neg).abs() < 1e-6);
     }
     #[test]
     fn device_clock_counts_samples_and_subtracts_latency() {
@@ -2276,7 +2674,7 @@ fn proof_dump_stops_only_its_own_clock_and_never_rewinds_it() {
 }
 
 fn clock_locked_state(s: &State, simulated: bool) -> f64 {
-    if s.paused {
+    if s.paused || s.stalled {
         s.at_anchor
     } else if simulated {
         let now = s.proof_pause.unwrap_or_else(Instant::now);
@@ -2297,10 +2695,24 @@ fn clock_locked_state(s: &State, simulated: bool) -> f64 {
 impl AudioControl {
     /// Freeze all readers of this simulated clock, including the decoder. No audio
     /// lock is held during GPU readback or disk I/O.
-    pub(crate) fn proof_dump(&self, dump: impl FnOnce()) -> Duration {
+    pub fn proof_dump(&self, dump: impl FnOnce()) -> Duration {
         if !self.simulated {
             dump();
             return Duration::ZERO;
+        }
+        struct ProofPauseGuard<'a> {
+            state: &'a Mutex<State>,
+            start: Instant,
+        }
+        impl Drop for ProofPauseGuard<'_> {
+            fn drop(&mut self) {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let end = Instant::now();
+                // A concurrent seek may have established a new anchor during the dump.
+                let anchor = s.anchor;
+                s.anchor += end.saturating_duration_since(self.start.max(anchor));
+                s.proof_pause = None;
+            }
         }
         let start = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2308,14 +2720,13 @@ impl AudioControl {
             s.proof_pause = Some(now);
             now
         };
+        let guard = ProofPauseGuard {
+            state: &self.state,
+            start,
+        };
         dump();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let end = Instant::now();
-        // A concurrent seek may have established a new anchor during the dump.
-        let anchor = s.anchor;
-        s.anchor += end.saturating_duration_since(start.max(anchor));
-        s.proof_pause = None;
-        end.duration_since(start)
+        drop(guard);
+        start.elapsed()
     }
 
     fn clock_locked(&self, s: &State) -> f64 {
@@ -2343,6 +2754,19 @@ impl AudioControl {
     }
     pub fn speed(&self) -> f64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).speed
+    }
+    pub fn night_mode(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .night_mode
+    }
+    pub fn set_night_mode(&mut self, on: bool) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.night_mode = on;
+        if on && s.night_mix == 0.0 {
+            s.night.reset();
+        }
     }
     /// Changes playback speed (`0.25..=4.0`), re-anchoring the media clock and resampling any
     /// already-queued output blocks off-lock so speed changes are seamless and never stall RT audio.
@@ -2428,12 +2852,7 @@ impl AudioControl {
         }
 
         let ratio = old_speed / new_speed;
-        let resampler_in = (f64::from(rate) * new_speed)
-            .round()
-            .clamp(1000.0, 1_536_000.0) as u32;
-        let resampler_out = (f64::from(rate) * old_speed)
-            .round()
-            .clamp(1000.0, 1_536_000.0) as u32;
+        let wsola_tempo = new_speed / old_speed;
         let mut resampled: Vec<(i64, Vec<f32>)> = Vec::with_capacity(stretches.len());
         for (rel_start_old, chunk_in) in stretches {
             let kept_frames = chunk_in.len() / ch;
@@ -2442,13 +2861,41 @@ impl AudioControl {
             }
             let rel_start_new = (rel_start_old as f64 * ratio).round() as i64;
             let mut chunk_out = Vec::new();
-            if let Ok(mut rs) = Resampler::new(resampler_in, resampler_out, ch)
-                && rs.process(&chunk_in, &mut chunk_out).is_ok()
-                && rs.finish(&mut chunk_out).is_ok()
+            let used_wsola = if (rpv_resample::MIN_TEMPO..=rpv_resample::MAX_TEMPO)
+                .contains(&wsola_tempo)
+                && let Ok(mut w) = Wsola::new(rate, ch, wsola_tempo)
+                && kept_frames >= w.window_frames()
+                && w.process(&chunk_in, &mut chunk_out).is_ok()
+                && w.finish(&mut chunk_out).is_ok()
                 && !chunk_out.is_empty()
             {
-                // Sinc-resampled contiguously with one filter per stretch.
+                true
+            } else if !(rpv_resample::MIN_TEMPO..=rpv_resample::MAX_TEMPO).contains(&wsola_tempo) {
+                let half_tempo = wsola_tempo.sqrt();
+                if let Ok(mut w1) = Wsola::new(rate, ch, half_tempo)
+                    && kept_frames >= w1.window_frames()
+                {
+                    let mut mid = Vec::new();
+                    if w1.process(&chunk_in, &mut mid).is_ok()
+                        && w1.finish(&mut mid).is_ok()
+                        && let Ok(mut w2) = Wsola::new(rate, ch, half_tempo)
+                        && mid.len() / ch >= w2.window_frames()
+                        && w2.process(&mid, &mut chunk_out).is_ok()
+                        && w2.finish(&mut chunk_out).is_ok()
+                        && !chunk_out.is_empty()
+                    {
+                        true
+                    } else {
+                        chunk_out.clear();
+                        false
+                    }
+                } else {
+                    false
+                }
             } else {
+                false
+            };
+            if !used_wsola {
                 let out_frames = ((kept_frames as f64) * ratio).round().max(1.0) as usize;
                 chunk_out.reserve(out_frames * ch);
                 for i in 0..out_frames {
@@ -2489,6 +2936,37 @@ impl AudioControl {
         }
         self.wake.notify_all();
     }
+    pub fn simulated(&self) -> bool {
+        self.simulated
+    }
+    pub fn had_audio(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .had_audio
+    }
+    pub fn stalled(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stalled
+    }
+    pub fn set_stalled(&mut self, stalled: bool) {
+        let changed = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.stalled == stalled {
+                false
+            } else {
+                let now = Instant::now();
+                advance_unbacked_clock(&mut s, now);
+                let clock = clock_locked_state(&s, self.simulated);
+                s.at_anchor = clock;
+                s.anchor = now;
+                s.stalled = stalled;
+                true
+            }
+        };
+        if changed {
+            self.wake.notify_all();
+        }
+    }
     pub fn queued_duration(&self) -> f64 {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let denom = f64::from(s.rate.max(1)) * f64::from(s.channels.max(1));
@@ -2511,6 +2989,8 @@ impl AudioControl {
             s.at_anchor = clock;
             s.anchor = Instant::now();
             s.paused = true;
+            s.stalled = false;
+            s.had_audio = false;
             s.ramp = 0;
         }
         self.wake.notify_all();
@@ -2526,6 +3006,9 @@ impl AudioControl {
             s.at_anchor = clock;
             s.anchor = Instant::now();
             s.paused = paused;
+            if paused {
+                s.stalled = false;
+            }
         }
         self.wake.notify_all();
     }
@@ -2551,14 +3034,12 @@ impl AudioControl {
             s.at_anchor = clock - shift;
             s.anchor = Instant::now();
             s.paused = false;
-            // The sound comes back from silence, so it rises again.
-            s.ramp = 0;
         }
         self.wake.notify_all();
     }
     pub fn volume(&mut self, delta: f32) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.volume = (s.volume + delta).clamp(0.0, 1.0);
+        s.volume = (s.volume + delta).clamp(0.0, MAX_VOLUME);
     }
     pub fn mute(&mut self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2567,7 +3048,7 @@ impl AudioControl {
     pub fn set_volume(&mut self, level: f32) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if level.is_finite() {
-            s.volume = level.clamp(0.0, 1.0);
+            s.volume = level.clamp(0.0, MAX_VOLUME);
         }
     }
     pub fn level(&self) -> (f32, bool) {
@@ -2583,11 +3064,270 @@ impl AudioControl {
         s.queued_end = None;
         s.samples.clear();
         s.eof = false;
+        s.stalled = false;
+        s.had_audio = false;
         s.start = time;
         s.played = 0;
         s.at_anchor = time;
         s.anchor = Instant::now();
         s.initialized = true;
         s.ramp = 0;
+    }
+}
+
+#[cfg(test)]
+mod gain_slew_tests {
+    use super::*;
+
+    #[test]
+    fn mute_and_volume_changes_slew_smoothly_without_step_click() {
+        let mut audio = Audio::new(true);
+        let rate = 48_000u32;
+        let ch = 2usize;
+        let steps = ramp_frames(rate) as usize;
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.rate = rate;
+            s.channels = ch as u16;
+            s.initialized = true;
+            s.ramp = steps as u32;
+            s.gain = 1.0;
+            s.volume = 1.0;
+            s.muted = false;
+            push(&mut s, 0, &vec![1.0; (steps + 16) * ch], ch);
+            s.muted = true;
+        }
+        let mut out = vec![0.0f32; (steps + 16) * ch];
+        {
+            let mut s = audio.state.lock().unwrap();
+            fill(&mut out, &mut s, rate, ch as u16, 0.0);
+            assert_eq!(s.gain, 0.0);
+        }
+        let first_l = out[0];
+        assert!(
+            first_l > 0.9 && first_l < 1.0,
+            "expected gradual slew, got {first_l}"
+        );
+        let max_step = out
+            .chunks_exact(ch)
+            .map(|f| f[0])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[0] - w[1]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step <= (1.0 / steps as f32) + 1e-4,
+            "max step {max_step}"
+        );
+        assert_eq!(out[(steps + 10) * ch], 0.0);
+
+        // Rapid resume keeps partial ramp instead of dropping abruptly to 0.
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.paused = true;
+            s.ramp = (steps / 2) as u32;
+        }
+        audio.resume_after(0.0);
+        let s = audio.state.lock().unwrap();
+        assert_eq!(s.ramp, (steps / 2) as u32);
+    }
+
+    fn zero_cross_freq(samples: &[f32], ch: usize, rate: u32) -> f64 {
+        let frames = samples.len() / ch;
+        let skip = frames / 8;
+        let end = frames - skip;
+        let mut crossings = 0usize;
+        let mut prev = samples[skip * ch];
+        for f in (skip + 1)..end {
+            let cur = samples[f * ch];
+            if prev <= 0.0 && cur > 0.0 {
+                crossings += 1;
+            }
+            prev = cur;
+        }
+        crossings as f64 / ((end - skip) as f64 / f64::from(rate))
+    }
+
+    #[test]
+    fn enqueue_speed_preserves_pitch_with_wsola() {
+        let rate = 48_000u32;
+        let ch = 2usize;
+        let frames = rate as usize * 2;
+        let input: Vec<f32> = (0..frames)
+            .flat_map(|n| {
+                let v = (std::f64::consts::TAU * 440.0 * n as f64 / f64::from(rate)).sin() * 0.6;
+                [v as f32, v as f32]
+            })
+            .collect();
+        for speed in [1.5, 0.75] {
+            let mut audio = Audio::new(true);
+            audio.enable_test_buffer();
+            audio.set_speed(speed);
+            for (idx, chunk) in input.chunks(1024 * ch).enumerate() {
+                let pts = (idx * 1024) as f64 / f64::from(rate);
+                audio.enqueue(
+                    &AudioFrame {
+                        pts: 0,
+                        sample_rate: rate,
+                        channels: ch as u16,
+                        samples: chunk.to_vec(),
+                    },
+                    pts,
+                );
+            }
+            audio.finish();
+            let queued = audio.control().test_queued_samples();
+            let expected = (frames as f64 / speed).round() as usize;
+            assert!(
+                (queued.len() / ch).abs_diff(expected) <= 1024,
+                "speed {speed}: got {} frames, expected {expected}",
+                queued.len() / ch
+            );
+            let freq = zero_cross_freq(&queued, ch, rate);
+            assert!(
+                (freq - 440.0).abs() <= 6.0,
+                "speed {speed}: pitch shifted to {freq:.2} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn night_mode_is_bit_exact_off_compresses_range_and_keeps_noise_quiet() {
+        let rate = 48_000u32;
+        let ch = 2usize;
+        let frames = rate as usize;
+        let steps = ramp_frames(rate) as usize;
+        let sine = |rms_db: f32| -> Vec<f32> {
+            let amp = 10.0_f32.powf(rms_db / 20.0) * std::f32::consts::SQRT_2;
+            (0..frames)
+                .flat_map(|n| {
+                    let v = (std::f32::consts::TAU * 440.0 * n as f32 / rate as f32).sin() * amp;
+                    [v, v]
+                })
+                .collect()
+        };
+        let rms_db = |samples: &[f32]| -> f32 {
+            let skip = samples.len() / 2;
+            let tail = &samples[skip..];
+            let sum: f64 = tail.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            10.0 * (sum / tail.len() as f64).max(1e-12).log10() as f32
+        };
+
+        // Bit-exact passthrough when off.
+        let src = sine(-12.0);
+        let mut off = Audio::new(true);
+        off.enable_test_buffer();
+        {
+            let mut s = off.state.lock().unwrap();
+            s.initialized = true;
+            s.ramp = steps as u32;
+            push(&mut s, 0, &src, ch);
+        }
+        let mut out_off = vec![0.0f32; src.len()];
+        off.test_fill(&mut out_off);
+        assert_eq!(
+            out_off.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            src.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+
+        let run_night = |db: f32| -> (f32, f32) {
+            let input = sine(db);
+            let mut a = Audio::new(true);
+            a.enable_test_buffer();
+            a.set_night_mode(true);
+            {
+                let mut s = a.state.lock().unwrap();
+                s.initialized = true;
+                s.ramp = steps as u32;
+                push(&mut s, 0, &input, ch);
+            }
+            let mut out = vec![0.0f32; input.len()];
+            a.test_fill(&mut out);
+            let peak = out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            (rms_db(&out), peak)
+        };
+        let (loud_db, loud_peak) = run_night(-3.0);
+        let (quiet_db, _) = run_night(-34.0);
+        let (floor_db, _) = run_night(-70.0);
+        assert!(loud_peak <= 1.0, "night peak clipped: {loud_peak}");
+        assert!(
+            loud_db - quiet_db <= 16.0,
+            "expected <= 16 dB gap, got {loud_db:.2} - {quiet_db:.2} = {:.2}",
+            loud_db - quiet_db
+        );
+        assert!(
+            floor_db <= -68.0,
+            "noise floor lifted unexpectedly to {floor_db:.2} dBFS"
+        );
+
+        // Live toggle slews cleanly without a step discontinuity.
+        let dc = vec![0.5f32; steps * 4 * ch];
+        let mut live = Audio::new(true);
+        live.enable_test_buffer();
+        {
+            let mut s = live.state.lock().unwrap();
+            s.initialized = true;
+            s.ramp = steps as u32;
+            push(&mut s, 0, &dc, ch);
+        }
+        let mut out_live = vec![0.0f32; dc.len()];
+        live.test_fill(&mut out_live[..steps * ch]);
+        live.set_night_mode(true);
+        live.test_fill(&mut out_live[steps * ch..steps * 3 * ch]);
+        live.set_night_mode(false);
+        live.test_fill(&mut out_live[steps * 3 * ch..]);
+        let max_step = out_live
+            .chunks_exact(ch)
+            .map(|f| f[0])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[0] - w[1]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step < 0.02, "live toggle clicked: max_step={max_step}");
+    }
+
+    #[test]
+    fn stalled_fades_out_and_freezes_clock_without_affecting_paused() {
+        let mut audio = Audio::new(true);
+        audio.enable_test_buffer();
+        let ch = 2usize;
+        let rate = 48_000u32;
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: rate,
+                channels: ch as u16,
+                samples: vec![0.5f32; 4800 * ch],
+            },
+            1.0,
+        );
+        let mut ctrl = audio.control();
+        assert!(ctrl.had_audio());
+        let mut buf = vec![0.0f32; 960 * ch];
+        ctrl.test_fill(&mut buf);
+        let played_before = audio.state.lock().unwrap().played;
+        let clock_before = ctrl.clock();
+
+        ctrl.set_stalled(true);
+        assert!(ctrl.stalled());
+        assert!(!ctrl.paused());
+        let stalled_clock = ctrl.clock();
+        assert!(stalled_clock >= clock_before);
+
+        // Fade-out ramps to zero without advancing `played` or consuming queued audio.
+        let mut stall_buf = vec![1.0f32; 960 * ch];
+        ctrl.test_fill(&mut stall_buf);
+        assert_eq!(*stall_buf.last().unwrap(), 0.0);
+        assert_eq!(audio.state.lock().unwrap().played, played_before);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!((ctrl.clock() - stalled_clock).abs() < 1e-6);
+
+        // Resuming from stall plays cleanly from the exact queued sample.
+        ctrl.set_stalled(false);
+        assert!(!ctrl.stalled());
+        let mut resume_buf = vec![0.0f32; 960 * ch];
+        ctrl.test_fill(&mut resume_buf);
+        assert!(resume_buf[0] > 0.0);
+        assert!(audio.state.lock().unwrap().played > played_before);
     }
 }

@@ -63,11 +63,11 @@ impl Model {
         budget: u64,
         forms: &Forms,
     ) -> Result<Layout> {
-        self.plan_with_input_pinned([width, height], budget, forms, false, false)
+        self.plan_with_input_pinned([width, height], budget, forms, false, false, 1)
     }
 
     /// [`Model::plan_with`], optionally pinning buffer `0` (`keep_input`: input `0` is never recycled)
-    /// and padding packed `v == 0` stride to `8 u32` (`32` bytes) for `LDG.E.128`.
+    /// and padding packed `v == 0` stride to `8 u32` (`32` bytes for INT8, `64` bytes for FP16).
     pub(crate) fn plan_with_input_pinned(
         &self,
         [width, height]: [u32; 2],
@@ -75,6 +75,7 @@ impl Model {
         forms: &Forms,
         keep_input: bool,
         pad_input_32: bool,
+        packed_elem_bytes: u64,
     ) -> Result<Layout> {
         if width == 0 || height == 0 {
             return Err(inv("empty input"));
@@ -237,7 +238,7 @@ impl Model {
                 objects.push(Object {
                     value: v,
                     packed: true,
-                    bytes: u64::from(h) * u64::from(w) * u64::from(cq) * 4,
+                    bytes: u64::from(h) * u64::from(w) * u64::from(cq) * 4 * packed_elem_bytes,
                     birth,
                     death: if packed_read[v] {
                         readers_packed[v].max(birth)

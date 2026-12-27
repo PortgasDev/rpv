@@ -41,12 +41,13 @@ pub enum Lang {
     Ja,
 }
 
-/// Internal wrapper exit codes (100..=104), kept separate from Inno Setup's own codes (1..=8).
+/// Internal wrapper exit codes (100..=105), kept separate from Inno Setup's own codes (1..=8).
 pub const EXIT_EMPTY_PAYLOAD: u32 = 100;
 pub const EXIT_TEMP_DIR: u32 = 101;
 pub const EXIT_EXTRACT: u32 = 102;
 pub const EXIT_LAUNCH: u32 = 103;
 pub const EXIT_INTERRUPTED: u32 = 104;
+pub const EXIT_WAIT_TIMEOUT: u32 = 105;
 
 struct Words {
     name: &'static str,
@@ -60,6 +61,7 @@ struct Words {
     err_extract: &'static str,
     err_launch: &'static str,
     err_interrupted: &'static str,
+    err_wait_timeout: &'static str,
     install: &'static str,
     open: &'static str,
     retry: &'static str,
@@ -78,6 +80,7 @@ static PT: Words = Words {
     err_extract: "Não deu para extrair. Verifique o espaço em disco.",
     err_launch: "Não deu para iniciar o instalador. Veja rpv-setup.log.",
     err_interrupted: "A instalação foi interrompida. Tente de novo.",
+    err_wait_timeout: "O rpv demorou a fechar. Feche e tente de novo.",
     install: "Instalar",
     open: "Abrir o rpv",
     retry: "Tentar de novo",
@@ -95,6 +98,7 @@ static EN: Words = Words {
     err_extract: "Could not unpack files. Check free disk space.",
     err_launch: "Could not start the installer. See rpv-setup.log.",
     err_interrupted: "Installation was interrupted. Try again.",
+    err_wait_timeout: "rpv took too long to close. Close it and retry.",
     install: "Install",
     open: "Open rpv",
     retry: "Try again",
@@ -112,6 +116,7 @@ static ZH: Words = Words {
     err_extract: "无法解压文件，请检查磁盘空间。",
     err_launch: "无法启动安装程序，请查看 rpv-setup.log。",
     err_interrupted: "安装已中断，请重试。",
+    err_wait_timeout: "rpv 关闭超时，请先关闭后重试。",
     install: "安装",
     open: "打开 rpv",
     retry: "重试",
@@ -132,6 +137,7 @@ static JA: Words = Words {
     err_extract: "ファイルを展開できませんでした。空き容量を確認してください。",
     err_launch: "インストーラーを起動できませんでした。rpv-setup.log を確認してください。",
     err_interrupted: "インストールが中断されました。もう一度お試しください。",
+    err_wait_timeout: "rpv の終了がタイムアウトしました。閉じて再試行してください。",
     install: "インストール",
     open: "rpv を開く",
     retry: "もう一度",
@@ -308,7 +314,7 @@ impl Scene {
         }
     }
 
-    /// Localized error subtitle for `exit` (distinguishing internal wrapper codes 100..=104
+    /// Localized error subtitle for `exit` (distinguishing internal wrapper codes 100..=105
     /// from Inno Setup's own exit codes 1..=8).
     pub fn error_subtitle(lang: Lang, exit: Option<u32>) -> &'static str {
         let w = lang.words();
@@ -318,6 +324,7 @@ impl Scene {
             Some(EXIT_EXTRACT) => w.err_extract,
             Some(EXIT_LAUNCH) => w.err_launch,
             Some(EXIT_INTERRUPTED) => w.err_interrupted,
+            Some(EXIT_WAIT_TIMEOUT) => w.err_wait_timeout,
             _ => w.error[1],
         }
     }
@@ -572,7 +579,16 @@ impl Scene {
         );
 
         // Close.
-        d.rrect(674.0, 16.0, 30.0, 30.0, 7.0, WHITE, 0.14);
+        let close_hover = live && self.hover == Some(Hit::Close);
+        d.rrect(
+            674.0,
+            16.0,
+            30.0,
+            30.0,
+            7.0,
+            WHITE,
+            if close_hover { 0.24 } else { 0.14 },
+        );
         let x = vec![
             Seg {
                 a: [685.0, 27.0],
@@ -587,7 +603,11 @@ impl Scene {
                 butt: true,
             },
         ];
-        d.op(Shape::Strokes(x), WHITE, 0.84);
+        d.op(
+            Shape::Strokes(x),
+            WHITE,
+            if close_hover { 1.0 } else { 0.84 },
+        );
         if live {
             d.hits.push(([674.0, 16.0, 30.0, 30.0], Hit::Close));
         }
@@ -1145,6 +1165,7 @@ mod tests {
             EXIT_EXTRACT,
             EXIT_LAUNCH,
             EXIT_INTERRUPTED,
+            EXIT_WAIT_TIMEOUT,
         ];
         for lang in Lang::ALL {
             let fallback = Scene::error_subtitle(lang, Some(2));

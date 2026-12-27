@@ -30,5 +30,11 @@ qat.register()   # network types compact_qat and spanf3_qat: training with the i
 import ycc_loss  # noqa: E402
 
 ycc_loss.register()   # loss type yccperceptualanimeloss: the anime perceptual loss on RGB
+import flat_weighted_loss  # noqa: E402
+
+flat_weighted_loss.register()   # loss type flatweightedcharbonnierloss (versioned in lab/nn)
+import recipe  # noqa: E402
+
+recipe.register()   # ycc_dunet, ycchighfreqloss, ycctemporalloss, r3gan, temporalpairedimagedataset
 sys.argv = [str(TRAINER / "train.py"), *sys.argv[1:]]
 runpy.run_path(str(TRAINER / "train.py"), run_name="__main__")

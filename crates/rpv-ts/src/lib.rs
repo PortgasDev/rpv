@@ -47,6 +47,14 @@ impl Reader {
         self.0.len
     }
 
+    fn is_file(&self) -> bool {
+        self.0.is_file()
+    }
+
+    fn refresh_len(&mut self) -> Result<bool> {
+        self.0.refresh_len()
+    }
+
     fn read(&mut self, at: u64, len: usize) -> Result<&[u8]> {
         let end = at
             .checked_add(len as u64)
@@ -630,6 +638,7 @@ pub struct TsDemuxer {
     /// Earliest first timestamp of the audio and video tracks, in 90 kHz ticks.
     start_pts: Option<i64>,
     eof: bool,
+    ever_grew: bool,
 }
 
 impl TsDemuxer {
@@ -672,6 +681,7 @@ impl TsDemuxer {
             first_pts: HashMap::new(),
             start_pts: None,
             eof: false,
+            ever_grew: false,
         };
         this.scan()?;
         this.probe_pass()?;
@@ -1218,6 +1228,16 @@ impl TsDemuxer {
                 return Ok(None);
             }
             if self.pos + self.packet_size as u64 > self.reader.len() {
+                if self.reader.is_file() && self.reader.refresh_len()? {
+                    self.ever_grew = true;
+                    if self.pos + self.packet_size as u64 <= self.reader.len() {
+                        continue;
+                    }
+                }
+                if self.ever_grew {
+                    // Hold PES/AU state intact while a growing recording is still arriving.
+                    return Ok(None);
+                }
                 self.finish();
                 continue;
             }
@@ -1631,6 +1651,20 @@ impl Demuxer for TsDemuxer {
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         self.read_packet_impl()
+    }
+
+    fn refresh_growing(&mut self) -> Result<bool> {
+        if !self.reader.refresh_len()? {
+            return Ok(false);
+        }
+        self.ever_grew = true;
+        self.eof = false;
+        Ok(true)
+    }
+
+    fn finalize_eof(&mut self) -> Result<()> {
+        self.finish();
+        Ok(())
     }
 
     fn seek(&mut self, to: Duration, mode: SeekMode) -> Result<()> {

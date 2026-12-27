@@ -1,0 +1,15 @@
+#format: frame checksums
+#version: 2
+#hash: MD5
+#software: Lavf63.1.103
+#tb 0: 1/25
+#media_type 0: video
+#codec_id 0: rawvideo
+#dimensions 0: 352x288
+#sar 0: 0/1
+#stream#, dts,        pts, duration,     size, hash
+0,          0,          0,        1,   152064, 3234a21fae65cedbecb815348cfcd025
+0,          1,          1,        1,   152064, 32726bfa95b76622b9316a06d62ef04d
+0,          2,          2,        1,   152064, 596c98dfaff72a38a0ea2bf346db131b
+0,          3,          3,        1,   152064, 54ac922859f57559eb5c813b621fda0f
+0,          4,          4,        1,   152064, c048a396f71583a4ea6c149170373911

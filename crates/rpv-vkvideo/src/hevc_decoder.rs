@@ -26,11 +26,7 @@ impl HevcDecoder {
                 "Vulkan codec backend not implemented".into(),
             ));
         }
-        if std::env::var("RPV_VKVIDEO_OUTPUT").is_ok_and(|v| v != "coincide") {
-            return Err(Error::Unsupported(
-                "only coincident Vulkan output is implemented".into(),
-            ));
-        }
+        crate::output_mode_override()?;
         let parser = Parser::new(info)?;
         if let Some(p) = parser.initial_params() {
             session::capabilities(ctx, &p)?;
@@ -65,18 +61,23 @@ impl HevcDecoder {
                     let cur_params = updated_params
                         .as_ref()
                         .or_else(|| self.session.as_ref().map(|s| &s.params));
-                    if cur_params.is_some_and(|old| {
+                    let cur_layers = if updated_params.is_some() {
+                        updated_params.as_ref().map(session::pool_layers)
+                    } else {
+                        self.session.as_ref().map(|s| s.pool_layers())
+                    };
+                    let caps = session::capabilities(&self.ctx, p)?;
+                    let recreated = cur_params.is_some_and(|old| {
                         session::extent(old) != session::extent(p)
                             || old.sps.profile.general_profile_idc
                                 != p.sps.profile.general_profile_idc
                             || old.sps.depth != p.sps.depth
-                    }) && live.iter().any(|&v| v)
-                    {
-                        return Err(Error::Invalid(
-                            "HEVC coded format changed with live DPB slots".into(),
-                        ));
+                            || cur_layers.is_some_and(|l| session::pool_layers(p) > l)
+                    });
+                    if recreated {
+                        live.fill(false);
                     }
-                    updated_caps = Some(session::capabilities(&self.ctx, p)?);
+                    updated_caps = Some(caps);
                     updated_params = Some(p.clone());
                 }
                 Event::Decode(p) => {
@@ -123,7 +124,9 @@ impl HevcDecoder {
             match e {
                 Event::Params(p) => {
                     if let Some(s) = &mut self.session {
-                        s.set_params(p)?;
+                        if s.set_params(p)? {
+                            self.live.fill(false);
+                        }
                     } else {
                         self.session = Some(Session::new(&self.ctx, p)?);
                     }
@@ -165,7 +168,7 @@ impl HevcDecoder {
                 Event::Free { slot } => {
                     self.live[slot as usize] = false;
                     if let Some(s) = &mut self.session {
-                        s.slots[slot as usize] = None;
+                        s.clear_slot(slot as usize);
                     }
                 }
             }

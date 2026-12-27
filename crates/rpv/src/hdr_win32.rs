@@ -70,6 +70,13 @@ pub fn monitor_output_id(hmonitor: isize) -> u32 {
     if folded == 0 && raw != 0 { 1 } else { folded }
 }
 
+/// Whether Windows should wait for VRR settling before starting playback.
+/// `DXGI_FEATURE_PRESENT_ALLOW_TEARING` reflects OS/adapter capability, not whether a specific
+/// fixed-rate panel has VRR enabled, so active VRR still comes from `VK_EXT_present_timing`.
+pub fn windows_vrr_expects(allow_tearing: bool, safe_mode: u8, fullscreen: bool) -> bool {
+    allow_tearing && safe_mode == 0 && fullscreen
+}
+
 fn valid_hdr_peak(nits: f32) -> Option<f64> {
     let v = f64::from(nits);
     (v.is_finite() && v > 203.0 && v <= 10_000.0).then_some(v)
@@ -134,12 +141,21 @@ mod win_dxgi {
         data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
     };
 
+    static IID_IDXGIFACTORY5: Guid = Guid {
+        data1: 0x7632_e1f5,
+        data2: 0xee65,
+        data3: 0x4dca,
+        data4: [0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d],
+    };
+
     static IID_IDXGIOUTPUT6: Guid = Guid {
         data1: 0x0683_46e8,
         data2: 0xaaec,
         data3: 0x4b84,
         data4: [0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1],
     };
+
+    const DXGI_FEATURE_PRESENT_ALLOW_TEARING: u32 = 0;
 
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
@@ -175,6 +191,12 @@ mod win_dxgi {
     ) -> i32;
     type GetDesc1Fn =
         unsafe extern "system" fn(this: *mut c_void, p_desc: *mut DxgiOutputDesc1) -> i32;
+    type CheckFeatureSupportFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        feature: u32,
+        p_data: *mut c_void,
+        data_size: u32,
+    ) -> i32;
 
     struct ComPtr(*mut c_void);
 
@@ -273,6 +295,59 @@ mod win_dxgi {
         None
     }
 
+    /// Queries DXGI 1.5 `CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING)`.
+    pub fn query_allow_tearing() -> bool {
+        let module = unsafe {
+            LoadLibraryExA(
+                c"dxgi.dll".as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return false;
+        }
+        let _lib = Lib(module);
+        let sym = unsafe { GetProcAddress(module, c"CreateDXGIFactory1".as_ptr()) };
+        if sym.is_null() {
+            return false;
+        }
+        let create_factory: CreateDxgiFactory1Fn = unsafe { std::mem::transmute(sym) };
+        let mut factory_raw: *mut c_void = null_mut();
+        if unsafe { create_factory(&raw const IID_IDXGIFACTORY1, &raw mut factory_raw) } < 0
+            || factory_raw.is_null()
+        {
+            return false;
+        }
+        let factory = ComPtr(factory_raw);
+        let qi: QueryInterfaceFn = unsafe { std::mem::transmute(factory.vtable_entry(0)) };
+        let mut factory5_raw: *mut c_void = null_mut();
+        if unsafe {
+            qi(
+                factory.0,
+                &raw const IID_IDXGIFACTORY5,
+                &raw mut factory5_raw,
+            )
+        } < 0
+            || factory5_raw.is_null()
+        {
+            return false;
+        }
+        let factory5 = ComPtr(factory5_raw);
+        let check: CheckFeatureSupportFn =
+            unsafe { std::mem::transmute(factory5.vtable_entry(28)) };
+        let mut allow_tearing: i32 = 0;
+        let hr = unsafe {
+            check(
+                factory5.0,
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&raw mut allow_tearing).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        hr >= 0 && allow_tearing != 0
+    }
+
     /// Lightweight per-monitor cache so the 165 Hz frame loop polls DXGI at most once per second
     /// unless the window moves to a different monitor.
     #[derive(Default)]
@@ -281,9 +356,14 @@ mod win_dxgi {
         last_poll: Option<Instant>,
         revision: u64,
         cached: Option<OutputDescription>,
+        allow_tearing: Option<bool>,
     }
 
     impl Observer {
+        pub fn allow_tearing(&mut self) -> bool {
+            *self.allow_tearing.get_or_insert_with(query_allow_tearing)
+        }
+
         pub fn output(&mut self, hmonitor: isize) -> Option<OutputDescription> {
             let now = Instant::now();
             let stale = self.last_monitor != hmonitor
@@ -437,5 +517,14 @@ mod tests {
         assert_eq!(outcome, Outcome::Hdr);
         assert_eq!(backend.0.config.encoding, Encoding::Hdr10Pq);
         assert!((backend.0.config.target.peak_nits - 800.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn windows_vrr_expects_requires_tearing_normal_mode_and_fullscreen() {
+        assert!(windows_vrr_expects(true, 0, true));
+        assert!(!windows_vrr_expects(false, 0, true));
+        assert!(!windows_vrr_expects(true, 1, true));
+        assert!(!windows_vrr_expects(true, 2, true));
+        assert!(!windows_vrr_expects(true, 0, false));
     }
 }

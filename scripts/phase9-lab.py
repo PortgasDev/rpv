@@ -4,6 +4,7 @@
   phase9-lab.py train <A|B|...|R2Sp|R2Sf|R1JB|R2K|R2Kf>  (see MODELS) chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py teacher [--verify]              lab/nn/teacher.py (the redraw target) in the same chunks, same checks
+  phase9-lab.py teacher-v3 [--weights W] [--root R]  lab/nn/prep_anime_v3.py --stage teacher in the same chunks
   phase9-lab.py status
 
 The trainer touches the GPU only while both real displays are dark, Pedro's player is not running, no timing
@@ -45,7 +46,11 @@ MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and 
           'R2Sf',                                                  # R2S for 150k iterations with the rate falling twice: the full run of the pixel stage
           'R1JB',                                                    # R1L on target B (AnimeJaNai HD 2x, then the 2x2 mean) plus real 1080-line pairs: the 1080p pilot's pixel stage
           'R2K',                                                   # the larger 2x network (compact 64x16) for sources up to 576 lines, from scratch on R2S's recipe
-          'R2Kf')                                                  # R2K for 150k iterations with the rate falling twice (its 20k checkpoint is the pilot's point)
+          'R2Kf',                                                  # R2K for 150k iterations with the rate falling twice (its 20k checkpoint is the pilot's point)
+          'F1P', 'F1G',                                            # film 1x (compact 24x6): pixel+HF+temporal, then R3GAN+ycc_dunet judge stage
+          'R2S2p', 'R2S2g',                                        # 480p anime 2x (compact 32x8): fixed bf16/grad_clip/HF/temporal recipe + hinge/ycc_dunet
+          'R2K2p', 'R2K2g',                                        # 480p anime SD (compact 64x16): same fixed recipe for Restore2xAnimeSd
+          'R2V3p', 'R2V3g')                                        # 100% FOSS 2x anime v3 (compact 32x8): BSD-3 teacher + R3GAN/ycc_unet_sn/LDL
 
 
 def main_checkout():
@@ -213,6 +218,38 @@ class RealEnv:
     def start_teacher(self, arguments, lock, log):
         return Trainer([str(LAB / 'teacher.py'), *arguments], lock, log, LAB)
 
+    def start_teacher_v3(self, arguments, lock, log):
+        return Trainer([str(LAB / 'prep_anime_v3.py'), '--stage', 'teacher', *arguments], lock, log, LAB)
+
+
+def resolve_pretrain_path(text, lab_dir=None, main_dir=None):
+    """Rewrite a relative pretrain_network_g path to the main checkout when a worktree lacks it."""
+    lab_dir = LAB if lab_dir is None else Path(lab_dir)
+    main_dir = MAIN if main_dir is None else Path(main_dir)
+
+    def _replace(match):
+        prefix, raw_val, suffix = match.groups()
+        stripped = raw_val.strip()
+        if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
+            rel = stripped[1:-1]
+        else:
+            rel = stripped
+        if not rel or rel in ('~', 'null', 'None') or Path(rel).is_absolute():
+            return match.group(0)
+        if (lab_dir / 'trainer' / rel).exists():
+            return match.group(0)
+        main_candidate = main_dir / 'lab/nn/trainer' / rel
+        if main_candidate.exists():
+            return f'{prefix}{main_candidate.resolve()}{suffix}'
+        return match.group(0)
+
+    return re.sub(
+        r'^([ \t]*pretrain_network_g:[ \t]*)(\S+)([ \t]*(?:#.*)?)$',
+        _replace,
+        text,
+        flags=re.M,
+    )
+
 
 def chunk_config(config):
     """The pinned trainer reseeds the epoch identically on every resume; a seed tied to the resume point
@@ -221,6 +258,8 @@ def chunk_config(config):
     experiment = RUNS / re.search(r'^name:\s*(\S+)', text, re.M).group(1)
     resume = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
     seeded = re.sub(r'^manual_seed:.*$', f'manual_seed: {1024 + resume}', text, flags=re.M)
+    seeded = resolve_pretrain_path(seeded)
+    RUNS.mkdir(parents=True, exist_ok=True)
     path = RUNS / f'{experiment.name}.chunk.yml'
     path.write_text(seeded)
     return path
@@ -499,6 +538,27 @@ def teacher(verify=False, env=None, chunk_seconds=CHUNK_SECONDS):
     return keep_running('teacher', step)
 
 
+def teacher_v3(weights=None, root=None, env=None, chunk_seconds=CHUNK_SECONDS):
+    """lab/nn/prep_anime_v3.py --stage teacher in guarded chunks; done only when it exits 0 by itself."""
+    env = env or RealEnv()
+    weights_path = weights or '/media/SSD/IA/rpv-nn/teacher/realesr-animevideov3.pth'
+    arguments = ['--weights', str(weights_path)]
+    if root is not None:
+        arguments += ['--root', str(root)]
+    label = 'teacher-v3'
+    OUT.mkdir(parents=True, exist_ok=True)
+    log = OUT / 'teacher-v3.log'
+
+    def step():
+        state, code = guarded(env, lambda lock: env.start_teacher_v3(arguments, lock, log), chunk_seconds)
+        if state != 'exit':
+            return state, f'{label}: {code}'
+        if code != 0:
+            raise TrainerFailed(f'{label} exited with {code}')
+        return 'done', f'{label}: exit 0'
+    return keep_running('teacher-v3', step)
+
+
 def performance(log_text):
     """it/s values the trainer printed; the first window includes start-up and is dropped."""
     values = [float(v) for v in re.findall(r'performance:\s*([0-9.]+)\s*it/s', log_text)]
@@ -515,11 +575,11 @@ def flops():
 def project(model, rate, iterations_flops):
     """Hours for 100k iterations. Only `model` is measured; the others scale by the forward-FLOPs ratio. A QAT model
     (Dq, Eq) has the FLOPs of its plain network and is estimated only when it is the one measured."""
-    if model.startswith('R'):   # the R models reuse pilot networks on another target: no FLOPs entry, measured only
+    if model.startswith('R') or model in ('F1P', 'F1G'):   # non-pilot models: no FLOPs entry, measured only
         return {model: round(100000 / rate / 3600, 2)}, {model: 'measured'}
     hours, basis = {}, {}
     for other in MODELS:
-        if (other != model and other.endswith('q')) or other[0] not in iterations_flops:
+        if (other != model and other.endswith('q')) or other in ('F1P', 'F1G') or other[0] not in iterations_flops:
             continue
         factor = iterations_flops[model[0]] / iterations_flops[other[0]]
         hours[other] = round(100000 / (rate * factor) / 3600, 2)
@@ -576,6 +636,8 @@ def status(env=None):
         print(f'{model}: {good}/{total}', last.read_text() if last.exists() else '')
     if (OUT / 'teacher-last.json').exists():
         print('teacher:', (OUT / 'teacher-last.json').read_text())
+    if (OUT / 'teacher-v3-last.json').exists():
+        print('teacher-v3:', (OUT / 'teacher-v3-last.json').read_text())
     try:
         reason = unavailable(env) or 'GPU free for the lab'
     except GpuFault as fault:
@@ -584,19 +646,39 @@ def status(env=None):
     return 0
 
 
+def parse_teacher_v3_args(args):
+    weights, root = None, None
+    i = 0
+    while i < len(args):
+        if args[i] == '--weights' and i + 1 < len(args):
+            weights = args[i + 1]
+            i += 2
+        elif args[i] == '--root' and i + 1 < len(args):
+            root = args[i + 1]
+            i += 2
+        else:
+            raise SystemExit(__doc__)
+    return weights, root
+
+
 def main(argv):
-    if not argv or argv[0] not in ('train', 'measure', 'status', 'teacher'):
+    if not argv or argv[0] not in ('train', 'measure', 'status', 'teacher', 'teacher-v3'):
         raise SystemExit(__doc__)
     if argv[0] == 'status':
         return status()
     if argv[0] == 'teacher' and argv[1:] not in ([], ['--verify']):
         raise SystemExit(__doc__)
-    if argv[0] != 'teacher' and (len(argv) < 2 or argv[1] not in MODELS):
+    weights, root = (None, None)
+    if argv[0] == 'teacher-v3':
+        weights, root = parse_teacher_v3_args(argv[1:])
+    elif argv[0] != 'teacher' and (len(argv) < 2 or argv[1] not in MODELS):
         raise SystemExit('model must be one of ' + ' '.join(MODELS))
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda number, _frame: CANCELLED.append(number))
     if argv[0] == 'teacher':
         return teacher(verify=argv[1:] == ['--verify'])
+    if argv[0] == 'teacher-v3':
+        return teacher_v3(weights=weights, root=root)
     if argv[0] == 'train':
         return train(argv[1])
     iterations = int(argv[argv.index('--iterations') + 1]) if '--iterations' in argv else 500

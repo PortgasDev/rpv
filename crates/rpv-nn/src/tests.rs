@@ -220,6 +220,12 @@ fn tensor_rules() {
     reject("dtype or length", |h| {
         h["tensors"][1]["dtype"] = json!("f16")
     });
+    reject("dtype or length", |h| {
+        h["tensors"][1]["dtype"] = json!("bf16")
+    });
+    reject("dtype or length", |h| {
+        h["tensors"][1]["dtype"] = json!("i8")
+    });
     reject("dtype or length", |h| h["tensors"][1]["len"] = json!(20));
     reject("dtype or length", |h| h["tensors"][1]["shape"] = json!([5]));
     reject("multiple of", |h| h["tensors"][1]["offset"] = json!(1537));
@@ -227,6 +233,102 @@ fn tensor_rules() {
     reject("overlaps", |h| h["tensors"][1]["offset"] = json!(1280));
     reject("truncated", |h| h["tensors"][3]["offset"] = json!(4096));
     reject("duplicate", |h| h["tensors"][1]["name"] = json!("w"));
+}
+
+#[test]
+fn f16_tensors_and_copy_conv_parse_cleanly() {
+    let pack_mixed = |w_f16: &[u16], b_f32: &[f32], extra_copy: bool| -> Vec<u8> {
+        let mut raw_tensors: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = vec![
+            (
+                "w",
+                "f16",
+                vec![1, 1, 1, 1],
+                w_f16.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ),
+            (
+                "b",
+                "f32",
+                vec![1],
+                b_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ),
+        ];
+        let mut ops = vec![json!({
+            "op": "Conv2d", "in": ["input"], "out": "c0", "cin": 1, "cout": 1,
+            "k": 1, "stride": 1, "pad": 0, "dilation": 1, "groups": 1,
+            "weight": "w", "bias": "b"
+        })];
+        let out_name = if extra_copy {
+            raw_tensors.push((
+                "wc",
+                "f16",
+                vec![1, 1, 1, 1],
+                [0x3c00u16].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ));
+            ops.insert(
+                0,
+                json!({"op": "Conv2d", "in": ["input"], "out": "copy0", "cin": 1, "cout": 1,
+                       "k": 1, "stride": 1, "pad": 0, "dilation": 1, "groups": 1,
+                       "weight": "wc", "bias": null}),
+            );
+            ops[1]["in"] = json!(["copy0"]);
+            "c0"
+        } else {
+            "c0"
+        };
+        let mut off = 1024usize;
+        let mut entries = Vec::new();
+        for (name, dtype, shape, data) in &raw_tensors {
+            entries.push(json!({"name": name, "dtype": dtype, "shape": shape, "offset": off, "len": data.len()}));
+            off = (off + data.len()).div_ceil(256) * 256;
+        }
+        let mut h = json!({
+            "ops": ops,
+            "tensors": entries,
+            "inputs": ["input"],
+            "outputs": [out_name],
+            "train_manifest_sha256": "0".repeat(64),
+            "scale": 1,
+            "domain": "ycbcr444-coded",
+            "input_channels": 1,
+        });
+        if extra_copy {
+            h["int8"] = json!({});
+        }
+        let mut text = h.to_string().into_bytes();
+        assert!(text.len() <= 1024 - 12);
+        text.resize(1024 - 12, b' ');
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RPVNN\0\x01\0");
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(&text);
+        for (e, (_, _, _, data)) in entries.iter().zip(&raw_tensors) {
+            out.resize(e["offset"].as_u64().unwrap() as usize, 0);
+            out.extend_from_slice(data);
+        }
+        out
+    };
+
+    let bytes = pack_mixed(&[0x3c00, 0x0001][..1], &[0.25], false);
+    let m = parse(&bytes).expect("mixed f16+f32 model should parse");
+    assert_eq!(m.consts[0].data, vec![1.0f32]);
+    assert_eq!(m.consts[1].data, vec![0.25f32]);
+
+    // f16 1x1 copy conv (weight = 1.0, no bias) must be recognized as ConvRole::Copy under int8.
+    let copy_bytes = pack_mixed(&[0x3e00], &[0.5], true);
+    let mc = parse(&copy_bytes).expect("f16 copy conv under int8 should parse");
+    assert_eq!(mc.consts[0].data, vec![1.5f32]);
+    assert_eq!(mc.consts[2].data, vec![1.0f32]);
+
+    // Mismatched byte length for f16 must be rejected.
+    let h_end = 12 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let mut h: Value = serde_json::from_slice(&bytes[12..h_end]).unwrap();
+    h["tensors"][0]["len"] = json!(4);
+    let mut text = h.to_string().into_bytes();
+    text.resize(h_end - 12, b' ');
+    let mut bad = bytes.clone();
+    bad[12..h_end].copy_from_slice(&text);
+    let err = format!("{:?}", parse(&bad).err().expect("must fail"));
+    assert!(err.contains("dtype or length"), "unexpected error: {err}");
 }
 
 fn op(kind: &str, ins: &[&str], out: &str) -> Value {
@@ -1743,7 +1845,8 @@ fn rife_bundle_parts_run_in_the_fast_path_on_the_crop_cases() {
         files.push((format!("block{}", b["index"]), b));
     }
     for (name, entry) in files {
-        let bytes = std::fs::read(bdir.join(format!("{name}.rpvnn"))).unwrap();
+        let filename = entry["file"].as_str().unwrap();
+        let bytes = std::fs::read(bdir.join(filename)).unwrap();
         assert_eq!(
             hex(sha256(&bytes)),
             entry["sha256"].as_str().unwrap(),
@@ -2271,13 +2374,18 @@ fn rife_passes_compile_and_validate() {
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         if let Some(rest) = name.strip_prefix("input") {
+            let fp16 = rest.ends_with("_fp16");
+            let rest = rest.trim_end_matches("_fp16");
             let p32 = rest.ends_with("_p32");
             let idx: usize = rest
                 .trim_end_matches("_p32")
                 .trim_end_matches("_tmu")
                 .parse()
                 .unwrap_or_else(|_| panic!("bad input pass {name}"));
-            if idx == 0 {
+            if fp16 {
+                let want = if idx == 0 { 2 } else { 4 };
+                assert_eq!(source.matches("dst[o").count(), want, "{name}");
+            } else if idx == 0 {
                 assert_eq!(source.matches("dst[").count(), 1, "{name}");
             } else if p32 {
                 assert_eq!(source.matches("dst[o").count(), 2, "{name}");
@@ -2313,7 +2421,10 @@ fn rife_passes_compile_and_validate() {
             "{name}: header"
         );
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let target_env = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
+        let target_env = if source.contains("pack4xI8")
+            || source.contains("dot4I8Packed")
+            || source.contains("pack2x16float")
+        {
             "vulkan1.3"
         } else {
             "vulkan1.1"
@@ -2625,7 +2736,7 @@ fn parse_header_only_matches_full_parse_and_rejects_corrupted_weights() {
 #[test]
 fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
     let passes = super::rife_wgsl::passes();
-    assert_eq!(passes.len(), 36);
+    assert_eq!(passes.len(), 50);
     for (name, src) in &passes {
         let m = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name} wgsl parse: {}", e.emit_to_string(src)));
@@ -2637,6 +2748,10 @@ fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
         .unwrap_or_else(|e| panic!("{name} wgsl validate: {e:?}"));
     }
     let fc = super::rife_wgsl::final_canvas_wgsl(true);
+    assert!(
+        fc.contains("apply_cam_snap"),
+        "final_canvas_wgsl must include Option B apply_cam_snap"
+    );
     let barrier_pos = fc
         .find("workgroupBarrier()")
         .expect("barrier in final_canvas");

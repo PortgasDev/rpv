@@ -126,6 +126,10 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         false
     }
+    /// Whether `VK_KHR_cooperative_matrix` `16x16x16` `FLOAT16 x FLOAT16 -> FLOAT32` is enabled.
+    fn coop_matrix_fp16(&self) -> bool {
+        false
+    }
     /// Estimated available device-local VRAM in bytes, or None if unavailable.
     fn available_vram_bytes(&self) -> Option<u64> {
         None
@@ -459,12 +463,22 @@ impl PreparedShaders {
         &self.settings
     }
     pub fn new(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Result<Self> {
+        Self::new_cancellable(owner, settings, None)
+    }
+    pub fn new_cancellable(
+        owner: Arc<dyn DeviceOwner>,
+        settings: &crate::graph::Settings,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
         owner.check()?;
         let mut shaders = Self::empty(owner, settings);
-        shaders.compile()?;
+        shaders.compile_cancellable(stop)?;
         Ok(shaders)
     }
-    fn compile(&mut self) -> Result<()> {
+    fn compile_cancellable(&mut self, stop: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
         let d = self.owner.device();
         let bindings: Vec<_> = (0..13)
             .map(|i| {
@@ -672,6 +686,9 @@ impl PreparedShaders {
                 .collect();
             let settings = &self.settings;
             let layout = self.layout;
+            if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(Error::Cancelled);
+            }
             let prepared = prepare_quality_pipeline_jobs(settings, &jobs)?;
             let specs: Vec<ComputePipelineSpec<'_>> = prepared
                 .iter()
@@ -683,7 +700,8 @@ impl PreparedShaders {
                     required_subgroup_size: None,
                 })
                 .collect();
-            let built = compile_compute_pipelines_cached(&*self.owner, &specs, false)?;
+            let built =
+                compile_compute_pipelines_cached_cancellable(&*self.owner, &specs, false, stop)?;
             for ((index, _), pipeline) in prepared.into_iter().zip(built) {
                 self.pipelines[index] = pipeline;
             }
@@ -700,6 +718,12 @@ impl PreparedShaders {
         self.pipelines[index]
     }
     fn ensure_overlay(&self) -> Result<()> {
+        self.ensure_overlay_cancellable(None)
+    }
+    fn ensure_overlay_cancellable(
+        &self,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         let mut guard = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
         if *guard != vk::Pipeline::null() || self.pipelines[5] != vk::Pipeline::null() {
             return Ok(());
@@ -709,45 +733,22 @@ impl PreparedShaders {
         if linear_fp16_for(&self.settings) && pipeline_targets_linear(&self.settings, 5) {
             crate::patch_storage_format_rgba16f(&mut words);
         }
-        let d = self.owner.device();
-        unsafe {
-            let shader =
-                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
-            let cache_guard = self
-                .owner
-                .pipeline_cache()
-                .map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-            let cache = cache_guard
-                .as_deref()
-                .copied()
-                .unwrap_or(vk::PipelineCache::null());
-            let result = d.create_compute_pipelines(
-                cache,
-                &[vk::ComputePipelineCreateInfo::default()
-                    .layout(self.layout)
-                    .stage(
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::COMPUTE)
-                            .module(shader)
-                            .name(c"main"),
-                    )],
-                None,
-            );
-            drop(cache_guard);
-            d.destroy_shader_module(shader, None);
-            match result {
-                Ok(p) => {
-                    *guard = p[0];
-                    Ok(())
-                }
-                Err((partial, e)) => {
-                    for p in partial {
-                        d.destroy_pipeline(p, None);
-                    }
-                    Err(e.into())
-                }
-            }
-        }
+        let pipe = unsafe {
+            compile_compute_pipelines_cached_cancellable(
+                &*self.owner,
+                &[ComputePipelineSpec {
+                    layout: self.layout,
+                    words: &words,
+                    entry: c"main",
+                    flags: vk::PipelineCreateFlags::empty(),
+                    required_subgroup_size: None,
+                }],
+                false,
+                stop,
+            )?[0]
+        };
+        *guard = pipe;
+        Ok(())
     }
 }
 impl Drop for PreparedShaders {
@@ -784,6 +785,7 @@ pub struct Pipeline {
     sliced_set: vk::DescriptorSet,
     encode_sets: [vk::DescriptorSet; PIPELINE_SLOTS],
     encode_views: [vk::ImageView; PIPELINE_SLOTS],
+    encode_ab_views: [vk::ImageView; PIPELINE_SLOTS],
     nn_hold1_sets: [[vk::DescriptorSet; 4]; PIPELINE_SLOTS],
     slot: usize,
     params_buffers: [usize; PIPELINE_SLOTS],
@@ -908,6 +910,7 @@ impl Pipeline {
             sliced_set: vk::DescriptorSet::null(),
             encode_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
             encode_views: [vk::ImageView::null(); PIPELINE_SLOTS],
+            encode_ab_views: [vk::ImageView::null(); PIPELINE_SLOTS],
             nn_hold1_sets: [[vk::DescriptorSet::null(); 4]; PIPELINE_SLOTS],
             slot: 0,
             params_buffers: [0; PIPELINE_SLOTS],
@@ -1008,13 +1011,26 @@ impl Pipeline {
         } else {
             1
         };
-        out.params[52..57].copy_from_slice(&[
+        let peak_cfg = rpv_image::tone::PeakConfig::for_target(out.plan.settings.target.peak_nits);
+        out.params[52..58].copy_from_slice(&[
             0.0f32.to_bits(),
-            0.2f32.to_bits(),
-            1.0f32.to_bits(),
-            4.0f32.to_bits(),
-            0.998f32.to_bits(),
+            (peak_cfg.rise_seconds as f32).to_bits(),
+            (peak_cfg.fall_seconds as f32).to_bits(),
+            (peak_cfg.scene_cut_ratio as f32).to_bits(),
+            (peak_cfg.percentile as f32).to_bits(),
+            (peak_cfg.scene_cut_avg_pq as f32).to_bits(),
         ]);
+        let hdr_to_sdr = matches!(out.plan.settings.color.transfer, 16 | 18)
+            && out.plan.settings.color.primaries != out.plan.settings.target.primaries
+            && !matches!(
+                out.plan.settings.target.transfer,
+                rpv_image::OutputTransfer::H273(16 | 18)
+            )
+            && out.plan.settings.target.primaries == 1;
+        out.params[236] = u32::from(out.plan.settings.soft_gamut && hdr_to_sdr);
+        out.params[237] = u32::from(out.plan.linear_fp16());
+        out.params[238] = (peak_cfg.min_peak_nits as f32).to_bits();
+        out.params[239] = u32::from(s.subsampling[0]) | (u32::from(s.subsampling[1]) << 1);
         for (i, p) in out.params[576..832].iter_mut().enumerate() {
             *p = (rpv_image::color::pq_decode((i + 1) as f64 / 256.0) as f32).to_bits();
         }
@@ -1223,7 +1239,7 @@ impl Pipeline {
         if out.shaders.layout == vk::PipelineLayout::null() {
             Arc::get_mut(&mut out.shaders)
                 .ok_or(Error::Invalid("shared uncompiled shaders"))?
-                .compile()?;
+                .compile_cancellable(None)?;
         }
         out.create_descriptors()?;
         for slot in 0..PIPELINE_SLOTS {
@@ -1828,7 +1844,7 @@ impl Pipeline {
         if enabled
             && !stream_grain
             && s.subsampling == [1, 1]
-            && matches!(s.depth, 8 | 10)
+            && matches!(s.depth, 8 | 10 | 12)
             && s.packing != Packing::Gbr
             && !matches!(self.plan.settings.color.transfer, 16 | 18)
             && let Some(model) = model
@@ -2208,6 +2224,7 @@ impl Pipeline {
             }
             self.write_set(4, self.encode_sets[slot], source, upload_buf, params_buf);
             self.encode_views[slot] = self.images[self.plan.bindings(4).0].view;
+            self.encode_ab_views[slot] = vk::ImageView::null();
             if self.plan.neural() {
                 for (k, &mode) in NN_HOLD1_MODES.iter().enumerate() {
                     if mode == DIRECT_ENCODE_2X && !self.plan.neural_2x() {
@@ -2863,9 +2880,9 @@ impl Pipeline {
             self.device_buffer(bytes)?;
             self.buffers.len() - 1
         };
-        self.buffer(32 * 4)?;
+        self.buffer(240 * 4)?;
         let slice_params = self.buffers.len() - 1;
-        self.write_words(slice_params, &self.params[..32])?;
+        self.write_words(slice_params, &self.params[..240])?;
         let input_info = vk::DescriptorBufferInfo::default()
             .buffer(input.0)
             .range(input.1);
@@ -2953,10 +2970,10 @@ impl Pipeline {
     pub fn sliced_holds(&self, id: u64) -> bool {
         self.sliced.as_ref().is_some_and(|s| s.hold_id == Some(id))
     }
-    /// The next picture recorded is made whole by the 2x network: no output is held (an open or a
-    /// seek).
+    /// The next picture recorded is made whole by the network (1x or 2x): no output is held (an
+    /// open or a seek).
     pub fn sliced_makes_whole(&self) -> bool {
-        self.plan.neural_2x() && self.sliced.as_ref().is_some_and(|s| s.hold_id.is_none())
+        self.sliced.as_ref().is_some_and(|s| s.hold_id.is_none())
     }
     /// Forgets the held output (a seek, a resize, a change of the key).
     pub fn sliced_reset(&mut self) {
@@ -2989,8 +3006,9 @@ impl Pipeline {
             return Err(Error::Invalid("slicing not enabled"));
         };
         let dummy = self.images[0].view;
-        let mut slice_params = [0u32; 32];
+        let mut slice_params = [0u32; 240];
         slice_params[..10].copy_from_slice(&self.params[..10]);
+        slice_params[239] = self.params[239];
         let source = match input {
             Input::Gpu(views) => {
                 if views.views.iter().any(|v| *v == vk::ImageView::null()) {
@@ -3363,17 +3381,39 @@ impl Pipeline {
         linear_view: vk::ImageView,
     ) -> Result<()> {
         self.owner.check()?;
+        let own_linear = self.images[self.plan.linear_index].view;
+        let info_linear = vk::DescriptorImageInfo::default()
+            .image_view(linear_view)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let info_ab = vk::DescriptorImageInfo::default()
+            .image_view(own_linear)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let mut writes = [vk::WriteDescriptorSet::default(); 2];
+        let mut n = 0usize;
         if self.encode_views[self.slot] != linear_view {
-            let info = vk::DescriptorImageInfo::default()
-                .image_view(linear_view)
-                .image_layout(vk::ImageLayout::GENERAL);
-            let write = vk::WriteDescriptorSet::default()
+            writes[n] = vk::WriteDescriptorSet::default()
                 .dst_set(self.encode_sets[self.slot])
                 .dst_binding(4)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(std::slice::from_ref(&info));
-            unsafe { self.owner.device().update_descriptor_sets(&[write], &[]) };
+                .image_info(std::slice::from_ref(&info_linear));
+            n += 1;
             self.encode_views[self.slot] = linear_view;
+        }
+        if self.encode_ab_views[self.slot] != vk::ImageView::null() {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.encode_sets[self.slot])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_ab));
+            n += 1;
+            self.encode_ab_views[self.slot] = vk::ImageView::null();
+        }
+        if n > 0 {
+            unsafe {
+                self.owner
+                    .device()
+                    .update_descriptor_sets(&writes[..n], &[])
+            };
         }
         unsafe {
             self.encoded_barrier(cb);
@@ -3383,6 +3423,61 @@ impl Pipeline {
                 self.encode_sets[self.slot],
                 self.plan.settings.canvas,
             );
+            compute_to_external(self.owner.device(), cb);
+        }
+        Ok(())
+    }
+    /// Record the final transfer/quantization splitting vertically at `split_x_px`:
+    /// `at.x < split_x_px` samples `baseline_view` (binding 1), `at.x >= split_x_px` samples
+    /// `restored_view` (binding 4). Both share identical color encoding, dithering and quantization.
+    /// # Safety
+    /// Both views must be in `GENERAL` layout and stay valid until submission completes.
+    pub unsafe fn record_encode_ab(
+        &mut self,
+        cb: vk::CommandBuffer,
+        restored_view: vk::ImageView,
+        baseline_view: vk::ImageView,
+        split_x_px: u32,
+    ) -> Result<()> {
+        self.owner.check()?;
+        let info_restored = vk::DescriptorImageInfo::default()
+            .image_view(restored_view)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let info_baseline = vk::DescriptorImageInfo::default()
+            .image_view(baseline_view)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let mut writes = [vk::WriteDescriptorSet::default(); 2];
+        let mut n = 0usize;
+        if self.encode_views[self.slot] != restored_view {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.encode_sets[self.slot])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_restored));
+            n += 1;
+            self.encode_views[self.slot] = restored_view;
+        }
+        if self.encode_ab_views[self.slot] != baseline_view {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.encode_sets[self.slot])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_baseline));
+            n += 1;
+            self.encode_ab_views[self.slot] = baseline_view;
+        }
+        if n > 0 {
+            unsafe {
+                self.owner
+                    .device()
+                    .update_descriptor_sets(&writes[..n], &[])
+            };
+        }
+        let canvas = self.plan.settings.canvas;
+        let pad = split_x_px.min(canvas[0]).saturating_add(1);
+        unsafe {
+            self.encoded_barrier(cb);
+            self.stage_with_pad(cb, 4, self.encode_sets[self.slot], canvas, pad);
             compute_to_external(self.owner.device(), cb);
         }
         Ok(())
@@ -3637,6 +3732,16 @@ impl Pipeline {
         set: vk::DescriptorSet,
         extent: [u32; 2],
     ) {
+        unsafe { self.stage_with_pad(cb, mode, set, extent, 0) }
+    }
+    unsafe fn stage_with_pad(
+        &self,
+        cb: vk::CommandBuffer,
+        mode: u32,
+        set: vk::DescriptorSet,
+        extent: [u32; 2],
+        pad: u32,
+    ) {
         unsafe {
             let d = self.owner.device();
             compute_barrier(d, cb);
@@ -3663,7 +3768,7 @@ impl Pipeline {
                 mode,
                 extent[0],
                 extent[1],
-                0,
+                pad,
                 self.dither_id as u32,
                 (self.dither_id >> 32) as u32,
             ];
@@ -3870,8 +3975,8 @@ pub(crate) fn partition_probe_results(
 
 /// Compiles a batch of compute pipelines using Vulkan 1.3 two-phase cache lookup when enabled
 /// (`FAIL_ON_PIPELINE_COMPILE_REQUIRED` batch hit probe followed by parallel miss compilation into
-/// per-worker temporary caches + single merge), keeping Windows serial and falling back cleanly
-/// on devices without `pipelineCreationCacheControl`.
+/// per-worker temporary caches + single merge) on all platforms (Linux and Windows), falling back
+/// cleanly on devices without `pipelineCreationCacheControl`.
 /// # Safety
 /// Every `layout` and `DeviceOwner` resource must stay valid until this call returns.
 pub unsafe fn compile_compute_pipelines_cached(
@@ -3879,8 +3984,28 @@ pub unsafe fn compile_compute_pipelines_cached(
     specs: &[ComputePipelineSpec<'_>],
     lower_worker_priority: bool,
 ) -> Result<Vec<vk::Pipeline>> {
+    unsafe {
+        compile_compute_pipelines_cached_cancellable(owner, specs, lower_worker_priority, None)
+    }
+}
+
+/// Same as [`compile_compute_pipelines_cached`], checking `stop` between stages/workers so a
+/// shutdown or option change cancels unstarted compilations promptly. Driver calls run into
+/// private temporary `VkPipelineCache` handles without holding the shared cache write lock.
+/// # Safety
+/// Every `layout` and `DeviceOwner` resource must stay valid until this call returns.
+pub unsafe fn compile_compute_pipelines_cached_cancellable(
+    owner: &dyn DeviceOwner,
+    specs: &[ComputePipelineSpec<'_>],
+    lower_worker_priority: bool,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<vk::Pipeline>> {
+    let cancelled = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
     if specs.is_empty() {
         return Ok(Vec::new());
+    }
+    if cancelled() {
+        return Err(Error::Cancelled);
     }
     let d = owner.device();
     let destroy_modules = |mods: &mut [vk::ShaderModule]| unsafe {
@@ -3900,6 +4025,10 @@ pub unsafe fn compile_compute_pipelines_cached(
     };
     let mut modules = Vec::with_capacity(specs.len());
     for spec in specs {
+        if cancelled() {
+            destroy_modules(&mut modules);
+            return Err(Error::Cancelled);
+        }
         let info = vk::ShaderModuleCreateInfo::default().code(spec.words);
         match unsafe { d.create_shader_module(&info, None) } {
             Ok(m) => modules.push(m),
@@ -3914,130 +4043,217 @@ pub unsafe fn compile_compute_pipelines_cached(
         *c.write().unwrap_or_else(|e| e.into_inner()) != vk::PipelineCache::null()
     });
 
-    // Parallel compilation of `indices` into per-worker temporary caches, merged into `shared`.
-    let compile_parallel_temps =
-        |indices: &[usize], out: &mut [vk::Pipeline], mods: &[vk::ShaderModule]| -> Result<()> {
-            let workers = indices.len().min(4);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<Result<vk::Pipeline>>>> = (0..indices.len())
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-            let temps = std::sync::Mutex::new(Vec::new());
-            let panicked = std::sync::atomic::AtomicBool::new(false);
-            let run_worker = |is_worker: bool| {
-                if is_worker && lower_worker_priority {
-                    lower_priority();
-                }
-                let temp = unsafe {
-                    d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                }
-                .unwrap_or(vk::PipelineCache::null());
-                if temp != vk::PipelineCache::null() {
-                    temps.lock().unwrap_or_else(|e| e.into_inner()).push(temp);
-                }
-                loop {
-                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if pos >= indices.len() {
-                        break;
-                    }
-                    let idx = indices[pos];
-                    let spec = &specs[idx];
-                    let mut sg_info = spec.required_subgroup_size.map(|sz| {
-                        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                            .required_subgroup_size(sz)
-                    });
-                    let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                        .stage(vk::ShaderStageFlags::COMPUTE)
-                        .module(mods[idx])
-                        .name(spec.entry);
-                    if let Some(sg) = sg_info.as_mut() {
-                        stage = stage.push(sg);
-                    }
-                    let info = vk::ComputePipelineCreateInfo::default()
-                        .flags(spec.flags)
-                        .layout(spec.layout)
-                        .stage(stage);
-                    let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
-                    let mapped = match built {
-                        Ok(p) => Ok(p[0]),
-                        Err((partial, e)) => {
-                            destroy_pipes(&partial);
-                            Err(e.into())
-                        }
-                    };
-                    *slots[pos].lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped);
-                }
-            };
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        std::thread::Builder::new()
-                            .stack_size(8 << 20)
-                            .spawn_scoped(scope, || run_worker(true))
-                    })
-                    .collect();
-                for handle in handles {
-                    match handle {
-                        Ok(h) => {
-                            if h.join().is_err() {
-                                panicked.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        Err(_) => {
-                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                run_worker(false)
-                            }))
-                            .is_err()
-                            {
-                                panicked.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-            });
-            let temps = temps.into_inner().unwrap_or_else(|e| e.into_inner());
-            let mut first_err: Option<Error> = None;
-            for (pos, slot) in slots.into_iter().enumerate() {
-                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    Some(Ok(pipe)) => {
-                        if first_err.is_none() {
-                            out[indices[pos]] = pipe;
-                        } else if pipe != vk::Pipeline::null() {
-                            unsafe { d.destroy_pipeline(pipe, None) };
-                        }
-                    }
-                    Some(Err(e)) => {
-                        first_err.get_or_insert(e);
-                    }
-                    None => {
-                        first_err.get_or_insert(Error::Invalid("pipeline worker incomplete"));
-                    }
-                }
-            }
-            if panicked.load(std::sync::atomic::Ordering::Relaxed) {
-                first_err.get_or_insert(Error::Invalid("pipeline build panicked"));
-            }
-            if let Some(err) = first_err {
-                for &t in &temps {
-                    unsafe { d.destroy_pipeline_cache(t, None) };
-                }
-                return Err(err);
-            }
-            if !temps.is_empty() {
-                if let Some(lock) = cache_lock {
-                    let guard = lock.write().unwrap_or_else(|e| e.into_inner());
-                    if *guard != vk::PipelineCache::null() {
-                        let _ = unsafe { d.merge_pipeline_caches(*guard, &temps) };
-                    }
-                }
-                for t in temps {
-                    unsafe { d.destroy_pipeline_cache(t, None) };
-                }
-            }
-            Ok(())
+    // Compiles one pipeline into a private temp cache (optionally seeded) without holding `cache_lock`.
+    let compile_single_temp = |idx: usize,
+                               out: &mut [vk::Pipeline],
+                               mods: &[vk::ShaderModule],
+                               seed: &[u8]|
+     -> Result<()> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let spec = &specs[idx];
+        let mut sg_info = spec.required_subgroup_size.map(|sz| {
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(sz)
+        });
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(mods[idx])
+            .name(spec.entry);
+        if let Some(sg) = sg_info.as_mut() {
+            stage = stage.push(sg);
+        }
+        let info = vk::ComputePipelineCreateInfo::default()
+            .flags(spec.flags)
+            .layout(spec.layout)
+            .stage(stage);
+        let cache_ci = if seed.is_empty() {
+            vk::PipelineCacheCreateInfo::default()
+        } else {
+            vk::PipelineCacheCreateInfo::default().initial_data(seed)
         };
+        let temp = unsafe { d.create_pipeline_cache(&cache_ci, None) }
+            .unwrap_or(vk::PipelineCache::null());
+        let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
+        let pipe = match built {
+            Ok(p) => p[0],
+            Err((partial, err)) => {
+                destroy_pipes(&partial);
+                if temp != vk::PipelineCache::null() {
+                    unsafe { d.destroy_pipeline_cache(temp, None) };
+                }
+                return Err(err.into());
+            }
+        };
+        if cancelled() {
+            unsafe { d.destroy_pipeline(pipe, None) };
+            if temp != vk::PipelineCache::null() {
+                unsafe { d.destroy_pipeline_cache(temp, None) };
+            }
+            return Err(Error::Cancelled);
+        }
+        if temp != vk::PipelineCache::null() {
+            if let Some(lock) = cache_lock {
+                let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+                if *guard != vk::PipelineCache::null() {
+                    let _ = unsafe { d.merge_pipeline_caches(*guard, &[temp]) };
+                }
+            }
+            unsafe { d.destroy_pipeline_cache(temp, None) };
+        }
+        out[idx] = pipe;
+        Ok(())
+    };
 
-    if !cfg!(windows) && has_cache && owner.pipeline_creation_cache_control() && specs.len() > 1 {
+    // Parallel compilation of `indices` into per-worker temporary caches (optionally seeded),
+    // merged into `shared` after all workers finish.
+    let compile_parallel_temps = |indices: &[usize],
+                                  out: &mut [vk::Pipeline],
+                                  mods: &[vk::ShaderModule],
+                                  seed: &[u8]|
+     -> Result<()> {
+        let workers = indices.len().min(4);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Result<vk::Pipeline>>>> = (0..indices.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        let temps = std::sync::Mutex::new(Vec::new());
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let panicked = std::sync::atomic::AtomicBool::new(false);
+        let run_worker = |is_worker: bool| {
+            if is_worker && lower_worker_priority {
+                lower_priority();
+            }
+            let cache_ci = if seed.is_empty() {
+                vk::PipelineCacheCreateInfo::default()
+            } else {
+                vk::PipelineCacheCreateInfo::default().initial_data(seed)
+            };
+            let temp = unsafe { d.create_pipeline_cache(&cache_ci, None) }
+                .unwrap_or(vk::PipelineCache::null());
+            if temp != vk::PipelineCache::null() {
+                temps.lock().unwrap_or_else(|e| e.into_inner()).push(temp);
+            }
+            loop {
+                if cancelled() || aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                    aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if pos >= indices.len() {
+                    break;
+                }
+                let idx = indices[pos];
+                let spec = &specs[idx];
+                let mut sg_info = spec.required_subgroup_size.map(|sz| {
+                    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                        .required_subgroup_size(sz)
+                });
+                let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(mods[idx])
+                    .name(spec.entry);
+                if let Some(sg) = sg_info.as_mut() {
+                    stage = stage.push(sg);
+                }
+                let info = vk::ComputePipelineCreateInfo::default()
+                    .flags(spec.flags)
+                    .layout(spec.layout)
+                    .stage(stage);
+                let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
+                let mapped = match built {
+                    Ok(p) => Ok(p[0]),
+                    Err((partial, e)) => {
+                        destroy_pipes(&partial);
+                        aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Err(e.into())
+                    }
+                };
+                *slots[pos].lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped);
+            }
+        };
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    std::thread::Builder::new()
+                        .stack_size(8 << 20)
+                        .spawn_scoped(scope, || run_worker(true))
+                })
+                .collect();
+            for handle in handles {
+                match handle {
+                    Ok(h) => {
+                        if h.join().is_err() {
+                            panicked.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_worker(false)
+                        }))
+                        .is_err()
+                        {
+                            panicked.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        });
+        let temps = temps.into_inner().unwrap_or_else(|e| e.into_inner());
+        let was_cancelled = cancelled();
+        let mut first_err: Option<Error> = if was_cancelled {
+            Some(Error::Cancelled)
+        } else {
+            None
+        };
+        for (pos, slot) in slots.into_iter().enumerate() {
+            match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                Some(Ok(pipe)) => {
+                    if first_err.is_none() {
+                        out[indices[pos]] = pipe;
+                    } else if pipe != vk::Pipeline::null() {
+                        unsafe { d.destroy_pipeline(pipe, None) };
+                    }
+                }
+                Some(Err(e)) => {
+                    first_err.get_or_insert(e);
+                }
+                None if !was_cancelled && first_err.is_none() => {
+                    first_err.get_or_insert(Error::Invalid("pipeline worker incomplete"));
+                }
+                None => {}
+            }
+        }
+        if panicked.load(std::sync::atomic::Ordering::Relaxed) {
+            first_err.get_or_insert(Error::Invalid("pipeline build panicked"));
+        }
+        if let Some(err) = first_err {
+            for &t in &temps {
+                unsafe { d.destroy_pipeline_cache(t, None) };
+            }
+            return Err(err);
+        }
+        if !temps.is_empty() {
+            if let Some(lock) = cache_lock {
+                let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+                if *guard != vk::PipelineCache::null() {
+                    let _ = unsafe { d.merge_pipeline_caches(*guard, &temps) };
+                }
+            }
+            for t in temps {
+                unsafe { d.destroy_pipeline_cache(t, None) };
+            }
+        }
+        Ok(())
+    };
+
+    // Path 1: Vulkan 1.3 two-phase probe + lock-free temp compile (Linux and Windows).
+    if has_cache && owner.pipeline_creation_cache_control() {
+        if cancelled() {
+            destroy_modules(&mut modules);
+            return Err(Error::Cancelled);
+        }
         let mut sg_infos: Vec<_> = specs
             .iter()
             .map(|s| {
@@ -4099,48 +4315,18 @@ pub unsafe fn compile_compute_pipelines_cached(
             owner.mark_pipeline_cache_seeded();
             return Ok(out);
         }
-        if misses.len() == 1 {
-            let idx = misses[0];
-            let spec = &specs[idx];
-            let mut sg_info = spec.required_subgroup_size.map(|sz| {
-                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                    .required_subgroup_size(sz)
-            });
-            let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(modules[idx])
-                .name(spec.entry);
-            if let Some(sg) = sg_info.as_mut() {
-                stage = stage.push(sg);
-            }
-            let info = vk::ComputePipelineCreateInfo::default()
-                .flags(spec.flags)
-                .layout(spec.layout)
-                .stage(stage);
-            let built = {
-                let guard = cache_lock
-                    .expect("has_cache requires pipeline_cache")
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                unsafe { d.create_compute_pipelines(*guard, &[info], None) }
-            };
+        if cancelled() {
+            destroy_pipes(&out);
             destroy_modules(&mut modules);
-            match built {
-                Ok(p) => {
-                    out[idx] = p[0];
-                    owner.mark_pipeline_cache_seeded();
-                    return Ok(out);
-                }
-                Err((partial, err)) => {
-                    destroy_pipes(&partial);
-                    destroy_pipes(&out);
-                    return Err(err.into());
-                }
-            }
+            return Err(Error::Cancelled);
         }
-        let par_res = compile_parallel_temps(&misses, &mut out, &modules);
+        let compile_res = if misses.len() == 1 {
+            compile_single_temp(misses[0], &mut out, &modules, &[])
+        } else {
+            compile_parallel_temps(&misses, &mut out, &modules, &[])
+        };
         destroy_modules(&mut modules);
-        if let Err(e) = par_res {
+        if let Err(e) = compile_res {
             destroy_pipes(&out);
             return Err(e);
         }
@@ -4148,12 +4334,21 @@ pub unsafe fn compile_compute_pipelines_cached(
         return Ok(out);
     }
 
-    if !cfg!(windows) && specs.len() > 1 && (!has_cache || !owner.pipeline_cache_seeded()) {
+    // Path 2: Cold without cache control — lock-free compile into private temp cache(s).
+    if !has_cache || !owner.pipeline_cache_seeded() {
+        if cancelled() {
+            destroy_modules(&mut modules);
+            return Err(Error::Cancelled);
+        }
         let mut out = vec![vk::Pipeline::null(); specs.len()];
-        let indices: Vec<usize> = (0..specs.len()).collect();
-        let par_res = compile_parallel_temps(&indices, &mut out, &modules);
+        let compile_res = if specs.len() == 1 {
+            compile_single_temp(0, &mut out, &modules, &[])
+        } else {
+            let indices: Vec<usize> = (0..specs.len()).collect();
+            compile_parallel_temps(&indices, &mut out, &modules, &[])
+        };
         destroy_modules(&mut modules);
-        if let Err(e) = par_res {
+        if let Err(e) = compile_res {
             destroy_pipes(&out);
             return Err(e);
         }
@@ -4163,88 +4358,35 @@ pub unsafe fn compile_compute_pipelines_cached(
         return Ok(out);
     }
 
-    if !cfg!(windows) && has_cache && specs.len() > 1 {
-        let mut sg_infos: Vec<_> = specs
-            .iter()
-            .map(|s| {
-                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                    .required_subgroup_size(s.required_subgroup_size.unwrap_or(0))
-            })
-            .collect();
-        let infos: Vec<_> = specs
-            .iter()
-            .zip(&modules)
-            .zip(&mut sg_infos)
-            .map(|((spec, &module), sg)| {
-                let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(spec.entry);
-                if spec.required_subgroup_size.is_some() {
-                    stage = stage.push(sg);
-                }
-                vk::ComputePipelineCreateInfo::default()
-                    .flags(spec.flags)
-                    .layout(spec.layout)
-                    .stage(stage)
-            })
-            .collect();
-        let built = {
-            let guard = cache_lock
-                .expect("has_cache requires pipeline_cache")
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            unsafe { d.create_compute_pipelines(*guard, &infos, None) }
-        };
+    // Path 3: Warm fallback on devices without `pipelineCreationCacheControl`.
+    // Snapshot cache bytes under a brief lock, then compile lock-free in parallel seeded temp caches.
+    if cancelled() {
         destroy_modules(&mut modules);
-        return match built {
-            Ok(p) => Ok(p),
-            Err((partial, err)) => {
-                destroy_pipes(&partial);
-                Err(err.into())
-            }
-        };
+        return Err(Error::Cancelled);
     }
-
-    // Serial fallback (Windows, single pipeline, or fallback paths).
-    let mut out = Vec::with_capacity(specs.len());
-    for (spec, &module) in specs.iter().zip(&modules) {
-        let mut sg_info = spec.required_subgroup_size.map(|sz| {
-            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(sz)
-        });
-        let mut stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(spec.entry);
-        if let Some(sg) = sg_info.as_mut() {
-            stage = stage.push(sg);
-        }
-        let info = vk::ComputePipelineCreateInfo::default()
-            .flags(spec.flags)
-            .layout(spec.layout)
-            .stage(stage);
-        let cache_guard = cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-        let cache = cache_guard
-            .as_deref()
-            .copied()
-            .unwrap_or(vk::PipelineCache::null());
-        let res = unsafe { d.create_compute_pipelines(cache, &[info], None) };
-        drop(cache_guard);
-        match res {
-            Ok(p) => out.push(p[0]),
-            Err((partial, e)) => {
-                destroy_pipes(&partial);
-                destroy_pipes(&out);
-                destroy_modules(&mut modules);
-                return Err(e.into());
+    let seed = cache_lock
+        .and_then(|lock| {
+            let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+            if *guard == vk::PipelineCache::null() {
+                None
+            } else {
+                unsafe { d.get_pipeline_cache_data(*guard) }.ok()
             }
-        }
-    }
+        })
+        .unwrap_or_default();
+    let mut out = vec![vk::Pipeline::null(); specs.len()];
+    let compile_res = if specs.len() == 1 {
+        compile_single_temp(0, &mut out, &modules, &seed)
+    } else {
+        let indices: Vec<usize> = (0..specs.len()).collect();
+        compile_parallel_temps(&indices, &mut out, &modules, &seed)
+    };
     destroy_modules(&mut modules);
-    if has_cache {
-        owner.mark_pipeline_cache_seeded();
+    if let Err(e) = compile_res {
+        destroy_pipes(&out);
+        return Err(e);
     }
+    owner.mark_pipeline_cache_seeded();
     Ok(out)
 }
 
@@ -4524,6 +4666,7 @@ mod tests {
             sliced_set: vk::DescriptorSet::null(),
             encode_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
             encode_views: [vk::ImageView::null(); PIPELINE_SLOTS],
+            encode_ab_views: [vk::ImageView::null(); PIPELINE_SLOTS],
             nn_hold1_sets: [[vk::DescriptorSet::null(); 4]; PIPELINE_SLOTS],
             slot: 0,
             params_buffers: [0; PIPELINE_SLOTS],
@@ -5619,7 +5762,7 @@ mod tests {
         assert!(!r[8] && !r[9] && !r[10] && !r[11] && !r[12] && !r[17]);
         assert_eq!(r.iter().filter(|&&b| b).count(), 4);
 
-        // HDR peak measurement fuses pass 6 when !linear_fp16 and keeps pass 7 + 26; pass 5 stays lazy.
+        // HDR peak measurement fuses pass 6 for both FP32 and FP16 linear canvases and keeps pass 7 + 26; pass 5 stays lazy.
         let mut hdr = basic.clone();
         hdr.measure_peak = true;
         hdr.source_peak_nits = 1000.0;
@@ -5628,7 +5771,7 @@ mod tests {
         let mut hdr_fp16 = hdr.clone();
         hdr_fp16.linear_fp16 = true;
         let r_hdr_fp16 = required_passes(&hdr_fp16);
-        assert!(r_hdr_fp16[3] && r_hdr_fp16[6] && r_hdr_fp16[7] && r_hdr_fp16[TONE_ENCODE]);
+        assert!(r_hdr_fp16[3] && !r_hdr_fp16[6] && r_hdr_fp16[7] && r_hdr_fp16[TONE_ENCODE]);
 
         // 1:1 SDR enables CONVERT_ENCODE (+ GUIDED_CONVERT_ENCODE when chroma guided).
         let mut conv = basic.clone();
@@ -6158,5 +6301,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compile_compute_pipelines_returns_cancelled_before_touching_device() {
+        let owner = NullOwner {
+            device: vk::Device::null(),
+        };
+        struct NullOwner {
+            device: vk::Device,
+        }
+        unsafe impl DeviceOwner for NullOwner {
+            fn device(&self) -> &ash::Device {
+                unreachable!("cancelled call must not touch Vulkan device");
+            }
+            fn memory(&self) -> vk::PhysicalDeviceMemoryProperties {
+                unreachable!()
+            }
+            fn format(&self, _format: vk::Format) -> vk::FormatProperties {
+                unreachable!()
+            }
+            fn limits(&self) -> vk::PhysicalDeviceLimits {
+                unreachable!()
+            }
+            fn check(&self) -> Result<()> {
+                let _ = self.device;
+                Ok(())
+            }
+        }
+        let stop = AtomicBool::new(true);
+        let words = [0x0723_0203u32, 0, 0, 0, 0];
+        let spec = ComputePipelineSpec {
+            layout: vk::PipelineLayout::null(),
+            words: &words,
+            entry: c"main",
+            flags: vk::PipelineCreateFlags::empty(),
+            required_subgroup_size: None,
+        };
+        let res = unsafe {
+            compile_compute_pipelines_cached_cancellable(&owner, &[spec], false, Some(&stop))
+        };
+        assert!(matches!(res, Err(Error::Cancelled)));
+        let empty_res = unsafe {
+            compile_compute_pipelines_cached_cancellable(&owner, &[], false, Some(&stop))
+        };
+        assert!(empty_res.unwrap().is_empty());
     }
 }

@@ -19,12 +19,12 @@ type ScanResult = Result<Report, String>;
 pub const UPSCALED_BELOW_DB: f64 = -19.1;
 use crate::neural::Content;
 use rpv_image::content as kind;
-/// Entries live in `<md5>.grain4`; the older builds' `<md5>.grain`, `.grain2` and `.grain3` files are
+/// Entries live in `<md5>.grain5`; the older builds' `<md5>.grain` through `.grain4` files are
 /// neither read nor touched, so switching builds never rescans or overwrites.
 /// Magic of the cache entries. The last byte is the format version: entries of an older
 /// version fail the magic check and are measured and written again. A change of the
 /// anime-or-film rule is a change of the version too: the entry holds the outcome, not the measures.
-const MAGIC: &[u8; 5] = b"RPVC\x04";
+const MAGIC: &[u8; 5] = b"RPVC\x05";
 #[derive(Debug)]
 pub struct Report {
     pub model: Model,
@@ -122,7 +122,7 @@ impl Cache {
     }
     fn path(&self, key: &[u8; 16]) -> PathBuf {
         self.root.join(format!(
-            "{}.grain4",
+            "{}.grain5",
             key.iter().map(|b| format!("{b:02x}")).collect::<String>()
         ))
     }
@@ -325,11 +325,19 @@ pub(crate) fn low_priority() {
         }
     }
 }
-pub(crate) enum Software {
+pub(crate) struct Software {
+    inner: SoftwareInner,
+    init: Option<rpv_core::Packet>,
+}
+enum SoftwareInner {
     H264(Box<rpv_h264sw::Decoder>),
     Hevc(Box<rpv_hevcsw::Decoder>),
     Av1(Box<rpv_av1sw::Decoder>),
     Vp9(Box<rpv_vp9sw::Decoder>),
+    Mpeg2(Box<rpv_mpeg2v::Decoder>),
+    Mpeg4(Box<rpv_mpeg4v::Decoder>),
+    Vc1(Box<rpv_vc1::Decoder>),
+    Vp8(Box<rpv_vp8::Decoder>),
 }
 impl Software {
     pub(crate) fn new(info: &rpv_core::StreamInfo) -> rpv_core::Result<Self> {
@@ -340,48 +348,98 @@ impl Software {
         info: &rpv_core::StreamInfo,
         threads: usize,
     ) -> rpv_core::Result<Self> {
-        Ok(match info.codec {
+        let inner = match &info.codec {
             Codec::H264 => {
                 let mut d = rpv_h264sw::Decoder::new(info)?;
                 if threads > 1 {
                     d.set_threads(threads)?;
                 }
-                Self::H264(Box::new(d))
+                SoftwareInner::H264(Box::new(d))
             }
-            Codec::Hevc => Self::Hevc(Box::new(rpv_hevcsw::Decoder::with_threads(info, threads)?)),
+            Codec::Hevc => {
+                SoftwareInner::Hevc(Box::new(rpv_hevcsw::Decoder::with_threads(info, threads)?))
+            }
             Codec::Av1 => {
                 let mut d = rpv_av1sw::Decoder::new(info)?;
                 if threads > 1 {
                     d.set_threads(threads);
                 }
-                Self::Av1(Box::new(d))
+                SoftwareInner::Av1(Box::new(d))
             }
             Codec::Vp9 => {
                 let mut d = rpv_vp9sw::Decoder::new();
                 d.set_threads(threads);
-                Self::Vp9(Box::new(d))
+                SoftwareInner::Vp9(Box::new(d))
             }
+            Codec::Mpeg1 | Codec::Mpeg2 => SoftwareInner::Mpeg2(Box::new(
+                rpv_mpeg2v::Decoder::with_time_base(info.time_base),
+            )),
+            Codec::Mpeg4Asp => SoftwareInner::Mpeg4(Box::new(rpv_mpeg4v::Decoder::new())),
+            Codec::Vc1 => SoftwareInner::Vc1(Box::new(rpv_vc1::Decoder::new(info)?)),
+            Codec::Other(name) if name == "wmv3" => {
+                SoftwareInner::Vc1(Box::new(rpv_vc1::Decoder::new(info)?))
+            }
+            Codec::Vp8 => SoftwareInner::Vp8(Box::new(rpv_vp8::Decoder::new())),
             _ => return Err(rpv_core::Error::Unsupported("grain scan codec".into())),
-        })
+        };
+        let init = (!info.extradata.is_empty()
+            && matches!(info.codec, Codec::Mpeg1 | Codec::Mpeg2 | Codec::Mpeg4Asp))
+        .then(|| rpv_core::Packet {
+            stream: info.index,
+            pts: None,
+            dts: None,
+            duration: None,
+            keyframe: false,
+            data: info.extradata.clone(),
+        });
+        Ok(Self { inner, init })
     }
     /// The codecs [`Software::new`] takes.
     pub(crate) fn supports(codec: &Codec) -> bool {
-        matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9)
+        matches!(
+            codec,
+            Codec::H264
+                | Codec::Hevc
+                | Codec::Av1
+                | Codec::Vp9
+                | Codec::Mpeg1
+                | Codec::Mpeg2
+                | Codec::Mpeg4Asp
+                | Codec::Vc1
+                | Codec::Vp8
+        ) || matches!(codec, Codec::Other(n) if n == "wmv3")
     }
     pub(crate) fn decoder(&mut self) -> &mut dyn VideoDecoder {
-        match self {
-            Self::H264(d) => d.as_mut(),
-            Self::Hevc(d) => d.as_mut(),
-            Self::Av1(d) => d.as_mut(),
-            Self::Vp9(d) => d.as_mut(),
+        match &mut self.inner {
+            SoftwareInner::H264(d) => d.as_mut(),
+            SoftwareInner::Hevc(d) => d.as_mut(),
+            SoftwareInner::Av1(d) => d.as_mut(),
+            SoftwareInner::Vp9(d) => d.as_mut(),
+            SoftwareInner::Mpeg2(d) => d.as_mut(),
+            SoftwareInner::Mpeg4(d) => d.as_mut(),
+            SoftwareInner::Vc1(d) => d.as_mut(),
+            SoftwareInner::Vp8(d) => d.as_mut(),
         }
     }
+    pub(crate) fn send(&mut self, packet: &rpv_core::Packet) -> rpv_core::Result<()> {
+        if let Some(init) = self.init.take() {
+            self.decoder().send(&init)?;
+        }
+        self.decoder().send(packet)
+    }
+    pub(crate) fn receive(&mut self) -> rpv_core::Result<Option<VideoFrame>> {
+        self.decoder().receive()
+    }
     pub(crate) fn finish(&mut self) -> rpv_core::Result<()> {
-        match self {
-            Self::H264(d) => d.finish(),
-            Self::Hevc(d) => d.drain(),
-            Self::Av1(d) => d.drain(),
-            Self::Vp9(_) => Ok(()),
+        match &mut self.inner {
+            SoftwareInner::H264(d) => d.finish(),
+            SoftwareInner::Hevc(d) => d.drain(),
+            SoftwareInner::Av1(d) => d.drain(),
+            SoftwareInner::Vp9(d) => d.drain(),
+            SoftwareInner::Mpeg2(d) => d.drain(),
+            SoftwareInner::Mpeg4(d) => d.drain(),
+            SoftwareInner::Vc1(d) => d.drain(),
+            SoftwareInner::Vp8(_) => Ok(()),
         }
     }
 }
@@ -392,38 +450,165 @@ struct Owned {
     depth: u8,
     step: Option<f64>,
 }
+fn read_sample(row: &[u8], x: usize, bytes: usize, shift: u32) -> f64 {
+    if bytes == 1 {
+        f64::from(row[x])
+    } else {
+        f64::from(u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]) >> shift)
+    }
+}
 impl Owned {
     fn from_video(f: VideoFrame) -> Result<Self, String> {
-        let depth = match f.format {
-            PixelFormat::Yuv420p => 8,
-            PixelFormat::Yuv420p10 => 10,
-            _ => return Err("grain scan requires planar 420 8/10 bit".into()),
+        let (sx, sy, depth, packed, top_aligned, gbr) = match f.format {
+            PixelFormat::Yuv420p => (2, 2, 8u8, false, false, false),
+            PixelFormat::Yuv420p10 => (2, 2, 10, false, false, false),
+            PixelFormat::Yuv420p12 => (2, 2, 12, false, false, false),
+            PixelFormat::Yuv422p => (2, 1, 8, false, false, false),
+            PixelFormat::Yuv422p10 => (2, 1, 10, false, false, false),
+            PixelFormat::Yuv422p12 => (2, 1, 12, false, false, false),
+            PixelFormat::Yuv440p => (1, 2, 8, false, false, false),
+            PixelFormat::Yuv440p10 => (1, 2, 10, false, false, false),
+            PixelFormat::Yuv440p12 => (1, 2, 12, false, false, false),
+            PixelFormat::Yuv444p => (1, 1, 8, false, false, false),
+            PixelFormat::Yuv444p10 => (1, 1, 10, false, false, false),
+            PixelFormat::Yuv444p12 => (1, 1, 12, false, false, false),
+            PixelFormat::Nv12 => (2, 2, 8, true, false, false),
+            PixelFormat::P010 => (2, 2, 10, true, true, false),
+            PixelFormat::Gbrp10 => (1, 1, 10, false, false, true),
+            PixelFormat::Gbrp12 => (1, 1, 12, false, false, true),
         };
         let w = f.width as usize;
         let h = f.height as usize;
-        if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > 16_777_216 || f.planes.len() != 3 {
+        let expected_planes = if packed { 2 } else { 3 };
+        if w == 0
+            || h == 0
+            || w > 8192
+            || h > 8192
+            || w * h > 16_777_216
+            || f.planes.len() != expected_planes
+        {
             return Err("grain scan frame bounds".into());
         }
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let bytes = if depth == 8 { 1 } else { 2 };
+        let shift = if top_aligned { 6 } else { 0 };
+        let max = f64::from((1_u32 << depth) - 1);
         let mut planes: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::new());
-        for (p, out) in planes.iter_mut().enumerate() {
-            let (width, height) = if p == 0 {
-                (w, h)
-            } else {
-                (w.div_ceil(2), h.div_ceil(2))
-            };
-            let bytes = if depth == 8 { 1 } else { 2 };
-            let plane = &f.planes[p];
-            if plane.stride < width * bytes || plane.data.len() < plane.stride * height {
+
+        if packed {
+            let py = &f.planes[0];
+            let puv = &f.planes[1];
+            if py.stride < w * bytes
+                || py.data.len() < py.stride * h
+                || puv.stride < cw * 2 * bytes
+                || puv.data.len() < puv.stride * ch
+            {
                 return Err("grain scan plane bounds".into());
             }
-            out.reserve(width * height);
-            for row in plane.data.chunks(plane.stride).take(height) {
-                for x in 0..width {
-                    out.push(if depth == 8 {
-                        f64::from(row[x])
-                    } else {
-                        f64::from(u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]))
-                    });
+            planes[0].reserve(w * h);
+            for row in py.data.chunks(py.stride).take(h) {
+                for x in 0..w {
+                    planes[0].push(read_sample(row, x, bytes, shift).clamp(0.0, max));
+                }
+            }
+            planes[1].reserve(cw * ch);
+            planes[2].reserve(cw * ch);
+            for row in puv.data.chunks(puv.stride).take(ch) {
+                for x in 0..cw {
+                    planes[1].push(read_sample(row, x * 2, bytes, shift).clamp(0.0, max));
+                    planes[2].push(read_sample(row, x * 2 + 1, bytes, shift).clamp(0.0, max));
+                }
+            }
+        } else if gbr {
+            // Plane order in rpv_core for Gbrp10/Gbrp12 is [G, B, R].
+            for plane in &f.planes {
+                if plane.stride < w * bytes || plane.data.len() < plane.stride * h {
+                    return Err("grain scan plane bounds".into());
+                }
+            }
+            let scale = f64::from(1_u32 << (depth - 8));
+            planes[0].reserve(w * h);
+            let mut cb_full = Vec::with_capacity(w * h);
+            let mut cr_full = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let rg = &f.planes[0].data[y * f.planes[0].stride..];
+                let rb = &f.planes[1].data[y * f.planes[1].stride..];
+                let rr = &f.planes[2].data[y * f.planes[2].stride..];
+                for x in 0..w {
+                    let g_n = (read_sample(rg, x, bytes, 0) / max).clamp(0.0, 1.0);
+                    let b_n = (read_sample(rb, x, bytes, 0) / max).clamp(0.0, 1.0);
+                    let r_n = (read_sample(rr, x, bytes, 0) / max).clamp(0.0, 1.0);
+                    let y_l = 0.2126 * r_n + 0.7152 * g_n + 0.0722 * b_n;
+                    planes[0].push(((16.0 + 219.0 * y_l) * scale).clamp(0.0, max));
+                    cb_full.push(((128.0 + 224.0 * (b_n - y_l) / 1.8556) * scale).clamp(0.0, max));
+                    cr_full.push(((128.0 + 224.0 * (r_n - y_l) / 1.5748) * scale).clamp(0.0, max));
+                }
+            }
+            let [_, cb_out, cr_out] = &mut planes;
+            for (dst, src) in [(cb_out, &cb_full), (cr_out, &cr_full)] {
+                dst.reserve(cw * ch);
+                for cy in 0..ch {
+                    let y0 = cy * 2;
+                    let y1 = (y0 + 1).min(h - 1);
+                    for cx in 0..cw {
+                        let x0 = cx * 2;
+                        let x1 = (x0 + 1).min(w - 1);
+                        let avg = (src[y0 * w + x0]
+                            + src[y0 * w + x1]
+                            + src[y1 * w + x0]
+                            + src[y1 * w + x1])
+                            * 0.25;
+                        dst.push(avg.clamp(0.0, max));
+                    }
+                }
+            }
+        } else {
+            let src_cw = w.div_ceil(sx);
+            let src_ch = h.div_ceil(sy);
+            for (p, plane) in f.planes.iter().enumerate() {
+                let (pw, ph) = if p == 0 { (w, h) } else { (src_cw, src_ch) };
+                if plane.stride < pw * bytes || plane.data.len() < plane.stride * ph {
+                    return Err("grain scan plane bounds".into());
+                }
+            }
+            planes[0].reserve(w * h);
+            for row in f.planes[0].data.chunks(f.planes[0].stride).take(h) {
+                for x in 0..w {
+                    planes[0].push(read_sample(row, x, bytes, 0).clamp(0.0, max));
+                }
+            }
+            let kx = 2 / sx;
+            let ky = 2 / sy;
+            for (dst, plane) in planes.iter_mut().zip(&f.planes).skip(1) {
+                dst.reserve(cw * ch);
+                if kx == 1 && ky == 1 {
+                    for row in plane.data.chunks(plane.stride).take(ch) {
+                        for x in 0..cw {
+                            dst.push(read_sample(row, x, bytes, 0).clamp(0.0, max));
+                        }
+                    }
+                } else {
+                    let mut tmp = Vec::with_capacity(src_cw * src_ch);
+                    for row in plane.data.chunks(plane.stride).take(src_ch) {
+                        for x in 0..src_cw {
+                            tmp.push(read_sample(row, x, bytes, 0).clamp(0.0, max));
+                        }
+                    }
+                    let norm = (kx * ky) as f64;
+                    for cy in 0..ch {
+                        for cx in 0..cw {
+                            let mut sum = 0.0;
+                            for dy in 0..ky {
+                                let sy_i = (cy * ky + dy).min(src_ch - 1);
+                                for dx in 0..kx {
+                                    let sx_i = (cx * kx + dx).min(src_cw - 1);
+                                    sum += tmp[sy_i * src_cw + sx_i];
+                                }
+                            }
+                            dst.push((sum / norm).clamp(0.0, max));
+                        }
+                    }
                 }
             }
         }
@@ -445,8 +630,10 @@ impl Owned {
     }
     /// The keyframe's anime-or-film measures; `None` when it has too few lit samples to judge.
     fn content(&self) -> Option<kind::Frame> {
-        kind::measure(
+        kind::measure_yuv(
             &self.planes[0],
+            &self.planes[1],
+            &self.planes[2],
             self.width,
             self.height,
             f64::from(1u32 << (self.depth - 8)),
@@ -510,10 +697,13 @@ fn keyframes(
         let mut decoder = Software::new(&info).map_err(|e| e.to_string())?;
         let mut key = None;
         let mut accepted = None;
+        let mut first_frame = None;
+        let mut finished = false;
         for _ in 0..2048 {
             check(cancel)?;
             let Some(packet) = demux.read_packet().map_err(|e| e.to_string())? else {
-                decoder.finish().map_err(|e| e.to_string())?;
+                let _ = decoder.finish();
+                finished = true;
                 break;
             };
             if packet.stream != info.index {
@@ -525,11 +715,14 @@ fn keyframes(
                 }
                 key = Some(packet.pts);
             }
-            decoder.decoder().send(&packet).map_err(|e| e.to_string())?;
-            while let Some(frame) = decoder.decoder().receive().map_err(|e| e.to_string())? {
+            decoder.send(&packet).map_err(|e| e.to_string())?;
+            while let Some(frame) = decoder.receive().map_err(|e| e.to_string())? {
                 if key.flatten().is_none_or(|pts| frame.pts == pts) {
                     accepted = Some(frame);
                     break;
+                }
+                if first_frame.is_none() {
+                    first_frame = Some(frame);
                 }
             }
             if accepted.is_some() {
@@ -537,14 +730,20 @@ fn keyframes(
             }
         }
         if accepted.is_none() {
-            while let Some(frame) = decoder.decoder().receive().map_err(|e| e.to_string())? {
+            if !finished {
+                let _ = decoder.finish();
+            }
+            while let Some(frame) = decoder.receive().map_err(|e| e.to_string())? {
                 if key.flatten().is_none_or(|pts| frame.pts == pts) {
                     accepted = Some(frame);
                     break;
                 }
+                if first_frame.is_none() {
+                    first_frame = Some(frame);
+                }
             }
         }
-        let Some(frame) = accepted else {
+        let Some(frame) = accepted.or(first_frame) else {
             continue;
         };
         let time = crate::playback::seconds(frame.pts, info.time_base);

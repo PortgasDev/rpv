@@ -79,6 +79,16 @@ impl Frame {
     pub fn rotation_degrees(&self) -> u16 {
         self.metadata().rotation
     }
+    pub fn set_scan_mode(&mut self, mode: ScanMode) {
+        match self {
+            Self::Cpu(f) => f.set_scan_mode(mode),
+            Self::Gpu(f) => f.set_scan_mode(mode),
+        }
+    }
+    /// Declared scan order / field dominance when signaled by the decoder.
+    pub fn scan_mode(&self) -> ScanMode {
+        self.metadata().scan_mode
+    }
     pub fn pts(&self) -> i64 {
         match self {
             Self::Cpu(f) => f.pts,
@@ -229,6 +239,7 @@ struct Still {
     color: ColorInfo,
     metadata: VideoMetadata,
     planes: Vec<(usize, Vec<u8>)>,
+    has_cover: bool,
 }
 impl Still {
     /// Longest side of a decoded cover; larger pictures are scaled down once.
@@ -262,6 +273,7 @@ impl Still {
                         .into_iter()
                         .map(|p| (p.stride, p.data))
                         .collect(),
+                    has_cover: true,
                 }
             }
             failed => {
@@ -291,7 +303,85 @@ impl Still {
                 .into_iter()
                 .map(|value| (width as usize, vec![value; size]))
                 .collect(),
+            has_cover: false,
         }
+    }
+    fn cover_picture(&self, max_side: u32) -> Option<crate::ui::draw::Picture> {
+        if !self.has_cover || self.width == 0 || self.height == 0 || max_side == 0 {
+            return None;
+        }
+        let scale = (max_side as f64 / self.width.max(self.height) as f64).min(1.0);
+        let out_w = ((self.width as f64 * scale).round() as u32).max(1);
+        let out_h = ((self.height as f64 * scale).round() as u32).max(1);
+        let (kr, kb) = match self.color.matrix {
+            1 => (0.2126f32, 0.0722f32),
+            9 | 10 => (0.2627f32, 0.0593f32),
+            _ => (0.299f32, 0.114f32),
+        };
+        let kg = 1.0 - kr - kb;
+        let sample_yuv = |sx: usize, sy: usize| -> Option<(f32, f32, f32)> {
+            match self.format {
+                PixelFormat::Yuv444p => {
+                    let (y_s, y_p) = self.planes.first()?;
+                    let (u_s, u_p) = self.planes.get(1)?;
+                    let (v_s, v_p) = self.planes.get(2)?;
+                    let y = *y_p.get(sy * *y_s + sx)? as f32;
+                    let u = *u_p.get(sy * *u_s + sx)? as f32;
+                    let v = *v_p.get(sy * *v_s + sx)? as f32;
+                    Some((y, u, v))
+                }
+                PixelFormat::Yuv420p => {
+                    let (y_s, y_p) = self.planes.first()?;
+                    let (u_s, u_p) = self.planes.get(1)?;
+                    let (v_s, v_p) = self.planes.get(2)?;
+                    let y = *y_p.get(sy * *y_s + sx)? as f32;
+                    let u = *u_p.get((sy / 2) * *u_s + sx / 2)? as f32;
+                    let v = *v_p.get((sy / 2) * *v_s + sx / 2)? as f32;
+                    Some((y, u, v))
+                }
+                PixelFormat::Yuv422p => {
+                    let (y_s, y_p) = self.planes.first()?;
+                    let (u_s, u_p) = self.planes.get(1)?;
+                    let (v_s, v_p) = self.planes.get(2)?;
+                    let y = *y_p.get(sy * *y_s + sx)? as f32;
+                    let u = *u_p.get(sy * *u_s + sx / 2)? as f32;
+                    let v = *v_p.get(sy * *v_s + sx / 2)? as f32;
+                    Some((y, u, v))
+                }
+                PixelFormat::Nv12 => {
+                    let (y_s, y_p) = self.planes.first()?;
+                    let (uv_s, uv_p) = self.planes.get(1)?;
+                    let y = *y_p.get(sy * *y_s + sx)? as f32;
+                    let uv_at = (sy / 2) * *uv_s + (sx / 2) * 2;
+                    let u = *uv_p.get(uv_at)? as f32;
+                    let v = *uv_p.get(uv_at + 1)? as f32;
+                    Some((y, u, v))
+                }
+                _ => None,
+            }
+        };
+        let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
+        for oy in 0..out_h {
+            let sy = (((oy as f64 + 0.5) * self.height as f64 / out_h as f64) as usize)
+                .min(self.height as usize - 1);
+            for ox in 0..out_w {
+                let sx = (((ox as f64 + 0.5) * self.width as f64 / out_w as f64) as usize)
+                    .min(self.width as usize - 1);
+                let (y, u, v) = sample_yuv(sx, sy)?;
+                let (yn, cb, cr) = if self.color.full_range {
+                    (y / 255.0, (u - 128.0) / 255.0, (v - 128.0) / 255.0)
+                } else {
+                    ((y - 16.0) / 219.0, (u - 128.0) / 224.0, (v - 128.0) / 224.0)
+                };
+                let r = yn + 2.0 * (1.0 - kr) * cr;
+                let b = yn + 2.0 * (1.0 - kb) * cb;
+                let g = yn - (2.0 * kb * (1.0 - kb) / kg) * cb - (2.0 * kr * (1.0 - kr) / kg) * cr;
+                rgb.push((r.clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgb.push((g.clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgb.push((b.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+        crate::ui::draw::Picture::from_rgb(out_w, out_h, &rgb)
     }
     fn frame(&self) -> VideoFrame {
         VideoFrame::new(VideoFrameParts {
@@ -325,6 +415,7 @@ pub(super) struct Decoder {
     pub video_index: u32,
     pub time_base: Rational,
     pub current: Option<Frame>,
+    pub previous: Option<Frame>,
     pending: VecDeque<Frame>,
     deferred_video: VecDeque<Packet>,
     deferred_bytes: usize,
@@ -347,21 +438,33 @@ pub(super) struct Decoder {
     /// The pause state a seek in progress gives back at its end.
     seek_paused: Option<bool>,
     pub subtitle_index: Option<u32>,
+    pub secondary_subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
     discard_audio_before: Option<f64>,
     pub subtitle_cues: Vec<crate::subtitle::Cue>,
     cues_version: u64,
+    pub secondary_subtitle_cues: Vec<crate::subtitle::Cue>,
+    secondary_cues_version: u64,
     subtitle_decoder: Option<(u32, crate::subtitle_decode::SubtitleDecoder)>,
+    secondary_subtitle_decoder: Option<(u32, crate::subtitle_decode::SubtitleDecoder)>,
     subtitle_source: Option<std::path::PathBuf>,
     subtitle_lookback_demux: Option<rpv_mkv::MkvDemuxer>,
     subtitle_reader: Option<crate::subtitle_decode::SubtitleReader>,
+    secondary_subtitle_reader: Option<crate::subtitle_decode::SubtitleReader>,
     subtitle_lookback_end: Option<u64>,
+    secondary_subtitle_lookback_end: Option<u64>,
     subtitle_pending: VecDeque<(Packet, Option<Vec<u8>>)>,
+    secondary_subtitle_pending: VecDeque<(Packet, Option<Vec<u8>>)>,
     subtitle_demux_deferred: VecDeque<(Packet, Option<Vec<u8>>)>,
+    secondary_subtitle_demux_deferred: VecDeque<(Packet, Option<Vec<u8>>)>,
     pub(super) cancel: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(super) cancel_epoch: u64,
     demux_horizon: f64,
     demux_eof: bool,
+    demux_finalized: bool,
+    pub(super) file_grew: bool,
+    growing_since: Option<Instant>,
+    pub(super) waiting_for_growth: bool,
     sidecar: Option<crate::subtitle::SidecarTrack>,
     sidecar_paths: Vec<std::path::PathBuf>,
     pub audio: crate::audio::Audio,
@@ -495,20 +598,32 @@ impl Decoder {
             discard_audio_before: None,
             subtitle_cues: vec![],
             cues_version: 0,
+            secondary_subtitle_cues: vec![],
+            secondary_cues_version: 0,
             subtitle_decoder: None,
+            secondary_subtitle_decoder: None,
             subtitle_source,
             subtitle_lookback_demux: None,
             subtitle_reader: None,
+            secondary_subtitle_reader: None,
             subtitle_lookback_end: None,
+            secondary_subtitle_lookback_end: None,
             subtitle_pending: VecDeque::new(),
+            secondary_subtitle_pending: VecDeque::new(),
             subtitle_demux_deferred: VecDeque::new(),
+            secondary_subtitle_demux_deferred: VecDeque::new(),
             cancel: None,
             cancel_epoch: 0,
             demux_horizon: 0.0,
             demux_eof: false,
+            demux_finalized: false,
+            file_grew: false,
+            growing_since: None,
+            waiting_for_growth: false,
             sidecar,
             sidecar_paths,
             subtitle_index,
+            secondary_subtitle_index: None,
             subtitles_visible: true,
             audio,
             audio_decoder,
@@ -534,6 +649,7 @@ impl Decoder {
             still_due: still.is_some(),
             still,
             current: None,
+            previous: None,
             pending: VecDeque::new(),
             deferred_video: VecDeque::new(),
             deferred_bytes: 0,
@@ -556,6 +672,9 @@ impl Decoder {
     /// Starts `cadence-dedup` on the software decoder, before the first picture.
     pub fn set_cadence(&mut self, state: Arc<std::sync::atomic::AtomicU8>, step: f64) {
         self.cadence = Some(crate::cadence::Dedup::new(state, step, self.time_base));
+    }
+    pub(super) fn cover_picture(&self) -> Option<crate::ui::draw::Picture> {
+        self.still.as_ref()?.cover_picture(480)
     }
     pub fn has_device(&self) -> bool {
         self.device.is_some()
@@ -828,6 +947,246 @@ impl Decoder {
         if self.subtitle_cues.len() != count {
             self.cues_version = self.cues_version.wrapping_add(1);
         }
+        let sec_count = self.secondary_subtitle_cues.len();
+        crate::subtitle::prune(&mut self.secondary_subtitle_cues, time);
+        if self.secondary_subtitle_cues.len() != sec_count {
+            self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        }
+    }
+    fn clear_secondary_subtitle_state(&mut self) {
+        if !self.secondary_subtitle_cues.is_empty() {
+            self.secondary_subtitle_cues.clear();
+            self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        }
+        self.secondary_subtitle_decoder = None;
+        self.secondary_subtitle_reader = None;
+        self.secondary_subtitle_pending.clear();
+        self.secondary_subtitle_demux_deferred.clear();
+        self.secondary_subtitle_lookback_end = None;
+    }
+    fn decode_secondary_subtitle_packet(
+        &mut self,
+        packet: &Packet,
+        addition: Option<&[u8]>,
+        time: f64,
+    ) {
+        let Some(stream) = self
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.index == packet.stream)
+        else {
+            return;
+        };
+        if self
+            .secondary_subtitle_decoder
+            .as_ref()
+            .is_none_or(|(index, _)| *index != stream.index)
+        {
+            self.secondary_subtitle_decoder = Some((
+                stream.index,
+                crate::subtitle_decode::SubtitleDecoder::new(stream),
+            ));
+        }
+        let webm = self.demux.is_webm_subtitle(stream.index);
+        let cue = self
+            .secondary_subtitle_decoder
+            .as_mut()
+            .unwrap()
+            .1
+            .decode_with_side(stream, packet, addition, webm);
+        if let Some(cue) = cue {
+            crate::subtitle::push_cue(&mut self.secondary_subtitle_cues, cue, time);
+            self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        }
+    }
+    fn recover_secondary_subtitles_before(
+        &mut self,
+        index: u32,
+        time: f64,
+        end_byte: u64,
+        cancel: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    ) -> Result<crate::subtitle_decode::SubtitleRecovery> {
+        let Some(path) = self.subtitle_source.as_deref() else {
+            return Err(Error::Invalid("missing subtitle lookback source".into()));
+        };
+        if self.subtitle_lookback_demux.is_none() {
+            self.subtitle_lookback_demux = Some(rpv_mkv::MkvDemuxer::open_subtitle_only(path)?);
+        }
+        let result = crate::subtitle_decode::SubtitleReader::recover_before_with_demux(
+            self.subtitle_lookback_demux.as_mut().unwrap(),
+            index,
+            time,
+            end_byte,
+            &mut self.secondary_subtitle_cues,
+            cancel,
+        );
+        if result.is_err() {
+            self.subtitle_lookback_demux = None;
+        }
+        result
+    }
+    /// Switches the secondary subtitle track live at `time` without seeking video/audio.
+    /// Returns `Ok(false)` when live recovery isn't supported for `index`.
+    pub(crate) fn switch_secondary_subtitle_live(
+        &mut self,
+        index: Option<u32>,
+        time: f64,
+    ) -> Result<bool> {
+        let target = index.filter(|&idx| Some(idx) != self.subtitle_index);
+        let end_byte = if target.is_some() {
+            if self.subtitle_source.is_none() {
+                return Ok(false);
+            }
+            let Some(pos) = self.demux.stream_byte_position() else {
+                return Ok(false);
+            };
+            Some(pos)
+        } else {
+            None
+        };
+        self.choose_secondary_subtitle(target)?;
+        self.secondary_subtitle_cues.clear();
+        self.secondary_subtitle_decoder = None;
+        self.secondary_subtitle_reader = None;
+        self.secondary_subtitle_pending.clear();
+        self.secondary_subtitle_demux_deferred.clear();
+        self.secondary_subtitle_lookback_end = None;
+        self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        if let (Some(idx), Some(end_byte)) = (target, end_byte) {
+            let cancel = self.cancel.as_ref().map(|c| (c.clone(), self.cancel_epoch));
+            if cancel
+                .as_ref()
+                .is_none_or(|(c, epoch)| c.load(std::sync::atomic::Ordering::Acquire) == *epoch)
+            {
+                match self.recover_secondary_subtitles_before(idx, time, end_byte, cancel) {
+                    Ok(rec) => {
+                        self.secondary_subtitle_decoder = Some((idx, rec.decoder));
+                        self.secondary_subtitle_pending.extend(rec.future);
+                    }
+                    Err(error) => eprintln!("rpv: secondary subtitle recovery: {error}"),
+                }
+            }
+        }
+        self.drain_pending_secondary_subtitles(time);
+        self.prune_subtitles(time);
+        Ok(true)
+    }
+    fn maybe_recover_secondary_subtitles(&mut self, time: f64) {
+        let Some(end_byte) = self.secondary_subtitle_lookback_end else {
+            return;
+        };
+        self.secondary_subtitle_lookback_end = None;
+        let Some(index) = self.secondary_subtitle_index else {
+            self.secondary_subtitle_demux_deferred.clear();
+            return;
+        };
+        if self.subtitle_source.is_none() {
+            self.secondary_subtitle_demux_deferred.clear();
+            return;
+        }
+        let cancel = self.cancel.as_ref().map(|c| (c.clone(), self.cancel_epoch));
+        if cancel
+            .as_ref()
+            .is_some_and(|(c, epoch)| c.load(std::sync::atomic::Ordering::Acquire) != *epoch)
+        {
+            self.secondary_subtitle_demux_deferred.clear();
+            return;
+        }
+        match self.recover_secondary_subtitles_before(index, time, end_byte, cancel) {
+            Ok(rec) => {
+                self.secondary_subtitle_decoder = Some((index, rec.decoder));
+                if rec.changed {
+                    self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+                }
+                self.secondary_subtitle_pending.extend(rec.future);
+                self.secondary_subtitle_pending
+                    .extend(self.secondary_subtitle_demux_deferred.drain(..));
+            }
+            Err(error) => {
+                eprintln!("rpv: secondary subtitle recovery: {error}");
+                self.secondary_subtitle_pending
+                    .extend(self.secondary_subtitle_demux_deferred.drain(..));
+            }
+        }
+    }
+    fn drain_pending_secondary_subtitles(&mut self, time: f64) {
+        if self.secondary_subtitle_pending.is_empty() {
+            return;
+        }
+        let Some(index) = self.secondary_subtitle_index else {
+            self.secondary_subtitle_pending.clear();
+            return;
+        };
+        let Some(tb) = self
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.index == index)
+            .map(|s| s.time_base)
+        else {
+            self.secondary_subtitle_pending.clear();
+            return;
+        };
+        let ahead = time + 0.2;
+        let mut remaining = VecDeque::new();
+        while let Some((packet, addition)) = self.secondary_subtitle_pending.pop_front() {
+            if packet.stream != index {
+                continue;
+            }
+            if packet.pts.is_some_and(|pts| seconds(pts, tb) > ahead) {
+                remaining.push_back((packet, addition));
+                continue;
+            }
+            self.decode_secondary_subtitle_packet(&packet, addition.as_deref(), time);
+        }
+        self.secondary_subtitle_pending = remaining;
+    }
+    fn poll_stalled_secondary_subtitle_fallback(
+        &mut self,
+        time: f64,
+        output_stalled: bool,
+        blocked: bool,
+    ) {
+        let (Some(path), Some(index)) = (&self.subtitle_source, self.secondary_subtitle_index)
+        else {
+            return;
+        };
+        let stalled = !self.demux_eof
+            && (self.eof || (output_stalled && blocked && time > self.demux_horizon + 1.5));
+        if self.secondary_subtitle_reader.is_none() && !stalled {
+            return;
+        }
+        if self
+            .secondary_subtitle_reader
+            .as_ref()
+            .is_none_or(|r| r.index() != index)
+        {
+            match crate::subtitle_decode::SubtitleReader::open_at(path, index, time) {
+                Ok(reader) => {
+                    self.secondary_subtitle_reader = Some(reader);
+                    self.secondary_subtitle_pending.clear();
+                    if !self.secondary_subtitle_cues.is_empty() {
+                        self.secondary_subtitle_cues.clear();
+                        self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("rpv: secondary subtitle recovery: {error}");
+                    return;
+                }
+            }
+        }
+        match self
+            .secondary_subtitle_reader
+            .as_mut()
+            .unwrap()
+            .read_until(time, &mut self.secondary_subtitle_cues)
+        {
+            Ok(true) => self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1),
+            Ok(false) => (),
+            Err(error) => eprintln!("rpv: secondary subtitle recovery: {error}"),
+        }
     }
     /// `pump` that also returns, false, at `until` once it has read a packet; true when done.
     /// A presenting pump is done once it holds a 0.25 s reserve past `time`; a `landing` one
@@ -853,9 +1212,13 @@ impl Decoder {
         // before landing (cancellably on quit or newer seek).
         if until.is_none() || self.current.is_some() {
             self.maybe_recover_subtitles(time);
+            self.maybe_recover_secondary_subtitles(time);
         }
         if self.subtitle_lookback_end.is_none() {
             self.drain_pending_subtitles(time);
+        }
+        if self.secondary_subtitle_lookback_end.is_none() {
+            self.drain_pending_secondary_subtitles(time);
         }
         loop {
             self.prune_subtitles(time);
@@ -868,7 +1231,10 @@ impl Decoder {
                         || seconds(f.pts(), self.time_base) <= time
                 })
             {
-                self.current = self.pending.pop_front();
+                let next = self.pending.pop_front();
+                if let Some(prev) = self.current.replace(next.unwrap()) {
+                    self.previous = Some(prev);
+                }
             }
             let full = self.pending.len() >= limit
                 || present
@@ -884,7 +1250,6 @@ impl Decoder {
             // A single final packet can cross the byte/time watermark.
             let need_audio = full
                 && (present || output_stalled)
-                && !landing
                 && !self.demux_eof
                 && self.audio_decoder.is_some()
                 && (self.decoded_audio_end < time + 0.15
@@ -893,7 +1258,7 @@ impl Decoder {
                 && !self.demux.has_stream_segments()
                 // Count *every* packet, including unselected streams. Hold
                 // this budget until video actually has room again.
-                && self.read_ahead.0 < 256
+                && self.read_ahead.0 < 4096
                 && self.read_ahead.1 < 16 * 1024 * 1024
                 && self.deferred_video.len() < 128
                 && self.deferred_bytes < 16 * 1024 * 1024
@@ -923,6 +1288,9 @@ impl Decoder {
                 self.maybe_recover_subtitles(time);
                 self.drain_pending_subtitles(time);
                 self.poll_stalled_subtitle_fallback(time, output_stalled, !read);
+                self.maybe_recover_secondary_subtitles(time);
+                self.drain_pending_secondary_subtitles(time);
+                self.poll_stalled_secondary_subtitle_fallback(time, output_stalled, !read);
                 self.prune_subtitles(time);
                 return Ok(true);
             }
@@ -987,10 +1355,61 @@ impl Decoder {
                                 self.decode_subtitle_packet(&packet, addition.as_deref(), time);
                             }
                         }
+                    } else if Some(packet.stream) == self.secondary_subtitle_index {
+                        if self.secondary_subtitle_reader.is_some() {
+                            continue;
+                        }
+                        let addition = self.demux.packet_block_addition(1).map(|b| b.to_vec());
+                        if self.secondary_subtitle_lookback_end.is_some() {
+                            self.secondary_subtitle_demux_deferred
+                                .push_back((packet, addition));
+                        } else {
+                            let tb = self
+                                .demux
+                                .streams()
+                                .iter()
+                                .find(|s| s.index == packet.stream)
+                                .map(|s| s.time_base);
+                            let future = tb.is_some_and(|tb| {
+                                packet.pts.is_some_and(|pts| seconds(pts, tb) > time + 0.2)
+                            });
+                            if future {
+                                self.secondary_subtitle_pending
+                                    .push_back((packet, addition));
+                            } else {
+                                self.decode_secondary_subtitle_packet(
+                                    &packet,
+                                    addition.as_deref(),
+                                    time,
+                                );
+                            }
+                        }
                     }
                 }
                 None => {
-                    self.demux_eof = true;
+                    if !self.demux_eof {
+                        if matches!(self.demux.refresh_growing(), Ok(true)) {
+                            self.file_grew = true;
+                            self.growing_since = None;
+                            self.waiting_for_growth = false;
+                            continue;
+                        }
+                        if self.file_grew {
+                            let since = *self.growing_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() < Duration::from_secs(3) {
+                                self.waiting_for_growth = true;
+                                return Ok(false);
+                            }
+                            self.waiting_for_growth = false;
+                            self.growing_since = None;
+                        }
+                        if !self.demux_finalized {
+                            self.demux_finalized = true;
+                            let _ = self.demux.finalize_eof();
+                            continue;
+                        }
+                        self.demux_eof = true;
+                    }
                     if !self.deferred_video.is_empty() {
                         continue;
                     }
@@ -1155,10 +1574,17 @@ impl Decoder {
         audio.enqueue_with_mask(&frame, mask, pts);
     }
     pub fn duration(&self) -> Option<Duration> {
-        self.demux.duration().or_else(|| {
-            (self.eof && self.decoded_end.max(self.decoded_audio_end) > 0.0)
-                .then(|| Duration::from_secs_f64(self.decoded_end.max(self.decoded_audio_end)))
-        })
+        let live = (self.decoded_end.max(self.decoded_audio_end) > 0.0)
+            .then(|| Duration::from_secs_f64(self.decoded_end.max(self.decoded_audio_end)));
+        if self.file_grew {
+            return match (self.demux.duration(), live) {
+                (Some(d), Some(l)) => Some(d.max(l)),
+                (d, l) => d.or(l),
+            };
+        }
+        self.demux
+            .duration()
+            .or_else(|| self.eof.then_some(live).flatten())
     }
     fn queue_video(&mut self, mut frame: Frame) {
         if let Some(stats) = &mut self.seek_stats {
@@ -1177,6 +1603,10 @@ impl Decoder {
         let Some(cadence) = &mut self.cadence else {
             return self.emit_video(frame);
         };
+        if frame.scan_mode().is_interlaced() {
+            self.flush_cadence();
+            return self.emit_video(frame);
+        }
         let out = cadence.push(frame.pts(), frame, |frame| match frame {
             Frame::Cpu(f) => crate::cadence::reduce(f),
             Frame::Gpu(_) => None,
@@ -1317,16 +1747,34 @@ impl Decoder {
         self.subtitle_reader = None;
         self.subtitle_pending.clear();
         self.subtitle_demux_deferred.clear();
+        if !self.secondary_subtitle_cues.is_empty() {
+            self.secondary_subtitle_cues.clear();
+            self.secondary_cues_version = self.secondary_cues_version.wrapping_add(1);
+        }
+        self.secondary_subtitle_decoder = None;
+        self.secondary_subtitle_reader = None;
+        self.secondary_subtitle_pending.clear();
+        self.secondary_subtitle_demux_deferred.clear();
         self.demux_horizon = 0.0;
         self.demux_eof = false;
+        self.demux_finalized = false;
+        self.growing_since = None;
+        self.waiting_for_growth = false;
         self.subtitle_lookback_end =
             if self.subtitle_source.is_some() && self.subtitle_index.is_some() {
                 self.demux.stream_byte_position()
             } else {
                 None
             };
+        self.secondary_subtitle_lookback_end =
+            if self.subtitle_source.is_some() && self.secondary_subtitle_index.is_some() {
+                self.demux.stream_byte_position()
+            } else {
+                None
+            };
         self.pending.clear();
         self.current = None;
+        self.previous = None;
         self.eof = false;
         self.decoded_end = 0.0;
         self.decoded_audio_end = 0.0;
@@ -1463,6 +1911,30 @@ impl Decoder {
             return Err(Error::Invalid("subtitle stream index".into()));
         }
         self.subtitle_index = index;
+        if index.is_some() && index == self.secondary_subtitle_index {
+            self.secondary_subtitle_index = None;
+            self.clear_secondary_subtitle_state();
+        }
+        Ok(())
+    }
+    /// Shows `index` as the secondary subtitle stream, or none, from the next seek on.
+    /// Rejects invalid stream indices; clears secondary if it matches the active primary.
+    pub(crate) fn choose_secondary_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        if let Some(index) = index
+            && !self
+                .demux
+                .streams()
+                .iter()
+                .any(|s| s.index == index && s.kind == StreamKind::Subtitle)
+        {
+            return Err(Error::Invalid("subtitle stream index".into()));
+        }
+        if index.is_some() && index == self.subtitle_index {
+            self.secondary_subtitle_index = None;
+            self.clear_secondary_subtitle_state();
+        } else {
+            self.secondary_subtitle_index = index;
+        }
         Ok(())
     }
 }
@@ -1902,6 +2374,7 @@ mod resume_eof_tests {
             seconds: 0.5,
             audio_idx: 1,
             sub_idx: 3,
+            up_next: false,
         })
         .unwrap();
         assert_eq!(p.audio_index, Some(1));
@@ -2251,7 +2724,7 @@ mod native_audio_tests {
         bad.index = 99;
         bad.language = Some("jpn".into());
         bad.channels = 6;
-        bad.codec = Codec::Other("wavpack".into());
+        bad.codec = Codec::Other("unavailable_audio".into());
         mux.streams.push(bad);
         let mut unsupported = mux.streams[0].clone();
         unsupported.index = 101;
@@ -2270,6 +2743,7 @@ mod native_audio_tests {
             seconds: 0.0,
             audio_idx: 99,
             sub_idx: -1,
+            up_next: false,
         });
         assert_eq!(media.audio_index, Some(100));
         assert!(media.choose_audio(99).is_err());
@@ -2407,6 +2881,7 @@ mod native_audio_tests {
                     seconds: 0.0,
                     audio_idx: index as i32,
                     sub_idx: -1,
+                    up_next: false,
                 })
                 .unwrap();
             media.advance(3.0).unwrap();
@@ -2451,6 +2926,7 @@ mod native_audio_tests {
                     seconds: 0.0,
                     audio_idx: index as i32,
                     sub_idx: -1,
+                    up_next: false,
                 })
                 .unwrap();
             assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
@@ -2675,7 +3151,7 @@ mod audio_ahead_tests {
             }
             fn read_packet(&mut self) -> Result<Option<Packet>> {
                 self.0 += 1;
-                assert!(self.0 <= 256);
+                assert!(self.0 <= 4096);
                 Ok(Some(Packet {
                     stream: 999,
                     pts: None,
@@ -2695,7 +3171,7 @@ mod audio_ahead_tests {
         for _ in 0..3 {
             media.pump_for(0.0, false, 1, None, true, false).unwrap();
         }
-        assert_eq!(media.read_ahead.0, 256);
+        assert_eq!(media.read_ahead.0, 4096);
     }
 
     struct NoPacketReads;

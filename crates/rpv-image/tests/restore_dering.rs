@@ -120,7 +120,8 @@ fn ten_bit_equals_eight_bit_times_four() {
 #[test]
 fn invalid_input_is_rejected() {
     let plane = vec![0.0; 16];
-    assert!(dering(&plane, 4, 4, 12, false).is_err());
+    assert!(dering(&plane, 4, 4, 12, false).is_ok());
+    assert!(dering(&plane, 4, 4, 16, false).is_err());
     assert!(dering(&plane, 4, 3, 8, false).is_err());
     assert!(dering(&plane, 0, 0, 8, false).is_err());
     let mut bad = plane.clone();

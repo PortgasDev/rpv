@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) struct SharedRife {
     pub(super) size: [u32; 2],
     pub(super) rife: rpv_nn::Rife,
+    /// Owns the non-fused `FrameIn` buffer bound to `rife` when `RPV_RIFE2X_DUMP` is set.
+    #[allow(dead_code)]
     pub(super) frame_in: Option<rpv_nn::FrameIn>,
     pub(super) frame_out: Option<rpv_nn::FrameOut>,
 }
@@ -64,7 +66,7 @@ pub(super) fn build_shared_rife(
         internal_scale: 0,
         canvas_only: false,
     };
-    let rife = rpv_nn::Rife::new_with_options_and_bank(
+    let rife = rpv_nn::Rife::new_with_options_and_bank_cancellable(
         owner.clone(),
         manifest,
         hash,
@@ -73,6 +75,7 @@ pub(super) fn build_shared_rife(
         vram_budget,
         options,
         shared_bank,
+        Some(stop),
     )
     .map_err(e)?;
     closing()?;
@@ -905,6 +908,21 @@ fn create_synth_yuv_slot(
     })
 }
 
+/// Active unified `RIFE-Canvas` operating mode.
+pub use rpv::interp::RifeRunMode;
+
+/// Completed `Detect`-only report forwarded to `Interp::ingest_rife_detections` for `LockOnly` / `Steady`.
+#[derive(Clone, Copy, Debug)]
+pub struct DetectReport {
+    pub a_id: u64,
+    pub b_id: u64,
+    pub a_ns: i64,
+    pub b_ns: i64,
+    pub global_xy: [f32; 2],
+    pub is_cut: bool,
+    pub is_dup: bool,
+}
+
 /// Summary of the most recent completed pan detection pair, handed back to `Interp`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PanReport {
@@ -952,6 +970,7 @@ pub(super) enum PendingSliceKind {
     InstantHalf1 {
         pair: (u64, u64),
         t: f32,
+        half1_gen: u64,
     },
 }
 
@@ -1032,19 +1051,33 @@ pub(super) struct CameraRife {
     pub(super) synth_yuv: SynthYuvSlots,
     pub(super) coarse: Option<CoarseReadback>,
     pub(super) var_b_grain: bool,
+    pub(super) run_mode: RifeRunMode,
+    pub(super) content: rpv::neural::Content,
+    pub(super) completed_detections: VecDeque<DetectReport>,
+    pub(super) detect_fed_ns: Option<i64>,
     pub(super) primed_id: Option<u64>,
     pub(super) pair_a: Option<PairEp>,
     pub(super) pair_b: Option<PairEp>,
+    /// PTS (ns) of the start of the active held run (`pair_a`), kept across 2s/3s duplicates.
+    pub(super) pair_a_ns: Option<i64>,
+    /// PTS (ns) of `pair_b` when submitted for `Detect`.
+    pub(super) pair_b_ns: Option<i64>,
+    /// Consecutive late pairs observed under `RifeRunMode::All` beside restoration.
+    pub(super) co_late_streak: u32,
     pub(super) generation: u64,
     pub(super) stage: PairStage,
     pub(super) pending_slice: Option<PendingSliceKind>,
     pub(super) half1_done: Option<((u64, u64), f32)>,
+    pub(super) half1_gen: u64,
+    /// Conservative GPU estimate for `InstantHalf1` (ns) until GPU timestamps measure it directly.
+    pub(super) half1_est_ns: u64,
     pub(super) last_pan: Option<PanReport>,
     pub(super) last_est: PanEstimate,
     pub(super) last_finished_pan: bool,
     pub(super) last_was_sliced: bool,
     pub(super) retained_gpu: Vec<GpuFrame>,
     pub(super) active_coarse_size: [u32; 2],
+    pub(super) active_source_size: [u32; 2],
     pub(super) active_internal_size: [u32; 2],
     /// Pending anchor finish requested on `Stride-1` warm entry (runs inline in draw CB).
     pub(super) inline_finish_anchor: bool,
@@ -1076,19 +1109,29 @@ impl Default for CameraRife {
             synth_yuv: SynthYuvSlots::default(),
             coarse: None,
             var_b_grain,
+            run_mode: RifeRunMode::Off,
+            content: rpv::neural::Content::Unknown,
+            completed_detections: VecDeque::new(),
+            detect_fed_ns: None,
             primed_id: None,
             pair_a: None,
             pair_b: None,
+            pair_a_ns: None,
+            pair_b_ns: None,
+            co_late_streak: 0,
             generation: 0,
             stage: PairStage::Idle,
             pending_slice: None,
             half1_done: None,
+            half1_gen: 0,
+            half1_est_ns: 900_000,
             last_pan: None,
             last_est: PanEstimate::default(),
             last_finished_pan: false,
             last_was_sliced: false,
             retained_gpu: Vec::new(),
             active_coarse_size: [0, 0],
+            active_source_size: [0, 0],
             active_internal_size: [0, 0],
             inline_finish_anchor: false,
             handover_queued: false,
@@ -1102,7 +1145,40 @@ impl Default for CameraRife {
     }
 }
 
+const FHD_PIXELS: f64 = 1920.0 * 1080.0;
+
+/// Conservative `Detect`/`FinishAnchor` slice floor (ns) scaled from the 1080p anchor (2.2 ms).
+pub fn scaled_detect_slice_ns(source_size: [u32; 2], internal_size: [u32; 2]) -> u64 {
+    if internal_size[0] == 0 || internal_size[1] == 0 {
+        return 2_200_000;
+    }
+    let r_int = (f64::from(internal_size[0]) * f64::from(internal_size[1])) / FHD_PIXELS;
+    let base = 350_000.0 + 1_850_000.0 * r_int.clamp(0.15, 1.5);
+    let src_uplift = if source_size[0] > 0 && source_size[1] > 0 {
+        let r_src = (f64::from(source_size[0]) * f64::from(source_size[1])) / FHD_PIXELS;
+        400_000.0 * (r_src - 1.0).clamp(0.0, 3.0) / 3.0
+    } else {
+        0.0
+    };
+    (base + src_uplift).round() as u64
+}
+
+/// Conservative `InstantHalf1` GPU estimate (ns) scaled from the 1080p anchor (0.9 ms).
+pub fn scaled_half1_est_ns(internal_size: [u32; 2]) -> u64 {
+    if internal_size[0] == 0 || internal_size[1] == 0 {
+        return 900_000;
+    }
+    let r_int = (f64::from(internal_size[0]) * f64::from(internal_size[1])) / FHD_PIXELS;
+    (150_000.0 + 750_000.0 * r_int.clamp(0.15, 1.5)).round() as u64
+}
+
 impl CameraRife {
+    pub(super) fn update_sizes(&mut self, source: [u32; 2], internal: [u32; 2]) {
+        self.active_source_size = source;
+        self.active_internal_size = internal;
+        self.half1_est_ns = scaled_half1_est_ns(internal);
+    }
+
     pub(super) fn destroy(&mut self, device: &ash::Device) {
         self.planar.destroy(device);
         self.synth_yuv.destroy(device);
@@ -1125,10 +1201,16 @@ impl CameraRife {
         self.primed_id = None;
         self.pair_a = None;
         self.pair_b = None;
+        self.pair_a_ns = None;
+        self.pair_b_ns = None;
+        self.completed_detections.clear();
+        self.detect_fed_ns = None;
+        self.co_late_streak = 0;
         self.generation = 0;
         self.stage = PairStage::Idle;
         self.pending_slice = None;
         self.half1_done = None;
+        self.half1_gen = self.half1_gen.wrapping_add(1);
         self.last_pan = None;
         self.last_est = PanEstimate::default();
         self.last_finished_pan = false;
@@ -1211,6 +1293,34 @@ impl CameraRife {
         self.pair_b.as_ref().is_some_and(|b| b.id == pair.1) && self.is_dup_id(pair.0)
     }
 
+    pub(super) fn pan_report_matches(&self, pair: (u64, u64)) -> Option<PanReport> {
+        let rep = self.last_pan?;
+        let rp = rep.pair?;
+        if rp == pair || (rp.1 == pair.1 && self.is_dup_id(pair.0)) {
+            Some(rep)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn canonical_pair(&self, pair: (u64, u64)) -> (u64, u64) {
+        if self.matches_active_pair(pair) {
+            self.active_pair().unwrap_or(pair)
+        } else {
+            pair
+        }
+    }
+
+    pub(super) fn canonical_a_ns(&mut self, pair: (u64, u64), fallback_a_ns: i64) -> i64 {
+        if self.matches_active_pair(pair) && self.pair_a.as_ref().is_some_and(|a| a.id != pair.0) {
+            return self.pair_a_ns.unwrap_or(fallback_a_ns);
+        }
+        if self.pair_a.as_ref().is_some_and(|a| a.id == pair.0) {
+            self.pair_a_ns = Some(fallback_a_ns);
+        }
+        fallback_a_ns
+    }
+
     pub(super) fn protect_ids(&self) -> [Option<u64>; 2] {
         [
             self.pair_a.as_ref().map(|e| e.id),
@@ -1245,7 +1355,14 @@ impl CameraRife {
                     && cells_len > 0
                 {
                     let cells = coarse.read_cells(cells_len);
-                    let est = self.detector.detect_pair(&cells, gw, gh, iw, ih);
+                    let est = self.detector.detect_pair_scaled(
+                        &cells,
+                        gw,
+                        gh,
+                        iw,
+                        ih,
+                        shared.rife.internal_scale(),
+                    );
                     self.last_est = est;
                     self.last_finished_pan = est.is_pan;
                     self.last_pan = Some(PanReport {
@@ -1258,10 +1375,37 @@ impl CameraRife {
                         sigma_bg: est.sigma_bg,
                         h_cam: est.h_cam,
                     });
+                    if matches!(self.run_mode, RifeRunMode::LockOnly | RifeRunMode::Steady)
+                        && let (Some(a_ns), Some(b_ns)) = (self.pair_a_ns, self.pair_b_ns)
+                    {
+                        self.completed_detections.push_back(DetectReport {
+                            a_id: pair.0,
+                            b_id: pair.1,
+                            a_ns,
+                            b_ns,
+                            global_xy: est.global_xy,
+                            is_cut: est.is_cut,
+                            is_dup: est.is_dup,
+                        });
+                        while self.completed_detections.len() > 16 {
+                            self.completed_detections.pop_front();
+                        }
+                    }
+                    let hold_enabled = self.run_mode != RifeRunMode::Off && rpv_nn::rife_hold();
+                    let lock_enabled = match self.run_mode {
+                        RifeRunMode::All => self.content != rpv::neural::Content::Film,
+                        _ => true,
+                    };
                     shared.rife.set_pan_params(RifePanParams {
-                        h_cam: est.h_cam,
-                        sigma_bg: est.sigma_bg,
+                        h_cam: if est.is_pan { est.h_cam } else { [0.0; 6] },
+                        sigma_bg: if est.is_pan && est.sigma_bg > 0.0 {
+                            est.sigma_bg
+                        } else {
+                            -1.0
+                        },
                         var_b_grain: self.var_b_grain,
+                        hold_enabled,
+                        lock_enabled,
                     });
                     if est.is_dup {
                         self.record_dup(pair.1);
@@ -1270,9 +1414,15 @@ impl CameraRife {
                         self.pair_b = None;
                         self.stage = PairStage::Idle;
                         self.half1_done = None;
+                        self.half1_gen = self.half1_gen.wrapping_add(1);
                     } else {
                         self.primed_id = Some(pair.1);
-                        if est.is_pan {
+                        let admit = match self.run_mode {
+                            RifeRunMode::All => !est.is_cut && !est.is_dup,
+                            RifeRunMode::Camera => est.is_pan,
+                            _ => false,
+                        };
+                        if admit {
                             self.checked_non_pan_b = None;
                             self.stage = if bundled_anchor {
                                 PairStage::Ready
@@ -1283,6 +1433,7 @@ impl CameraRife {
                             self.checked_non_pan_b = Some(pair.1);
                             self.stage = PairStage::Idle;
                             self.half1_done = None;
+                            self.half1_gen = self.half1_gen.wrapping_add(1);
                         }
                     }
                 } else {
@@ -1295,8 +1446,11 @@ impl CameraRife {
                     self.stage = PairStage::Ready;
                 }
             }
-            PendingSliceKind::InstantHalf1 { pair, t } => {
-                if self.active_pair() == Some(pair) && self.stage == PairStage::Ready {
+            PendingSliceKind::InstantHalf1 { pair, t, half1_gen } => {
+                if half1_gen == self.half1_gen
+                    && self.active_pair() == Some(pair)
+                    && self.stage == PairStage::Ready
+                {
                     self.half1_done = Some((pair, t));
                 }
             }
@@ -1308,7 +1462,12 @@ impl CameraRife {
     }
 
     pub(super) fn can_synth_pair(&self, pair: (u64, u64)) -> bool {
-        self.matches_active_pair(pair) && self.last_est.is_pan && self.stage == PairStage::Ready
+        let admitted = match self.run_mode {
+            RifeRunMode::All => !self.last_est.is_cut && !self.last_est.is_dup,
+            RifeRunMode::Camera => self.last_est.is_pan,
+            _ => false,
+        };
+        self.matches_active_pair(pair) && admitted && self.stage == PairStage::Ready
     }
 
     /// Ensures `coarse` host buffer matches `rife.coarse_flow_buffer()`.
@@ -1472,7 +1631,7 @@ pub(super) fn should_handover(
         b_ns
     };
     let steps_to_next_synth = if stride <= 1 {
-        1i64
+        2i64
     } else {
         stride
             .saturating_sub(built_ago.unwrap_or(0).min(255) as u8)
@@ -1500,17 +1659,20 @@ mod tests {
         assert!(should_handover(
             false, 0, 6_000_000, 41_700_000, 1, None, true
         ));
-        // Exact pacing switches at b_ns.
+        // Exact pacing switches at b_ns (Stride-1 hands over 2 refreshes ahead).
         assert!(!should_handover(
             true, 10_000_000, 6_000_000, 41_700_000, 1, None, false
         ));
-        assert!(should_handover(
-            true, 36_000_000, 6_000_000, 41_700_000, 1, None, false
+        assert!(!should_handover(
+            true, 29_000_000, 6_000_000, 41_700_000, 1, None, false
         ));
-        // Nearest pacing switches at b_ns - interval/2 (38.7 ms).
+        assert!(should_handover(
+            true, 30_000_000, 6_000_000, 41_700_000, 1, None, false
+        ));
+        // Nearest pacing switches at b_ns - interval/2 (38.7 ms), 2 refreshes ahead at Stride-1.
         assert!(!should_handover(
             true,
-            32_000_000,
+            26_000_000,
             6_000_000,
             41_700_000,
             1,
@@ -1519,7 +1681,7 @@ mod tests {
         ));
         assert!(should_handover(
             true,
-            33_000_000,
+            27_000_000,
             6_000_000,
             41_700_000,
             1,
@@ -1645,6 +1807,7 @@ mod tests {
             gpu: None,
         };
         let mut cr = CameraRife {
+            run_mode: RifeRunMode::Camera,
             pair_a: Some(dummy_ep(10)),
             pair_b: Some(dummy_ep(20)),
             ..CameraRife::default()
@@ -1656,5 +1819,84 @@ mod tests {
         assert!(!cr.can_synth_pair((10, 20)));
         cr.stage = PairStage::Ready;
         assert!(cr.can_synth_pair((10, 20)));
+    }
+
+    #[test]
+    fn dup_hold_preserves_pan_report_and_a_ns() {
+        let dummy_ep = |id: u64| PairEp {
+            id,
+            views: [vk::ImageView::null(); 3],
+            layout: vk::ImageLayout::GENERAL,
+            spec: RifeSrcSpec {
+                extent: [1920, 1080],
+                crop: [0, 0],
+                chroma: ChromaLayout::Planar420,
+                plane_count: 3,
+                bit_depth: 8,
+                high_aligned: false,
+                transfer: Transfer::Sdr,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+            },
+            is_cpu: false,
+            gpu: None,
+        };
+        let mut cr = CameraRife {
+            pair_a: Some(dummy_ep(10)),
+            pair_b: Some(dummy_ep(40)),
+            pair_a_ns: Some(1_000_000_000),
+            last_pan: Some(PanReport {
+                pair: Some((10, 40)),
+                is_pan: true,
+                is_dup: false,
+                is_cut: false,
+                run: 4,
+                m_cam: 6.0,
+                sigma_bg: 1.5,
+                h_cam: [0.0, 0.0, 6.0, 0.0, 0.0, 0.0],
+            }),
+            stage: PairStage::Ready,
+            ..CameraRife::default()
+        };
+        cr.last_est.is_pan = true;
+        cr.record_dup(20);
+        cr.record_dup(30);
+        // Duplicate A2=20 and A3=30 match (A1=10, B1=40) and preserve A1's timestamp.
+        assert!(cr.pan_report_matches((20, 40)).is_some_and(|r| r.is_pan));
+        assert!(cr.pan_report_matches((30, 40)).is_some_and(|r| r.is_pan));
+        assert!(cr.pan_report_matches((30, 50)).is_none());
+        assert_eq!(cr.canonical_pair((20, 40)), (10, 40));
+        assert_eq!(cr.canonical_a_ns((20, 40), 1_041_708_000), 1_000_000_000);
+        assert_eq!(cr.canonical_a_ns((30, 40), 1_083_416_000), 1_000_000_000);
+    }
+
+    #[test]
+    fn scaled_estimates_anchor_at_1080p_and_scale_across_resolutions() {
+        assert_eq!(scaled_detect_slice_ns([0, 0], [0, 0]), 2_200_000);
+        assert_eq!(scaled_half1_est_ns([0, 0]), 900_000);
+        assert_eq!(
+            scaled_detect_slice_ns([1920, 1080], [1920, 1080]),
+            2_200_000
+        );
+        assert_eq!(scaled_half1_est_ns([1920, 1080]), 900_000);
+        // 480p (scale=1): well below 1080p anchor and below the old 400 us half1 floor.
+        let s480 = scaled_detect_slice_ns([854, 480], [854, 480]);
+        let h480 = scaled_half1_est_ns([854, 480]);
+        assert!((680_000..750_000).contains(&s480), "s480={s480}");
+        assert!((280_000..320_000).contains(&h480), "h480={h480}");
+        // 720p (scale=1)
+        let s720 = scaled_detect_slice_ns([1280, 720], [1280, 720]);
+        let h720 = scaled_half1_est_ns([1280, 720]);
+        assert!((1_150_000..1_200_000).contains(&s720), "s720={s720}");
+        assert!((470_000..500_000).contains(&h720), "h720={h720}");
+        // 1440p (scale=2 -> 1280x720 internal)
+        let s1440 = scaled_detect_slice_ns([2560, 1440], [1280, 720]);
+        assert!(s1440 > s720 && s1440 < 1_300_000, "s1440={s1440}");
+        // 4K (scale=2 -> 1920x1080 internal)
+        assert_eq!(
+            scaled_detect_slice_ns([3840, 2160], [1920, 1080]),
+            2_600_000
+        );
+        assert_eq!(scaled_half1_est_ns([1920, 1080]), 900_000);
     }
 }

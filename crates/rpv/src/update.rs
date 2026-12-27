@@ -36,6 +36,10 @@ pub const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 #[cfg(not(windows))]
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const DISCOVER_MAX_ATTEMPTS: u32 = 3;
+const DISCOVER_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+const DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
+const DOWNLOAD_RETRY_BASE_DELAY: Duration = Duration::from_millis(300);
 
 const CHECK_STATE_FILE: &str = "update-check.txt";
 
@@ -158,6 +162,20 @@ struct CancelToken {
 impl CancelToken {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn sleep(&self, duration: Duration) -> bool {
+        const SLICE: Duration = Duration::from_millis(25);
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            if self.is_cancelled() {
+                return false;
+            }
+            let step = remaining.min(SLICE);
+            std::thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
+        }
+        !self.is_cancelled()
     }
 
     fn cancel(&self) {
@@ -598,7 +616,7 @@ pub fn validate_url(url: &str, allow_localhost: bool) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Num(u64),
@@ -608,36 +626,46 @@ enum Json {
 }
 
 impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         let Json::Obj(entries) = self else {
             return None;
         };
         entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Num(n) => Some(*n),
             _ => None,
         }
     }
-    fn as_array(&self) -> Option<&[Json]> {
+    pub(crate) fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(a) => Some(a.as_slice()),
             _ => None,
         }
     }
+}
+
+pub(crate) fn parse_json(input: &str) -> Result<Json, String> {
+    let mut parser = JsonParser::new(input);
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("trailing characters in json".into());
+    }
+    Ok(val)
 }
 
 struct JsonParser<'a> {
@@ -668,7 +696,7 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
     fn parse_value(&mut self, depth: usize) -> Result<Json, String> {
-        if depth > 32 {
+        if depth > 64 {
             return Err("json nesting too deep".into());
         }
         match self.peek() {
@@ -1293,6 +1321,227 @@ enum RedirectAction {
     Stop,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HttpStartInfo {
+    status: u16,
+    content_length: Option<u64>,
+    content_range: Option<String>,
+    etag: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResumePlan {
+    ResetToZero { total: Option<u64> },
+    AppendFrom { offset: u64, total: Option<u64> },
+    AlreadyComplete { total: u64 },
+    Reject(String),
+}
+
+fn parse_http_status_code(detail: &str) -> Option<u16> {
+    let rest = detail.strip_prefix("HTTP ")?;
+    rest.split_whitespace().next()?.parse::<u16>().ok()
+}
+
+fn is_retryable_error(err: &UpdateError) -> bool {
+    match err.kind {
+        UpdateErrorKind::Network => true,
+        UpdateErrorKind::HttpStatus => matches!(
+            parse_http_status_code(&err.detail),
+            Some(408 | 429 | 500 | 502 | 503 | 504)
+        ),
+        UpdateErrorKind::Signature
+        | UpdateErrorKind::Checksum
+        | UpdateErrorKind::Unsupported
+        | UpdateErrorKind::Disk
+        | UpdateErrorKind::Cancelled
+        | UpdateErrorKind::Unknown => false,
+    }
+}
+
+fn retry_transient<T>(
+    max_attempts: u32,
+    base_delay: Duration,
+    cancel: &CancelToken,
+    mut op: impl FnMut(u32) -> Result<T, UpdateError>,
+) -> Result<T, UpdateError> {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        if cancel.is_cancelled() {
+            return Err(UpdateError::cancelled());
+        }
+        match op(attempt) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if cancel.is_cancelled() || e.kind == UpdateErrorKind::Cancelled {
+                    return Err(UpdateError::cancelled());
+                }
+                if attempt + 1 >= attempts || !is_retryable_error(&e) {
+                    return Err(e);
+                }
+                let delay = base_delay.saturating_mul(1u32 << attempt.min(6));
+                if !cancel.sleep(delay) {
+                    return Err(UpdateError::cancelled());
+                }
+            }
+        }
+    }
+    Err(UpdateError::network("retry exhausted"))
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    if let Some(t) = total
+        && end >= t
+    {
+        return None;
+    }
+    Some((start, Some(end), total))
+}
+
+fn parse_unsatisfied_range_total(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    if range_part.trim() != "*" {
+        return None;
+    }
+    total_part.trim().parse::<u64>().ok()
+}
+
+fn has_range_header(headers: &[String]) -> bool {
+    headers
+        .iter()
+        .any(|h| h.trim_start().len() >= 6 && h.trim_start()[..6].eq_ignore_ascii_case("range:"))
+}
+
+#[cfg(not(windows))]
+fn strip_range_headers(headers: &[String]) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|h| {
+            let trimmed = h.trim_start();
+            let is_range = trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("range:");
+            let is_if_range = trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("if-range:");
+            !is_range && !is_if_range
+        })
+        .cloned()
+        .collect()
+}
+
+fn plan_resume(
+    requested_offset: u64,
+    info: &HttpStartInfo,
+    expected_size: u64,
+    limit: usize,
+) -> ResumePlan {
+    let limit_u64 = limit as u64;
+    if requested_offset == 0 {
+        return match info.status {
+            200 => {
+                if let Some(cl) = info.content_length
+                    && cl > limit_u64
+                {
+                    return ResumePlan::Reject(format!("response exceeds limit ({limit} bytes)"));
+                }
+                ResumePlan::ResetToZero {
+                    total: info.content_length.filter(|&v| v > 0),
+                }
+            }
+            other => ResumePlan::Reject(format!("unexpected HTTP {other}")),
+        };
+    }
+
+    match info.status {
+        200 => {
+            if let Some(cl) = info.content_length
+                && cl > limit_u64
+            {
+                return ResumePlan::Reject(format!("response exceeds limit ({limit} bytes)"));
+            }
+            ResumePlan::ResetToZero {
+                total: info.content_length.filter(|&v| v > 0),
+            }
+        }
+        206 => {
+            let Some(ref raw_cr) = info.content_range else {
+                return ResumePlan::Reject("HTTP 206 missing Content-Range header".to_owned());
+            };
+            let Some((start, Some(end), total)) = parse_content_range(raw_cr) else {
+                return ResumePlan::Reject(format!("invalid Content-Range header: {raw_cr}"));
+            };
+            if start != requested_offset {
+                return ResumePlan::Reject(format!(
+                    "Content-Range start {start} does not match requested offset {requested_offset}"
+                ));
+            }
+            let Some(end_excl) = end.checked_add(1) else {
+                return ResumePlan::Reject("Content-Range end overflow".to_owned());
+            };
+            if end_excl > limit_u64 {
+                return ResumePlan::Reject(format!("response exceeds limit ({limit} bytes)"));
+            }
+            let Some(slice_len) = end_excl.checked_sub(start) else {
+                return ResumePlan::Reject("Content-Range length overflow".to_owned());
+            };
+            if let Some(cl) = info.content_length
+                && cl != slice_len
+            {
+                return ResumePlan::Reject(format!(
+                    "Content-Length {cl} does not match Content-Range length {slice_len}"
+                ));
+            }
+            if let Some(t) = total {
+                if t > limit_u64 {
+                    return ResumePlan::Reject(format!("response exceeds limit ({limit} bytes)"));
+                }
+                if expected_size > 0 && t != expected_size {
+                    return ResumePlan::Reject(format!(
+                        "Content-Range total {t} does not match expected size {expected_size}"
+                    ));
+                }
+            }
+            ResumePlan::AppendFrom {
+                offset: requested_offset,
+                total,
+            }
+        }
+        416 => {
+            let Some(ref raw_cr) = info.content_range else {
+                return ResumePlan::Reject("HTTP 416 missing Content-Range header".to_owned());
+            };
+            let Some(total) = parse_unsatisfied_range_total(raw_cr) else {
+                return ResumePlan::Reject(format!("invalid HTTP 416 Content-Range: {raw_cr}"));
+            };
+            if total == 0 || total != requested_offset {
+                return ResumePlan::Reject(format!(
+                    "HTTP 416 total {total} does not match requested offset {requested_offset}"
+                ));
+            }
+            if total > limit_u64 {
+                return ResumePlan::Reject(format!("response exceeds limit ({limit} bytes)"));
+            }
+            if expected_size > 0 && total != expected_size {
+                return ResumePlan::Reject(format!(
+                    "HTTP 416 total {total} does not match expected size {expected_size}"
+                ));
+            }
+            ResumePlan::AlreadyComplete { total }
+        }
+        other => ResumePlan::Reject(format!("HTTP {other}")),
+    }
+}
+
 #[cfg(not(windows))]
 #[derive(Debug)]
 struct HttpHead {
@@ -1301,6 +1550,7 @@ struct HttpHead {
     location: Option<String>,
     etag: Option<String>,
     content_length: Option<u64>,
+    content_range: Option<String>,
 }
 
 #[cfg(not(windows))]
@@ -1364,6 +1614,7 @@ fn parse_http_head(raw: &[u8]) -> Result<HttpHead, String> {
     let mut location = None;
     let mut etag = None;
     let mut content_length = None;
+    let mut content_range = None;
     for line in lines {
         let Some((name, val)) = line.split_once(':') else {
             continue;
@@ -1376,6 +1627,8 @@ fn parse_http_head(raw: &[u8]) -> Result<HttpHead, String> {
             etag = sanitize_etag(val);
         } else if name.eq_ignore_ascii_case("content-length") && content_length.is_none() {
             content_length = val.parse::<u64>().ok();
+        } else if name.eq_ignore_ascii_case("content-range") && content_range.is_none() {
+            content_range = (!val.is_empty()).then(|| val.to_owned());
         }
     }
     Ok(HttpHead {
@@ -1384,6 +1637,7 @@ fn parse_http_head(raw: &[u8]) -> Result<HttpHead, String> {
         location,
         etag,
         content_length,
+        content_range,
     })
 }
 
@@ -1484,7 +1738,7 @@ fn reap_child(
 
 #[cfg(not(windows))]
 enum HttpEvent<'a> {
-    Start(Option<u64>),
+    Start(HttpStartInfo),
     Chunk(&'a [u8]),
 }
 
@@ -1573,11 +1827,14 @@ fn fetch_hop_curl_strict(
         kill_and_reap(&mut child, cancel);
         return Ok(Some(HopOutcome::NotModified));
     }
-    if head.status != 200 {
+    let has_range = has_range_header(extra_headers);
+    let accepted_status = head.status == 200 || (has_range && matches!(head.status, 206 | 416));
+    if !accepted_status {
         kill_and_reap(&mut child, cancel);
         return Err(UpdateError::http_status(format!("HTTP {}", head.status)));
     }
-    if let (Some(limit), Some(cl)) = (max_bytes, head.content_length)
+    if head.status != 416
+        && let (Some(limit), Some(cl)) = (max_bytes, head.content_length)
         && cl > limit as u64
     {
         kill_and_reap(&mut child, cancel);
@@ -1586,9 +1843,19 @@ fn fetch_hop_curl_strict(
         )));
     }
 
-    if let Err(e) = on_event(HttpEvent::Start(head.content_length)) {
+    let start_info = HttpStartInfo {
+        status: head.status,
+        content_length: head.content_length,
+        content_range: head.content_range.clone(),
+        etag: head.etag.clone(),
+    };
+    if let Err(e) = on_event(HttpEvent::Start(start_info)) {
         kill_and_reap(&mut child, cancel);
         return Err(e);
+    }
+    if head.status == 416 {
+        kill_and_reap(&mut child, cancel);
+        return Ok(Some(HopOutcome::Done { etag: head.etag }));
     }
     let mut total: usize = 0;
     let mut deliver = |data: &[u8]| -> Result<(), UpdateError> {
@@ -1768,7 +2035,13 @@ fn fetch_hop_wget(
         }
         if !started {
             started = true;
-            if let Err(e) = on_event(HttpEvent::Start(None)) {
+            let start_info = HttpStartInfo {
+                status: 200,
+                content_length: None,
+                content_range: None,
+                etag: None,
+            };
+            if let Err(e) = on_event(HttpEvent::Start(start_info)) {
                 kill_and_reap(&mut child, cancel);
                 let _ = stderr_handle.join();
                 return Err(e);
@@ -1818,7 +2091,12 @@ fn fetch_hop_wget(
         )));
     }
     if !started {
-        on_event(HttpEvent::Start(None))?;
+        on_event(HttpEvent::Start(HttpStartInfo {
+            status: 200,
+            content_length: None,
+            content_range: None,
+            etag: etag.clone(),
+        }))?;
     }
     Ok(HopOutcome::Done { etag })
 }
@@ -1843,11 +2121,12 @@ fn http_fetch_unix_with_redirect(
         }
         validate_url(&current_url, allow_localhost).map_err(UpdateError::signature)?;
         let outcome = if prefer_wget_only {
+            let wget_headers = strip_range_headers(extra_headers);
             fetch_hop_wget(
                 &current_url,
                 max_bytes,
                 max_time_secs,
-                extra_headers,
+                &wget_headers,
                 allow_localhost,
                 cancel,
                 &mut on_event,
@@ -1863,15 +2142,18 @@ fn http_fetch_unix_with_redirect(
                 &mut on_event,
             )? {
                 Some(outcome) => outcome,
-                None => fetch_hop_wget(
-                    &current_url,
-                    max_bytes,
-                    max_time_secs,
-                    extra_headers,
-                    allow_localhost,
-                    cancel,
-                    &mut on_event,
-                )?,
+                None => {
+                    let wget_headers = strip_range_headers(extra_headers);
+                    fetch_hop_wget(
+                        &current_url,
+                        max_bytes,
+                        max_time_secs,
+                        &wget_headers,
+                        allow_localhost,
+                        cancel,
+                        &mut on_event,
+                    )?
+                }
             }
         };
         match outcome {
@@ -1988,6 +2270,206 @@ fn http_get_bytes_with_backend(
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+fn http_download_into_file_with_delay(
+    url: &str,
+    file: &mut File,
+    dest_label: &Path,
+    expected_size: u64,
+    allow_localhost: bool,
+    retry_base_delay: Duration,
+    cancel: &CancelToken,
+    mut on_progress: impl FnMut(Option<u8>),
+) -> Result<(), UpdateError> {
+    let mut total = expected_size;
+    let mut done: u64 = 0;
+    let mut resume_etag: Option<String> = None;
+    let mut last_pct = None;
+    let limit = if expected_size > 0 {
+        (expected_size as usize).min(MAX_ASSET_BYTES)
+    } else {
+        MAX_ASSET_BYTES
+    };
+    let limit_u64 = limit as u64;
+
+    for attempt in 0..DOWNLOAD_MAX_ATTEMPTS {
+        if cancel.is_cancelled() {
+            return Err(UpdateError::cancelled());
+        }
+        let attempt_offset = done;
+        let mut extra_headers = Vec::new();
+        if attempt_offset > 0 {
+            extra_headers.push(format!("Range: bytes={attempt_offset}-"));
+            if let Some(ref etag) = resume_etag {
+                extra_headers.push(format!("If-Range: {etag}"));
+            }
+        }
+        let mut skip_body = false;
+        let mut reset_and_retry = false;
+        let mut attempt_total = total;
+        let mut attempt_done = attempt_offset;
+        let mut attempt_etag = resume_etag.clone();
+        let mut attempt_last_pct = last_pct;
+        let remaining_limit = limit.saturating_sub(attempt_offset.min(limit_u64) as usize);
+        let req_limit = if attempt_offset > 0 {
+            // Allow full-size 200 fallback if the server ignores Range.
+            limit
+        } else {
+            remaining_limit
+        };
+
+        let res = http_fetch_unix(
+            url,
+            Some(req_limit),
+            "600",
+            &extra_headers,
+            allow_localhost,
+            false,
+            cancel,
+            |ev| match ev {
+                HttpEvent::Start(info) => {
+                    match plan_resume(attempt_offset, &info, expected_size, limit) {
+                        ResumePlan::ResetToZero { total: t } => {
+                            if expected_size == 0
+                                && let Some(len) = t
+                                && len > 0
+                            {
+                                attempt_total = len;
+                            }
+                            attempt_done = 0;
+                            attempt_last_pct = None;
+                            attempt_etag = info.etag.clone();
+                            skip_body = false;
+                            file.seek(SeekFrom::Start(0))
+                                .and_then(|_| file.set_len(0))
+                                .map_err(|e| {
+                                    UpdateError::disk(format!("{}: {e}", dest_label.display()))
+                                })?;
+                            Ok(())
+                        }
+                        ResumePlan::AppendFrom { offset, total: t } => {
+                            if expected_size == 0
+                                && let Some(len) = t
+                                && len > 0
+                            {
+                                attempt_total = len;
+                            }
+                            if info.etag.is_some() {
+                                attempt_etag = info.etag.clone();
+                            }
+                            attempt_done = offset;
+                            skip_body = false;
+                            file.set_len(offset)
+                                .and_then(|_| file.seek(SeekFrom::Start(offset)))
+                                .map_err(|e| {
+                                    UpdateError::disk(format!("{}: {e}", dest_label.display()))
+                                })?;
+                            Ok(())
+                        }
+                        ResumePlan::AlreadyComplete { total: t } => {
+                            attempt_total = t;
+                            attempt_done = t;
+                            skip_body = true;
+                            file.set_len(t).map_err(|e| {
+                                UpdateError::disk(format!("{}: {e}", dest_label.display()))
+                            })?;
+                            Ok(())
+                        }
+                        ResumePlan::Reject(msg) => {
+                            if info.status == 416 && attempt_offset > 0 {
+                                reset_and_retry = true;
+                            }
+                            Err(UpdateError::http_status(msg))
+                        }
+                    }
+                }
+                HttpEvent::Chunk(chunk) => {
+                    if skip_body {
+                        return Ok(());
+                    }
+                    let next = attempt_done
+                        .checked_add(chunk.len() as u64)
+                        .ok_or_else(|| UpdateError::http_status("response size overflow"))?;
+                    if next > limit_u64 {
+                        return Err(UpdateError::http_status(format!(
+                            "response exceeds limit ({limit} bytes)"
+                        )));
+                    }
+                    file.write_all(chunk)
+                        .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
+                    attempt_done = next;
+                    if let Some(pct) =
+                        (attempt_done.min(attempt_total) * 100).checked_div(attempt_total)
+                    {
+                        let pct = pct as u8;
+                        if Some(pct) != attempt_last_pct {
+                            attempt_last_pct = Some(pct);
+                            on_progress(Some(pct));
+                        }
+                    }
+                    Ok(())
+                }
+            },
+        );
+
+        total = attempt_total;
+        done = attempt_done;
+        resume_etag = attempt_etag;
+        last_pct = attempt_last_pct;
+
+        match res {
+            Ok(_) => {
+                if !skip_body && expected_size > 0 && done < expected_size {
+                    let err = UpdateError::network(format!(
+                        "download truncated at {done}/{expected_size} bytes"
+                    ));
+                    if attempt + 1 >= DOWNLOAD_MAX_ATTEMPTS {
+                        return Err(err);
+                    }
+                    let delay = retry_base_delay.saturating_mul(1u32 << attempt.min(6));
+                    if !cancel.sleep(delay) {
+                        return Err(UpdateError::cancelled());
+                    }
+                    continue;
+                }
+                file.sync_all()
+                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
+                on_progress(Some(100));
+                return Ok(());
+            }
+            Err(e) => {
+                if cancel.is_cancelled() || e.kind == UpdateErrorKind::Cancelled {
+                    return Err(UpdateError::cancelled());
+                }
+                if reset_and_retry && attempt + 1 < DOWNLOAD_MAX_ATTEMPTS {
+                    done = 0;
+                    resume_etag = None;
+                    last_pct = None;
+                    file.seek(SeekFrom::Start(0))
+                        .and_then(|_| file.set_len(0))
+                        .map_err(|de| {
+                            UpdateError::disk(format!("{}: {de}", dest_label.display()))
+                        })?;
+                    let delay = retry_base_delay.saturating_mul(1u32 << attempt.min(6));
+                    if !cancel.sleep(delay) {
+                        return Err(UpdateError::cancelled());
+                    }
+                    continue;
+                }
+                if attempt + 1 >= DOWNLOAD_MAX_ATTEMPTS || !is_retryable_error(&e) {
+                    return Err(e);
+                }
+                let delay = retry_base_delay.saturating_mul(1u32 << attempt.min(6));
+                if !cancel.sleep(delay) {
+                    return Err(UpdateError::cancelled());
+                }
+            }
+        }
+    }
+    Err(UpdateError::network("download retries exhausted"))
+}
+
+#[cfg(not(windows))]
 fn http_download_into_file(
     url: &str,
     file: &mut File,
@@ -1995,65 +2477,27 @@ fn http_download_into_file(
     expected_size: u64,
     allow_localhost: bool,
     cancel: &CancelToken,
-    mut on_progress: impl FnMut(Option<u8>),
+    on_progress: impl FnMut(Option<u8>),
 ) -> Result<(), UpdateError> {
-    let mut total = expected_size;
-    let mut done: u64 = 0;
-    let mut last_pct = None;
-    let limit = if expected_size > 0 {
-        (expected_size as usize).min(MAX_ASSET_BYTES)
-    } else {
-        MAX_ASSET_BYTES
-    };
-    http_fetch_unix(
+    http_download_into_file_with_delay(
         url,
-        Some(limit),
-        "600",
-        &[],
+        file,
+        dest_label,
+        expected_size,
         allow_localhost,
-        false,
+        DOWNLOAD_RETRY_BASE_DELAY,
         cancel,
-        |ev| match ev {
-            HttpEvent::Start(cl) => {
-                if total == 0
-                    && let Some(len) = cl
-                    && len > 0
-                {
-                    total = len;
-                }
-                done = 0;
-                last_pct = None;
-                file.seek(SeekFrom::Start(0))
-                    .and_then(|_| file.set_len(0))
-                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
-                Ok(())
-            }
-            HttpEvent::Chunk(chunk) => {
-                file.write_all(chunk)
-                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
-                done += chunk.len() as u64;
-                if let Some(pct) = (done.min(total) * 100).checked_div(total) {
-                    let pct = pct as u8;
-                    if Some(pct) != last_pct {
-                        last_pct = Some(pct);
-                        on_progress(Some(pct));
-                    }
-                }
-                Ok(())
-            }
-        },
-    )?;
-    file.sync_all()
-        .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
-    on_progress(Some(100));
-    Ok(())
+        on_progress,
+    )
 }
 
 #[cfg(windows)]
 mod win_http {
     use super::{
-        CancelToken, ConditionalResponse, MAX_ASSET_BYTES, MAX_REDIRECTS, RedirectAction,
-        UpdateError, resolve_redirect_url, sanitize_etag, validate_url,
+        CancelToken, ConditionalResponse, DOWNLOAD_MAX_ATTEMPTS, DOWNLOAD_RETRY_BASE_DELAY,
+        HttpStartInfo, MAX_ASSET_BYTES, MAX_REDIRECTS, RedirectAction, ResumePlan, UpdateError,
+        UpdateErrorKind, has_range_header, is_retryable_error, plan_resume, resolve_redirect_url,
+        sanitize_etag, validate_url,
     };
     use std::ffi::c_void;
     use std::fs::File;
@@ -2074,6 +2518,7 @@ mod win_http {
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_LOCATION: u32 = 33;
     const WINHTTP_QUERY_ETAG: u32 = 54;
+    const WINHTTP_QUERY_CUSTOM: u32 = 65535;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
     #[link(name = "winhttp")]
@@ -2227,7 +2672,7 @@ mod win_http {
         })
     }
 
-    fn query_string_header(req: *mut c_void, info_level: u32) -> Option<String> {
+    fn query_header_raw(req: *mut c_void, info_level: u32, name: *const u16) -> Option<String> {
         let mut buf = vec![0u16; 4096];
         let mut byte_len = (buf.len() * 2) as u32;
         let mut idx: u32 = 0;
@@ -2235,7 +2680,7 @@ mod win_http {
             WinHttpQueryHeaders(
                 req,
                 info_level,
-                null(),
+                name,
                 buf.as_mut_ptr().cast(),
                 &raw mut byte_len,
                 &raw mut idx,
@@ -2250,9 +2695,28 @@ mod win_http {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
+    fn query_string_header(req: *mut c_void, info_level: u32) -> Option<String> {
+        query_header_raw(req, info_level, null())
+    }
+
+    fn query_custom_header(req: *mut c_void, header_name: &str) -> Option<String> {
+        let name_w = wide(header_name);
+        query_header_raw(req, WINHTTP_QUERY_CUSTOM, name_w.as_ptr())
+    }
+
     fn query_location_header(req: *mut c_void) -> Result<String, UpdateError> {
         query_string_header(req, WINHTTP_QUERY_LOCATION)
             .ok_or_else(|| UpdateError::http_status("redirect missing Location header"))
+    }
+
+    enum StartAction {
+        Continue,
+        SkipBody,
+    }
+
+    enum WinHttpEvent<'a> {
+        Start(&'a HttpStartInfo),
+        Chunk(&'a [u8]),
     }
 
     enum FetchOutcome {
@@ -2270,8 +2734,7 @@ mod win_http {
         extra_headers: &[String],
         cancel: &CancelToken,
         mut on_redirect: impl FnMut(&str) -> RedirectAction,
-        mut on_total: impl FnMut(u64),
-        mut on_chunk: impl FnMut(&[u8]) -> Result<(), UpdateError>,
+        mut on_event: impl FnMut(WinHttpEvent<'_>) -> Result<StartAction, UpdateError>,
     ) -> Result<FetchOutcome, UpdateError> {
         if cancel.is_cancelled() {
             return Err(UpdateError::cancelled());
@@ -2433,15 +2896,18 @@ mod win_http {
             if status == 304 {
                 return Ok(FetchOutcome::NotModified);
             }
-            if status != 200 {
+            let has_range = has_range_header(extra_headers);
+            let accepted_status = status == 200 || (has_range && matches!(status, 206 | 416));
+            if !accepted_status {
                 return Err(UpdateError::http_status(format!("HTTP {status}")));
             }
             let etag =
                 query_string_header(req.raw, WINHTTP_QUERY_ETAG).and_then(|v| sanitize_etag(&v));
+            let content_range = query_custom_header(req.raw, "Content-Range");
             let mut content_len: u32 = 0;
             let mut cl_size = size_of::<u32>() as u32;
             let mut cl_idx: u32 = 0;
-            if unsafe {
+            let parsed_cl = if unsafe {
                 WinHttpQueryHeaders(
                     req.raw,
                     WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
@@ -2452,14 +2918,30 @@ mod win_http {
                 )
             } != 0
             {
-                if let Some(limit) = max_bytes
-                    && u64::from(content_len) > limit as u64
-                {
-                    return Err(UpdateError::http_status(format!(
-                        "response exceeds limit ({limit} bytes)"
-                    )));
-                }
-                on_total(u64::from(content_len));
+                Some(u64::from(content_len))
+            } else {
+                None
+            };
+            if status != 416
+                && let (Some(limit), Some(cl)) = (max_bytes, parsed_cl)
+                && cl > limit as u64
+            {
+                return Err(UpdateError::http_status(format!(
+                    "response exceeds limit ({limit} bytes)"
+                )));
+            }
+            let start_info = HttpStartInfo {
+                status: status as u16,
+                content_length: parsed_cl,
+                content_range,
+                etag: etag.clone(),
+            };
+            if matches!(
+                on_event(WinHttpEvent::Start(&start_info))?,
+                StartAction::SkipBody
+            ) || status == 416
+            {
+                return Ok(FetchOutcome::Done { etag });
             }
 
             let mut total_read: usize = 0;
@@ -2500,7 +2982,7 @@ mod win_http {
                         "response exceeds limit ({limit} bytes)"
                     )));
                 }
-                on_chunk(&buf[..n])?;
+                let _ = on_event(WinHttpEvent::Chunk(&buf[..n]))?;
                 total_read = next;
             }
             return Ok(FetchOutcome::Done { etag });
@@ -2527,10 +3009,12 @@ mod win_http {
             extra_headers,
             cancel,
             on_redirect,
-            |_| {},
-            |chunk| {
-                out.extend_from_slice(chunk);
-                Ok(())
+            |ev| match ev {
+                WinHttpEvent::Start(_) => Ok(StartAction::Continue),
+                WinHttpEvent::Chunk(chunk) => {
+                    out.extend_from_slice(chunk);
+                    Ok(StartAction::Continue)
+                }
             },
         )? {
             FetchOutcome::NotModified => Ok(ConditionalResponse::NotModified),
@@ -2569,49 +3053,188 @@ mod win_http {
         cancel: &CancelToken,
         mut on_progress: impl FnMut(Option<u8>),
     ) -> Result<(), UpdateError> {
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.set_len(0))
-            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
-        let total = std::cell::Cell::new(expected_size);
+        let mut total = expected_size;
         let mut done: u64 = 0;
+        let mut resume_etag: Option<String> = None;
         let mut last_pct = None;
         let limit = if expected_size > 0 {
             (expected_size as usize).min(MAX_ASSET_BYTES)
         } else {
             MAX_ASSET_BYTES
         };
-        fetch_into(
-            url,
-            Some(limit),
-            allow_localhost,
-            30_000,
-            &[],
-            cancel,
-            |_| RedirectAction::Follow,
-            |cl| {
-                if total.get() == 0 && cl > 0 {
-                    total.set(cl);
+        let limit_u64 = limit as u64;
+
+        for attempt in 0..DOWNLOAD_MAX_ATTEMPTS {
+            if cancel.is_cancelled() {
+                return Err(UpdateError::cancelled());
+            }
+            let attempt_offset = done;
+            let mut extra_headers = Vec::new();
+            if attempt_offset > 0 {
+                extra_headers.push(format!("Range: bytes={attempt_offset}-"));
+                if let Some(ref etag) = resume_etag {
+                    extra_headers.push(format!("If-Range: {etag}"));
                 }
-            },
-            |chunk| {
-                file.write_all(chunk)
-                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
-                done += chunk.len() as u64;
-                let total = total.get();
-                if let Some(pct) = (done.min(total) * 100).checked_div(total) {
-                    let pct = pct as u8;
-                    if Some(pct) != last_pct {
-                        last_pct = Some(pct);
-                        on_progress(Some(pct));
+            }
+            let mut skip_body = false;
+            let mut reset_and_retry = false;
+            let mut attempt_total = total;
+            let mut attempt_done = attempt_offset;
+            let mut attempt_etag = resume_etag.clone();
+            let mut attempt_last_pct = last_pct;
+
+            let res = fetch_into(
+                url,
+                Some(limit),
+                allow_localhost,
+                30_000,
+                &extra_headers,
+                cancel,
+                |_| RedirectAction::Follow,
+                |ev| match ev {
+                    WinHttpEvent::Start(info) => {
+                        match plan_resume(attempt_offset, info, expected_size, limit) {
+                            ResumePlan::ResetToZero { total: t } => {
+                                if expected_size == 0
+                                    && let Some(len) = t
+                                    && len > 0
+                                {
+                                    attempt_total = len;
+                                }
+                                attempt_done = 0;
+                                attempt_last_pct = None;
+                                attempt_etag = info.etag.clone();
+                                skip_body = false;
+                                file.seek(SeekFrom::Start(0))
+                                    .and_then(|_| file.set_len(0))
+                                    .map_err(|e| {
+                                        UpdateError::disk(format!("{}: {e}", dest_label.display()))
+                                    })?;
+                                Ok(StartAction::Continue)
+                            }
+                            ResumePlan::AppendFrom { offset, total: t } => {
+                                if expected_size == 0
+                                    && let Some(len) = t
+                                    && len > 0
+                                {
+                                    attempt_total = len;
+                                }
+                                if info.etag.is_some() {
+                                    attempt_etag = info.etag.clone();
+                                }
+                                attempt_done = offset;
+                                skip_body = false;
+                                file.set_len(offset)
+                                    .and_then(|_| file.seek(SeekFrom::Start(offset)))
+                                    .map_err(|e| {
+                                        UpdateError::disk(format!("{}: {e}", dest_label.display()))
+                                    })?;
+                                Ok(StartAction::Continue)
+                            }
+                            ResumePlan::AlreadyComplete { total: t } => {
+                                attempt_total = t;
+                                attempt_done = t;
+                                skip_body = true;
+                                file.set_len(t).map_err(|e| {
+                                    UpdateError::disk(format!("{}: {e}", dest_label.display()))
+                                })?;
+                                Ok(StartAction::SkipBody)
+                            }
+                            ResumePlan::Reject(msg) => {
+                                if info.status == 416 && attempt_offset > 0 {
+                                    reset_and_retry = true;
+                                }
+                                Err(UpdateError::http_status(msg))
+                            }
+                        }
+                    }
+                    WinHttpEvent::Chunk(chunk) => {
+                        if skip_body {
+                            return Ok(StartAction::Continue);
+                        }
+                        let next = attempt_done
+                            .checked_add(chunk.len() as u64)
+                            .ok_or_else(|| UpdateError::http_status("response size overflow"))?;
+                        if next > limit_u64 {
+                            return Err(UpdateError::http_status(format!(
+                                "response exceeds limit ({limit} bytes)"
+                            )));
+                        }
+                        file.write_all(chunk).map_err(|e| {
+                            UpdateError::disk(format!("{}: {e}", dest_label.display()))
+                        })?;
+                        attempt_done = next;
+                        if let Some(pct) =
+                            (attempt_done.min(attempt_total) * 100).checked_div(attempt_total)
+                        {
+                            let pct = pct as u8;
+                            if Some(pct) != attempt_last_pct {
+                                attempt_last_pct = Some(pct);
+                                on_progress(Some(pct));
+                            }
+                        }
+                        Ok(StartAction::Continue)
+                    }
+                },
+            );
+
+            total = attempt_total;
+            done = attempt_done;
+            resume_etag = attempt_etag;
+            last_pct = attempt_last_pct;
+
+            match res {
+                Ok(_) => {
+                    if !skip_body && expected_size > 0 && done < expected_size {
+                        let err = UpdateError::network(format!(
+                            "download truncated at {done}/{expected_size} bytes"
+                        ));
+                        if attempt + 1 >= DOWNLOAD_MAX_ATTEMPTS {
+                            return Err(err);
+                        }
+                        let delay =
+                            DOWNLOAD_RETRY_BASE_DELAY.saturating_mul(1u32 << attempt.min(6));
+                        if !cancel.sleep(delay) {
+                            return Err(UpdateError::cancelled());
+                        }
+                        continue;
+                    }
+                    file.sync_all()
+                        .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
+                    on_progress(Some(100));
+                    return Ok(());
+                }
+                Err(e) => {
+                    if cancel.is_cancelled() || e.kind == UpdateErrorKind::Cancelled {
+                        return Err(UpdateError::cancelled());
+                    }
+                    if reset_and_retry && attempt + 1 < DOWNLOAD_MAX_ATTEMPTS {
+                        done = 0;
+                        resume_etag = None;
+                        last_pct = None;
+                        file.seek(SeekFrom::Start(0))
+                            .and_then(|_| file.set_len(0))
+                            .map_err(|de| {
+                                UpdateError::disk(format!("{}: {de}", dest_label.display()))
+                            })?;
+                        let delay =
+                            DOWNLOAD_RETRY_BASE_DELAY.saturating_mul(1u32 << attempt.min(6));
+                        if !cancel.sleep(delay) {
+                            return Err(UpdateError::cancelled());
+                        }
+                        continue;
+                    }
+                    if attempt + 1 >= DOWNLOAD_MAX_ATTEMPTS || !is_retryable_error(&e) {
+                        return Err(e);
+                    }
+                    let delay = DOWNLOAD_RETRY_BASE_DELAY.saturating_mul(1u32 << attempt.min(6));
+                    if !cancel.sleep(delay) {
+                        return Err(UpdateError::cancelled());
                     }
                 }
-                Ok(())
-            },
-        )?;
-        file.sync_all()
-            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
-        on_progress(Some(100));
-        Ok(())
+            }
+        }
+        Err(UpdateError::network("download retries exhausted"))
     }
 }
 
@@ -2708,26 +3331,31 @@ fn fetch_and_verify_expected_sha(
         .as_deref()
         .ok_or_else(|| UpdateError::signature("release missing SHA256SUMS.txt.sig"))?;
     let fetch_meta = |url: &str, max_bytes: usize| -> Result<Vec<u8>, UpdateError> {
-        match http_get_bytes_with_backend(
-            url,
-            max_bytes,
-            None,
-            allow_localhost,
-            prefer_wget_only,
+        retry_transient(
+            DISCOVER_MAX_ATTEMPTS,
+            DISCOVER_RETRY_BASE_DELAY,
             cancel,
-        ) {
-            Ok(bytes) => Ok(bytes),
-            Err(e)
-                if missing_as_unsupported
-                    && e.kind == UpdateErrorKind::HttpStatus
-                    && e.detail == "HTTP 404" =>
-            {
-                Err(UpdateError::unsupported(
-                    "release checksums unavailable (HTTP 404)",
-                ))
-            }
-            Err(e) => Err(e),
-        }
+            |_| match http_get_bytes_with_backend(
+                url,
+                max_bytes,
+                None,
+                allow_localhost,
+                prefer_wget_only,
+                cancel,
+            ) {
+                Ok(bytes) => Ok(bytes),
+                Err(e)
+                    if missing_as_unsupported
+                        && e.kind == UpdateErrorKind::HttpStatus
+                        && e.detail == "HTTP 404" =>
+                {
+                    Err(UpdateError::unsupported(
+                        "release checksums unavailable (HTTP 404)",
+                    ))
+                }
+                Err(e) => Err(e),
+            },
+        )
     };
     let sums_bytes = fetch_meta(checksums_url, MAX_CHECKSUMS_BYTES)?;
     let sig_bytes = fetch_meta(checksums_sig_url, MAX_SIGNATURE_BYTES)?;
@@ -2751,13 +3379,11 @@ fn fetch_and_verify_expected_sha(
     })
 }
 
-fn discover_latest_from_url(
+fn discover_request_headers(
     url: &str,
     if_none_match: Option<&str>,
     allow_localhost: bool,
-    prefer_wget_only: bool,
-    cancel: &CancelToken,
-) -> Result<DiscoveredLatest, UpdateError> {
+) -> Vec<String> {
     let mut headers = Vec::new();
     if allow_localhost || url != RELEASE_LATEST_URL {
         headers.push("Accept: application/vnd.github+json".to_owned());
@@ -2765,23 +3391,14 @@ fn discover_latest_from_url(
             headers.push(format!("If-None-Match: {etag}"));
         }
     }
-    match http_get_or_redirect(
-        url,
-        MAX_RELEASE_JSON_BYTES,
-        &headers,
-        allow_localhost,
-        prefer_wget_only,
-        cancel,
-        |next| {
-            if parse_release_redirect_url(next, allow_localhost).is_some()
-                || is_releases_index_url(next, allow_localhost)
-            {
-                RedirectAction::Stop
-            } else {
-                RedirectAction::Follow
-            }
-        },
-    )? {
+    headers
+}
+
+fn classify_discovered_response(
+    response: ConditionalResponse,
+    allow_localhost: bool,
+) -> Result<DiscoveredLatest, UpdateError> {
+    match response {
         ConditionalResponse::NotModified => Ok(DiscoveredLatest::NotModified),
         ConditionalResponse::Redirected(next) => {
             if let Some((repo_base, tag)) = parse_release_redirect_url(&next, allow_localhost) {
@@ -2809,6 +3426,70 @@ fn discover_latest_from_url(
             }
         }
     }
+}
+
+fn discover_latest_once(
+    url: &str,
+    if_none_match: Option<&str>,
+    allow_localhost: bool,
+    prefer_wget_only: bool,
+    cancel: &CancelToken,
+) -> Result<DiscoveredLatest, UpdateError> {
+    let headers = discover_request_headers(url, if_none_match, allow_localhost);
+    let response = http_get_or_redirect(
+        url,
+        MAX_RELEASE_JSON_BYTES,
+        &headers,
+        allow_localhost,
+        prefer_wget_only,
+        cancel,
+        |next| {
+            if parse_release_redirect_url(next, allow_localhost).is_some()
+                || is_releases_index_url(next, allow_localhost)
+            {
+                RedirectAction::Stop
+            } else {
+                RedirectAction::Follow
+            }
+        },
+    )?;
+    classify_discovered_response(response, allow_localhost)
+}
+
+fn discover_latest_from_url_with_delay(
+    url: &str,
+    if_none_match: Option<&str>,
+    allow_localhost: bool,
+    prefer_wget_only: bool,
+    retry_base_delay: Duration,
+    cancel: &CancelToken,
+) -> Result<DiscoveredLatest, UpdateError> {
+    retry_transient(DISCOVER_MAX_ATTEMPTS, retry_base_delay, cancel, |_| {
+        discover_latest_once(
+            url,
+            if_none_match,
+            allow_localhost,
+            prefer_wget_only,
+            cancel,
+        )
+    })
+}
+
+fn discover_latest_from_url(
+    url: &str,
+    if_none_match: Option<&str>,
+    allow_localhost: bool,
+    prefer_wget_only: bool,
+    cancel: &CancelToken,
+) -> Result<DiscoveredLatest, UpdateError> {
+    discover_latest_from_url_with_delay(
+        url,
+        if_none_match,
+        allow_localhost,
+        prefer_wget_only,
+        DISCOVER_RETRY_BASE_DELAY,
+        cancel,
+    )
 }
 
 fn resolve_discovered_latest(
@@ -2947,6 +3628,71 @@ fn normalize_install_dir(raw: &str) -> String {
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase()
+}
+
+/// Returns the package manager owning this install (`"flatpak"`, `"msix"`, `"aur"`, or
+/// `"package"`), disabling self-update when updates must come from a store or distro package.
+pub fn managed_package() -> Option<&'static str> {
+    static MANAGED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MANAGED.get_or_init(|| {
+        let exe = std::env::current_exe().ok();
+        let flatpak_id = std::env::var("FLATPAK_ID").ok();
+        let has_flatpak_info = Path::new("/.flatpak-info").exists();
+        managed_package_from(
+            exe.as_deref(),
+            flatpak_id.as_deref(),
+            has_flatpak_info,
+            has_msix_identity(),
+        )
+    })
+}
+
+fn managed_package_from(
+    exe: Option<&Path>,
+    flatpak_id: Option<&str>,
+    has_flatpak_info: bool,
+    has_msix_identity: bool,
+) -> Option<&'static str> {
+    if flatpak_id.is_some_and(|v| !v.trim().is_empty()) || has_flatpak_info {
+        return Some("flatpak");
+    }
+    if has_msix_identity {
+        return Some("msix");
+    }
+    let marker = exe?.parent()?.parent()?.join("share/rpv/managed-package");
+    let raw = fs::read_to_string(marker).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some("package");
+    }
+    if trimmed.eq_ignore_ascii_case("flatpak") {
+        Some("flatpak")
+    } else if trimmed.eq_ignore_ascii_case("msix") || trimmed.eq_ignore_ascii_case("store") {
+        Some("msix")
+    } else if trimmed.eq_ignore_ascii_case("aur") {
+        Some("aur")
+    } else {
+        Some("package")
+    }
+}
+
+#[cfg(windows)]
+fn has_msix_identity() -> bool {
+    const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFullName(package_full_name_length: *mut u32, buffer: *mut u16) -> i32;
+    }
+    let mut len: u32 = 0;
+    // SAFETY: passing null buffer with length 0 queries the required size and returns
+    // APPMODEL_ERROR_NO_PACKAGE when the process has no MSIX package identity.
+    let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+    rc != APPMODEL_ERROR_NO_PACKAGE
+}
+
+#[cfg(not(windows))]
+fn has_msix_identity() -> bool {
+    false
 }
 
 /// Returns `true` when `exe_path` resides inside the Inno Setup `InstallLocation` directory
@@ -3573,7 +4319,7 @@ impl Updater {
     }
 
     pub fn maybe_check_background(&mut self, enabled: bool) {
-        if !enabled || self.in_flight {
+        if !enabled || self.in_flight || managed_package().is_some() {
             return;
         }
         let Some(current) = current_version() else {
@@ -3590,7 +4336,7 @@ impl Updater {
     /// A check that bypasses the interval and keeps errors quiet: opening the settings asks for
     /// one, so the panel's update row is current.
     pub fn check_quietly(&mut self) {
-        if self.in_flight || !matches!(self.status, Status::Idle) {
+        if self.in_flight || !matches!(self.status, Status::Idle) || managed_package().is_some() {
             return;
         }
         if let Some(current) = current_version() {
@@ -3599,7 +4345,7 @@ impl Updater {
     }
 
     pub fn check_now(&mut self) {
-        if self.in_flight {
+        if self.in_flight || managed_package().is_some() {
             return;
         }
         let current = current_version().unwrap_or_else(|| "0.0.0".to_owned());
@@ -3674,7 +4420,7 @@ impl Updater {
     }
 
     pub fn start_install(&mut self) {
-        if self.in_flight {
+        if self.in_flight || managed_package().is_some() {
             return;
         }
         let release = match (&self.status, &self.last_release) {
@@ -4960,5 +5706,372 @@ mod tests {
         assert!(rel.asset_url.ends_with(platform_asset_name()));
         assert!(rel.checksums_url.is_some());
         assert!(rel.checksums_sig_url.is_some());
+    }
+
+    #[test]
+    fn managed_package_detects_flatpak_msix_and_marker() {
+        let dir = std::env::temp_dir().join(format!("rpv-managed-test-{}", std::process::id()));
+        let bin = dir.join("bin");
+        let share = dir.join("share/rpv");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&share).unwrap();
+        let exe = bin.join("rpv");
+
+        assert_eq!(managed_package_from(Some(&exe), None, false, false), None);
+        assert_eq!(
+            managed_package_from(Some(&exe), Some("io.github.pedronalis.rpv"), false, false),
+            Some("flatpak")
+        );
+        assert_eq!(
+            managed_package_from(Some(&exe), None, true, false),
+            Some("flatpak")
+        );
+        assert_eq!(
+            managed_package_from(Some(&exe), None, false, true),
+            Some("msix")
+        );
+
+        let marker = share.join("managed-package");
+        fs::write(&marker, "msix\n").unwrap();
+        assert_eq!(
+            managed_package_from(Some(&exe), None, false, false),
+            Some("msix")
+        );
+        fs::write(&marker, "aur\n").unwrap();
+        assert_eq!(
+            managed_package_from(Some(&exe), None, false, false),
+            Some("aur")
+        );
+        fs::write(&marker, "snap\n").unwrap();
+        assert_eq!(
+            managed_package_from(Some(&exe), None, false, false),
+            Some("package")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_policy_retries_transient_errors_and_skips_fatal_or_4xx() {
+        assert!(is_retryable_error(&UpdateError::network("reset")));
+        for code in [408, 429, 500, 502, 503, 504] {
+            assert!(
+                is_retryable_error(&UpdateError::http_status(format!("HTTP {code}"))),
+                "expected HTTP {code} to be retryable"
+            );
+        }
+        for code in [400, 401, 403, 404, 410] {
+            assert!(
+                !is_retryable_error(&UpdateError::http_status(format!("HTTP {code}"))),
+                "expected HTTP {code} NOT to be retryable"
+            );
+        }
+        for err in [
+            UpdateError::signature("bad sig"),
+            UpdateError::checksum("bad sha"),
+            UpdateError::cancelled(),
+            UpdateError::unsupported("unsupported"),
+            UpdateError::disk("full"),
+            UpdateError::new(UpdateErrorKind::Unknown, "unknown"),
+        ] {
+            assert!(!is_retryable_error(&err), "unexpected retry for {err}");
+        }
+
+        let cancel = CancelToken::default();
+        let mut calls = 0u32;
+        let ok = retry_transient(3, Duration::ZERO, &cancel, |n| {
+            calls += 1;
+            if n < 2 {
+                Err(UpdateError::http_status("HTTP 503"))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(calls, 3);
+
+        let mut fatal_calls = 0u32;
+        let err = retry_transient::<()>(3, Duration::ZERO, &cancel, |_| {
+            fatal_calls += 1;
+            Err(UpdateError::http_status("HTTP 403"))
+        });
+        assert_eq!(err.unwrap_err().detail, "HTTP 403");
+        assert_eq!(fatal_calls, 1);
+    }
+
+    #[test]
+    fn content_range_parser_and_resume_plan_cover_206_200_416_and_overflow() {
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some((10, Some(19), Some(100)))
+        );
+        assert_eq!(parse_content_range("bytes 0-9/*"), Some((0, Some(9), None)));
+        assert_eq!(parse_content_range("bytes 20-10/100"), None);
+        assert_eq!(parse_content_range("bytes 90-100/100"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+        assert_eq!(parse_unsatisfied_range_total("bytes */1024"), Some(1024));
+        assert_eq!(parse_unsatisfied_range_total("bytes 0-9/1024"), None);
+
+        let p206 = plan_resume(
+            10,
+            &HttpStartInfo {
+                status: 206,
+                content_length: Some(90),
+                content_range: Some("bytes 10-99/100".to_owned()),
+                etag: Some("\"v1\"".to_owned()),
+            },
+            100,
+            1024,
+        );
+        assert_eq!(
+            p206,
+            ResumePlan::AppendFrom {
+                offset: 10,
+                total: Some(100)
+            }
+        );
+
+        let p200 = plan_resume(
+            10,
+            &HttpStartInfo {
+                status: 200,
+                content_length: Some(100),
+                content_range: None,
+                etag: None,
+            },
+            100,
+            1024,
+        );
+        assert_eq!(p200, ResumePlan::ResetToZero { total: Some(100) });
+
+        let p416_done = plan_resume(
+            100,
+            &HttpStartInfo {
+                status: 416,
+                content_length: None,
+                content_range: Some("bytes */100".to_owned()),
+                etag: None,
+            },
+            100,
+            1024,
+        );
+        assert_eq!(p416_done, ResumePlan::AlreadyComplete { total: 100 });
+
+        let p416_bad = plan_resume(
+            50,
+            &HttpStartInfo {
+                status: 416,
+                content_length: None,
+                content_range: Some("bytes */100".to_owned()),
+                etag: None,
+            },
+            100,
+            1024,
+        );
+        assert!(matches!(p416_bad, ResumePlan::Reject(_)));
+
+        let p_overflow = plan_resume(
+            u64::MAX - 1,
+            &HttpStartInfo {
+                status: 206,
+                content_length: None,
+                content_range: Some(format!("bytes {}-{}/{}", u64::MAX - 1, u64::MAX, u64::MAX)),
+                etag: None,
+            },
+            0,
+            1024,
+        );
+        assert!(matches!(p_overflow, ResumePlan::Reject(_)));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn discover_latest_retries_transient_503_before_succeeding() {
+        if Command::new("curl").arg("--version").output().is_err() {
+            return;
+        }
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = if n < 2 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    let body = r#"{"tag_name":"v1.0.0"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"abc\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cancel = CancelToken::default();
+        let url = format!("http://{addr}/releases/latest");
+        let got = discover_latest_from_url_with_delay(
+            &url,
+            None,
+            true,
+            false,
+            Duration::from_millis(10),
+            &cancel,
+        )
+        .unwrap();
+        let _ = handle.join();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(matches!(got, DiscoveredLatest::JsonBody { .. }));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn http_download_resumes_after_mid_stream_drop_with_206_and_falls_back_on_200() {
+        if Command::new("curl").arg("--version").output().is_err() {
+            return;
+        }
+        use std::io::{BufRead, BufReader};
+        let payload: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(37) % 251) as u8)
+            .collect();
+        let run_case = |support_range: bool| {
+            let payload_srv = payload.clone();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let saw_range = Arc::new(AtomicBool::new(false));
+            let saw_range_srv = Arc::clone(&saw_range);
+            let req_count = Arc::new(AtomicU64::new(0));
+            let req_count_srv = Arc::clone(&req_count);
+            let handle = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_headers = Vec::new();
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        req_headers.push(trimmed.to_owned());
+                        line.clear();
+                    }
+                    let range_hdr = req_headers.iter().find_map(|h| {
+                        h.strip_prefix("Range: ")
+                            .or_else(|| h.strip_prefix("range: "))
+                    });
+                    let attempt = req_count_srv.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"pkg-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&payload_srv[..1500]);
+                        let _ = stream.flush();
+                        continue;
+                    }
+                    if let Some(r) = range_hdr {
+                        saw_range_srv.store(true, Ordering::SeqCst);
+                        if support_range
+                            && let Some(start_s) =
+                                r.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-'))
+                            && let Ok(start) = start_s.parse::<usize>()
+                            && start < payload_srv.len()
+                        {
+                            let slice = &payload_srv[start..];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: \"pkg-v1\"\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload_srv.len() - 1,
+                                payload_srv.len(),
+                                slice.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(slice);
+                            let _ = stream.flush();
+                            continue;
+                        }
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"pkg-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&payload_srv);
+                    let _ = stream.flush();
+                }
+            });
+
+            let path = std::env::temp_dir().join(format!(
+                "rpv-resume-test-{}-{support_range}.bin",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&path);
+            let mut file = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let cancel = CancelToken::default();
+            let mut last_pct = None;
+            http_download_into_file_with_delay(
+                &format!("http://{addr}/asset.tar.gz"),
+                &mut file,
+                &path,
+                payload.len() as u64,
+                true,
+                Duration::from_millis(10),
+                &cancel,
+                |p| last_pct = p,
+            )
+            .unwrap();
+            let _ = handle.join();
+            let got = fs::read(&path).unwrap();
+            let _ = fs::remove_file(&path);
+            assert_eq!(got, payload, "support_range={support_range}");
+            assert_eq!(last_pct, Some(100));
+            assert!(saw_range.load(Ordering::SeqCst), "expected Range header");
+            assert_eq!(req_count.load(Ordering::SeqCst), 2);
+        };
+
+        run_case(true);
+        run_case(false);
+    }
+
+    #[test]
+    fn http_download_retry_aborts_immediately_on_cancel() {
+        let cancel = CancelToken::default();
+        let cancel_bg = cancel.clone();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_bg.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = retry_transient::<()>(5, Duration::from_secs(10), &cancel, |_| {
+            Err(UpdateError::network("temporary failure"))
+        });
+        let _ = killer.join();
+        assert_eq!(err.unwrap_err().kind, UpdateErrorKind::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

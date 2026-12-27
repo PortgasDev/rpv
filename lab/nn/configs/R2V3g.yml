@@ -1,0 +1,89 @@
+# R2V3g: 100% FOSS adversarial stage for rpv-restore2x-anime-v3 (compact_qat 32x8, scale 2).
+# Starts from R2V3p EMA; uses YccUNetSN (Apache-2.0) + R3GAN + LDL (Apache-2.0).
+# Zero AnimeJaNai (CC BY-NC-SA 4.0) and zero unlicensed perceptual weights (danbooru-pretrained).
+name: rpv-R2V3g
+scale: 2
+use_amp: true
+amp_bf16: true
+use_channels_last: true
+fast_matmul: false
+use_compile: false
+num_gpu: auto
+manual_seed: 1024
+
+datasets:
+  train:
+    name: anime-v3
+    type: temporalpairedimagedataset
+    dataroot_gt: [/media/SSD/IA/rpv-nn/anime-v3/train/target-light, /media/SSD/IA/rpv-nn/anime-v3/train/target-medium, /media/SSD/IA/rpv-nn/anime-v3/train/target-current, /media/SSD/IA/rpv-nn/anime-v3/train/real-sd-bsd3/target, /media/SSD/IA/rpv-nn/anime-v3/train/real-sd-bsd3/target, /media/SSD/IA/rpv-nn/anime-v3/train/real-sd-bsd3/target]
+    dataroot_lq: [/media/SSD/IA/rpv-nn/anime-v3/train/lq2x-light, /media/SSD/IA/rpv-nn/anime-v3/train/lq2x-medium, /media/SSD/IA/rpv-nn/anime-v3/train/lq2x-current, /media/SSD/IA/rpv-nn/anime-v3/train/real-sd-bsd3/lq, /media/SSD/IA/rpv-nn/anime-v3/train/real-sd-bsd3/lq, /media/SSD/IA/rpv-nn/anime-v3/train/real-sd-bsd3/lq]
+    lq_size: 96
+    use_hflip: true
+    use_rot: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 16
+    accum_iter: 1
+
+network_g:
+  type: compact_qat
+  num_feat: 32
+  num_conv: 8
+
+network_d:
+  type: ycc_unet_sn
+  num_feat: 32
+
+path:
+  pretrain_network_g: experiments/rpv-R2V3p/models/net_g_ema_30000.safetensors
+  param_key_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  ema_power: 0.75
+  grad_clip: true
+  grad_clip_max_norm: 2.0
+  optim_g:
+    type: AdamW
+    lr: !!float 5e-5
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  optim_d:
+    type: AdamW
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [20000, 32000]
+    gamma: 0.5
+  total_iter: 40000
+  warmup_iter: -1
+  losses:
+    - type: flatweightedcharbonnierloss
+      loss_weight: 1.0
+      flat_gain: 1.0
+    - type: mssimloss
+      loss_weight: 0.1
+      test_y_channel: false
+    - type: ldlloss
+      loss_weight: 1.0
+    - type: ycchighfreqloss
+      loss_weight: 0.2
+      flat_gain: 1.0
+    - type: ycctemporalloss
+      loss_weight: 0.2
+      flat_gain: 1.0
+    - type: ganloss
+      gan_type: r3gan
+      loss_weight: 0.05
+      r1_weight: 0.05
+      r2_weight: 0.05
+      r_every: 16
+
+logger:
+  print_freq: 50
+  save_checkpoint_freq: 1000
+  save_checkpoint_format: safetensors
+  use_tb_logger: true

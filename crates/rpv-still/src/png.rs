@@ -391,3 +391,75 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
         None => image,
     })
 }
+
+/// IEEE 802.3 CRC-32 for PNG chunks.
+fn crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &b in kind.iter().chain(data) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(kind, data).to_be_bytes());
+}
+
+/// Encodes tightly packed 8-bit straight-alpha RGBA pixels as a PNG (color type 6).
+pub fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(invalid("encode dimensions"));
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| invalid("encode stride overflow"))?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| invalid("encode size overflow"))?;
+    if rgba.len() != expected {
+        return Err(invalid("encode buffer length mismatch"));
+    }
+
+    let mut filtered = Vec::with_capacity((row_bytes + 1) * height as usize);
+    let mut sub_row = vec![0u8; row_bytes];
+    for row in rgba.chunks_exact(row_bytes) {
+        let none_score: u64 = row
+            .iter()
+            .map(|&b| u64::from(b.cast_signed().unsigned_abs()))
+            .sum();
+        let mut sub_score = 0u64;
+        for (i, &b) in row.iter().enumerate() {
+            let left = if i >= 4 { row[i - 4] } else { 0 };
+            let v = b.wrapping_sub(left);
+            sub_row[i] = v;
+            sub_score += u64::from(v.cast_signed().unsigned_abs());
+        }
+        if sub_score < none_score {
+            filtered.push(1);
+            filtered.extend_from_slice(&sub_row);
+        } else {
+            filtered.push(0);
+            filtered.extend_from_slice(row);
+        }
+    }
+
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&filtered, 6);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    let mut out = Vec::with_capacity(SIGNATURE.len() + 25 + compressed.len() + 24);
+    out.extend_from_slice(SIGNATURE);
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &compressed);
+    push_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}

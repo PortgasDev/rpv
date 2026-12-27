@@ -28,6 +28,11 @@ pub fn coop_disabled() -> bool {
     std::env::var_os("RPV_NN_NO_COOP").is_some_and(|v| v == "1")
 }
 
+/// `RPV_NN_RIFE_INT8=1` forces RIFE `block0..4` onto INT8 cooperative matrix (A/B fallback).
+pub fn rife_int8_forced() -> bool {
+    std::env::var_os("RPV_NN_RIFE_INT8").is_some_and(|v| v != "0")
+}
+
 /// `RPV_NN_FUSE2` overrides 2-layer vertical fusion (`1` = on, `0` = off, unset = default policy).
 pub fn fuse2_mode() -> Option<bool> {
     match std::env::var("RPV_NN_FUSE2").ok().as_deref() {
@@ -40,7 +45,12 @@ pub fn fuse2_mode() -> Option<bool> {
 /// Stable SHA-256 digest of the shaders selected for this device/mode: restoration and RIFE digests
 /// are tracked independently so editing one never invalidates the other's cached costs.
 pub fn shaders_digest(coop: bool, generic: bool, paired: bool) -> [u8; 32] {
-    let mut bytes = Vec::with_capacity(36);
+    shaders_digest_ext(coop, generic, paired, false)
+}
+
+/// [`shaders_digest`] including whether RIFE uses FP16 cooperative matrix (`paired == true`).
+pub fn shaders_digest_ext(coop: bool, generic: bool, paired: bool, coop_fp16: bool) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(38);
     bytes.extend_from_slice(if paired {
         &RIFE_SHADERS_DIGEST
     } else {
@@ -49,7 +59,16 @@ pub fn shaders_digest(coop: bool, generic: bool, paired: bool) -> [u8; 32] {
     bytes.push(u8::from(coop));
     bytes.push(u8::from(generic));
     bytes.push(u8::from(paired));
-    if !paired && coop && !generic {
+    if paired {
+        let mode = if generic || rife_int8_forced() {
+            0u8
+        } else if coop && coop_fp16 {
+            2u8
+        } else {
+            1u8
+        };
+        bytes.push(mode);
+    } else if coop && !generic {
         bytes.push(match fuse2_mode() {
             Some(true) => 2,
             Some(false) => 0,
@@ -83,13 +102,17 @@ const ALIGN: u64 = 256;
 #[derive(Debug)]
 pub enum Error {
     Sha256Mismatch,
+    Cancelled,
     Invalid(String),
     TooLarge { needed: u64, budget: u64 },
     Vulkan(ash::vk::Result),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Cancelled => f.write_str("cancelled"),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl std::error::Error for Error {}
@@ -101,6 +124,7 @@ impl From<ash::vk::Result> for Error {
 impl From<rpv_image_vk::Error> for Error {
     fn from(e: rpv_image_vk::Error) -> Self {
         match e {
+            rpv_image_vk::Error::Cancelled => Self::Cancelled,
             rpv_image_vk::Error::Vulkan(r) => Self::Vulkan(r),
             other => Self::Invalid(other.to_string()),
         }
@@ -207,7 +231,14 @@ impl ModelMeta {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TensorDtype {
+    F32,
+    F16,
+}
+
 struct TensorEntry {
+    dtype: TensorDtype,
     shape: Vec<u64>,
     offset: u64,
     len: u64,
@@ -367,8 +398,17 @@ fn parse_header_metadata(
             .iter()
             .try_fold(1u64, |a, &d| a.checked_mul(d))
             .ok_or_else(|| inv("tensor too large"))?;
+        let dtype = match text(t, "dtype")? {
+            "f32" => TensorDtype::F32,
+            "f16" => TensorDtype::F16,
+            _ => return Err(inv(format!("tensor {name}: dtype or length"))),
+        };
+        let elem_bytes = match dtype {
+            TensorDtype::F32 => 4u64,
+            TensorDtype::F16 => 2u64,
+        };
         let (offset, len) = (uint(t, "offset")?, uint(t, "len")?);
-        if text(t, "dtype")? != "f32" || Some(len) != count.checked_mul(4) {
+        if Some(len) != count.checked_mul(elem_bytes) {
             return Err(inv(format!("tensor {name}: dtype or length")));
         }
         if offset % ALIGN != 0 {
@@ -390,7 +430,12 @@ fn parse_header_metadata(
         {
             return Err(inv(format!("tensor {name}: duplicate")));
         }
-        tensor_entries.push(TensorEntry { shape, offset, len });
+        tensor_entries.push(TensorEntry {
+            dtype,
+            shape,
+            offset,
+            len,
+        });
         end = offset + len;
     }
     if end != total_len {
@@ -606,10 +651,16 @@ fn parse_header_metadata(
             let copy = if k == 1 && n.bias.is_none() {
                 let e = &tensor_entries[n.weight.expect("conv weight")];
                 let raw = read_raw(e.offset, e.len)?;
-                raw.as_chunks::<4>().0.iter().all(|&c| {
-                    let x = f32::from_le_bytes(c);
-                    x == 0.0 || x == 1.0
-                })
+                match e.dtype {
+                    TensorDtype::F32 => raw.as_chunks::<4>().0.iter().all(|&c| {
+                        let x = f32::from_le_bytes(c);
+                        x == 0.0 || x == 1.0
+                    }),
+                    TensorDtype::F16 => raw.as_chunks::<2>().0.iter().all(|&c| {
+                        let x = quant::f16_bits_to_f32(u16::from_le_bytes(c));
+                        x == 0.0 || x == 1.0
+                    }),
+                }
             } else {
                 false
             };
@@ -837,12 +888,20 @@ impl Model {
         let mut consts = Vec::with_capacity(parsed.tensor_entries.len());
         for entry in parsed.tensor_entries {
             let raw = &bytes[entry.offset as usize..(entry.offset + entry.len) as usize];
-            let data = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
+            let data = match entry.dtype {
+                TensorDtype::F32 => raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect(),
+                TensorDtype::F16 => raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| quant::f16_bits_to_f32(u16::from_le_bytes(*c)))
+                    .collect(),
+            };
             consts.push(Tensor {
                 shape: entry.shape,
                 data,

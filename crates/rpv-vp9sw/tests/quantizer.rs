@@ -21,18 +21,33 @@ fn quantizer_follows_every_decoded_picture() {
             }
             decoder.send(&packet).unwrap();
             while let Some(frame) = decoder.receive().unwrap() {
-                let quantizer = frame.metadata().quantizer.expect("picture quantizer");
+                let meta = frame.metadata();
+                let quantizer = meta.quantizer.expect("picture quantizer");
                 assert_eq!(quantizer.codec, rpv_core::QuantizerCodec::Vp9);
                 assert!(quantizer.step.is_finite() && quantizer.step > 0.0);
+                assert_eq!(
+                    meta.cleanup_codec,
+                    Some(rpv_core::video_metadata::CleanupCodec::Vp9)
+                );
+                let bqp = frame.block_qp().expect("VP9 block QP map");
+                assert_eq!(bqp.cols, frame.width.div_ceil(16));
+                assert_eq!(bqp.rows, frame.height.div_ceil(16));
+                assert_eq!(bqp.codec, rpv_core::video_metadata::CleanupCodec::Vp9);
+                assert_eq!(bqp.step_q2.len(), (bqp.cols * bqp.rows) as usize);
                 count += 1;
             }
         }
         decoder.drain().unwrap();
         while let Some(frame) = decoder.receive().unwrap() {
+            let meta = frame.metadata();
+            assert_eq!(meta.quantizer.unwrap().codec, rpv_core::QuantizerCodec::Vp9);
             assert_eq!(
-                frame.metadata().quantizer.unwrap().codec,
-                rpv_core::QuantizerCodec::Vp9
+                meta.cleanup_codec,
+                Some(rpv_core::video_metadata::CleanupCodec::Vp9)
             );
+            let bqp = frame.block_qp().expect("VP9 block QP map");
+            assert_eq!(bqp.cols, frame.width.div_ceil(16));
+            assert_eq!(bqp.rows, frame.height.div_ceil(16));
             count += 1;
         }
         assert_eq!(count, 4, "all fixture pictures must carry quantizers");

@@ -9,7 +9,7 @@ pub mod pool;
 pub mod simd;
 pub mod video_metadata;
 pub use rpv_image::restore::level::{Codec as QuantizerCodec, Quantizer};
-pub use video_metadata::{BlockQpMap, VideoMetadata};
+pub use video_metadata::{BlockQpMap, ScanMode, VideoMetadata};
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -242,6 +242,15 @@ pub trait Demuxer: Send {
     fn keyframe_times(&self) -> Option<Vec<std::time::Duration>> {
         None
     }
+    /// Re-checks the underlying file size for growing recordings; returns `Ok(true)` when new
+    /// bytes became available past the previous EOF boundary.
+    fn refresh_growing(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Flushes any streaming tail buffers (e.g. TS PES state) once EOF is confirmed final.
+    fn finalize_eof(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -346,6 +355,12 @@ impl VideoFrame {
     }
     pub fn set_rotation(&mut self, degrees: u16) {
         self.metadata.rotation = degrees;
+    }
+    pub fn set_scan_mode(&mut self, mode: ScanMode) {
+        self.metadata.scan_mode = mode;
+    }
+    pub fn scan_mode(&self) -> ScanMode {
+        self.metadata.scan_mode
     }
 }
 

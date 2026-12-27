@@ -326,3 +326,58 @@ fn chroma444_odd_crop_matches_pinned_oracle() {
         verify_named(name);
     }
 }
+
+#[test]
+fn mbaff_and_paff_matches_pinned_oracle() {
+    verify(
+        "synth-mbaff8-cabac.h264",
+        include_str!("data/synth-mbaff8-cabac.md5"),
+    );
+    verify(
+        "synth-mbaff8-cavlc.h264",
+        include_str!("data/synth-mbaff8-cavlc.md5"),
+    );
+    verify(
+        "paff-CVFI1_SVA_C.264",
+        include_str!("data/paff-CVFI1_SVA_C.md5"),
+    );
+    verify(
+        "paff-mbaff-CAPAMA3_Sand_F.264",
+        include_str!("data/paff-mbaff-CAPAMA3_Sand_F.md5"),
+    );
+}
+
+#[test]
+fn scan_mode_flags_paff_and_mbaff_interlaced() {
+    for name in ["paff-CVFI1_SVA_C.264", "synth-mbaff8-cabac.h264"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data")
+            .join(name);
+        let mut demux = BridgeDemuxer::open(&path).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut dec = Decoder::new(&info).unwrap();
+        let mut modes = Vec::new();
+        while let Some(pkt) = demux.read_packet().unwrap() {
+            if pkt.stream == info.index {
+                dec.send(&pkt).unwrap();
+                while let Some(frame) = dec.receive().unwrap() {
+                    modes.push(frame.scan_mode());
+                }
+            }
+        }
+        dec.finish().unwrap();
+        while let Some(frame) = dec.receive().unwrap() {
+            modes.push(frame.scan_mode());
+        }
+        assert!(!modes.is_empty(), "{name}: expected frames");
+        assert!(
+            modes.iter().all(|m| m.is_interlaced()),
+            "{name}: expected interlaced scan modes, got {modes:?}"
+        );
+    }
+}

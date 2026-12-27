@@ -18,7 +18,7 @@ Reject, before running anything (each line has a test in `test_partb.py` and an 
   `ycbcr444-coded`;
 - `scale` that is not the integer 1 or 2 (a JSON `true` or `1.0` is not an integer);
 - more or fewer than one entry in `inputs` or in `outputs`;
-- a tensor that is not `f32`, whose `len` is not `4 * prod(shape)`, whose `offset` is not a multiple of 256, lies
+- a tensor whose `dtype` is neither `"f32"` nor `"f16"`, whose `len` is not `4 * prod(shape)` (for `"f32"`) or `2 * prod(shape)` (for `"f16"`), whose `offset` is not a multiple of 256, lies
   inside the header or the previous tensor, or ends beyond the file; a duplicate tensor name;
 - any byte after the end of the last tensor (the file ends exactly there);
 - an unknown op, an unknown `Act` kind, a wrong weight or bias shape;
@@ -37,7 +37,7 @@ The SHA-256 of the whole file is checked against `models.sha256` before parsing.
 
 ## Header keys
 
-`ops`, `tensors` (`[{name, dtype: "f32", shape, offset, len}]`, `len` in bytes), `inputs` (one name), `outputs`
+`ops`, `tensors` (`[{name, dtype: "f32" | "f16", shape, offset, len}]`, `len` in bytes; `"f16"` tensors are stored as little-endian IEEE-754 binary16 and decoded to `f32` on load), `inputs` (one name), `outputs`
 (one name), `train_manifest_sha256`, `scale` (1 or 2), `domain` (`"ycbcr444-coded"`), `crop_to_scale` (bool,
 `true` for every trained model; absent means true), `input_channels` (int; absent means 3, always 3 for a
 trained model; the op-level test vectors use other values), `int8` (object, optional; see "Int8 execution").

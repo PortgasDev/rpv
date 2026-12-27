@@ -89,3 +89,25 @@ against a different text layout without reviewing the emitted constants.
 - `6e88e4520f33526f5a5169c76f53de4467f391fae9d2f7798ff4832bb4b98973` `synth-high8-cabac.md5`
 - `5f01d5aa488a0b8eccfc5f3b47eaf9605e14b60ad346633855204560c4b8be42` `synth-high8-cavlc.h264`
 - `af2f364cbc82aee8edbf3b626607f3e615e143ad5264a4f1b5db2e75a8a0f134` `synth-high8-cavlc.md5`
+
+## Interlaced (PAFF and MBAFF) fixtures
+
+- `synth-mbaff8-cabac.h264` and `synth-mbaff8-cavlc.h264`: 64x64 `testsrc2`,
+  8 frames, `tff=1:interlaced=1:bframes=2:keyint=8:qp=24`, CABAC + 8x8dct +
+  `direct=spatial` and CAVLC + 4x4 + `direct=temporal` respectively.
+- `paff-CVFI1_SVA_C.264`: first 8 field packets (4 complete frames) of
+  `CVFI1_SVA_C.264` copied with `-c:v copy -f h264`.
+- `paff-mbaff-CAPAMA3_Sand_F.264`: first 8 packets (5 frames, mixing
+  `field_pic_flag=1` PAFF and `field_pic_flag=0` MBAFF with B-slices) of
+  `CAPAMA3_Sand_F.264` copied with `-c:v copy -f h264`.
+
+SHA-256:
+
+- `02df163da10d2ec33f918ae6a5925d0f74c39d7cb39350242456ca9172c6c513` `synth-mbaff8-cabac.h264`
+- `780ff1418dbb243f322568c0fc4fab0c76c2e2b6236abc30d9ff31e0660eeb8c` `synth-mbaff8-cabac.md5`
+- `1e12e9bbfa2a6077a79650a395e0ccb9aea7ae7eea85c0eeb04d5ac2bacd248e` `synth-mbaff8-cavlc.h264`
+- `5d05a1af24b8f4095daaf7ee2ca0cd46228f2ee99af95be682f6f5b962a10d20` `synth-mbaff8-cavlc.md5`
+- `da263402c801147b32a82eac417acebe8a6613caff41f72e7d09dff913506f36` `paff-CVFI1_SVA_C.264`
+- `dff4aba11abb3f4b2fc01055e8c493b89907a901471fd1684bed6f271d494959` `paff-CVFI1_SVA_C.md5`
+- `1b622afda17b0e6b9c352f7c10797801fc4b56ff2c49462d3adbe3e838be0fe9` `paff-mbaff-CAPAMA3_Sand_F.264`
+- `943e4e23a7422331f7bd043f82586601b411d73104051a95ef093e5d56f7bee8` `paff-mbaff-CAPAMA3_Sand_F.md5`

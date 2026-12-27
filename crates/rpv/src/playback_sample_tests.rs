@@ -341,6 +341,7 @@ fn mixed_tracks_in_worker() {
                     seconds: 1.0,
                     audio_idx: 1,
                     sub_idx: -1,
+                    up_next: false,
                 },
                 true,
             )

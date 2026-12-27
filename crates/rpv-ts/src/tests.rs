@@ -983,3 +983,55 @@ fn pes_timestamp_goes_to_the_first_frame_starting_in_it() {
     assert!(pts[2].is_some());
     assert_eq!(pts[3], Some(270_000));
 }
+
+#[test]
+fn growing_file_resumes_and_flushes_on_finalize_eof() {
+    use std::io::Write;
+    let mut b = base_builder(false);
+    for i in 0..30i64 {
+        b.pes_packet(
+            VIDEO_PID,
+            0xe0,
+            &h264_frame(i % 10 == 0),
+            Some(90_000 + i * 3_600),
+            None,
+            false,
+        );
+        b.pes_packet(
+            AUDIO_PID,
+            0xc0,
+            &adts_frame(100),
+            Some(90_000 + i * 1_920),
+            None,
+            true,
+        );
+    }
+    let full = b.out;
+    assert!(full.len() >= 188 * 40);
+    let cut = (full.len() / 2 / 188) * 188 + 50;
+    let path = std::env::temp_dir().join(format!("rpv-ts-grow-{}.ts", std::process::id()));
+    std::fs::write(&path, &full[..cut]).unwrap();
+    let mut demux = TsDemuxer::open(&path).unwrap();
+    let mut count = 0;
+    while demux.read_packet().unwrap().is_some() {
+        count += 1;
+    }
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&full[cut..]).unwrap();
+    }
+    assert!(demux.refresh_growing().unwrap());
+    let mut more = 0;
+    while demux.read_packet().unwrap().is_some() {
+        more += 1;
+    }
+    demux.finalize_eof().unwrap();
+    while demux.read_packet().unwrap().is_some() {
+        more += 1;
+    }
+    assert!(count > 0 && more > 0);
+    let _ = std::fs::remove_file(&path);
+}

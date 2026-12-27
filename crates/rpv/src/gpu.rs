@@ -1,5 +1,10 @@
 #[path = "camera_rife.rs"]
 mod camera_rife;
+#[path = "gpu_deinterlace.rs"]
+mod deinterlace;
+pub use deinterlace::DeintRequest;
+#[path = "gpu_neural_jobs.rs"]
+mod neural_jobs;
 #[path = "gpu_osd.rs"]
 mod osd;
 #[path = "gpu_output.rs"]
@@ -8,7 +13,33 @@ mod output;
 mod profile;
 #[path = "gpu_quality.rs"]
 mod quality;
-pub use quality::{SynthDraw, frame_to_yuv420_bytes};
+pub use neural_jobs::SynthDraw;
+pub use quality::frame_to_yuv420_bytes;
+
+/// Live before/after comparison mode on the image-quality path.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AbMode {
+    #[default]
+    Off,
+    HoldOriginal,
+    Curtain(f32),
+}
+
+impl AbMode {
+    /// Split column in canvas pixels: pixels with `x < split_px` show the un-restored baseline.
+    pub fn split_px(self, canvas_width: u32) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::HoldOriginal => canvas_width,
+            Self::Curtain(frac) => if !frac.is_finite() {
+                canvas_width / 2
+            } else {
+                (frac.clamp(0.0, 1.0) * canvas_width as f32).round() as u32
+            }
+            .min(canvas_width),
+        }
+    }
+}
 #[path = "gpu_resources.rs"]
 mod resources;
 #[path = "gpu_subtitle.rs"]
@@ -97,6 +128,12 @@ pub struct Gpu {
     quality_requested: bool,
     quality_enabled: bool,
     quality_rotated: bool,
+    deinterlacer: Option<deinterlace::Deinterlacer>,
+    last_comb_result: Option<rpv::deinterlace::CombScore>,
+    /// True while cold-cache `Quality` shaders compile in the background and `VideoGpu` presents frames.
+    quality_progressive_active: bool,
+    /// Forces synchronous `Quality` shader compilation on cold open (e.g. `--dump-frame`).
+    quality_sync_open: bool,
     quality_float_ok: bool,
     /// Why the image graph does not draw (the compatibility renderer), for the stats overlay.
     quality_off: Option<rpv::stats::QualityOff>,
@@ -108,10 +145,11 @@ pub struct Gpu {
     quality_coop: bool,
     quality_coop_k_tile: u32,
     quality_coop_subgroup: bool,
+    quality_coop_fp16: bool,
     quality_float16: bool,
     quality_storage16: bool,
     has_memory_budget: bool,
-    quality_neural: quality::NeuralState,
+    quality_neural: neural_jobs::NeuralState,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
     quality_grain_floor: [f64; 8],
     /// The file is an upscaled master (background scan); set per file like the grain model.
@@ -139,6 +177,7 @@ pub struct Gpu {
     pipeline_cache_path: Option<std::path::PathBuf>,
     pub uploaded_bytes: u64,
     osd: Option<osd::OsdGpu>,
+    osd_degraded_frames: u64,
     subtitles: Option<subtitle::Subtitles>,
     subtitle_frame: rpv::rich_subtitle::Frame,
     subtitle_dirty: bool,
@@ -151,6 +190,9 @@ pub struct Gpu {
     /// While the camera lock is on: the picture moved by this many source pixels, inside the
     /// scaler (subtitles and the OSD stay put).
     pub lock_shift: Option<[f32; 2]>,
+    ab_mode: AbMode,
+    osd_layers: osd::OsdLayers,
+    aspect_override: rpv::display_shape::AspectOverride,
     /// The last `draw_video` presented nothing: the screen already shows its picture.
     pub still: bool,
     /// The swapchain's images may not show the current picture (a new swapchain, an expose).
@@ -237,7 +279,9 @@ impl Gpu {
         neural: rpv::neural::NeuralKey,
         grain: bool,
         chroma_guided: bool,
+        measure_peak: bool,
         crash_escalation: Option<u8>,
+        gpu_override: Option<&str>,
     ) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
@@ -266,7 +310,7 @@ impl Gpu {
             #[cfg(unix)]
             RawDisplayHandle::Xcb(_) => khr::xcb_surface::NAME.as_ptr(),
             RawDisplayHandle::Windows(_) => khr::win32_surface::NAME.as_ptr(),
-            other => return Err(format!("sistema de janelas não suportado: {other:?}").into()),
+            other => return Err(format!("unsupported windowing system: {other:?}").into()),
         });
         let app = vk::ApplicationInfo::default()
             .application_name(c"rpv")
@@ -285,7 +329,11 @@ impl Gpu {
             create_surface(&entry, &instance, display, window.window_handle()?.as_raw())?
         };
 
-        let (pdev, family) = pick_device(&instance, &surface_fn, surface)?;
+        let env_gpu = std::env::var("RPV_GPU").ok();
+        let gpu_pref = gpu_override
+            .or(env_gpu.as_deref())
+            .filter(|s| !s.trim().is_empty());
+        let (pdev, family) = pick_device(&instance, &surface_fn, surface, gpu_pref)?;
         let available: Vec<String> =
             unsafe { instance.enumerate_device_extension_properties(pdev)? }
                 .iter()
@@ -325,7 +373,8 @@ impl Gpu {
         let has_cache_control = q13.pipeline_creation_cache_control != 0;
         if q13.dynamic_rendering == 0 || q13.synchronization2 == 0 {
             return Err(
-                "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
+                "selected GPU does not support Vulkan 1.3 dynamic rendering and synchronization2"
+                    .into(),
             );
         }
 
@@ -378,11 +427,7 @@ impl Gpu {
             r.extensions.retain(|e| *e != ash::nv::optical_flow::NAME);
         }
         let no_present_timing = std::env::var_os("RPV_NO_PRESENT_TIMING").is_some();
-        let allow_present_timing = if cfg!(windows) {
-            std::env::var_os("RPV_PRESENT_TIMING").is_some() && !no_present_timing
-        } else {
-            !no_present_timing
-        };
+        let allow_present_timing = present_timing_allowed(no_present_timing);
         let has_id2 = safe_mode == 0 && q_id2.present_id2 != 0;
         let has_wait2 = has_id2 && q_wait2.present_wait2 != 0;
         let has_timing = safe_mode == 0
@@ -443,21 +488,27 @@ impl Gpu {
             && api_version >= vk::API_VERSION_1_3
             && q12.shader_int8 != 0
             && q13.shader_integer_dot_product != 0;
-        let quality_coop_support = if safe_mode == 0 && quality_int8 {
+        let quality_coop_support = if safe_mode == 0 {
             unsafe { rpv_nn::probe_coop_matrix_int8(&entry, &instance, pdev) }
         } else {
             rpv_nn::CoopMatrixSupport::default()
         };
-        let quality_coop_k_tile = quality_coop_support.k_tile;
+        let quality_coop_k_tile = if quality_int8 {
+            quality_coop_support.k_tile
+        } else {
+            0
+        };
         let quality_coop = quality_coop_k_tile > 0;
-        let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
+        let quality_coop_fp16 = quality_coop_support.fp16;
+        let any_coop = quality_coop || quality_coop_fp16;
+        let quality_coop_subgroup = any_coop && quality_coop_support.need_subgroup_size_control;
         let quality_storage16 = has_storage16;
         let has_memory_budget = has(ext::memory_budget::NAME);
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
         if quality_fma {
             dev_exts.push(khr::shader_fma::NAME.as_ptr());
         }
-        if quality_coop {
+        if any_coop {
             dev_exts.push(khr::cooperative_matrix::NAME.as_ptr());
         }
         if has_memory_budget {
@@ -526,8 +577,9 @@ impl Gpu {
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(video_requirements.is_some())
             .shader_int8(quality_int8)
-            .vulkan_memory_model(quality_coop)
-            .vulkan_memory_model_device_scope(quality_coop);
+            .shader_float16(quality_coop_fp16)
+            .vulkan_memory_model(any_coop)
+            .vulkan_memory_model_device_scope(any_coop);
         let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
         let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default()
             .unified_image_layouts(true)
@@ -557,7 +609,7 @@ impl Gpu {
         if quality_fma {
             dinfo = dinfo.push(&mut f_fma);
         }
-        if quality_coop {
+        if any_coop {
             dinfo = dinfo.push(&mut f_coop);
         }
         if has_id2 {
@@ -728,6 +780,10 @@ impl Gpu {
             quality_requested,
             quality_enabled,
             quality_rotated: false,
+            deinterlacer: None,
+            last_comb_result: None,
+            quality_progressive_active: false,
+            quality_sync_open: false,
             quality_float_ok: float_ok,
             quality_off,
             quality_options: rpv::image_quality::Options {
@@ -740,6 +796,7 @@ impl Gpu {
                 neural,
                 grain,
                 chroma_guided,
+                measure_peak,
                 ..Default::default()
             },
             quality_fma,
@@ -747,6 +804,7 @@ impl Gpu {
             quality_coop,
             quality_coop_k_tile,
             quality_coop_subgroup,
+            quality_coop_fp16,
             quality_float16,
             quality_storage16,
             has_memory_budget,
@@ -777,6 +835,7 @@ impl Gpu {
             pipeline_cache_path,
             uploaded_bytes: 0,
             osd: None,
+            osd_degraded_frames: 0,
             subtitles: None,
             subtitle_frame: Default::default(),
             subtitle_dirty: false,
@@ -785,6 +844,9 @@ impl Gpu {
             overlay_dirty: true,
             hold_still: false,
             lock_shift: None,
+            ab_mode: AbMode::Off,
+            osd_layers: osd::OsdLayers::default(),
+            aspect_override: rpv::display_shape::AspectOverride::Auto,
             still: false,
             must_present: true,
             black_drawn: false,
@@ -865,17 +927,94 @@ impl Gpu {
         self.quality_enabled
     }
 
+    pub fn ab_mode(&self) -> AbMode {
+        self.ab_mode
+    }
+
+    pub fn set_ab_mode(&mut self, mode: AbMode) {
+        let clamped = match mode {
+            AbMode::Curtain(f) if f.is_finite() => AbMode::Curtain(f.clamp(0.0, 1.0)),
+            AbMode::Curtain(_) => AbMode::Curtain(0.5),
+            other => other,
+        };
+        if self.ab_mode != clamped {
+            self.ab_mode = clamped;
+            if let Some(q) = self.quality.as_mut() {
+                q.encoded_id = None;
+            }
+            self.must_present = true;
+        }
+    }
+
+    pub fn set_osd_layers(&mut self, layers: osd::OsdLayers) {
+        if self.osd_layers != layers {
+            self.osd_layers = layers;
+            if !self.interface_after_encode()
+                && let Some(q) = self.quality.as_mut()
+            {
+                q.saved_overlay = None;
+            }
+            self.must_present = true;
+        }
+    }
+
+    pub fn aspect_override(&self) -> rpv::display_shape::AspectOverride {
+        self.aspect_override
+    }
+
+    pub fn set_aspect_override(&mut self, aspect: rpv::display_shape::AspectOverride) {
+        if self.aspect_override != aspect {
+            self.aspect_override = aspect;
+            self.quality_options.aspect = aspect;
+            if let Some(q) = self.quality.as_mut() {
+                q.encoded_id = None;
+                q.saved_overlay = None;
+            }
+            self.must_present = true;
+        }
+    }
+
     /// Whether this device can toggle the float image graph on in-place without recreating Vulkan.
     pub fn quality_supported(&self) -> bool {
         self.safe_mode < 2 && self.decode_context.is_some() && self.quality_float_ok
     }
 
-    pub(super) fn with_pipeline_cache<T>(&self, f: impl FnOnce(vk::PipelineCache) -> T) -> T {
-        let guard = self
-            .pipeline_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        f(*guard)
+    /// Runs pipeline creation against a private temporary `VkPipelineCache` seeded from the
+    /// shared cache so shader compilation never holds `self.pipeline_cache`'s write lock.
+    pub(super) fn with_temp_pipeline_cache<T>(&self, f: impl FnOnce(vk::PipelineCache) -> T) -> T {
+        let seed = {
+            let guard = self
+                .pipeline_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == vk::PipelineCache::null() {
+                None
+            } else {
+                unsafe { self.device.get_pipeline_cache_data(*guard) }.ok()
+            }
+        }
+        .unwrap_or_default();
+        let ci = if seed.is_empty() {
+            vk::PipelineCacheCreateInfo::default()
+        } else {
+            vk::PipelineCacheCreateInfo::default().initial_data(&seed)
+        };
+        let temp = unsafe { self.device.create_pipeline_cache(&ci, None) }
+            .unwrap_or(vk::PipelineCache::null());
+        let out = f(temp);
+        if temp != vk::PipelineCache::null() {
+            {
+                let guard = self
+                    .pipeline_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard != vk::PipelineCache::null() {
+                    let _ = unsafe { self.device.merge_pipeline_caches(*guard, &[temp]) };
+                }
+            }
+            unsafe { self.device.destroy_pipeline_cache(temp, None) };
+        }
+        out
     }
 
     pub(super) fn save_pipeline_cache(&self) {
@@ -887,6 +1026,18 @@ impl Gpu {
                 path,
             );
         }
+    }
+
+    pub(super) fn try_save_pipeline_cache(&self) -> bool {
+        let Some(path) = &self.pipeline_cache_path else {
+            return false;
+        };
+        rpv::pipeline_cache::try_save(
+            &self.device,
+            &self.pipeline_cache,
+            self.pipeline_cache_key,
+            path,
+        )
     }
 
     pub fn video_context(&self) -> Option<&std::sync::Arc<rpv_vkvideo::DeviceContext>> {
@@ -905,10 +1056,30 @@ impl Gpu {
         output::query_vram(&self.instance, self.pdev, self.has_memory_budget).0
     }
 
-    /// Format every overlay pass (subtitles, OSD) renders into. With the image
-    /// path enabled overlays target the float intermediate, never the swapchain.
+    /// True when the active draw targets the linear float canvas rather than `VideoGpu`.
+    pub(super) fn uses_linear_overlay(&self) -> bool {
+        self.quality_enabled && !self.quality_rotated && !self.quality_progressive_active
+    }
+
+    /// Forces synchronous `Quality` shader compilation on cold open (used by `--dump-frame`).
+    pub fn set_quality_sync_open(&mut self, sync: bool) {
+        self.quality_sync_open = sync;
+    }
+
+    /// Signals background shader/plan compilation workers to stop unstarted driver compiles.
+    pub fn signal_stop(&self) {
+        self.quality_neural.signal_stop();
+    }
+
+    /// True while any background shader/plan/RIFE compiler worker thread is still running.
+    pub fn has_compiling_workers(&self) -> bool {
+        self.quality_neural.has_compiling_workers()
+    }
+
+    /// Format every overlay pass (subtitles, OSD) renders into. With the linear image
+    /// path active overlays target the float intermediate, never the swapchain.
     pub(super) fn overlay_format(&self) -> vk::Format {
-        if self.quality_enabled {
+        if self.uses_linear_overlay() {
             self.quality.as_ref().map_or_else(
                 || self.default_linear_format(),
                 |q| q.pipeline.linear_format(),
@@ -1083,7 +1254,7 @@ impl Gpu {
             self.pdev,
             &formats,
             self.hdr_metadata.is_some(),
-            self.quality_enabled,
+            self.quality_float_ok,
             self.quality_storage16,
         );
         let format = match hdr::selection(
@@ -1149,7 +1320,34 @@ impl Gpu {
             self.sc.release();
             self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
         }
-        let handle = created?;
+        let handle = match created {
+            Ok(h) => h,
+            Err(e) if is_vk_oom_result(e) && self.shed_optional_vram() => unsafe {
+                // `old_swapchain` was already retired above; retry once with a null handle.
+                self.swapchain_fn.create_swapchain(
+                    &vk::SwapchainCreateInfoKHR::default()
+                        .flags(flags)
+                        .surface(self.surface)
+                        .min_image_count(count)
+                        .image_format(format.format)
+                        .image_color_space(format.color_space)
+                        .image_extent(extent)
+                        .image_array_layers(1)
+                        .image_usage(
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                                | vk::ImageUsageFlags::TRANSFER_DST,
+                        )
+                        .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .pre_transform(caps.current_transform)
+                        .composite_alpha(pick_composite_alpha(caps.supported_composite_alpha))
+                        .present_mode(vk::PresentModeKHR::FIFO)
+                        .clipped(true)
+                        .old_swapchain(vk::SwapchainKHR::null()),
+                    None,
+                )?
+            },
+            Err(e) => return Err(e.into()),
+        };
         if old_swapchain == vk::SwapchainKHR::null() {
             self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
         }
@@ -1163,11 +1361,10 @@ impl Gpu {
         self.sc = next;
         self.sc.color_space = format.color_space;
         self.swapchain_suboptimal = false;
-        if let Some(metadata) = self.surface_state.config.metadata {
-            let fp = self
-                .hdr_metadata
-                .as_ref()
-                .ok_or("HDR metadata extension was not enabled")?;
+        if let (Some(metadata), Some(fp)) = (
+            self.surface_state.config.metadata,
+            self.hdr_metadata.as_ref(),
+        ) {
             let xy = |p: [f32; 2]| vk::XYColorEXT { x: p[0], y: p[1] };
             let value = vk::HdrMetadataEXT::default()
                 .display_primary_red(xy(metadata.primaries[0]))
@@ -1191,7 +1388,7 @@ impl Gpu {
             Some(stage) if flags.contains(vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT) => {
                 let fp = ext::present_timing::Device::load(&self.instance, &self.device);
                 match unsafe { self.setup_timing(&fp, handle) } {
-                    Ok((domain_id, domain)) => {
+                    Ok((domain_id, domain, domains_counter)) => {
                         let qpc_freq = rpv_core::clock::qpc_frequency();
                         let native = is_native_host_domain(domain, qpc_freq);
                         self.mode = "present_timing";
@@ -1215,7 +1412,7 @@ impl Gpu {
                             offset_ns: offset_ns.unwrap_or(0),
                             since_calibration: 0,
                             props_counter: u64::MAX,
-                            domains_counter: 0,
+                            domains_counter,
                         }
                     }
                     Err(e) => {
@@ -1250,23 +1447,21 @@ impl Gpu {
         Ok(())
     }
 
-    /// Sizes the timing queue and picks CLOCK_MONOTONIC as the reporting domain when offered;
-    /// tells whether it was.
-    unsafe fn setup_timing(
-        &self,
+    /// Queries the swapchain's preferred presentation time domain and its counter.
+    unsafe fn query_time_domain(
+        device: vk::Device,
         fp: &ext::present_timing::Device,
         sc: vk::SwapchainKHR,
-    ) -> Res<(u64, vk::TimeDomainKHR)> {
-        let d = self.device.handle();
+    ) -> Result<(u64, vk::TimeDomainKHR, u64), vk::Result> {
+        let d = device;
         unsafe {
-            (fp.fp().set_swapchain_present_timing_queue_size_ext)(d, sc, TIMING_QUEUE).result()?;
             let mut counter = 0;
             let mut props = vk::SwapchainTimeDomainPropertiesEXT::default();
             (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter)
                 .result()?;
             let n = props.time_domain_count as usize;
             if n == 0 {
-                return Err("o driver não informou domínio de tempo".into());
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
             }
             let mut domains = vec![vk::TimeDomainKHR::default(); n];
             let mut ids = vec![0u64; n];
@@ -1278,7 +1473,7 @@ impl Gpu {
                 .min(domains.len())
                 .min(ids.len());
             if n == 0 {
-                return Err("o driver não informou domínio de tempo".into());
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
             }
             let preferred = preferred_host_time_domain();
             let pick = domains[..n]
@@ -1286,8 +1481,23 @@ impl Gpu {
                 .position(|&t| t == preferred)
                 .unwrap_or(0);
             ids.get(pick)
-                .map(|&id| (id, domains[pick]))
-                .ok_or_else(|| "o driver não informou domínio de tempo".into())
+                .map(|&id| (id, domains[pick], counter))
+                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)
+        }
+    }
+
+    /// Sizes the timing queue and picks CLOCK_MONOTONIC as the reporting domain when offered;
+    /// returns `(domain_id, domain, domains_counter)`.
+    unsafe fn setup_timing(
+        &self,
+        fp: &ext::present_timing::Device,
+        sc: vk::SwapchainKHR,
+    ) -> Res<(u64, vk::TimeDomainKHR, u64)> {
+        let d = self.device.handle();
+        unsafe {
+            (fp.fp().set_swapchain_present_timing_queue_size_ext)(d, sc, TIMING_QUEUE).result()?;
+            Self::query_time_domain(self.device.handle(), fp, sc)
+                .map_err(|_| "o driver não informou domínio de tempo".into())
         }
     }
 
@@ -1346,7 +1556,7 @@ impl Gpu {
             return Ok(false);
         }
         let source =
-            if self.quality_enabled {
+            if self.uses_linear_overlay() {
                 self.quality.as_ref().and_then(|q| q.rendered_canvas()).map(
                     |(image, format, extent)| (image, vk::ImageLayout::GENERAL, format, extent),
                 )
@@ -1690,6 +1900,19 @@ impl Gpu {
             self.last_actual_ns = 0;
         }
     }
+    /// Clears stale present calibration and refresh observations after moving to another monitor.
+    pub fn on_monitor_change(&mut self) {
+        self.aim_bias_ns = 0;
+        self.aims.clear();
+        self.last_actual_ns = 0;
+        self.observed_refresh.reset();
+        if let Clock::PresentTiming {
+            since_calibration, ..
+        } = &mut self.clock
+        {
+            *since_calibration = 256;
+        }
+    }
     /// The refresh period the presentation timing or the monitor mode reports, never measured.
     pub fn reported_refresh_ns(&self) -> Option<u64> {
         (self.refresh_ns > 0)
@@ -1702,7 +1925,7 @@ impl Gpu {
     /// No picture cost until a warm draw of the current graph was read back, without timestamps,
     /// or while the picture is drawn without the image graph.
     pub fn picture_cost_ns(&self) -> (Option<u64>, Option<u64>, u64) {
-        let chain = rpv::interp::chain_ahead() && !self.paired_engaged();
+        let chain = rpv::interp::chain_ahead();
         let picture = self
             .profile
             .as_ref()
@@ -1714,7 +1937,7 @@ impl Gpu {
             .and_then(|p| p.synth_ns());
         let mut slice_ns = self.slice_peak_ns().unwrap_or(0);
         if self.camera_rife_engaged() {
-            slice_ns = slice_ns.max(2_200_000);
+            slice_ns = slice_ns.max(self.camera_rife_slice_floor_ns());
         }
         (picture, synth, slice_ns)
     }
@@ -2017,6 +2240,8 @@ impl Gpu {
                             out_of_date = true;
                         } else {
                             tr.result()?;
+                            let old_refresh = self.refresh_ns;
+                            let old_interval = self.refresh_interval_ns;
                             // Under VRR (`refreshInterval == UINT64_MAX`) the duration is the shortest
                             // refresh; 0 means unknown, and the analysis then uses the intervals.
                             self.refresh_ns = if tp.refresh_duration == u64::MAX {
@@ -2025,12 +2250,58 @@ impl Gpu {
                                 tp.refresh_duration
                             };
                             self.refresh_interval_ns = tp.refresh_interval;
+                            if should_reset_aim_bias(
+                                old_refresh,
+                                old_interval,
+                                self.refresh_ns,
+                                self.refresh_interval_ns,
+                            ) {
+                                self.aim_bias_ns = 0;
+                                self.aims.clear();
+                                self.last_actual_ns = 0;
+                            }
                         }
                     }
                     if out_of_date {
                         Ok(None)
+                    } else if should_refresh_domains(*domains_counter, props.time_domains_counter) {
+                        match unsafe { Self::query_time_domain(d, fp, self.sc.handle) } {
+                            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(None),
+                            Err(e) => Err(e.into()),
+                            Ok((new_id, new_domain, new_counter)) => {
+                                *domain_id = new_id;
+                                *domain = new_domain;
+                                *domains_counter = new_counter;
+                                let qpc_freq = rpv_core::clock::qpc_frequency();
+                                let native = is_native_host_domain(new_domain, qpc_freq);
+                                if native {
+                                    *calibrated = None;
+                                    *offset_ns = 0;
+                                    *monotonic = true;
+                                } else {
+                                    let cal = calibrated.get_or_insert_with(|| {
+                                        khr::calibrated_timestamps::Device::load(
+                                            &self.instance,
+                                            &self.device,
+                                        )
+                                    });
+                                    let new_offset = calibrate(
+                                        cal,
+                                        self.sc.handle,
+                                        *stage,
+                                        (new_domain, new_id),
+                                    );
+                                    *offset_ns = new_offset.unwrap_or(0);
+                                    *monotonic = new_offset.is_some();
+                                }
+                                *since_calibration = 0;
+                                self.aim_bias_ns = 0;
+                                self.aims.clear();
+                                self.last_actual_ns = 0;
+                                Ok(Some(Vec::new()))
+                            }
+                        }
                     } else {
-                        *domains_counter = props.time_domains_counter;
                         let mut rows = Vec::new();
                         let timing_count =
                             (props.presentation_timing_count as usize).min(past.len());
@@ -2074,6 +2345,130 @@ impl Gpu {
     }
 }
 
+fn present_timing_allowed(no_present_timing: bool) -> bool {
+    !no_present_timing
+}
+
+fn should_refresh_domains(prev: u64, next: u64) -> bool {
+    prev != next
+}
+
+fn should_reset_aim_bias(
+    old_refresh: u64,
+    old_interval: u64,
+    new_refresh: u64,
+    new_interval: u64,
+) -> bool {
+    old_refresh != new_refresh || old_interval != new_interval
+}
+
+pub(super) fn is_vk_oom_result(err: vk::Result) -> bool {
+    matches!(
+        err,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+    )
+}
+
+pub(super) fn is_vk_oom(err: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(r) = err.downcast_ref::<vk::Result>() {
+        return is_vk_oom_result(*r);
+    }
+    if let Some(e) = err.downcast_ref::<rpv_image_vk::Error>() {
+        return matches!(e, rpv_image_vk::Error::Vulkan(r) if is_vk_oom_result(*r));
+    }
+    err.source().is_some_and(is_vk_oom)
+}
+
+#[cfg(test)]
+pub(super) fn retry_with_shed<T, E>(
+    shed: impl FnOnce() -> bool,
+    is_oom: impl Fn(&E) -> bool,
+    mut op: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    match op() {
+        Ok(v) => Ok(v),
+        Err(e) if is_oom(&e) && shed() => op(),
+        Err(e) => Err(e),
+    }
+}
+
+impl Gpu {
+    #[allow(dead_code)]
+    pub fn osd_degraded_frames(&self) -> u64 {
+        self.osd_degraded_frames
+    }
+
+    pub(super) fn retry_after_shed<T>(&mut self, mut op: impl FnMut(&Self) -> Res<T>) -> Res<T> {
+        match op(self) {
+            Ok(v) => Ok(v),
+            Err(e) if is_vk_oom(&*e) && self.shed_optional_vram() => op(self),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Releases optional VRAM caches (RIFE, restoration networks, quality graph) after draining
+    /// GPU work so critical swapchain/video allocations can retry once on OOM.
+    pub(super) fn shed_optional_vram(&mut self) -> bool {
+        let _ = self.wait_all_fences();
+        let _ = self.wait_idle();
+        let mut freed = false;
+        freed |= self.pending_2x.take().is_some();
+        freed |= self.quality_neural.shared_rife.is_some();
+        freed |= self.camera_rife_ready();
+        self.camera_rife_reset();
+        freed |= self.quality_neural.slices.is_some();
+        self.quality_neural.destroy_slices(&self.device, self.pool);
+        freed |= self.quality_neural.plans.take().is_some();
+        freed |= self.quality_neural.prepared.take().is_some();
+        freed |= self.quality_neural.nn_bank.take().is_some();
+        freed |= self.quality.take().is_some();
+        if let Some(mut d) = self.deinterlacer.take() {
+            d.destroy(&self.device);
+            freed = true;
+        }
+        self.last_comb_result = None;
+        if freed {
+            self.overlay_dirty = true;
+        }
+        freed
+    }
+
+    pub fn reset_deinterlacer(&mut self) {
+        if let Some(d) = self.deinterlacer.as_mut() {
+            d.cancel_pending_comb();
+        }
+        self.last_comb_result = None;
+    }
+
+    pub fn take_comb_result(&mut self) -> Option<rpv::deinterlace::CombScore> {
+        self.last_comb_result.take()
+    }
+
+    pub(super) fn collect_deint_slot(&mut self, slot: usize) {
+        if let Some(d) = self.deinterlacer.as_mut() {
+            d.clear_retained(slot);
+            if let Some(score) = d.collect_comb(slot) {
+                self.last_comb_result = Some(score);
+            }
+        }
+    }
+
+    fn ensure_deinterlacer(&mut self) -> Res<&mut deinterlace::Deinterlacer> {
+        if self.deinterlacer.is_none() {
+            let cache = self
+                .pipeline_cache
+                .read()
+                .map(|c| *c)
+                .unwrap_or(vk::PipelineCache::null());
+            let d = deinterlace::Deinterlacer::new(&self.device, cache, &|bits, flags| {
+                self.memory_type(bits, flags)
+            })?;
+            self.deinterlacer = Some(d);
+        }
+        Ok(self.deinterlacer.as_mut().unwrap())
+    }
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // The plan worker uses the device and the queue: it ends first.
@@ -2089,12 +2484,19 @@ impl Drop for Gpu {
                 std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.quality.take());
+                std::mem::forget(self.deinterlacer.take());
                 std::mem::forget(self.pending_2x.take());
                 std::mem::forget(self.quality_neural.plans.take());
                 // RIFE, its passes, the dump copies and the frames it leases.
-                std::mem::forget(self.quality_neural.paired.take());
+                std::mem::forget(self.quality_neural.shared_rife.take());
+                std::mem::forget(self.quality_neural.prepared.take());
+                std::mem::forget(self.quality_neural.slices.take());
+                std::mem::forget(self.profile.take());
+                std::mem::forget(std::mem::take(&mut self.quality_neural.camera_rife));
                 std::mem::forget(self.quality_neural.nn_bank.take());
                 std::mem::forget(std::mem::take(&mut self.quality_neural.shader_cache));
+                std::mem::forget(self.quality_neural.quality_shader_job.take());
+                std::mem::forget(std::mem::take(&mut self.quality_neural.stale_shader_jobs));
                 std::mem::forget(self.decode_context.take());
                 return;
             }
@@ -2105,7 +2507,11 @@ impl Drop for Gpu {
             }
             self.destroy_video();
             self.quality.take();
+            if let Some(mut d) = self.deinterlacer.take() {
+                d.destroy(&self.device);
+            }
             self.pending_2x.take();
+            self.quality_neural.prepared.take();
             self.quality_neural.plans.take();
             self.quality_neural.destroy_slices(&self.device, self.pool);
             self.quality_neural.shader_cache.clear();
@@ -2270,11 +2676,50 @@ fn pick_device(
     instance: &ash::Instance,
     surface_fn: &khr::surface::Instance,
     surface: vk::SurfaceKHR,
+    gpu_override: Option<&str>,
 ) -> Res<(vk::PhysicalDevice, u32)> {
+    let want_idx = gpu_override.and_then(|s| s.trim().parse::<usize>().ok());
+    let want_name = gpu_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && want_idx.is_none())
+        .map(str::to_ascii_lowercase);
     let mut best = None;
-    for pdev in unsafe { instance.enumerate_physical_devices()? } {
+    for (idx, pdev) in unsafe { instance.enumerate_physical_devices()? }
+        .into_iter()
+        .enumerate()
+    {
         let props = unsafe { instance.get_physical_device_properties(pdev) };
         if props.api_version < vk::API_VERSION_1_3 {
+            continue;
+        }
+        let dev_name = props
+            .device_name_as_c_str()
+            .unwrap_or(c"")
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let explicit_match = match (want_idx, want_name.as_deref()) {
+            (Some(target), _) => idx == target,
+            (None, Some(substr)) => dev_name.contains(substr),
+            (None, None) => false,
+        };
+        if gpu_override.is_some() && !explicit_match {
+            continue;
+        }
+        let is_software = props.device_type == vk::PhysicalDeviceType::CPU
+            || dev_name.contains("llvmpipe")
+            || dev_name.contains("lavapipe")
+            || dev_name.contains("swiftshader");
+        // Never fall back silently to a software rasterizer unless explicitly requested.
+        if is_software && gpu_override.is_none() {
+            continue;
+        }
+        let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut feats = vk::PhysicalDeviceFeatures2::default()
+            .push(&mut q13)
+            .push(&mut q12);
+        unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
+        if q13.dynamic_rendering == 0 || q13.synchronization2 == 0 || q12.timeline_semaphore == 0 {
             continue;
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
@@ -2299,8 +2744,16 @@ fn pick_device(
             best = Some((score, pdev, family));
         }
     }
-    best.map(|(_, p, f)| (p, f))
-        .ok_or_else(|| "nenhuma placa com Vulkan 1.3 consegue desenhar nesta janela".into())
+    best.map(|(_, p, f)| (p, f)).ok_or_else(|| {
+        match gpu_override {
+            Some(sel) => format!(
+                "no Vulkan 1.3 GPU matching '{sel}' supports dynamic rendering, synchronization2, timeline semaphores, and this window"
+            )
+            .into(),
+            None => "no hardware Vulkan 1.3 GPU supports dynamic rendering, synchronization2, timeline semaphores, and this window"
+                .into(),
+        }
+    })
 }
 
 unsafe fn create_surface(
@@ -2491,5 +2944,74 @@ mod tests {
             ),
             Some(42_000)
         );
+    }
+
+    #[test]
+    fn oom_classifier_and_retry_with_shed_distinguish_oom_from_device_lost() {
+        let dev_oom: Box<dyn std::error::Error + 'static> =
+            Box::new(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        let host_oom: Box<dyn std::error::Error + 'static> =
+            Box::new(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        let lost: Box<dyn std::error::Error + 'static> = Box::new(vk::Result::ERROR_DEVICE_LOST);
+        let img_oom: Box<dyn std::error::Error + 'static> = Box::new(rpv_image_vk::Error::Vulkan(
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        ));
+        assert!(is_vk_oom(&*dev_oom));
+        assert!(is_vk_oom(&*host_oom));
+        assert!(is_vk_oom(&*img_oom));
+        assert!(!is_vk_oom(&*lost));
+
+        let mut calls = 0u32;
+        let mut shed_calls = 0u32;
+        let recovered = retry_with_shed(
+            || {
+                shed_calls += 1;
+                true
+            },
+            |err| is_vk_oom_result(*err),
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                } else {
+                    Ok(42)
+                }
+            },
+        );
+        assert_eq!(recovered, Ok(42));
+        assert_eq!(calls, 2);
+        assert_eq!(shed_calls, 1);
+
+        let mut lost_shed = 0u32;
+        let fatal = retry_with_shed(
+            || {
+                lost_shed += 1;
+                true
+            },
+            |err| is_vk_oom_result(*err),
+            || Err::<u32, _>(vk::Result::ERROR_DEVICE_LOST),
+        );
+        assert_eq!(fatal, Err(vk::Result::ERROR_DEVICE_LOST));
+        assert_eq!(lost_shed, 0);
+    }
+
+    #[test]
+    fn present_timing_default_and_calibration_reset_guards() {
+        assert!(present_timing_allowed(false));
+        assert!(!present_timing_allowed(true));
+        assert!(!should_refresh_domains(3, 3));
+        assert!(should_refresh_domains(3, 4));
+        assert!(!should_reset_aim_bias(
+            6_060_606, 6_060_606, 6_060_606, 6_060_606
+        ));
+        assert!(should_reset_aim_bias(
+            6_060_606, 6_060_606, 16_666_667, 16_666_667
+        ));
+        assert!(should_reset_aim_bias(
+            6_060_606,
+            6_060_606,
+            6_060_606,
+            u64::MAX
+        ));
     }
 }

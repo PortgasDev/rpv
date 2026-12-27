@@ -395,23 +395,25 @@ fn chroma_qp(qp: i32, offset: i32, bd: i32) -> i32 {
 }
 
 /// The motion comparison of the oracle's loop filter: different reference
-/// pictures or motion vectors (4 quarter samples or more) set the flag,
-/// with B slices checking both lists and the swapped pair.
-fn check_mv(m: &Motion, n: &Motion, b_slice: bool) -> bool {
+/// pictures or motion vectors (4 quarter-frame samples or more, so 2
+/// quarter-field samples in a field picture) set the flag, with B slices
+/// checking both lists and the swapped pair.
+fn check_mv(m: &Motion, n: &Motion, b_slice: bool, mvy_limit: i32) -> bool {
     if (m.mv, m.refid, m.pred) == (n.mv, n.refid, n.pred) {
         return false;
     }
     let ref_value = |pred: bool, id: u16| if pred { id } else { u16::MAX };
-    let diff = |a: i16, b: i16| (a as i32 - b as i32).abs() >= 4;
+    let diff_x = |a: i16, b: i16| (a as i32 - b as i32).abs() >= 4;
+    let diff_y = |a: i16, b: i16| (a as i32 - b as i32).abs() >= mvy_limit;
     let mut v = ref_value(m.pred[0], m.refid[0]) != ref_value(n.pred[0], n.refid[0]);
     if !v && m.pred[0] {
-        v = diff(m.mv[0][0], n.mv[0][0]) || diff(m.mv[0][1], n.mv[0][1]);
+        v = diff_x(m.mv[0][0], n.mv[0][0]) || diff_y(m.mv[0][1], n.mv[0][1]);
     }
     if b_slice {
         if !v {
             v = ref_value(m.pred[1], m.refid[1]) != ref_value(n.pred[1], n.refid[1])
-                || diff(m.mv[1][0], n.mv[1][0])
-                || diff(m.mv[1][1], n.mv[1][1]);
+                || (m.pred[1]
+                    && (diff_x(m.mv[1][0], n.mv[1][0]) || diff_y(m.mv[1][1], n.mv[1][1])));
         }
         if v {
             // Bipredicted blocks referencing the same two pictures
@@ -421,10 +423,10 @@ fn check_mv(m: &Motion, n: &Motion, b_slice: bool) -> bool {
             {
                 return true;
             }
-            return diff(m.mv[0][0], n.mv[1][0])
-                || diff(m.mv[0][1], n.mv[1][1])
-                || diff(m.mv[1][0], n.mv[0][0])
-                || diff(m.mv[1][1], n.mv[0][1]);
+            return (m.pred[0]
+                && (diff_x(m.mv[0][0], n.mv[1][0]) || diff_y(m.mv[0][1], n.mv[1][1])))
+                || (m.pred[1]
+                    && (diff_x(m.mv[1][0], n.mv[0][0]) || diff_y(m.mv[1][1], n.mv[0][1])));
         }
     }
     v
@@ -520,6 +522,7 @@ fn edge_bs(
     same_motion: bool,
     intra: u8,
     b_slice: bool,
+    mvy_limit: i32,
 ) -> [u8; 4] {
     if cur.intra || other.intra {
         return [intra; 4];
@@ -532,7 +535,7 @@ fn edge_bs(
             2
         } else {
             let (m, n) = (&motion[cur.mb * 16 + p[k]], &motion[other.mb * 16 + q[k]]);
-            u8::from(check_mv(m, n, b_slice))
+            u8::from(check_mv(m, n, b_slice, mvy_limit))
         }
     })
 }
@@ -661,6 +664,8 @@ fn strengths(
 ) -> Strengths {
     let motion = &pic.motion[..];
     let mb = cur.mb;
+    // Clause 8.7.2.1: vertical MV threshold is 4 quarter-frame samples (2 in field pictures).
+    let mvy_limit = if pic.field_pic { 2 } else { 4 };
     let mut out = Strengths {
         left: [4; 4],
         top: [4; 4],
@@ -679,20 +684,25 @@ fn strengths(
             same,
             4,
             b_slice,
+            mvy_limit,
         );
     }
     if filter_top {
         let top = Side::of(pic, mb - pic.width_mbs);
         let coded = row_bits(c, 0) | row_bits(top.coded, 3);
         let same = same_motion_across(motion, cur, &top);
+        // Clause 8.7.2.1: intra boundary strength is 3 (not 4) on horizontal
+        // macroblock edges of field-coded pictures.
+        let intra_bs = if pic.field_pic { 3 } else { 4 };
         out.top = edge_bs(
             motion,
             (cur, ROWS[0]),
             (&top, ROWS[3]),
             coded,
             same,
-            4,
+            intra_bs,
             b_slice,
+            mvy_limit,
         );
     }
     if !internal {
@@ -710,17 +720,639 @@ fn strengths(
         if !transform8 || edge == 2 {
             let (p, q) = (COLUMNS[edge], COLUMNS[edge - 1]);
             let coded = column_bits(across_v, edge as u32);
-            out.vertical[edge - 1] =
-                edge_bs(motion, (cur, p), (cur, q), coded, cur.uniform, 3, b_slice);
+            out.vertical[edge - 1] = edge_bs(
+                motion,
+                (cur, p),
+                (cur, q),
+                coded,
+                cur.uniform,
+                3,
+                b_slice,
+                mvy_limit,
+            );
         }
         if !transform8 || edge == 2 || chroma422 {
             let (p, q) = (ROWS[edge], ROWS[edge - 1]);
             let coded = row_bits(across_h, edge as u32);
-            out.horizontal[edge - 1] =
-                edge_bs(motion, (cur, p), (cur, q), coded, cur.uniform, 3, b_slice);
+            out.horizontal[edge - 1] = edge_bs(
+                motion,
+                (cur, p),
+                (cur, q),
+                coded,
+                cur.uniform,
+                3,
+                b_slice,
+                mvy_limit,
+            );
         }
     }
     out
+}
+
+/// Filters a single row of 8 samples across a vertical edge (used for mixed
+/// frame/field MBAFF vertical edges, clause 8.7.2.1).
+#[allow(clippy::too_many_arguments)]
+fn filter_single_vert_row(
+    plane: &mut [u16],
+    row_base: usize,
+    b_s: u8,
+    qp_avg: i32,
+    alpha_off: i8,
+    beta_off: i8,
+    sample_max: i32,
+    chroma: bool,
+) {
+    if b_s == 0 {
+        return;
+    }
+    let Some(((alpha, beta, max), segs)) =
+        edge_limits(&[b_s; 4], qp_avg, alpha_off, beta_off, sample_max)
+    else {
+        return;
+    };
+    let tc0 = [segs[0]];
+    let mut r = [[0i16; 1]; 8];
+    for i in 0..8 {
+        r[i][0] = plane[row_base + i] as i16;
+    }
+    let (on, any) = filtered(&r, alpha, beta, &tc0);
+    if !any {
+        return;
+    }
+    if b_s == 4 {
+        strong(&mut r, &on, alpha, beta, chroma);
+    } else {
+        weak(&mut r, &on, beta, &tc0, max, chroma);
+    }
+    for (i, v) in r.iter().enumerate().take(7).skip(1) {
+        plane[row_base + i] = v[0] as u16;
+    }
+}
+
+/// Boundary strengths of a mixed frame/field MBAFF horizontal edge
+/// (clause 8.7.2.1): intra yields 3, coded yields 2, else 1.
+#[inline]
+fn mixed_horiz_bs(cur: &Side, other: &Side) -> [u8; 4] {
+    if cur.intra || other.intra {
+        return [3; 4];
+    }
+    let coded = row_bits(cur.coded, 0) | row_bits(other.coded, 3);
+    std::array::from_fn(|k| if (coded >> k) & 1 != 0 { 2 } else { 1 })
+}
+
+/// Deblocks one MBAFF macroblock pair row `pair_y` (top MB then bottom MB
+/// per pair, left to right across the picture) per clause 8.7.2.1.
+pub fn deblock_pair_row(pic: &mut Picture, pair_y: usize, chroma_offsets: [i32; 2]) {
+    let w = pic.width_mbs;
+    let stride = pic.stride;
+    let chroma_stride = pic.chroma_stride;
+    let chroma_height = pic.chroma_mb_height;
+    let chroma444 = pic.chroma444;
+    let has_chroma = chroma444 || chroma_height > 0;
+    let chroma422 = chroma_height == 16 && !chroma444;
+    let max = pic.sample_max();
+    let bd = pic.qp_bd_offset();
+    for pair_x in 0..w {
+        let top_mb = (2 * pair_y) * w + pair_x;
+        let bot_mb = top_mb + w;
+        for (bottom, mb) in [(0usize, top_mb), (1usize, bot_mb)] {
+            let slice_idx = pic.mb[mb].slice as usize;
+            let disable = pic.slices[slice_idx].disable;
+            if disable == 1 {
+                continue;
+            }
+            let alpha = pic.slices[slice_idx].alpha;
+            let beta = pic.slices[slice_idx].beta;
+            let b_slice = pic.slices[slice_idx].b_slice;
+            let cur_field = pic.mb[mb].field_mb;
+            let mvy_limit = if cur_field { 2 } else { 4 };
+            let qp = pic.mb[mb].qp as i32;
+            let transform8 = pic.mb[mb].transform8;
+            let cur_slice = pic.mb[mb].slice;
+            let allow_cross = |pic: &Picture, nb: usize| {
+                disable == 0 || (disable == 2 && pic.mb[nb].slice == cur_slice)
+            };
+            let cur = Side::of(pic, mb);
+            let luma_off = if cur_field { bottom * stride } else { 0 };
+            let y0 = if cur_field {
+                pair_y * 16
+            } else {
+                (2 * pair_y + bottom) * 16
+            };
+            let y_stride = if cur_field { stride * 2 } else { stride };
+            let chroma_off = if cur_field { bottom * chroma_stride } else { 0 };
+            let cy0 = if cur_field {
+                pair_y * chroma_height
+            } else {
+                (2 * pair_y + bottom) * chroma_height
+            };
+            let cy_stride = if cur_field {
+                chroma_stride * 2
+            } else {
+                chroma_stride
+            };
+            let x0 = pair_x * 16;
+            let cx0 = if chroma444 { pair_x * 16 } else { pair_x * 8 };
+
+            // 1. Left vertical edge.
+            if pair_x > 0 {
+                let left_top = (2 * pair_y) * w + (pair_x - 1);
+                let left_bot = left_top + w;
+                let left_field = pic.mb[left_top].field_mb;
+                if cur_field == left_field {
+                    let left_mb = if bottom == 1 { left_bot } else { left_top };
+                    if allow_cross(pic, left_mb) {
+                        let left = Side::of(pic, left_mb);
+                        let coded = column_bits(cur.coded, 0) | column_bits(left.coded, 3);
+                        let same = same_motion_across(&pic.motion, &cur, &left);
+                        let bs = edge_bs(
+                            &pic.motion,
+                            (&cur, COLUMNS[0]),
+                            (&left, COLUMNS[3]),
+                            coded,
+                            same,
+                            4,
+                            b_slice,
+                            mvy_limit,
+                        );
+                        let qp_left = pic.mb[left_mb].qp as i32;
+                        let avg_l = (qp_left + qp + 1) >> 1;
+                        filter_edge(
+                            &mut pic.luma[luma_off..],
+                            y_stride,
+                            x0,
+                            y0,
+                            true,
+                            4,
+                            &bs,
+                            avg_l,
+                            alpha,
+                            beta,
+                            max,
+                            false,
+                        );
+                        if has_chroma {
+                            for (comp, &offset) in chroma_offsets.iter().enumerate() {
+                                let avg_c = (chroma_qp(qp_left, offset, bd)
+                                    + chroma_qp(qp, offset, bd)
+                                    + 1)
+                                    >> 1;
+                                let (plane, off, cs, per_group) = if chroma444 {
+                                    (
+                                        if comp == 0 { &mut pic.cb } else { &mut pic.cr },
+                                        luma_off,
+                                        y_stride,
+                                        4,
+                                    )
+                                } else {
+                                    (
+                                        if comp == 0 { &mut pic.cb } else { &mut pic.cr },
+                                        chroma_off,
+                                        cy_stride,
+                                        chroma_height / 4,
+                                    )
+                                };
+                                filter_edge(
+                                    &mut plane[off..],
+                                    cs,
+                                    cx0,
+                                    cy0,
+                                    true,
+                                    per_group,
+                                    &bs,
+                                    avg_c,
+                                    alpha,
+                                    beta,
+                                    max,
+                                    !chroma444,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    // Mixed frame/field vertical edge: filter each row in frame coordinates.
+                    let mixed_bs =
+                        |pic: &Picture, cur_mb: usize, l_mb: usize, p_row: usize, q_row: usize| {
+                            let c_intra = pic.mb[cur_mb].intra;
+                            let l_intra = pic.mb[l_mb].intra;
+                            if c_intra || l_intra {
+                                return 4u8;
+                            }
+                            let cur_side = Side::of(pic, cur_mb);
+                            let l_side = Side::of(pic, l_mb);
+                            let p_coded = (cur_side.coded >> (4 * p_row)) & 1 != 0;
+                            let q_coded = (l_side.coded >> (4 * q_row + 3)) & 1 != 0;
+                            if p_coded || q_coded { 2 } else { 1 }
+                        };
+                    for r in 0..16usize {
+                        let (frame_y, l_mb, p_row, q_row) = if !cur_field {
+                            let fy = bottom * 16 + r;
+                            let l = if fy & 1 == 0 { left_top } else { left_bot };
+                            (fy, l, r / 4, fy / 8)
+                        } else {
+                            let fy = 2 * r + bottom;
+                            let l = if fy < 16 { left_top } else { left_bot };
+                            (fy, l, r / 4, (fy & 15) / 4)
+                        };
+                        if !allow_cross(pic, l_mb) {
+                            continue;
+                        }
+                        let bs = mixed_bs(pic, mb, l_mb, p_row, q_row);
+                        let qp_l = pic.mb[l_mb].qp as i32;
+                        let avg_l = (qp_l + qp + 1) >> 1;
+                        let row_base = (2 * pair_y * 16 + frame_y) * stride + x0 - 4;
+                        filter_single_vert_row(
+                            &mut pic.luma,
+                            row_base,
+                            bs,
+                            avg_l,
+                            alpha,
+                            beta,
+                            max,
+                            false,
+                        );
+                        if chroma444 {
+                            for (comp, &offset) in chroma_offsets.iter().enumerate() {
+                                let avg_c =
+                                    (chroma_qp(qp_l, offset, bd) + chroma_qp(qp, offset, bd) + 1)
+                                        >> 1;
+                                let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+                                filter_single_vert_row(
+                                    plane, row_base, bs, avg_c, alpha, beta, max, false,
+                                );
+                            }
+                        }
+                    }
+                    if has_chroma && !chroma444 {
+                        for cr in 0..chroma_height {
+                            let (c_frame_y, l_mb, p_row, q_row) = if !cur_field {
+                                let fy = bottom * chroma_height + cr;
+                                let l = if fy & 1 == 0 { left_top } else { left_bot };
+                                let pr = (cr * 16 / chroma_height) / 4;
+                                let qr = (fy * 8 / chroma_height) / 4;
+                                (fy, l, pr, qr)
+                            } else {
+                                let fy = 2 * cr + bottom;
+                                let l = if fy < chroma_height {
+                                    left_top
+                                } else {
+                                    left_bot
+                                };
+                                let pr = (cr * 16 / chroma_height) / 4;
+                                let qr = ((fy % chroma_height) * 16 / chroma_height) / 4;
+                                (fy, l, pr, qr)
+                            };
+                            if !allow_cross(pic, l_mb) {
+                                continue;
+                            }
+                            let bs = mixed_bs(pic, mb, l_mb, p_row, q_row);
+                            let qp_l = pic.mb[l_mb].qp as i32;
+                            let row_base =
+                                (2 * pair_y * chroma_height + c_frame_y) * chroma_stride + cx0 - 4;
+                            for (comp, &offset) in chroma_offsets.iter().enumerate() {
+                                let avg_c =
+                                    (chroma_qp(qp_l, offset, bd) + chroma_qp(qp, offset, bd) + 1)
+                                        >> 1;
+                                let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+                                filter_single_vert_row(
+                                    plane, row_base, bs, avg_c, alpha, beta, max, true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Internal vertical edges.
+            let s_int = strengths(pic, &cur, None, false, true, b_slice);
+            let bs_v = if cur_field {
+                let (across_v, _) = (cur.coded | (cur.coded << 1), cur.coded | (cur.coded << 4));
+                std::array::from_fn(|i| {
+                    let edge = i + 1;
+                    if !transform8 || edge == 2 {
+                        let (p, q) = (COLUMNS[edge], COLUMNS[edge - 1]);
+                        let coded = column_bits(across_v, edge as u32);
+                        edge_bs(
+                            &pic.motion,
+                            (&cur, p),
+                            (&cur, q),
+                            coded,
+                            cur.uniform,
+                            3,
+                            b_slice,
+                            2,
+                        )
+                    } else {
+                        [0; 4]
+                    }
+                })
+            } else {
+                s_int.vertical
+            };
+            let bs_h = if cur_field {
+                let across_h = cur.coded | (cur.coded << 4);
+                std::array::from_fn(|i| {
+                    let edge = i + 1;
+                    if !transform8 || edge == 2 || chroma422 {
+                        let (p, q) = (ROWS[edge], ROWS[edge - 1]);
+                        let coded = row_bits(across_h, edge as u32);
+                        edge_bs(
+                            &pic.motion,
+                            (&cur, p),
+                            (&cur, q),
+                            coded,
+                            cur.uniform,
+                            3,
+                            b_slice,
+                            2,
+                        )
+                    } else {
+                        [0; 4]
+                    }
+                })
+            } else {
+                s_int.horizontal
+            };
+            let int_edges: &[usize] = if transform8 { &[1] } else { &[0, 1, 2] };
+            for &i in int_edges {
+                filter_edge(
+                    &mut pic.luma[luma_off..],
+                    y_stride,
+                    x0 + 4 * (i + 1),
+                    y0,
+                    true,
+                    4,
+                    &bs_v[i],
+                    qp,
+                    alpha,
+                    beta,
+                    max,
+                    false,
+                );
+                if chroma444 {
+                    for (comp, &offset) in chroma_offsets.iter().enumerate() {
+                        let qp_c = chroma_qp(qp, offset, bd);
+                        let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+                        filter_edge(
+                            &mut plane[luma_off..],
+                            y_stride,
+                            x0 + 4 * (i + 1),
+                            y0,
+                            true,
+                            4,
+                            &bs_v[i],
+                            qp_c,
+                            alpha,
+                            beta,
+                            max,
+                            false,
+                        );
+                    }
+                }
+            }
+            if has_chroma && !chroma444 {
+                for (comp, &offset) in chroma_offsets.iter().enumerate() {
+                    let qp_c = chroma_qp(qp, offset, bd);
+                    let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+                    filter_edge(
+                        &mut plane[chroma_off..],
+                        cy_stride,
+                        cx0 + 4,
+                        cy0,
+                        true,
+                        chroma_height / 4,
+                        &bs_v[1],
+                        qp_c,
+                        alpha,
+                        beta,
+                        max,
+                        true,
+                    );
+                }
+            }
+
+            // 3. Top horizontal edge (Cases 1..5, clause 8.7.2.1).
+            let filter_h_edge = |pic: &mut Picture,
+                                 nb_mb: usize,
+                                 l_off: usize,
+                                 edge_y: usize,
+                                 luma_stride: usize,
+                                 c_off: usize,
+                                 edge_cy: usize,
+                                 c_stride: usize,
+                                 bs: &[u8; 4]| {
+                let qp_t = pic.mb[nb_mb].qp as i32;
+                let avg_t = (qp_t + qp + 1) >> 1;
+                filter_edge(
+                    &mut pic.luma[l_off..],
+                    luma_stride,
+                    edge_y,
+                    x0,
+                    false,
+                    4,
+                    bs,
+                    avg_t,
+                    alpha,
+                    beta,
+                    max,
+                    false,
+                );
+                if has_chroma {
+                    for (comp, &offset) in chroma_offsets.iter().enumerate() {
+                        let avg_c =
+                            (chroma_qp(qp_t, offset, bd) + chroma_qp(qp, offset, bd) + 1) >> 1;
+                        let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+                        let off = if chroma444 { l_off } else { c_off };
+                        filter_edge(
+                            &mut plane[off..],
+                            c_stride,
+                            if chroma444 { edge_y } else { edge_cy },
+                            if chroma444 { x0 } else { cx0 },
+                            false,
+                            if chroma444 { 4 } else { 2 },
+                            bs,
+                            avg_c,
+                            alpha,
+                            beta,
+                            max,
+                            !chroma444,
+                        );
+                    }
+                }
+            };
+            if !cur_field && bottom == 1 {
+                // Case 1: bottom frame MB against top frame MB of same pair.
+                if allow_cross(pic, top_mb) {
+                    let top = Side::of(pic, top_mb);
+                    let coded = row_bits(cur.coded, 0) | row_bits(top.coded, 3);
+                    let same = same_motion_across(&pic.motion, &cur, &top);
+                    let bs = edge_bs(
+                        &pic.motion,
+                        (&cur, ROWS[0]),
+                        (&top, ROWS[3]),
+                        coded,
+                        same,
+                        4,
+                        b_slice,
+                        4,
+                    );
+                    filter_h_edge(pic, top_mb, 0, y0, stride, 0, cy0, chroma_stride, &bs);
+                }
+            } else if pair_y > 0 {
+                let above_top = (2 * (pair_y - 1)) * w + pair_x;
+                let above_bot = above_top + w;
+                let above_field = pic.mb[above_top].field_mb;
+                if !cur_field && !above_field {
+                    // Case 2: frame -> frame.
+                    if allow_cross(pic, above_bot) {
+                        let top = Side::of(pic, above_bot);
+                        let coded = row_bits(cur.coded, 0) | row_bits(top.coded, 3);
+                        let same = same_motion_across(&pic.motion, &cur, &top);
+                        let bs = edge_bs(
+                            &pic.motion,
+                            (&cur, ROWS[0]),
+                            (&top, ROWS[3]),
+                            coded,
+                            same,
+                            4,
+                            b_slice,
+                            4,
+                        );
+                        filter_h_edge(pic, above_bot, 0, y0, stride, 0, cy0, chroma_stride, &bs);
+                    }
+                } else if cur_field && above_field {
+                    // Case 3: field -> field (intra bs = 3, mvy_limit = 2).
+                    let nb_mb = if bottom == 1 { above_bot } else { above_top };
+                    if allow_cross(pic, nb_mb) {
+                        let top = Side::of(pic, nb_mb);
+                        let coded = row_bits(cur.coded, 0) | row_bits(top.coded, 3);
+                        let same = same_motion_across(&pic.motion, &cur, &top);
+                        let bs = edge_bs(
+                            &pic.motion,
+                            (&cur, ROWS[0]),
+                            (&top, ROWS[3]),
+                            coded,
+                            same,
+                            3,
+                            b_slice,
+                            2,
+                        );
+                        filter_h_edge(
+                            pic,
+                            nb_mb,
+                            luma_off,
+                            pair_y * 16,
+                            stride * 2,
+                            chroma_off,
+                            pair_y * chroma_height,
+                            chroma_stride * 2,
+                            &bs,
+                        );
+                    }
+                } else if !cur_field && above_field {
+                    // Case 4: top frame MB above a field pair -> 2 field-spaced edges.
+                    for (parity, nb_mb) in [(0usize, above_top), (1usize, above_bot)] {
+                        if !allow_cross(pic, nb_mb) {
+                            continue;
+                        }
+                        let top = Side::of(pic, nb_mb);
+                        let bs = mixed_horiz_bs(&cur, &top);
+                        filter_h_edge(
+                            pic,
+                            nb_mb,
+                            parity * stride,
+                            pair_y * 16,
+                            stride * 2,
+                            parity * chroma_stride,
+                            pair_y * chroma_height,
+                            chroma_stride * 2,
+                            &bs,
+                        );
+                    }
+                } else {
+                    // Case 5: field MB below a frame pair -> 1 field-spaced edge.
+                    if allow_cross(pic, above_bot) {
+                        let top = Side::of(pic, above_bot);
+                        let bs = mixed_horiz_bs(&cur, &top);
+                        filter_h_edge(
+                            pic,
+                            above_bot,
+                            bottom * stride,
+                            pair_y * 16,
+                            stride * 2,
+                            bottom * chroma_stride,
+                            pair_y * chroma_height,
+                            chroma_stride * 2,
+                            &bs,
+                        );
+                    }
+                }
+            }
+
+            // 4. Internal horizontal edges.
+            for &i in int_edges {
+                filter_edge(
+                    &mut pic.luma[luma_off..],
+                    y_stride,
+                    y0 + 4 * (i + 1),
+                    x0,
+                    false,
+                    4,
+                    &bs_h[i],
+                    qp,
+                    alpha,
+                    beta,
+                    max,
+                    false,
+                );
+                if chroma444 {
+                    for (comp, &offset) in chroma_offsets.iter().enumerate() {
+                        let qp_c = chroma_qp(qp, offset, bd);
+                        let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+                        filter_edge(
+                            &mut plane[luma_off..],
+                            y_stride,
+                            y0 + 4 * (i + 1),
+                            x0,
+                            false,
+                            4,
+                            &bs_h[i],
+                            qp_c,
+                            alpha,
+                            beta,
+                            max,
+                            false,
+                        );
+                    }
+                }
+            }
+            if has_chroma && !chroma444 {
+                for (comp, &offset) in chroma_offsets.iter().enumerate() {
+                    let qp_c = chroma_qp(qp, offset, bd);
+                    let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+                    for (edge, bs) in bs_h.iter().enumerate() {
+                        if chroma_height == 8 && edge != 1 {
+                            continue;
+                        }
+                        filter_edge(
+                            &mut plane[chroma_off..],
+                            cy_stride,
+                            cy0 + (edge + 1) * chroma_height / 4,
+                            cx0,
+                            false,
+                            2,
+                            bs,
+                            qp_c,
+                            alpha,
+                            beta,
+                            max,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Deblocks the macroblocks of row `mb_y` in address order. Filtering
@@ -1086,6 +1718,7 @@ mod bs_oracle {
         (other, q): (&Side, [usize; 4]),
         intra: u8,
         b_slice: bool,
+        mvy_limit: i32,
     ) -> [u8; 4] {
         if cur.intra || other.intra {
             return [intra; 4];
@@ -1095,7 +1728,12 @@ mod bs_oracle {
             if (cur.coded >> p | other.coded >> q) & 1 != 0 {
                 2
             } else {
-                u8::from(check_mv(&cur.motion[p], &other.motion[q], b_slice))
+                u8::from(check_mv(
+                    &cur.motion[p],
+                    &other.motion[q],
+                    b_slice,
+                    mvy_limit,
+                ))
             }
         })
     }
@@ -1251,7 +1889,7 @@ mod shortcut_tests {
         let max = pic.sample_max();
         let slices = 1 + next(3) as usize;
         for _ in 0..slices {
-            pic.slices.push(SliceParams {
+            pic.slices.push(crate::picture::SliceParams {
                 disable: [0, 0, 1, 2][next(4) as usize],
                 alpha: next(13) as i8 - 6,
                 beta: next(13) as i8 - 6,
@@ -1323,6 +1961,7 @@ mod shortcut_tests {
     fn pairwise(pic: &Picture, mb: usize, left: bool, top: bool, internal: bool) -> Strengths {
         use super::bs_oracle::{Side, edge_bs};
         let b_slice = pic.slices[pic.mb[mb].slice as usize].b_slice;
+        let mvy_limit = if pic.field_pic { 2 } else { 4 };
         let cur = Side::of(pic, mb);
         let mut out = Strengths {
             left: [4; 4],
@@ -1332,11 +1971,18 @@ mod shortcut_tests {
         };
         if left {
             let l = Side::of(pic, mb - 1);
-            out.left = edge_bs((&cur, COLUMNS[0]), (&l, COLUMNS[3]), 4, b_slice);
+            out.left = edge_bs((&cur, COLUMNS[0]), (&l, COLUMNS[3]), 4, b_slice, mvy_limit);
         }
         if top {
             let t = Side::of(pic, mb - pic.width_mbs);
-            out.top = edge_bs((&cur, ROWS[0]), (&t, ROWS[3]), 4, b_slice);
+            let intra_top = if pic.field_pic { 3 } else { 4 };
+            out.top = edge_bs(
+                (&cur, ROWS[0]),
+                (&t, ROWS[3]),
+                intra_top,
+                b_slice,
+                mvy_limit,
+            );
         }
         let transform8 = pic.mb[mb].transform8;
         let chroma422 = pic.chroma_mb_height == 16 && !pic.chroma444;
@@ -1344,11 +1990,11 @@ mod shortcut_tests {
             for edge in 1..=3 {
                 if !transform8 || edge == 2 {
                     let (p, q) = (COLUMNS[edge], COLUMNS[edge - 1]);
-                    out.vertical[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice);
+                    out.vertical[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice, mvy_limit);
                 }
                 if !transform8 || edge == 2 || chroma422 {
                     let (p, q) = (ROWS[edge], ROWS[edge - 1]);
-                    out.horizontal[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice);
+                    out.horizontal[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice, mvy_limit);
                 }
             }
         }
@@ -1363,6 +2009,7 @@ mod shortcut_tests {
         for round in 0..3_000 {
             let chroma = [1, 2, 3][round % 3];
             let mut pic = random_picture(&mut next, chroma, [8, 10][(round / 3) % 2]);
+            pic.field_pic = (round / 6) % 2 == 1;
             uniform_motion(&mut pic, &mut next);
             for mb in 0..pic.mb.len() {
                 let (mb_x, mb_y) = (mb % pic.width_mbs, mb / pic.width_mbs);
@@ -1391,6 +2038,79 @@ mod shortcut_tests {
             seen.iter().all(|&n| n > 10_000),
             "{seen:?} over {cases} cases"
         );
+    }
+
+    #[test]
+    fn field_pic_strengths_use_intra3_top_and_mvy_limit_2() {
+        let mut sps = crate::tests::test_sps();
+        (sps.width_mbs, sps.height_map_units) = (2, 2);
+        let mut pic = Picture::new(&sps);
+        pic.slices.push(SliceParams {
+            disable: 0,
+            alpha: 0,
+            beta: 0,
+            b_slice: false,
+        });
+        let cur_mb = 3; // (mb_x = 1, mb_y = 1)
+        let left_mb = 2;
+        let top_mb = 1;
+
+        // Intra MB boundary: top is 3 for field pictures and 4 for frames; left stays 4.
+        pic.mb[cur_mb].intra = true;
+        for field_pic in [false, true] {
+            pic.field_pic = field_pic;
+            let cur = Side::of(&pic, cur_mb);
+            let left = Side::of(&pic, left_mb);
+            let got = strengths(&pic, &cur, Some(&left), true, false, false);
+            assert_eq!(got.left, [4; 4]);
+            assert_eq!(got.top, [if field_pic { 3 } else { 4 }; 4]);
+        }
+
+        // Non-coded inter blocks differing by 2 vertical quarter-samples: bS=1 in field, 0 in frame.
+        for state in &mut pic.mb {
+            state.intra = false;
+            state.transform8 = false;
+            state.cbp8 = 0;
+            state.nnz.fill(0);
+        }
+        let base = Motion {
+            pred: [true, false],
+            refid: [0, 0],
+            mv: [[0, 0], [0, 0]],
+            ..Motion::default()
+        };
+        let shifted = Motion {
+            mv: [[0, 2], [0, 0]],
+            ..base
+        };
+        pic.motion[left_mb * 16..][..16].fill(base);
+        pic.motion[top_mb * 16..][..16].fill(base);
+        pic.motion[cur_mb * 16..][..16].fill(shifted);
+        for field_pic in [false, true] {
+            pic.field_pic = field_pic;
+            let cur = Side::of(&pic, cur_mb);
+            let left = Side::of(&pic, left_mb);
+            let got = strengths(&pic, &cur, Some(&left), true, false, false);
+            let want = [u8::from(field_pic); 4];
+            assert_eq!(got.left, want);
+            assert_eq!(got.top, want);
+        }
+
+        // B-slice swapped-list pair differing only by 2 vertical quarter-samples.
+        let bi_a = Motion {
+            pred: [true, true],
+            refid: [0, 4],
+            mv: [[0, 0], [0, 10]],
+            ..Motion::default()
+        };
+        let bi_b = Motion {
+            pred: [true, true],
+            refid: [4, 0],
+            mv: [[0, 12], [0, 0]],
+            ..Motion::default()
+        };
+        assert!(!check_mv(&bi_a, &bi_b, true, 4));
+        assert!(check_mv(&bi_a, &bi_b, true, 2));
     }
 
     /// Rewrites the samples of `pic`: 0 keeps the smooth samples of [`random_picture`], 1 takes
@@ -1499,5 +2219,51 @@ mod high_depth_tests {
         assert_eq!(t.beta, i32::from(BETA[40]) * 4);
         assert_eq!(t.tc0, i32::from(TC0[1][40]) * 4);
         assert_eq!(chroma_qp(12, -12, 12), 0);
+    }
+
+    #[test]
+    fn mbaff_deblock_pair_row_handles_mixed_and_monochrome() {
+        for chroma in [0u32, 1] {
+            let mut sps = crate::tests::test_sps();
+            sps.width_mbs = 2;
+            sps.height_map_units = 2;
+            sps.frame_only = false;
+            sps.mbaff = true;
+            sps.chroma = chroma;
+            let mut pic = Picture::new(&sps);
+            pic.mbaff = true;
+            pic.slices.push(crate::picture::SliceParams {
+                disable: 0,
+                alpha: 0,
+                beta: 0,
+                b_slice: false,
+            });
+            for (i, m) in pic.mb.iter_mut().enumerate() {
+                m.slice = 0;
+                m.qp = 30;
+                m.intra = i % 2 == 0;
+                m.field_mb = i % 4 == 1 || i % 4 == 3; // col 0 frame, col 1 field.
+            }
+            let stride = pic.stride;
+            for (i, s) in pic.luma.iter_mut().enumerate() {
+                *s = if i % stride < 16 { 100 } else { 112 };
+            }
+            if chroma > 0 {
+                let cs = pic.chroma_stride;
+                for (i, s) in pic.cb.iter_mut().enumerate() {
+                    *s = if i % cs < 8 { 120 } else { 130 };
+                }
+                for (i, s) in pic.cr.iter_mut().enumerate() {
+                    *s = if i % cs < 8 { 120 } else { 130 };
+                }
+            }
+            let before = pic.luma.clone();
+            deblock_pair_row(&mut pic, 0, [0, 0]);
+            deblock_pair_row(&mut pic, 1, [0, 0]);
+            assert_ne!(
+                pic.luma, before,
+                "chroma={chroma}: deblocking must filter edges"
+            );
+        }
     }
 }

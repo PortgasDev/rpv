@@ -120,7 +120,7 @@ impl Gpu {
                     self.pdev,
                     &formats,
                     self.hdr_metadata.is_some(),
-                    self.quality_enabled,
+                    self.quality_float_ok,
                     self.quality_storage16,
                 ))
             })?;

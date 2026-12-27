@@ -8,8 +8,28 @@ fn overlay_rgb(rgb:vec3<f32>)->vec3<f32> {
  return linear;
 }
 // `kinds`: bit k set draws the items of kind k (see the fragment shader); the others collapse.
-struct Screen { width: f32, height: f32, radius: f32, shadow: f32, primaries:u32, kinds:u32 }
+struct Screen {
+    width: f32, height: f32, radius: f32, shadow: f32,
+    primaries: u32, kinds: u32,
+    hud_alpha: f32, hud_dy: f32,
+    panel_alpha: f32, panel_dy: f32,
+    notice_alpha: f32, notice_dy: f32,
+}
 var<immediate> screen: Screen;
+fn layer_alpha(q: u32) -> f32 {
+    let layer = (words[q+7u] >> 24u) & 3u;
+    if layer == 1u { return screen.hud_alpha; }
+    if layer == 2u { return screen.panel_alpha; }
+    if layer == 3u { return screen.notice_alpha; }
+    return 1.0;
+}
+fn layer_dy(q: u32) -> f32 {
+    let layer = (words[q+7u] >> 24u) & 3u;
+    if layer == 1u { return screen.hud_dy; }
+    if layer == 2u { return screen.panel_dy; }
+    if layer == 3u { return screen.notice_dy; }
+    return 0.0;
+}
 @group(0) @binding(0) var<storage, read> words: array<u32>;
 struct Vertex { @builtin(position) position: vec4<f32>, @location(0) local: vec2<f32>, @location(1) @interpolate(flat) quad: u32 }
 @vertex
@@ -18,10 +38,15 @@ fn vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance:
     let q = 2u+instance*8u;
     let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
     let local = corners[vertex]*size;
-    let pixel = vec2(f32(bitcast<i32>(words[q])),f32(bitcast<i32>(words[q+1u])))+local;
+    let layer = (words[q+7u] >> 24u) & 3u;
+    let la = layer_alpha(q);
+    var dy = layer_dy(q);
+    if layer == 1u && f32(bitcast<i32>(words[q+1u])) + size.y * 0.5 < screen.height * 0.45 { dy = -dy; }
+    if size.y >= screen.height * 0.9 { dy = 0.0; }
+    let pixel = vec2(f32(bitcast<i32>(words[q])),f32(bitcast<i32>(words[q+1u]))+dy)+local;
     var out: Vertex;
     out.position = vec4(pixel.x/screen.width*2.0-1.0,1.0-pixel.y/screen.height*2.0,0.0,1.0);
-    if ((screen.kinds >> min(words[q+7u] & 255u,31u)) & 1u) == 0u { out.position = vec4(-2.0,-2.0,0.0,1.0); }
+    if ((screen.kinds >> min(words[q+7u] & 255u,31u)) & 1u) == 0u || la <= 0.001 { out.position = vec4(-2.0,-2.0,0.0,1.0); }
     out.local = local; out.quad = q; return out;
 }
 // The item's RGBA word at `at` (for pictures, where word 5 is the atlas strip offset).
@@ -53,15 +78,33 @@ fn rounded(local: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
 // Kind 2: rounded rectangle filled with a two-stop gradient (premultiplied, like CSS), times a
 // second alpha ramp across the gradient. Word 4 holds the second color; word 5 the radius in
 // 1/16 px and the direction (bit 16: horizontal); word 7 the two mask alphas.
-fn shape(q: u32, local: vec2<f32>) -> vec4<f32> {
+fn ign_dither(pos: vec2<f32>) -> f32 {
+    return (fract(52.9829189 * fract(dot(pos, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+}
+fn shape(q: u32, local: vec2<f32>, screen_pos: vec2<f32>) -> vec4<f32> {
     let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
+    let flags = words[q+5u];
     let a = unpack(words[q+6u]); let b = unpack(words[q+4u]);
-    let horizontal = (words[q+5u] & 65536u) != 0u;
-    let along = clamp(select(local.y/size.y,local.x/size.x,horizontal),0.0,1.0);
-    let across = clamp(select(local.x/size.x,local.y/size.y,horizontal),0.0,1.0);
+    let horizontal = (flags & 65536u) != 0u;
+    let smooth_curve = (flags & 131072u) != 0u;
+    let radial_corner = (flags & 262144u) != 0u;
+    var along = clamp(select(local.y/size.y,local.x/size.x,horizontal),0.0,1.0);
+    var across = clamp(select(local.x/size.x,local.y/size.y,horizontal),0.0,1.0);
+    if smooth_curve {
+        along = along * along * (3.0 - 2.0 * along);
+        across = across * across * (3.0 - 2.0 * across);
+    }
     let premultiplied = mix(vec4(a.rgb*a.a,a.a),vec4(b.rgb*b.a,b.a),along);
-    let ramp = mix(f32((words[q+7u] >> 8u) & 255u),f32((words[q+7u] >> 16u) & 255u),across)/255.0;
-    let alpha = premultiplied.a*ramp*rounded(local,size,f32(words[q+5u] & 65535u)/16.0);
+    var ramp = mix(f32((words[q+7u] >> 8u) & 255u),f32((words[q+7u] >> 16u) & 255u),across)/255.0;
+    if radial_corner {
+        let corner = (flags >> 19u) & 3u;
+        let origin = vec2(select(0.0, size.x, (corner & 1u) != 0u), select(0.0, size.y, (corner & 2u) != 0u));
+        let d = length((local - origin) / max(size, vec2(1.0)));
+        let falloff = clamp(1.0 - d, 0.0, 1.0);
+        ramp = falloff * falloff * (3.0 - 2.0 * falloff);
+    }
+    let base_alpha = premultiplied.a*ramp*rounded(local,size,f32(flags & 65535u)/16.0);
+    let alpha = select(base_alpha, clamp(base_alpha + ign_dither(screen_pos), 0.0, 1.0), base_alpha > 0.0 && base_alpha < 1.0 && !LINEAR);
     if premultiplied.a <= 0.0 { return vec4(0.0); }
     return vec4(overlay_rgb(premultiplied.rgb/premultiplied.a)*alpha,alpha);
 }
@@ -71,20 +114,29 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     let ink = vec3(f32(color & 255u),f32((color >> 8u) & 255u),f32((color >> 16u) & 255u))/255.0;
     let opacity = f32(color >> 24u)/255.0;
     // Word 7, low byte: 0 subtitle glyph (outline and shadow), 1 solid quad, 2 shape,
-    // 3 interface glyph or icon (coverage only), 4 picture (straight RGBA atlas words, its
-    // corner radius in the second byte of word 7).
+    // 3 interface glyph or icon (coverage only; byte 1 = optional dark drop-shadow alpha),
+    // 4 picture (straight RGBA atlas words, its corner radius in the second byte of word 7).
     let kind = words[q+7u] & 255u;
-    if kind == 1u { return vec4(overlay_rgb(ink)*opacity,opacity); }
-    if kind == 2u { return shape(q,input.local); }
+    let la = layer_alpha(q);
+    if kind == 1u { return vec4(overlay_rgb(ink)*opacity,opacity) * la; }
+    if kind == 2u { return shape(q,input.local,input.position.xy) * la; }
     if kind == 4u {
         let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
         let c = unpack(texel_rgba(q,vec2<i32>(input.local)));
         let a = c.a*opacity*rounded(input.local,size,f32((words[q+7u] >> 8u) & 255u));
-        return vec4(overlay_rgb(c.rgb)*a,a);
+        return vec4(overlay_rgb(c.rgb)*a,a) * la;
     }
     let at = vec2<i32>(input.local);
     let alpha = coverage(q,at)*opacity;
-    if kind == 3u { return vec4(overlay_rgb(ink)*alpha,alpha); }
+    if kind == 3u {
+        let sh = f32((words[q+7u] >> 8u) & 255u)/255.0;
+        if sh > 0.0 {
+            let sh_a = coverage(q,at-vec2(1,1))*sh*opacity;
+            let out_a = alpha + sh_a * (1.0 - alpha);
+            return vec4(overlay_rgb(ink)*alpha,out_a) * la;
+        }
+        return vec4(overlay_rgb(ink)*alpha,alpha) * la;
+    }
     var outline = 0.0;
     let radius = i32(ceil(screen.radius));
     for (var y = -radius; y <= radius; y++) { for (var x = -radius; x <= radius; x++) {
@@ -92,5 +144,5 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     } }
     let shadow = coverage(q,at-vec2(i32(round(screen.shadow))))*0.75;
     let total = max(alpha,max(outline*0.9,shadow));
-    return vec4(overlay_rgb(ink)*alpha,total);
+    return vec4(overlay_rgb(ink)*alpha,total) * la;
 }

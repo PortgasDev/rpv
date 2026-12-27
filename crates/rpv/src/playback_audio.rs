@@ -304,16 +304,16 @@ impl Decoder {
             Codec::Other(name) if name == "wmavoice" => Inner::WmaVoice(Box::new(
                 rpv_wma::voice::Decoder::new(info, coding.block_align)?,
             )),
-            // The native path maps mono and stereo only; surround stays with the bridge.
-            Codec::Other(name) if name == "tta" && info.channels <= 2 => {
+            // Mono, stereo and multichannel TTA using FFmpeg's channel layouts.
+            Codec::Other(name) if name == "tta" => {
                 Inner::Native(Box::new(rpv_tta::Decoder::new(info)?))
             }
-            // Mono and stereo only, like TTA; PCM and DSD alike.
-            Codec::Other(name) if name == "wavpack" && info.channels <= 2 => {
+            // Mono, stereo and multichannel WavPack; PCM and DSD alike.
+            Codec::Other(name) if name == "wavpack" => {
                 Inner::Native(Box::new(rpv_wavpack::Decoder::new(info)?))
             }
-            // DSF, DSDIFF and DSD in other containers; surround stays with the bridge.
-            Codec::Other(name) if name.starts_with("dsd_") && info.channels <= 2 => {
+            // DSF, DSDIFF and DSD in other containers (including multichannel).
+            Codec::Other(name) if name.starts_with("dsd_") => {
                 Inner::Native(Box::new(rpv_dsd::Decoder::new(info)?))
             }
             // 32 bit samples, more than two channels and versions before 3.80 report
@@ -459,6 +459,11 @@ impl Decoder {
                 // Uncompressed sound without a stated layout takes FFmpeg's default for its
                 // channel count; there is no FFmpeg fallback in the shipped player.
                 _ if rpv_pcm::SampleFormat::from_codec(&self.info.codec).is_ok() => common(),
+                Codec::Other(ref name)
+                    if name == "wavpack" || name == "tta" || name.starts_with("dsd_") =>
+                {
+                    common()
+                }
                 _ => None,
             },
             Inner::Bridge(_) => Some(3),
@@ -1865,16 +1870,10 @@ mod tests {
         assert_eq!(decoder.backend(), "ffmpeg");
     }
 
-    #[cfg(feature = "ffmpeg")]
     #[test]
-    fn tta_decodes_natively_and_equals_the_bridge_except_for_surround() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
-        for name in ["tta-mono8.tta", "tta-stereo16.tta", "tta-stereo24.tta"] {
-            let (native, bridge) = native_and_bridge_pcm(&root.join(name), "tta");
-            assert!(native.len() > 4000, "{name}");
-            assert_eq!(native, bridge, "{name}");
-        }
-        let path = root.join("tta-surround16.tta");
+    fn tta_surround_decodes_natively() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/tta-surround16.tta");
         let source = crate::playback_source::open(&path).unwrap();
         let info = source
             .demux
@@ -1885,7 +1884,24 @@ mod tests {
             .clone();
         assert_eq!(info.channels, 6);
         let decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
-        assert_eq!(decoder.backend(), "ffmpeg");
+        assert_eq!(decoder.backend(), "native");
+        assert_eq!(decoder.layout(6), Some(0x003f));
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn tta_decodes_natively_and_equals_the_bridge() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for name in [
+            "tta-mono8.tta",
+            "tta-stereo16.tta",
+            "tta-stereo24.tta",
+            "tta-surround16.tta",
+        ] {
+            let (native, bridge) = native_and_bridge_pcm(&root.join(name), "tta");
+            assert!(native.len() > 4000, "{name}");
+            assert_eq!(native, bridge, "{name}");
+        }
     }
 
     #[test]
@@ -1909,13 +1925,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wavpack_surround_decodes_natively() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        let wv_dsd_surround =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpv-wavpack/tests/data/dsd-surround.wv");
+        let cases = [
+            root.join("wavpack-surround.wv"),
+            root.join("wavpack-surround.mka"),
+            wv_dsd_surround,
+        ];
+        for path in cases {
+            let label = path.file_name().unwrap().to_string_lossy().into_owned();
+            let mut source = crate::playback_source::open(&path).unwrap();
+            assert_eq!(source.backend, "native", "{label}");
+            let info = source
+                .demux
+                .streams()
+                .iter()
+                .find(|s| s.kind == StreamKind::Audio)
+                .unwrap()
+                .clone();
+            let mut decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
+            assert_eq!(decoder.backend(), "native", "{label}");
+            let mut decoded_samples = 0usize;
+            while let Some(pkt) = source.demux.read_packet().unwrap() {
+                if pkt.stream != info.index {
+                    continue;
+                }
+                decoder
+                    .send(&pkt, source.demux.packet_discard_padding())
+                    .unwrap();
+                assert_eq!(decoder.backend(), "native", "{label}");
+                while let Some(frame) = decoder.receive().unwrap() {
+                    decoded_samples += frame.samples.len();
+                }
+                if decoded_samples > 0 {
+                    break;
+                }
+            }
+            assert!(decoded_samples > 0, "{label} produced no samples");
+            let mask = decoder.layout(info.channels);
+            assert!(
+                mask.is_some_and(|m| m != 0),
+                "{label} returned invalid channel mask {mask:?}"
+            );
+        }
+    }
+
     #[cfg(feature = "ffmpeg")]
     #[test]
-    fn wavpack_surround_plays_through_the_bridge() {
+    fn wavpack_surround_decodes_natively_and_equals_the_bridge() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
-        // Surround is routed to the bridge up front; Matroska blocks are rebuilt for it.
         for name in ["wavpack-surround.wv", "wavpack-surround.mka"] {
-            let (player, bridge) = player_and_bridge_pcm(&root.join(name), "wavpack", "ffmpeg");
+            let (player, bridge) = player_and_bridge_pcm(&root.join(name), "wavpack", "native");
             assert!(player.len() > 4000, "{name}");
             assert_eq!(player, bridge, "{name}");
         }
@@ -1985,22 +2048,42 @@ mod tests {
         assert_eq!(native, bridge);
     }
 
+    #[test]
+    fn surround_dsd_decodes_natively_with_channel_masks() {
+        for (name, expected_mask) in [("surround51.dsf", 0x003f), ("surround51.dff", 0x060f)] {
+            let source = crate::playback_source::open(&dsd_fixture(name)).unwrap();
+            assert_eq!(source.backend, "native", "{name}");
+            let info = source.demux.streams()[0].clone();
+            assert_eq!(info.channels, 6, "{name}");
+            assert_eq!(
+                source.demux.audio_channel_mask(info.index),
+                Some(expected_mask),
+                "{name}"
+            );
+            let decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
+            assert_eq!(decoder.backend(), "native", "{name}");
+            assert_eq!(decoder.layout(6), Some(expected_mask), "{name}");
+        }
+    }
+
     #[cfg(feature = "ffmpeg")]
     #[test]
-    fn dst_and_surround_dsd_stay_with_the_bridge() {
+    fn dst_stays_with_the_bridge_and_surround_dsd_decodes_natively() {
         let source = crate::playback_source::open(&dsd_fixture("dst.dff")).unwrap();
         assert_eq!(source.backend, "ffmpeg");
         let info = source.demux.streams()[0].clone();
         assert_eq!(info.codec, Codec::Other("dst".into()));
         let decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
         assert_eq!(decoder.backend(), "ffmpeg");
-        for name in ["surround51.dsf", "surround51.dff"] {
-            let source = crate::playback_source::open(&dsd_fixture(name)).unwrap();
-            assert_eq!(source.backend, "native", "{name}");
-            let info = source.demux.streams()[0].clone();
-            assert_eq!(info.channels, 6, "{name}");
-            let decoder = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
-            assert_eq!(decoder.backend(), "ffmpeg", "{name}");
+        for (name, codec) in [
+            ("surround51.dsf", "dsd_lsbf_planar"),
+            ("surround51.dff", "dsd_msbf"),
+        ] {
+            let (native, bridge, backend) =
+                player_bridge_and_final_backend(&dsd_fixture(name), codec, "native");
+            assert_eq!(backend, "native", "{name}");
+            assert!(native.len() > 4000, "{name}");
+            assert_eq!(native, bridge, "{name}");
         }
     }
 

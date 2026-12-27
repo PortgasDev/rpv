@@ -61,6 +61,74 @@ pub fn series_content(rules: &str, media: &Path) -> Option<Content> {
         .map(|row| row.1)
 }
 
+fn parse_series_rule(line: &str) -> Option<(Content, &Path)> {
+    let (name, root) = line.trim().split_once(char::is_whitespace)?;
+    let content = match name {
+        "anime" => Content::Anime,
+        "film" => Content::Film,
+        _ => return None,
+    };
+    let root = Path::new(root.trim());
+    root.is_absolute().then_some((content, root))
+}
+
+/// Returns the rule matching the exact parent folder of `media` (not an inherited ancestor).
+pub fn exact_series_content(rules: &str, media: &Path) -> Option<Content> {
+    if rules.is_empty() {
+        return None;
+    }
+    let path = std::path::absolute(media).ok()?;
+    let folder = path.parent()?;
+    rules
+        .lines()
+        .filter_map(parse_series_rule)
+        .filter(|&(_, root)| root == folder)
+        .map(|(content, _)| content)
+        .next_back()
+}
+
+/// Updates `series.conf` rules for `folder` (`Some(Anime | Film)` sets/replaces, `None` removes),
+/// preserving comments and sibling rules.
+pub fn set_series_content(
+    rules: &str,
+    folder: &Path,
+    content: Option<Content>,
+) -> std::io::Result<String> {
+    let normalized = std::path::absolute(folder)?;
+    let folder_str = normalized.to_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 folder path")
+    })?;
+    if folder_str.contains(['\r', '\n']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "folder path contains newline",
+        ));
+    }
+    let mut lines: Vec<String> = rules
+        .lines()
+        .filter(|line| parse_series_rule(line).is_none_or(|(_, root)| root != normalized.as_path()))
+        .map(ToOwned::to_owned)
+        .collect();
+    if let Some(c) = content {
+        let word = match c {
+            Content::Anime => "anime",
+            Content::Film => "film",
+            Content::Unknown => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cannot remember unknown content",
+                ));
+            }
+        };
+        lines.push(format!("{word} {folder_str}"));
+    }
+    if lines.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{}\n", lines.join("\n")))
+    }
+}
+
 #[test]
 fn folder_preference_uses_component_boundaries_and_the_closest_series() {
     let base = std::env::temp_dir().join("Series folder");
@@ -81,6 +149,51 @@ fn folder_preference_uses_component_boundaries_and_the_closest_series() {
         series_content(&rules, &base.with_file_name("Unrelated").join("01.mkv")),
         None
     );
+}
+
+#[test]
+fn exact_and_set_series_content_preserve_comments_and_reject_newlines() {
+    let base = std::env::temp_dir().join("rpv-series-edit");
+    let sibling = base.join("Other");
+    let target = base.join("Show");
+    let initial = format!(
+        "# comment\nanime {}\nfilm {}\n",
+        base.display(),
+        sibling.display()
+    );
+    // Inherited from `base`, not exact for `target`.
+    assert_eq!(
+        series_content(&initial, &target.join("01.mkv")),
+        Some(Content::Anime)
+    );
+    assert_eq!(exact_series_content(&initial, &target.join("01.mkv")), None);
+    // Insert exact rule for `target`.
+    let added = set_series_content(&initial, &target, Some(Content::Anime)).unwrap();
+    assert_eq!(
+        exact_series_content(&added, &target.join("01.mkv")),
+        Some(Content::Anime)
+    );
+    assert!(added.contains("# comment\n"));
+    assert!(added.contains(&format!("film {}\n", sibling.display())));
+    // Overwrite Anime -> Film.
+    let flipped = set_series_content(&added, &target, Some(Content::Film)).unwrap();
+    assert_eq!(
+        exact_series_content(&flipped, &target.join("01.mkv")),
+        Some(Content::Film)
+    );
+    assert_eq!(flipped.matches(&target.display().to_string()).count(), 1);
+    // Remove exact rule, leaving ancestor, sibling and comment intact.
+    let removed = set_series_content(&flipped, &target, None).unwrap();
+    assert_eq!(exact_series_content(&removed, &target.join("01.mkv")), None);
+    assert_eq!(
+        series_content(&removed, &target.join("01.mkv")),
+        Some(Content::Anime)
+    );
+    assert!(removed.contains("# comment\n"));
+    assert!(removed.contains(&format!("film {}\n", sibling.display())));
+    // Reject newline injection and Unknown.
+    assert!(set_series_content("", Path::new("/tmp/bad\nline"), Some(Content::Anime)).is_err());
+    assert!(set_series_content("", &target, Some(Content::Unknown)).is_err());
 }
 
 /// What the stage does for a picture.
@@ -346,15 +459,14 @@ pub enum Effective {
     Rife2x,
 }
 
-/// The one decision of the effective mode: "all" on anime is "rife2x" in its scope and the camera
-/// mode outside it (HDR, the paired plan missing or refused: a card that cannot keep up at this size); every other
-/// setting and content is unchanged.
+/// The one decision of the effective mode: "all" runs as "rife2x" across anime and film, SDR and
+/// HDR whenever the paired plan is ready; every other setting and content is unchanged.
 pub fn effective_mode(s: &Scope) -> Effective {
     use crate::interp::Mode;
-    if s.setting != Mode::All || s.content != Content::Anime {
+    if s.setting != Mode::All {
         return Effective::Classic(s.setting);
     }
-    if !s.hdr && s.paired == PairedPlan::Ready {
+    if s.paired == PairedPlan::Ready {
         Effective::Rife2x
     } else {
         Effective::Classic(Mode::Camera)
@@ -380,7 +492,8 @@ pub enum FullOff {
 /// `refused` and `missing`: the paired plan's refusal for this file and why it was not built.
 pub fn full_off(
     setting: crate::interp::Mode,
-    hdr: bool,
+    _content: Content,
+    _hdr: bool,
     applied: Effective,
     beside: Beside,
     refused: Option<crate::stats::EngineReason>,
@@ -390,9 +503,7 @@ pub fn full_off(
     if setting != Mode::All || applied != Effective::Classic(Mode::Camera) {
         return None;
     }
-    Some(if hdr {
-        FullOff::Hdr
-    } else if beside == Beside::Off {
+    Some(if beside == Beside::Off {
         FullOff::Restoration
     } else if let Some(why) = refused {
         FullOff::Refused(why)
@@ -415,18 +526,9 @@ pub fn rife2x_content(latched: Content, anime_shelf: bool) -> Content {
 /// over: `scanned` false; a scan that failed or never started is over) or when the setting is not
 /// "all". The plan's own refusals (no
 /// models, memory, a step above the slice, late) say theirs where they happen.
-pub fn rife2x_outside(s: &Scope, scanned: bool) -> Option<String> {
-    if s.setting != crate::interp::Mode::All {
-        return None;
-    }
-    match s.content {
-        // On an anime shelf the scope's content is anime whatever the scan says (`rife2x_content`).
-        Content::Film => Some("the scan calls this file film".into()),
-        Content::Unknown if scanned => Some("the scan did not call this file anime".into()),
-        Content::Unknown => None,
-        Content::Anime if s.hdr => Some("the file is HDR".into()),
-        Content::Anime => None,
-    }
+/// Unified `RIFE-Canvas` unlocks `Mode::All` for anime, film, unknown content, SDR, and HDR.
+pub fn rife2x_outside(_s: &Scope, _scanned: bool) -> Option<String> {
+    None
 }
 
 /// What "rife2x" does beside the file's restoration decision (decided by the owner on 19/11: image
@@ -1152,10 +1254,10 @@ mod tests {
             gpu(c, auto, Some(Content::Film), true, true, all),
             Effective::Classic(Mode::Camera)
         );
-        // No shelf + scan film: as before, classic "all", with its line.
+        // Unified RIFE-Canvas unlocks All for film, unknown content, and HDR.
         let c = rife2x_content(Content::Film, false);
-        assert_eq!(effective_mode(&scope(c)), Effective::Classic(Mode::All));
-        assert!(rife2x_outside(&scope(c), true).unwrap().contains("film"));
+        assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
+        assert!(rife2x_outside(&scope(c), true).is_none());
         assert_eq!(
             restoration(Content::Film, false),
             Choice::Restore1x(Content::Film)
@@ -1297,9 +1399,24 @@ mod tests {
             hdr,
             paired: PairedPlan::Missing,
         };
-        // Film, HDR, unknown once the scan is over: it leaves, under any
-        // setting (a kept plan and one built here alike).
-        for setting in [Mode::All, Mode::Camera, Mode::Steady, Mode::Off] {
+        // Unified RIFE-Canvas keeps a paired plan under Mode::All for film, HDR, and unknown;
+        // leaving Mode::All still drops it.
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Film, false),
+            true
+        ));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Anime, true),
+            true
+        ));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Unknown, false),
+            true
+        ));
+        for setting in [Mode::Camera, Mode::Steady, Mode::Off] {
             assert!(kept_plan_leaves(
                 true,
                 &s(setting, Content::Film, false),
@@ -1366,26 +1483,17 @@ mod tests {
             with(&|s| s.content = Content::Film),
             with(&|s| s.content = Content::Unknown),
             with(&|s| s.hdr = true),
+            base,
         ] {
             let ready = Scope {
                 paired: PairedPlan::Ready,
                 ..s
             };
-            assert_ne!(effective_mode(&ready), Effective::Rife2x, "{s:?}");
-            assert!(rife2x_outside(&s, true).is_some(), "{s:?}");
+            assert_eq!(effective_mode(&ready), Effective::Rife2x, "{s:?}");
+            assert!(rife2x_outside(&s, true).is_none(), "{s:?}");
         }
-        assert!(rife2x_outside(&base, true).is_none());
-        assert_eq!(
-            effective_mode(&Scope {
-                paired: PairedPlan::Ready,
-                ..base
-            }),
-            Effective::Rife2x
-        );
-        // The scan has not answered yet: no verdict, no line.
         assert!(rife2x_outside(&with(&|s| s.content = Content::Unknown), false).is_none());
-        assert!(rife2x_outside(&with(&|s| s.content = Content::Film), false).is_some());
-        // Another setting is not a refusal.
+        assert!(rife2x_outside(&with(&|s| s.content = Content::Film), false).is_none());
         assert!(
             rife2x_outside(
                 &with(&|s| {
@@ -1516,7 +1624,9 @@ mod tests {
         };
         let camera = Effective::Classic(Mode::Camera);
         let off = |s: &Scope, applied, beside, refused, missing| {
-            full_off(s.setting, s.hdr, applied, beside, refused, missing)
+            full_off(
+                s.setting, s.content, s.hdr, applied, beside, refused, missing,
+            )
         };
         // Not "all", or "all" as it is: nothing to explain.
         let other = Scope {
@@ -1531,20 +1641,14 @@ mod tests {
         };
         assert_eq!(
             off(&film, effective_mode(&film), Beside::Go, None, None),
-            None
+            Some(FullOff::Preparing)
         );
         // Each reason, in the order the scope reads them.
         use crate::stats::EngineReason;
         let hdr = Scope { hdr: true, ..s };
         assert_eq!(
-            off(
-                &hdr,
-                effective_mode(&hdr),
-                Beside::Off,
-                Some(EngineReason::Failed),
-                None
-            ),
-            Some(FullOff::Hdr)
+            off(&hdr, effective_mode(&hdr), Beside::Go, None, None),
+            Some(FullOff::Preparing)
         );
         assert_eq!(
             off(
@@ -2056,8 +2160,8 @@ mod effective_tests {
             assert_eq!(applied_mode(true, &s), Effective::Classic(Mode::Camera));
             assert!(rife2x_wanted(true, &s));
         }
-        assert!(!rife2x_wanted(true, &Scope { hdr: true, ..s }));
-        assert!(!rife2x_wanted(
+        assert!(rife2x_wanted(true, &Scope { hdr: true, ..s }));
+        assert!(rife2x_wanted(
             true,
             &Scope {
                 content: Content::Film,
@@ -2088,8 +2192,11 @@ mod effective_tests {
     #[test]
     fn all_on_anime_outside_the_scope_is_the_camera_mode() {
         let base = anime();
+        assert_eq!(
+            effective_mode(&Scope { hdr: true, ..base }),
+            Effective::Rife2x
+        );
         for s in [
-            Scope { hdr: true, ..base },
             Scope {
                 paired: PairedPlan::Missing,
                 ..base
@@ -2108,16 +2215,24 @@ mod effective_tests {
     }
 
     #[test]
-    fn all_on_film_or_unknown_content_stays_all() {
+    fn all_on_film_or_unknown_content_falls_back_to_camera() {
         for content in [Content::Film, Content::Unknown] {
-            for paired in [PairedPlan::Ready, PairedPlan::Missing] {
-                let s = Scope {
+            assert_eq!(
+                effective_mode(&Scope {
                     content,
-                    paired,
+                    paired: PairedPlan::Ready,
                     ..anime()
-                };
-                assert_eq!(effective_mode(&s), Effective::Classic(Mode::All), "{s:?}");
-            }
+                }),
+                Effective::Rife2x
+            );
+            assert_eq!(
+                effective_mode(&Scope {
+                    content,
+                    paired: PairedPlan::Missing,
+                    ..anime()
+                }),
+                Effective::Classic(Mode::Camera)
+            );
         }
     }
 

@@ -218,7 +218,7 @@ fn run() -> Result<(), Fail> {
     let [w, h] = a.size;
     let [dw, dh] = a.out;
     let [cx, cy, cwid, chei] = a.crop;
-    if !matches!(a.depth, 8 | 10)
+    if !matches!(a.depth, 8 | 10 | 12)
         || w < 2
         || h < 2
         || cwid == 0

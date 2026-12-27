@@ -218,12 +218,264 @@ fn native_scanner_uses_software_keyframes_and_honors_pre_cancel() {
         "test-data/hevc.mkv",
         "test-data/av1.mkv",
         "crates/rpv-vp9sw/tests/data/tiny.webm",
+        "test-data/ts-mpeg2-mp2.ts",
+        "crates/rpv-ps/tests/data/tiny.vob",
+        "test-data/mp4-mpeg4.mp4",
+        "test-data/gen-mpeg4-mp3.avi",
+        "test-data/vfw-xvid.mkv",
+        "crates/rpv-vc1/tests/data/field-480i.mkv",
     ] {
         let report =
             scan(&root.join(relative), &cancel).unwrap_or_else(|e| panic!("{relative}: {e}"));
         assert!(!report.timestamps.is_empty(), "{relative}");
         assert!(report.timestamps.windows(2).all(|w| w[0] < w[1]));
         assert!(grain::decode(&grain::encode(&report.model)).is_some());
+    }
+    // VP8 IVF fixture is a raw elementary container not routed through playback_source;
+    // parse its IVF frame headers directly to verify Software::new + decode + Owned::from_video.
+    let raw = fs::read(root.join("crates/rpv-vp8/tests/data/tiny.ivf")).unwrap();
+    let info = rpv_core::StreamInfo {
+        index: 0,
+        kind: StreamKind::Video,
+        codec: Codec::Vp8,
+        time_base: rpv_core::Rational { num: 1, den: 30 },
+        language: None,
+        title: None,
+        default: true,
+        forced: false,
+        extradata: Vec::new(),
+        width: u32::from(u16::from_le_bytes([raw[12], raw[13]])),
+        height: u32::from(u16::from_le_bytes([raw[14], raw[15]])),
+        sample_rate: 0,
+        channels: 0,
+    };
+    assert!(Software::supports(&info.codec));
+    let mut dec = Software::new(&info).unwrap();
+    let mut got_vp8 = false;
+    let mut at = 32usize;
+    while at + 12 <= raw.len() {
+        let len = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap()) as usize;
+        let pts = i64::from_le_bytes(raw[at + 4..at + 12].try_into().unwrap());
+        at += 12;
+        let pkt = rpv_core::Packet {
+            stream: 0,
+            pts: Some(pts),
+            dts: Some(pts),
+            duration: None,
+            keyframe: at == 44,
+            data: raw[at..at + len].to_vec(),
+        };
+        at += len;
+        dec.send(&pkt).unwrap();
+        if let Some(frame) = dec.receive().unwrap() {
+            let owned = Owned::from_video(frame).unwrap();
+            assert!(grain::measure_with_floor(&[owned.borrowed()]).is_ok());
+            got_vp8 = true;
+            break;
+        }
+    }
+    assert!(got_vp8, "vp8 tiny.ivf decoded no frame");
+}
+
+#[test]
+fn owned_from_video_handles_all_planar_semi_planar_and_gbr_formats() {
+    use rpv_core::{ColorInfo, Plane, VideoFrameParts};
+    let (w, h) = (128u32, 128u32);
+    let (cw, ch) = (w as usize / 2, h as usize / 2);
+    let mk = |format: PixelFormat, planes: Vec<Plane>| {
+        VideoFrame::new(VideoFrameParts {
+            pts: 0,
+            width: w,
+            height: h,
+            format,
+            color: ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes,
+        })
+    };
+    let u16_plane = |vals: &[u16]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let make_planar = |format: PixelFormat, sx: usize, sy: usize, depth: u8| {
+        let scale = 1u16 << (depth - 8);
+        let y_vals: Vec<u16> = (0..(w * h) as usize)
+            .map(|i| ((80 + (i % 17) * 5) as u16) * scale)
+            .collect();
+        let (pw, ph) = ((w as usize).div_ceil(sx), (h as usize).div_ceil(sy));
+        let cb_vals = vec![140u16 * scale; pw * ph];
+        let cr_vals = vec![116u16 * scale; pw * ph];
+        let (p0, p1, p2, stride0, stride1) = if depth == 8 {
+            (
+                y_vals.iter().map(|&v| v as u8).collect(),
+                cb_vals.iter().map(|&v| v as u8).collect(),
+                cr_vals.iter().map(|&v| v as u8).collect(),
+                w as usize,
+                pw,
+            )
+        } else {
+            (
+                u16_plane(&y_vals),
+                u16_plane(&cb_vals),
+                u16_plane(&cr_vals),
+                w as usize * 2,
+                pw * 2,
+            )
+        };
+        mk(
+            format,
+            vec![
+                Plane {
+                    data: p0,
+                    stride: stride0,
+                },
+                Plane {
+                    data: p1,
+                    stride: stride1,
+                },
+                Plane {
+                    data: p2,
+                    stride: stride1,
+                },
+            ],
+        )
+    };
+
+    for (fmt, sx, sy, depth) in [
+        (PixelFormat::Yuv422p, 2, 1, 8),
+        (PixelFormat::Yuv422p10, 2, 1, 10),
+        (PixelFormat::Yuv422p12, 2, 1, 12),
+        (PixelFormat::Yuv440p, 1, 2, 8),
+        (PixelFormat::Yuv440p10, 1, 2, 10),
+        (PixelFormat::Yuv440p12, 1, 2, 12),
+        (PixelFormat::Yuv444p, 1, 1, 8),
+        (PixelFormat::Yuv444p10, 1, 1, 10),
+        (PixelFormat::Yuv444p12, 1, 1, 12),
+        (PixelFormat::Yuv420p12, 2, 2, 12),
+    ] {
+        let owned = Owned::from_video(make_planar(fmt, sx, sy, depth))
+            .unwrap_or_else(|e| panic!("{fmt:?}: {e}"));
+        assert_eq!(owned.depth, depth, "{fmt:?}");
+        assert_eq!(owned.planes[1].len(), cw * ch, "{fmt:?}");
+        let scale = f64::from(1u32 << (depth - 8));
+        assert!((owned.planes[1][0] - 140.0 * scale).abs() < 1e-9, "{fmt:?}");
+        assert!((owned.planes[2][0] - 116.0 * scale).abs() < 1e-9, "{fmt:?}");
+        assert!(
+            grain::measure_with_floor(&[owned.borrowed()]).is_ok(),
+            "{fmt:?}"
+        );
+        let _ = owned.content();
+    }
+
+    // NV12
+    let y8: Vec<u8> = (0..(w * h) as usize)
+        .map(|i| (90 + (i % 13)) as u8)
+        .collect();
+    let mut uv8 = Vec::with_capacity(cw * ch * 2);
+    for _ in 0..cw * ch {
+        uv8.push(135);
+        uv8.push(121);
+    }
+    let nv12 = Owned::from_video(mk(
+        PixelFormat::Nv12,
+        vec![
+            Plane {
+                data: y8,
+                stride: w as usize,
+            },
+            Plane {
+                data: uv8,
+                stride: cw * 2,
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(nv12.depth, 8);
+    assert_eq!(nv12.planes[1][0], 135.0);
+    assert_eq!(nv12.planes[2][0], 121.0);
+    assert!(grain::measure_with_floor(&[nv12.borrowed()]).is_ok());
+
+    // P010 shifts >> 6 to match Yuv420p10 code units exactly.
+    let y10_vals: Vec<u16> = (0..(w * h) as usize)
+        .map(|i| 320 + (i % 23) as u16)
+        .collect();
+    let p010_y: Vec<u16> = y10_vals.iter().map(|&v| v << 6).collect();
+    let mut p010_uv = Vec::with_capacity(cw * ch * 2);
+    for _ in 0..cw * ch {
+        p010_uv.push(560u16 << 6);
+        p010_uv.push(464u16 << 6);
+    }
+    let p010 = Owned::from_video(mk(
+        PixelFormat::P010,
+        vec![
+            Plane {
+                data: u16_plane(&p010_y),
+                stride: w as usize * 2,
+            },
+            Plane {
+                data: u16_plane(&p010_uv),
+                stride: cw * 4,
+            },
+        ],
+    ))
+    .unwrap();
+    let yuv420p10 = Owned::from_video(mk(
+        PixelFormat::Yuv420p10,
+        vec![
+            Plane {
+                data: u16_plane(&y10_vals),
+                stride: w as usize * 2,
+            },
+            Plane {
+                data: u16_plane(&vec![560u16; cw * ch]),
+                stride: cw * 2,
+            },
+            Plane {
+                data: u16_plane(&vec![464u16; cw * ch]),
+                stride: cw * 2,
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(p010.planes, yuv420p10.planes);
+    assert!(grain::measure_with_floor(&[p010.borrowed()]).is_ok());
+
+    // Gbrp10 & Gbrp12: plane order is [G, B, R]. Pure red -> Cr near peak, Cb below neutral.
+    for (fmt, depth) in [(PixelFormat::Gbrp10, 10u8), (PixelFormat::Gbrp12, 12u8)] {
+        let max = (1u16 << depth) - 1;
+        let g = u16_plane(&vec![0u16; (w * h) as usize]);
+        let b = u16_plane(&vec![0u16; (w * h) as usize]);
+        let r = u16_plane(&vec![max; (w * h) as usize]);
+        let owned = Owned::from_video(mk(
+            fmt,
+            vec![
+                Plane {
+                    data: g,
+                    stride: w as usize * 2,
+                },
+                Plane {
+                    data: b,
+                    stride: w as usize * 2,
+                },
+                Plane {
+                    data: r,
+                    stride: w as usize * 2,
+                },
+            ],
+        ))
+        .unwrap();
+        let scale = f64::from(1u32 << (depth - 8));
+        assert!((owned.planes[0][0] - (16.0 + 219.0 * 0.2126) * scale).abs() < 1e-6);
+        assert!(owned.planes[1][0] < 128.0 * scale);
+        assert!(owned.planes[2][0] > 200.0 * scale);
+        assert!(grain::measure_with_floor(&[owned.borrowed()]).is_ok());
     }
 }
 
@@ -319,10 +571,10 @@ fn the_new_cache_uses_its_own_extension_and_leaves_old_files_alone() {
     fs::write(&file, b"video").unwrap();
     let cache = Cache::new(root.join("cache"));
     let key = identity(&file).unwrap();
-    assert_eq!(cache.path(&key).extension().unwrap(), "grain4");
+    assert_eq!(cache.path(&key).extension().unwrap(), "grain5");
     // Entries of the older builds under the same hash: never read, never overwritten.
     fs::create_dir_all(&cache.root).unwrap();
-    let olds = ["grain", "grain2", "grain3"].map(|e| cache.path(&key).with_extension(e));
+    let olds = ["grain", "grain2", "grain3", "grain4"].map(|e| cache.path(&key).with_extension(e));
     for old in &olds {
         fs::write(old, b"older build").unwrap();
     }

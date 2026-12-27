@@ -34,6 +34,40 @@ pub struct Params {
     pub sps: std::sync::Arc<syntax::Sps>,
     pub pps: std::sync::Arc<syntax::Pps>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldRef {
+    Unused,
+    ShortTerm,
+    LongTerm(u32),
+}
+
+impl FieldRef {
+    pub fn is_ref(self) -> bool {
+        !matches!(self, Self::Unused)
+    }
+
+    pub fn is_short(self) -> bool {
+        matches!(self, Self::ShortTerm)
+    }
+
+    pub fn long_term(self) -> Option<u32> {
+        match self {
+            Self::LongTerm(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceEntry {
+    pub slot: u8,
+    pub frame_num: u16,
+    pub poc: [i32; 2],
+    pub field_ref: [FieldRef; 2],
+    pub coded_as_field: bool,
+    pub missing: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Picture {
     pub hdr: rpv_core::hdr::HdrState,
@@ -44,6 +78,7 @@ pub struct Picture {
     pub offsets: Vec<u32>,
     pub slot: u8,
     pub references: Vec<(u8, ash::vk::native::StdVideoDecodeH264ReferenceInfo)>,
+    pub field_refs: Vec<ReferenceEntry>,
     pub pts: i64,
     pub missing: bool,
     /// An all-intra picture of a packet the container flags as a keyframe.
@@ -51,6 +86,10 @@ pub struct Picture {
     pub recovery: Option<sei::RecoveryPoint>,
     /// The x264 build named by the last SEI before this picture started (FFmpeg's `x264_build`).
     pub x264_build: Option<u32>,
+    /// `pic_struct` from `pic_timing` SEI when present and permitted by VUI.
+    pub pic_struct: Option<u8>,
+    /// Derived scan order / field dominance for this picture.
+    pub scan_mode: rpv_core::ScanMode,
 }
 #[derive(Clone, Debug)]
 pub enum Event {

@@ -38,6 +38,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -109,7 +110,7 @@ SETS = dict(
 )
 VIDEO = (".mkv", ".mp4", ".avi", ".ogm", ".m2ts", ".m4v", ".mov", ".wmv")
 LIBRARY = ("/media/Backup HD/Animes", "/media/SSD/Animes", "/run/media/pedro/LaCIE NTFS/Animes")
-FFPROBE = "/home/linuxbrew/.linuxbrew/bin/ffprobe"
+FFPROBE = shutil.which("ffprobe") or "/usr/bin/ffprobe"
 EPISODES = 8          # files per series and class
 PROBE_LIMIT = 40      # files probed per series while looking for them
 PROBE_MISSES = 8      # a series is left when this many files in a row, from the first, are of another height

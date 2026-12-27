@@ -60,6 +60,8 @@ pub struct MbState {
     pub transform8: bool,
     /// mb_type is I_PCM (the coded_block_flag context of 4:4:4 8x8 blocks).
     pub pcm: bool,
+    /// Whether the macroblock is coded in field mode in an MBAFF frame.
+    pub field_mb: bool,
     /// The luma coded pattern the deblocking shortcut reads: for 8x8
     /// transforms with CAVLC the per-8x8 "any coefficient" bits the
     /// oracle recomputes, with CABAC the parsed bits.
@@ -81,6 +83,7 @@ impl MbState {
         direct16: false,
         transform8: false,
         pcm: false,
+        field_mb: false,
         cbp8: 0,
     };
 }
@@ -157,6 +160,12 @@ pub struct Picture {
     /// to 0 bypass scaling and transform (clause 8.5.12,
     /// TransformBypassModeFlag).
     pub bypass: bool,
+    /// Whether the picture is field-coded (`field_pic_flag == 1`).
+    pub field_pic: bool,
+    /// Whether the picture is a bottom field (`bottom_field_flag == 1`).
+    pub bottom_field: bool,
+    /// Whether the picture uses MBAFF (`mb_adaptive_frame_field_flag && !field_pic_flag`).
+    pub mbaff: bool,
     /// The stream names an x264 build older than 151 in its SEI: the
     /// encoder predicted lossless Intra_8x8 vertical/horizontal blocks
     /// from unfiltered references and derived the 4:4:4 CABAC 8x8
@@ -195,13 +204,58 @@ impl Picture {
     }
 }
 
-/// Macroblock availability per clause 6.4.8 for prediction contexts.
+/// Macroblock availability per clause 6.4.8 / 6.4.10 for intra prediction contexts.
 #[derive(Clone, Copy)]
 pub struct MbAvailability {
     pub left: bool,
+    pub left_top: bool,
+    pub left_bot: bool,
     pub top: bool,
     pub topleft: bool,
     pub top_right: bool,
+    pub top_dy: usize,
+    pub tl_dy: usize,
+    pub tr_dy: usize,
+    pub cur_field: bool,
+    pub left_field: bool,
+}
+
+impl MbAvailability {
+    /// Whether the left neighbour samples covering block rows `by..by+block_h` are available.
+    pub fn left_block(&self, by: usize, block_h: usize, mb_h: usize) -> bool {
+        if !self.cur_field && self.left_field {
+            self.left_top && self.left_bot
+        } else if self.cur_field && !self.left_field {
+            if by + block_h <= mb_h / 2 {
+                self.left_top
+            } else if by >= mb_h / 2 {
+                self.left_bot
+            } else {
+                self.left_top && self.left_bot
+            }
+        } else {
+            self.left
+        }
+    }
+
+    /// Whether the left neighbour sample at row `y` is available.
+    pub fn left_sample(&self, y: usize, mb_h: usize) -> bool {
+        if !self.cur_field && self.left_field {
+            if y & 1 == 0 {
+                self.left_top
+            } else {
+                self.left_bot
+            }
+        } else if self.cur_field && !self.left_field {
+            if y < mb_h / 2 {
+                self.left_top
+            } else {
+                self.left_bot
+            }
+        } else {
+            self.left
+        }
+    }
 }
 
 /// The luma, Cb and Cr sample planes of one picture.
@@ -334,6 +388,7 @@ impl PlanePool {
             direct16: true,
             transform8: true,
             pcm: true,
+            field_mb: true,
             cbp8: 0x0F,
         };
         let dirty_motion = Motion {
@@ -447,7 +502,8 @@ impl Picture {
     }
 
     fn shaped_inner(sps: &Sps, samples: Option<Option<Planes>>, pool: Option<&PlanePool>) -> Self {
-        let (width_mbs, height_mbs) = (sps.width_mbs as usize, sps.height_map_units as usize);
+        let width_mbs = sps.width_mbs as usize;
+        let height_mbs = sps.height_map_units as usize * if sps.frame_only { 1 } else { 2 };
         let stride = width_mbs * 16;
         let chroma444 = sps.chroma == 3;
         let chroma_mb_width = if chroma444 { 16 } else { 8 };
@@ -529,8 +585,190 @@ impl Picture {
             mvd,
             constrained: false,
             bypass: sps.qp_bypass,
+            field_pic: false,
+            bottom_field: false,
+            mbaff: false,
             x264_old: false,
         }
+    }
+
+    /// Whether macroblock `mb` is coded as a field macroblock (PAFF picture or MBAFF field MB).
+    #[inline]
+    pub fn is_field_mb(&self, mb: usize) -> bool {
+        self.field_pic || (self.mbaff && self.mb[mb].field_mb)
+    }
+
+    /// Luma origin `(x0, y0)` and sample row stride for macroblock `mb`.
+    #[inline]
+    pub fn luma_mb_geom(&self, mb: usize) -> (usize, usize, usize) {
+        let mb_x = mb % self.width_mbs;
+        let mb_y = mb / self.width_mbs;
+        if self.mbaff && self.mb[mb].field_mb {
+            (mb_x * 16, (mb_y & !1) * 16 + (mb_y & 1), self.stride * 2)
+        } else {
+            (mb_x * 16, mb_y * 16, self.stride)
+        }
+    }
+
+    /// Chroma origin `(cx0, cy0)` and sample row stride for macroblock `mb`.
+    #[inline]
+    pub fn chroma_mb_geom(&self, mb: usize) -> (usize, usize, usize) {
+        let mb_x = mb % self.width_mbs;
+        let mb_y = mb / self.width_mbs;
+        let (cw, ch) = (self.chroma_mb_width, self.chroma_mb_height);
+        if self.mbaff && self.mb[mb].field_mb {
+            (
+                mb_x * cw,
+                (mb_y & !1) * ch + (mb_y & 1),
+                self.chroma_stride * 2,
+            )
+        } else {
+            (mb_x * cw, mb_y * ch, self.chroma_stride)
+        }
+    }
+
+    /// Infers `mb_field_decoding_flag` when both macroblocks of a pair are skipped (clause 7.4.4).
+    pub fn infer_mb_field(&self, pair_x: usize, pair_y: usize, slice_idx: u32) -> bool {
+        if pair_x > 0 {
+            let left_top = (2 * pair_y) * self.width_mbs + (pair_x - 1);
+            if self.mb[left_top].slice == slice_idx {
+                return self.mb[left_top].field_mb;
+            }
+        }
+        if pair_y > 0 {
+            let above_top = (2 * (pair_y - 1)) * self.width_mbs + pair_x;
+            if self.mb[above_top].slice == slice_idx {
+                return self.mb[above_top].field_mb;
+            }
+        }
+        false
+    }
+
+    /// Resolves neighbouring block coordinates `(target_mb, x_m, y_m)` per Table 6-3 / Table 6-4.
+    /// Does not check slice boundaries; callers filter on `self.mb[target].slice`.
+    pub fn neighbour_block(
+        &self,
+        mb: usize,
+        x_n: i32,
+        y_n: i32,
+        max_w: i32,
+        max_h: i32,
+    ) -> Option<(usize, usize, usize)> {
+        let w = self.width_mbs as i32;
+        let h = self.height_mbs as i32;
+        let mb_x = mb as i32 % w;
+        let mb_y = mb as i32 / w;
+        if !self.mbaff {
+            let dx = x_n.div_euclid(max_w);
+            let dy = y_n.div_euclid(max_h);
+            let (tx, ty) = (mb_x + dx, mb_y + dy);
+            if tx < 0 || tx >= w || ty < 0 || ty >= h {
+                return None;
+            }
+            if tx > mb_x && ty == mb_y {
+                return None;
+            }
+            return Some((
+                (ty * w + tx) as usize,
+                x_n.rem_euclid(max_w) as usize,
+                y_n.rem_euclid(max_h) as usize,
+            ));
+        }
+        if x_n >= 0 && x_n < max_w && y_n >= 0 && y_n < max_h {
+            return Some((mb, x_n as usize, y_n as usize));
+        }
+        if x_n >= max_w && y_n >= 0 {
+            return None;
+        }
+        let pair_y = mb_y >> 1;
+        let bottom = (mb_y & 1) != 0;
+        let cur_field = self.mb[mb].field_mb;
+        let pair = |px: i32, py: i32| -> (usize, usize, bool) {
+            let top = ((2 * py) * w + px) as usize;
+            let bot = top + self.width_mbs;
+            (top, bot, self.mb[top].field_mb)
+        };
+        if x_n < 0 && y_n >= 0 && y_n < max_h {
+            if mb_x == 0 {
+                return None;
+            }
+            let (l_top, l_bot, l_field) = pair(mb_x - 1, pair_y);
+            let x_m = (x_n + max_w) as usize;
+            if cur_field == l_field {
+                return Some((if bottom { l_bot } else { l_top }, x_m, y_n as usize));
+            }
+            if !cur_field && l_field {
+                let frame_y = y_n + if bottom { max_h } else { 0 };
+                let target = if frame_y & 1 == 0 { l_top } else { l_bot };
+                return Some((target, x_m, (frame_y >> 1) as usize));
+            }
+            return if y_n < max_h / 2 {
+                Some((l_top, x_m, (2 * y_n) as usize))
+            } else {
+                Some((l_bot, x_m, (2 * y_n - max_h) as usize))
+            };
+        }
+        if x_n >= 0 && x_n < max_w && y_n < 0 {
+            let y_m = (y_n + max_h) as usize;
+            if !cur_field && bottom {
+                return Some((mb - self.width_mbs, x_n as usize, y_m));
+            }
+            if pair_y == 0 {
+                return None;
+            }
+            let (a_top, a_bot, a_field) = pair(mb_x, pair_y - 1);
+            let target = if cur_field && !bottom && a_field {
+                a_top
+            } else {
+                a_bot
+            };
+            return Some((target, x_n as usize, y_m));
+        }
+        if x_n >= max_w && y_n < 0 {
+            if (!cur_field && bottom) || pair_y == 0 || mb_x + 1 >= w {
+                return None;
+            }
+            let (tr_top, tr_bot, tr_field) = pair(mb_x + 1, pair_y - 1);
+            let target = if cur_field && !bottom && tr_field {
+                tr_top
+            } else {
+                tr_bot
+            };
+            return Some((target, (x_n - max_w) as usize, (y_n + max_h) as usize));
+        }
+        // Above-left: x_n < 0 && y_n < 0
+        let x_m = (x_n + max_w) as usize;
+        if !cur_field && bottom {
+            if mb_x == 0 {
+                return None;
+            }
+            let (l_top, l_bot, l_field) = pair(mb_x - 1, pair_y);
+            return if !l_field {
+                Some((l_top, x_m, (y_n + max_h) as usize))
+            } else {
+                Some((l_bot, x_m, ((y_n + max_h) >> 1) as usize))
+            };
+        }
+        if pair_y == 0 || mb_x == 0 {
+            return None;
+        }
+        let (tl_top, tl_bot, tl_field) = pair(mb_x - 1, pair_y - 1);
+        let target = if cur_field && !bottom && tl_field {
+            tl_top
+        } else {
+            tl_bot
+        };
+        Some((target, x_m, (y_n + max_h) as usize))
+    }
+
+    /// Macroblock-level left and top neighbours in `slice_idx` (clause 6.4.11.1).
+    pub fn mb_neighbours(&self, mb: usize, slice_idx: u32) -> (Option<usize>, Option<usize>) {
+        let pick = |x_n: i32, y_n: i32| {
+            self.neighbour_block(mb, x_n, y_n, 16, 16)
+                .map(|(t, _, _)| t)
+                .filter(|&t| self.mb[t].slice == slice_idx)
+        };
+        (pick(-1, 0), pick(0, -1))
     }
 
     /// TransformBypassModeFlag of a macroblock with QP'Y `qp`.
@@ -539,23 +777,120 @@ impl Picture {
     }
 
     pub fn availability(&self, mb_x: usize, mb_y: usize) -> MbAvailability {
-        let mb = mb_x + mb_y * self.width_mbs;
+        let w = self.width_mbs;
+        let mb = mb_x + mb_y * w;
         let cur = self.mb[mb].slice;
         // Clause 8.3.1: neighbours are unavailable for intra prediction
         // when they are inter macroblocks of another slice or, with
         // constrained_intra_pred_flag, inter macroblocks at all.
-        let same = |addr: Option<usize>| {
-            addr.is_some_and(|a| {
-                a < self.mb.len()
-                    && self.mb[a].slice == cur
-                    && (self.mb[a].intra || !self.constrained())
-            })
+        let ok = |a: usize| {
+            a < self.mb.len()
+                && self.mb[a].slice == cur
+                && (self.mb[a].intra || !self.constrained())
+        };
+        if !self.mbaff {
+            let left = mb_x > 0 && ok(mb - 1);
+            return MbAvailability {
+                left,
+                left_top: left,
+                left_bot: left,
+                top: mb_y > 0 && ok(mb - w),
+                topleft: mb_x > 0 && mb_y > 0 && ok(mb - w - 1),
+                top_right: mb_x + 1 < w && mb_y > 0 && ok(mb - w + 1),
+                top_dy: 1,
+                tl_dy: 1,
+                tr_dy: 1,
+                cur_field: false,
+                left_field: false,
+            };
+        }
+        let pair_y = mb_y >> 1;
+        let bottom = (mb_y & 1) != 0;
+        let cur_field = self.mb[mb].field_mb;
+        let (left, left_top, left_bot, left_field) = if mb_x > 0 {
+            let l_top = (2 * pair_y) * w + mb_x - 1;
+            let l_bot = l_top + w;
+            let lf = self.mb[l_top].field_mb;
+            if cur_field == lf {
+                let l = ok(if bottom { l_bot } else { l_top });
+                (l, l, l, lf)
+            } else {
+                let lt = ok(l_top);
+                let lb = ok(l_bot);
+                (lt && lb, lt, lb, lf)
+            }
+        } else {
+            (false, false, false, false)
+        };
+        if !cur_field && bottom {
+            let topleft = if mb_x == 0 {
+                false
+            } else {
+                let l_top = (2 * pair_y) * w + mb_x - 1;
+                let l_bot = l_top + w;
+                ok(if !left_field { l_top } else { l_bot })
+            };
+            return MbAvailability {
+                left,
+                left_top,
+                left_bot,
+                top: ok(mb - w),
+                topleft,
+                top_right: false,
+                top_dy: 1,
+                tl_dy: 1,
+                tr_dy: 1,
+                cur_field,
+                left_field,
+            };
+        }
+        let field_step = if cur_field { 2 } else { 1 };
+        let (top, top_dy, topleft, tl_dy, top_right, tr_dy) = if pair_y > 0 {
+            let a_top = (2 * (pair_y - 1)) * w + mb_x;
+            let a_bot = a_top + w;
+            let (top, top_dy) = if cur_field && !bottom && self.mb[a_top].field_mb {
+                (ok(a_top), 2)
+            } else {
+                (ok(a_bot), field_step)
+            };
+            let (topleft, tl_dy) = if mb_x > 0 {
+                let tl_top = a_top - 1;
+                let tl_bot = a_bot - 1;
+                if cur_field && !bottom && self.mb[tl_top].field_mb {
+                    (ok(tl_top), 2)
+                } else {
+                    (ok(tl_bot), field_step)
+                }
+            } else {
+                (false, field_step)
+            };
+            let (top_right, tr_dy) = if mb_x + 1 < w {
+                let tr_top = a_top + 1;
+                let tr_bot = a_bot + 1;
+                if cur_field && !bottom && self.mb[tr_top].field_mb {
+                    (ok(tr_top), 2)
+                } else {
+                    (ok(tr_bot), field_step)
+                }
+            } else {
+                (false, field_step)
+            };
+            (top, top_dy, topleft, tl_dy, top_right, tr_dy)
+        } else {
+            (false, field_step, false, field_step, false, field_step)
         };
         MbAvailability {
-            left: mb_x > 0 && same(Some(mb - 1)),
-            top: mb_y > 0 && same(Some(mb - self.width_mbs)),
-            topleft: mb_x > 0 && mb_y > 0 && same(Some(mb - self.width_mbs - 1)),
-            top_right: mb_x + 1 < self.width_mbs && mb_y > 0 && same(Some(mb - self.width_mbs + 1)),
+            left,
+            left_top,
+            left_bot,
+            top,
+            topleft,
+            top_right,
+            top_dy,
+            tl_dy,
+            tr_dy,
+            cur_field,
+            left_field,
         }
     }
 
@@ -573,9 +908,9 @@ impl Picture {
     }
 
     fn transform8_context(&self, mb: usize, slice_idx: u32) -> usize {
-        let coded = |n: usize| self.mb[n].slice == slice_idx && self.mb[n].transform8;
-        usize::from(!mb.is_multiple_of(self.width_mbs) && coded(mb - 1))
-            + usize::from(mb >= self.width_mbs && coded(mb - self.width_mbs))
+        let (left, top) = self.mb_neighbours(mb, slice_idx);
+        usize::from(left.is_some_and(|n| self.mb[n].transform8))
+            + usize::from(top.is_some_and(|n| self.mb[n].transform8))
     }
 
     /// TotalCoeff of the luma blocks to the left and above block `blk` of the
@@ -591,22 +926,21 @@ impl Picture {
         own: &[u8; 48],
         plane: usize,
     ) -> (Option<u8>, Option<u8>) {
-        let mb_x = mb % self.width_mbs;
         let (x, y) = LUMA_BLOCK_POS[blk];
         let base = 16 * plane;
         let left = if x > 0 {
             Some(own[base + luma_block_idx(x - 4, y)])
-        } else if mb_x > 0 && self.coeff_available(mb - 1, mb) {
-            Some(self.mb[mb - 1].nnz[base + luma_block_idx(12, y)])
         } else {
-            None
+            self.neighbour_block(mb, -1, y as i32, 16, 16)
+                .filter(|&(t, _, _)| self.coeff_available(t, mb))
+                .map(|(t, tx, ty)| self.mb[t].nnz[base + luma_block_idx(tx, ty)])
         };
         let above = if y > 0 {
             Some(own[base + luma_block_idx(x, y - 4)])
-        } else if mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb) {
-            Some(self.mb[mb - self.width_mbs].nnz[base + luma_block_idx(x, 12)])
         } else {
-            None
+            self.neighbour_block(mb, x as i32, -1, 16, 16)
+                .filter(|&(t, _, _)| self.coeff_available(t, mb))
+                .map(|(t, tx, ty)| self.mb[t].nnz[base + luma_block_idx(tx, ty)])
         };
         (left, above)
     }
@@ -641,17 +975,17 @@ impl Picture {
         };
         let left = if i8 & 1 == 1 {
             Some(own[base + 4 * (i8 - 1)])
-        } else if !mb.is_multiple_of(self.width_mbs) && self.coeff_available(mb - 1, mb) {
-            Some(across(mb - 1, 4 * (i8 + 1)))
         } else {
-            None
+            self.neighbour_block(mb, -1, (8 * (i8 >> 1)) as i32, 16, 16)
+                .filter(|&(t, _, _)| self.coeff_available(t, mb))
+                .map(|(t, tx, ty)| across(t, 4 * (((ty / 8) << 1) | (tx / 8))))
         };
         let above = if i8 >= 2 {
             Some(own[base + 4 * (i8 - 2)])
-        } else if mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb) {
-            Some(across(mb - self.width_mbs, 4 * (i8 + 2)))
         } else {
-            None
+            self.neighbour_block(mb, (8 * (i8 & 1)) as i32, -1, 16, 16)
+                .filter(|&(t, _, _)| self.coeff_available(t, mb))
+                .map(|(t, tx, ty)| across(t, 4 * (((ty / 8) << 1) | (tx / 8))))
         };
         (left, above)
     }
@@ -666,22 +1000,22 @@ impl Picture {
         blk: usize,
         own: &[u8; 48],
     ) -> (Option<u8>, Option<u8>) {
-        let mb_x = mb % self.width_mbs;
         let (x, y) = ((blk % 2) * 4, (blk / 2) * 4);
         let base = 16 + comp * 16;
+        let max_h = self.chroma_mb_height as i32;
         let left = if x > 0 {
             Some(own[base + blk - 1])
-        } else if mb_x > 0 && self.coeff_available(mb - 1, mb) {
-            Some(self.mb[mb - 1].nnz[base + 2 * (y / 4) + 1])
         } else {
-            None
+            self.neighbour_block(mb, -1, y as i32, 8, max_h)
+                .filter(|&(t, _, _)| self.coeff_available(t, mb))
+                .map(|(t, tx, ty)| self.mb[t].nnz[base + 2 * (ty / 4) + (tx / 4)])
         };
         let above = if y > 0 {
             Some(own[base + blk - 2])
-        } else if mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb) {
-            Some(self.mb[mb - self.width_mbs].nnz[base + self.chroma_mb_height / 2 - 2 + x / 4])
         } else {
-            None
+            self.neighbour_block(mb, x as i32, -1, 8, max_h)
+                .filter(|&(t, _, _)| self.coeff_available(t, mb))
+                .map(|(t, tx, ty)| self.mb[t].nnz[base + 2 * (ty / 4) + (tx / 4)])
         };
         (left, above)
     }
@@ -691,11 +1025,11 @@ impl Picture {
     /// was coded (its coded_block_flag was 1), `None` when the macroblock
     /// is unavailable (clause 9.3.3.1.2).
     fn luma_dc_nb(&self, mb: usize, plane: usize) -> (Option<u8>, Option<u8>) {
-        let left = (!mb.is_multiple_of(self.width_mbs) && self.coeff_available(mb - 1, mb))
-            .then(|| (self.mb[mb - 1].cbf_dc >> plane) & 1);
-        let top = (mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb))
-            .then(|| (self.mb[mb - self.width_mbs].cbf_dc >> plane) & 1);
-        (left, top)
+        let (left, top) = self.mb_neighbours(mb, self.mb[mb].slice);
+        (
+            left.map(|n| (self.mb[n].cbf_dc >> plane) & 1),
+            top.map(|n| (self.mb[n].cbf_dc >> plane) & 1),
+        )
     }
 
     /// Whether the chroma DC block of component `comp` of the
@@ -703,18 +1037,19 @@ impl Picture {
     /// unavailable.
     fn chroma_dc_nb(&self, mb: usize, comp: usize) -> (Option<u8>, Option<u8>) {
         let bit = 1 + comp as u8;
-        let left = (!mb.is_multiple_of(self.width_mbs) && self.coeff_available(mb - 1, mb))
-            .then(|| (self.mb[mb - 1].cbf_dc >> bit) & 1);
-        let top = (mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb))
-            .then(|| (self.mb[mb - self.width_mbs].cbf_dc >> bit) & 1);
-        (left, top)
+        let (left, top) = self.mb_neighbours(mb, self.mb[mb].slice);
+        (
+            left.map(|n| (self.mb[n].cbf_dc >> bit) & 1),
+            top.map(|n| (self.mb[n].cbf_dc >> bit) & 1),
+        )
     }
 
-    fn write_16x16(&mut self, plane: usize, x0: usize, y0: usize, block: &[[u16; 16]; 16]) {
-        let stride = self.stride;
+    fn write_16x16(&mut self, plane: usize, mb_addr: usize, block: &[[u16; 16]; 16]) {
+        let (x0, y0, row_stride) = self.luma_mb_geom(mb_addr);
+        let base = y0 * self.stride + x0;
         let samples = self.plane_mut(plane);
         for (dy, row) in block.iter().enumerate() {
-            let at = (y0 + dy) * stride + x0;
+            let at = base + dy * row_stride;
             samples[at..at + 16].copy_from_slice(&row[..]);
         }
     }
@@ -866,20 +1201,21 @@ fn luma_planes(pic: &Picture) -> usize {
 #[cfg(test)]
 thread_local! { static SLICE_BOUND_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-fn slice_bounds(slices: &[Slice], pic_size: usize) -> Result<Vec<usize>> {
+fn slice_bounds(slices: &[Slice], pic_size: usize, mbaff: bool) -> Result<Vec<usize>> {
     if slices.len() > crate::MAX_SLICES {
         return Err(rpv_core::Error::Unsupported(
             "H.264 CPU slice budget exceeded".into(),
         ));
     }
+    let mult = if mbaff { 2 } else { 1 };
     let mut bounds = Vec::with_capacity(slices.len());
     for (index, slice) in slices.iter().enumerate() {
         #[cfg(test)]
         SLICE_BOUND_VISITS.with(|n| n.set(n.get() + 1));
-        let start = slice.first_mb as usize;
+        let start = slice.first_mb as usize * mult;
         let end = slices
             .get(index + 1)
-            .map_or(pic_size, |s| s.first_mb as usize);
+            .map_or(pic_size, |s| s.first_mb as usize * mult);
         if (index == 0 && start != 0) || start >= end || end > pic_size {
             return Err(rpv_core::Error::Unsupported(
                 "H.264 ASO/redundant slice order is not supported".into(),
@@ -900,7 +1236,9 @@ pub struct RowProgress<'a> {
 
 impl<'a> RowProgress<'a> {
     /// `sink(pic, row)` runs once row `row` and every row above it are
-    /// constructed, before any later macroblock is.
+    /// constructed, before any later macroblock is. For MBAFF pictures,
+    /// `sink(pic, pair_row)` runs once both rows of pair row `pair_row`
+    /// are constructed.
     pub fn new(sink: &'a mut dyn FnMut(&mut Picture, usize) -> Result<()>) -> Self {
         Self { prefix: 0, sink }
     }
@@ -910,6 +1248,16 @@ impl<'a> RowProgress<'a> {
             self.prefix += 1;
             if self.prefix.is_multiple_of(pic.width_mbs) {
                 (self.sink)(pic, self.prefix / pic.width_mbs - 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pair_done(&mut self, pic: &mut Picture, pair_addr: usize) -> Result<()> {
+        if pair_addr == self.prefix {
+            self.prefix += 2;
+            if (self.prefix / 2).is_multiple_of(pic.width_mbs) {
+                (self.sink)(pic, self.prefix / (2 * pic.width_mbs) - 1)?;
             }
         }
         Ok(())
@@ -971,14 +1319,37 @@ pub fn decode_picture(
     pool: &Arc<PlanePool>,
     split: bool,
 ) -> Result<Picture> {
-    let bounds = slice_bounds(
-        &parsed.slices,
-        sps.width_mbs as usize * sps.height_map_units as usize,
-    )?;
+    let field_pic = parsed.header.flags.field_pic_flag() != 0;
+    let bottom_field = parsed.header.flags.bottom_field_flag() != 0;
+    let mbaff = sps.mbaff && !field_pic;
+    let height_mbs =
+        sps.height_map_units as usize * if sps.frame_only || field_pic { 1 } else { 2 };
+    let bounds = slice_bounds(&parsed.slices, sps.width_mbs as usize * height_mbs, mbaff)?;
     let mut pic = Picture::shaped_with_pool(sps, Some(pool.take()), Some(pool));
+    if field_pic && pic.height_mbs != height_mbs {
+        // Resize picture buffers to field height (half the frame MB rows).
+        pic.height_mbs = height_mbs;
+        let mb_count = pic.width_mbs * height_mbs;
+        pic.mb.truncate(mb_count);
+        pic.motion.truncate(mb_count * 16);
+        pic.mvd.truncate(mb_count * 16);
+        pic.luma.truncate(pic.stride * height_mbs * 16);
+        pic.cb
+            .truncate(pic.chroma_stride * height_mbs * pic.chroma_mb_height);
+        pic.cr
+            .truncate(pic.chroma_stride * height_mbs * pic.chroma_mb_height);
+    }
     pic.constrained = pps.constrained_intra;
+    pic.field_pic = field_pic;
+    pic.bottom_field = bottom_field;
+    pic.mbaff = mbaff;
     pic.x264_old = x264_build.is_some_and(|build| build < 151);
-    if split && pic.height_mbs > 1 && parsed.slices.iter().all(|s| s.kind % 5 == 2) {
+    if split
+        && !field_pic
+        && !mbaff
+        && pic.height_mbs > 1
+        && parsed.slices.iter().all(|s| s.kind % 5 == 2)
+    {
         return decode_split(pic, sps, pps, parsed, &bounds, progress, x264_build, pool);
     }
     let mut sink = Sink::Inline(Inline {
@@ -1331,11 +1702,16 @@ fn decode_slice(
     };
     let cabac = front.is_cabac();
     let pic_size = pic.width_mbs * pic.height_mbs;
-    let mut mb_addr = slice.first_mb as usize;
+    let mut mb_addr = slice.first_mb as usize * if pic.mbaff { 2 } else { 1 };
     if mb_addr >= pic_size {
         return Err(invalid("first_mb_in_slice beyond the picture"));
     }
     let mut qp = (slice_qp + bd) as u8;
+    if pic.mbaff {
+        return decode_slice_mbaff(
+            pic, pps, &mut front, slice_idx, kind, cabac, bound, mb_addr, qp, &scaling, inter, sink,
+        );
+    }
     if kind == 2 {
         // I slices: every macroblock is coded in the bitstream, one
         // per step, until the slice data runs out.
@@ -1496,6 +1872,266 @@ fn decode_slice(
         }
         progress.mb_done(pic, mb_addr)?;
         mb_addr += 1;
+        if !front.end_mb()? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Decodes one skipped inter macroblock and reconstructs it into `pic`.
+#[allow(clippy::too_many_arguments)]
+fn decode_skip_inter_mb(
+    ctx: &crate::inter::InterCtx<'_>,
+    pic: &mut Picture,
+    front: &mut Front,
+    pps: &Pps,
+    mb_addr: usize,
+    mb: &mut inter::InterMb,
+    qp: u8,
+    slice_idx: u32,
+    scaling: &Scaling,
+) -> Result<()> {
+    pic.mb[mb_addr].slice = slice_idx;
+    pic.mb[mb_addr].skip = true;
+    front.note_qp_absent();
+    inter::parse_skip(ctx, pic, mb_addr, mb)?;
+    write_inter(
+        pic, pps, mb_addr, mb, 0, 0, None, qp, slice_idx, scaling, false,
+    )
+}
+
+/// Decodes one coded inter macroblock (or an intra MB inside an inter slice).
+#[allow(clippy::too_many_arguments)]
+fn decode_coded_inter_mb(
+    ctx: &crate::inter::InterCtx<'_>,
+    pic: &mut Picture,
+    front: &mut Front,
+    pps: &Pps,
+    mb_addr: usize,
+    mb: &mut inter::InterMb,
+    slice_idx: u32,
+    cabac: bool,
+    bd: i32,
+    scaling: &Scaling,
+    qp: &mut u8,
+    residual: &mut Residual,
+    pcm: &mut Option<Box<[u16; PCM_SAMPLES]>>,
+) -> Result<()> {
+    pic.mb[mb_addr].slice = slice_idx;
+    pic.mb[mb_addr].skip = false;
+    inter::parse_mb(ctx, pic, front, mb_addr, mb)?;
+    if let Some(intra_type) = mb.intra_type {
+        return decode_intra_mb(
+            pic, front, pps, mb_addr, slice_idx, cabac, scaling, qp, intra_type, residual, pcm,
+        );
+    }
+    let (cbp_luma, cbp_chroma) = front.coded_block_pattern(&*pic, mb_addr, false)?;
+    let cbp_luma = cbp_luma as u16;
+    pic.mb[mb_addr].cbp = (cbp_luma as u8) | (cbp_chroma << 4);
+    let transform8 = pps.transform8
+        && cbp_luma > 0
+        && mb.all8x8
+        && front.transform8_flag(pic.transform8_context(mb_addr, slice_idx))?;
+    pic.mb[mb_addr].transform8 = transform8;
+    if transform8 {
+        pic.mb[mb_addr].cbp8 = if cabac { cbp_luma as u8 & 0xf } else { 0 };
+    }
+    if cbp_luma > 0 || cbp_chroma > 0 {
+        *qp = next_qp(*qp, front, bd)?;
+    } else {
+        front.note_qp_absent();
+    }
+    let (nnz, dc) = parse_residual(
+        &*pic,
+        front,
+        cabac,
+        mb_addr,
+        cbp_luma,
+        cbp_chroma,
+        false,
+        Some(transform8),
+        residual,
+    )?;
+    if !cabac && transform8 {
+        let mut bits = 0u8;
+        for i8 in 0..4 {
+            bits |= u8::from(nnz[4 * i8] > 0) << i8;
+        }
+        pic.mb[mb_addr].cbp8 = bits;
+    }
+    if cabac && transform8 && pic.chroma444 {
+        let mut bits = 0u8;
+        for i8 in 0..4 {
+            let coded = cbp_luma & (1 << i8) != 0;
+            bits |= u8::from(coded && residual.y.luma8[i8].total > 0) << i8;
+        }
+        pic.mb[mb_addr].cbp8 = bits;
+    }
+    if cabac {
+        pic.mb[mb_addr].cbf_dc |= dc;
+    }
+    pic.mb[mb_addr].qp = *qp;
+    pic.mb[mb_addr].nnz = nnz;
+    write_inter(
+        pic,
+        pps,
+        mb_addr,
+        mb,
+        cbp_luma,
+        cbp_chroma,
+        Some(&*residual),
+        *qp,
+        slice_idx,
+        scaling,
+        transform8,
+    )
+}
+
+/// Decodes an MBAFF slice in macroblock-pair order (clause 7.3.5).
+#[allow(clippy::too_many_arguments)]
+fn decode_slice_mbaff(
+    pic: &mut Picture,
+    pps: &Pps,
+    front: &mut Front,
+    slice_idx: u32,
+    kind: u32,
+    cabac: bool,
+    bound: usize,
+    mut curr_addr: usize,
+    mut qp: u8,
+    scaling: &Scaling,
+    inter: Option<&crate::inter::InterCtx<'_>>,
+    sink: &mut Sink,
+) -> Result<()> {
+    let bd = pic.qp_bd_offset();
+    let w = pic.width_mbs;
+    let Sink::Inline(Inline {
+        progress,
+        residual,
+        pcm,
+    }) = sink
+    else {
+        return Err(invalid("MBAFF slice parsed ahead"));
+    };
+    if kind == 2 {
+        loop {
+            if curr_addr >= bound {
+                if cabac {
+                    return Err(invalid(
+                        "missing end_of_slice_flag before picture/slice edge",
+                    ));
+                }
+                break;
+            }
+            let pair_idx = curr_addr >> 1;
+            let (pair_x, pair_y) = (pair_idx % w, pair_idx / w);
+            let top_mb = (2 * pair_y) * w + pair_x;
+            let bot_mb = top_mb + w;
+            if let Step::End = front.next_mb(&*pic, top_mb, usize::MAX)? {
+                break;
+            }
+            let field_mb = front.mb_field_decoding_flag(&*pic, top_mb, slice_idx)?;
+            pic.mb[top_mb].field_mb = field_mb;
+            pic.mb[bot_mb].field_mb = field_mb;
+            for mb_addr in [top_mb, bot_mb] {
+                let mb_type = front.mb_type(&*pic, mb_addr)?;
+                let intra_kind = parse_intra(
+                    pic, front, pps, mb_addr, slice_idx, cabac, &mut qp, mb_type, residual, pcm,
+                )?;
+                let pcm_ref = pcm.as_deref().unwrap_or(&[0; PCM_SAMPLES]);
+                recon_intra(pic, pps, scaling, mb_addr, intra_kind, residual, pcm_ref)?;
+            }
+            progress.pair_done(pic, curr_addr)?;
+            curr_addr += 2;
+            if !front.end_mb()? {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    let Some(ctx) = inter else {
+        return Err(invalid("inter slice without reference lists"));
+    };
+    let mut mb = inter::InterMb::new();
+    loop {
+        if curr_addr >= bound {
+            if cabac {
+                return Err(invalid(
+                    "missing end_of_slice_flag before picture/slice edge",
+                ));
+            }
+            break;
+        }
+        let pair_idx = curr_addr >> 1;
+        let (pair_x, pair_y) = (pair_idx % w, pair_idx / w);
+        let top_mb = (2 * pair_y) * w + pair_x;
+        let bot_mb = top_mb + w;
+        let inferred_field = pic.infer_mb_field(pair_x, pair_y, slice_idx);
+        // CABAC mb_skip_flag for the top MB uses the inferred field flag for its top neighbour.
+        pic.mb[top_mb].field_mb = inferred_field;
+        match front.next_mb(&*pic, top_mb, usize::MAX)? {
+            Step::End => break,
+            Step::Coded => {
+                let field_mb = front.mb_field_decoding_flag(&*pic, top_mb, slice_idx)?;
+                pic.mb[top_mb].field_mb = field_mb;
+                pic.mb[bot_mb].field_mb = field_mb;
+                decode_coded_inter_mb(
+                    ctx, pic, front, pps, top_mb, &mut mb, slice_idx, cabac, bd, scaling, &mut qp,
+                    residual, pcm,
+                )?;
+                match front.next_mb(&*pic, bot_mb, usize::MAX)? {
+                    Step::Skip => decode_skip_inter_mb(
+                        ctx, pic, front, pps, bot_mb, &mut mb, qp, slice_idx, scaling,
+                    )?,
+                    Step::Coded => decode_coded_inter_mb(
+                        ctx, pic, front, pps, bot_mb, &mut mb, slice_idx, cabac, bd, scaling,
+                        &mut qp, residual, pcm,
+                    )?,
+                    Step::End => return Err(invalid("truncated MBAFF macroblock pair")),
+                }
+            }
+            Step::Skip => {
+                // Defer top_mb reconstruction until the pair's field_mb is known.
+                pic.mb[top_mb].slice = slice_idx;
+                pic.mb[top_mb].skip = true;
+                pic.mb[bot_mb].field_mb = inferred_field;
+                match front.next_mb(&*pic, bot_mb, usize::MAX)? {
+                    Step::Skip => {
+                        pic.mb[top_mb].field_mb = inferred_field;
+                        pic.mb[bot_mb].field_mb = inferred_field;
+                        decode_skip_inter_mb(
+                            ctx, pic, front, pps, top_mb, &mut mb, qp, slice_idx, scaling,
+                        )?;
+                        decode_skip_inter_mb(
+                            ctx, pic, front, pps, bot_mb, &mut mb, qp, slice_idx, scaling,
+                        )?;
+                    }
+                    Step::Coded => {
+                        let field_mb = front.mb_field_decoding_flag(&*pic, top_mb, slice_idx)?;
+                        pic.mb[top_mb].field_mb = field_mb;
+                        pic.mb[bot_mb].field_mb = field_mb;
+                        decode_skip_inter_mb(
+                            ctx, pic, front, pps, top_mb, &mut mb, qp, slice_idx, scaling,
+                        )?;
+                        decode_coded_inter_mb(
+                            ctx, pic, front, pps, bot_mb, &mut mb, slice_idx, cabac, bd, scaling,
+                            &mut qp, residual, pcm,
+                        )?;
+                    }
+                    Step::End => {
+                        pic.mb[top_mb].field_mb = inferred_field;
+                        decode_skip_inter_mb(
+                            ctx, pic, front, pps, top_mb, &mut mb, qp, slice_idx, scaling,
+                        )?;
+                        progress.pair_done(pic, curr_addr)?;
+                        break;
+                    }
+                }
+            }
+        }
+        progress.pair_done(pic, curr_addr)?;
+        curr_addr += 2;
         if !front.end_mb()? {
             break;
         }
@@ -1665,7 +2301,7 @@ fn write_inter_plane(
     transform8: bool,
     bypass: bool,
 ) -> Result<()> {
-    let (mb_x, mb_y) = (mb_addr % pic.width_mbs, mb_addr / pic.width_mbs);
+    let (x0, y0, row_stride) = pic.luma_mb_geom(mb_addr);
     let max = pic.sample_max();
     let depth = if plane == 0 {
         pic.depth
@@ -1673,10 +2309,11 @@ fn write_inter_plane(
         pic.depth_chroma
     };
     let stride = pic.stride;
-    let base = mb_y * 16 * stride + mb_x * 16;
+    let field_mb = pic.is_field_mb(mb_addr);
+    let base = y0 * stride + x0;
     let samples = &mut pic.plane_mut(plane)[base..];
     for (y, row) in pred.as_chunks::<16>().0.iter().enumerate() {
-        samples[y * stride..][..16].copy_from_slice(row);
+        samples[y * row_stride..][..16].copy_from_slice(row);
     }
     if cbp_luma == 0 {
         return Ok(());
@@ -1692,8 +2329,8 @@ fn write_inter_plane(
             }
             let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
             let scale = scaling.list8(plane, true)?;
-            let r = residual8(&levels.coeff, qp, scale, depth, bypass)?;
-            add_res(&mut samples[by * stride + bx..], stride, &r, max);
+            let r = residual8(&levels.coeff, qp, scale, depth, bypass, field_mb)?;
+            add_res(&mut samples[by * row_stride + bx..], row_stride, &r, max);
         }
         return Ok(());
     }
@@ -1703,8 +2340,8 @@ fn write_inter_plane(
             continue;
         }
         let scale = scaling.list4(plane, true);
-        let r = residual4(&levels.coeff, qp, scale, false, depth, bypass)?;
-        add_res(&mut samples[by * stride + bx..], stride, &r, max);
+        let r = residual4(&levels.coeff, qp, scale, false, depth, bypass, field_mb)?;
+        add_res(&mut samples[by * row_stride + bx..], row_stride, &r, max);
     }
     Ok(())
 }
@@ -1782,12 +2419,12 @@ fn write_inter_chroma(
     qp: u8,
     scaling: &Scaling,
 ) -> Result<()> {
-    let (mb_x, mb_y) = (mb_addr % pic.width_mbs, mb_addr / pic.width_mbs);
     let max = pic.sample_max();
     let bypass = pic.transform_bypass(qp);
     // Chroma: prediction plus DC and AC residuals.
     let stride = pic.chroma_stride;
-    let (x0, y0) = (mb_x * 8, mb_y * pic.chroma_mb_height);
+    let field_mb = pic.is_field_mb(mb_addr);
+    let (x0, y0, row_stride) = pic.chroma_mb_geom(mb_addr);
     for comp in 0..2usize {
         let scale = if comp == 0 {
             &scaling.cb[1]
@@ -1814,7 +2451,7 @@ fn write_inter_chroma(
         let samples = &mut plane[y0 * stride + x0..];
         let rows = mb.pred_chroma[comp].as_chunks::<8>().0;
         for (y, row) in rows.iter().take(height).enumerate() {
-            samples[y * stride..][..8].copy_from_slice(row);
+            samples[y * row_stride..][..8].copy_from_slice(row);
         }
         if let Some(residual) = residual {
             // Inter chroma has no residual DPCM: each coded 4x4 block
@@ -1827,8 +2464,9 @@ fn write_inter_chroma(
                 qp_c,
                 scale,
                 bypass,
+                field_mb,
                 |bx, by, r| {
-                    add_res(&mut samples[by * stride + bx..], stride, r, max);
+                    add_res(&mut samples[by * row_stride + bx..], row_stride, r, max);
                 },
             )?;
         }
@@ -1845,11 +2483,12 @@ fn residual4(
     dc_pre_dequant: bool,
     depth: u32,
     bypass: bool,
+    field: bool,
 ) -> Result<Res<4>> {
     if bypass {
-        transform::bypass_4x4(coeff, depth).map(Res::Full)
+        transform::bypass_4x4(coeff, depth, field).map(Res::Full)
     } else {
-        transform::residual_4x4(coeff, qp, scale, dc_pre_dequant, depth)
+        transform::residual_4x4(coeff, qp, scale, dc_pre_dequant, depth, field)
     }
 }
 
@@ -1860,11 +2499,12 @@ fn residual8(
     scale: &LevelScale8,
     depth: u32,
     bypass: bool,
+    field: bool,
 ) -> Result<Res<8>> {
     if bypass {
-        transform::bypass_8x8(coeff, depth).map(Res::Full)
+        transform::bypass_8x8(coeff, depth, field).map(Res::Full)
     } else {
-        transform::residual_8x8(coeff, qp, scale, depth)
+        transform::residual_8x8(coeff, qp, scale, depth, field)
     }
 }
 
@@ -1881,6 +2521,7 @@ fn chroma_residual(
     qp_c: u32,
     scale: &LevelScale,
     bypass: bool,
+    field_mb: bool,
 ) -> Result<[[i32; 8]; 16]> {
     let mut out = [[0i32; 8]; 16];
     let format = (pic.chroma_mb_height, pic.depth_chroma);
@@ -1892,6 +2533,7 @@ fn chroma_residual(
         qp_c,
         scale,
         bypass,
+        field_mb,
         |bx, by, r| {
             for (y, row) in r.matrix().iter().enumerate() {
                 out[by + y][bx..bx + 4].copy_from_slice(row);
@@ -1913,6 +2555,7 @@ fn chroma_blocks(
     qp_c: u32,
     scale: &LevelScale,
     bypass: bool,
+    field: bool,
     mut each: impl FnMut(usize, usize, &Res<4>),
 ) -> Result<()> {
     let dc = if bypass {
@@ -1936,7 +2579,7 @@ fn chroma_blocks(
         if ac {
             coeff[1..].copy_from_slice(&residual.chroma[comp][blk].coeff[..15]);
         }
-        let r = residual4(&coeff, qp_c, scale, true, depth, bypass)?;
+        let r = residual4(&coeff, qp_c, scale, true, depth, bypass, field)?;
         each(bx, by, &r);
     }
     Ok(())
@@ -2002,20 +2645,19 @@ fn parse_pcm(
 /// Writes the samples `parse_pcm` read.
 fn recon_pcm(pic: &mut Picture, mb_addr: usize, samples: &[u16; PCM_SAMPLES]) {
     let (cw, ch) = (pic.chroma_mb_width, pic.chroma_mb_height);
-    let mb_x = mb_addr % pic.width_mbs;
-    let mb_y = mb_addr / pic.width_mbs;
-    let (x0, y0) = (mb_x * 16, mb_y * 16);
+    let (x0, y0, luma_row_stride) = pic.luma_mb_geom(mb_addr);
+    let luma_base = y0 * pic.stride + x0;
     for y in 0..16 {
-        let at = (y0 + y) * pic.stride + x0;
+        let at = luma_base + y * luma_row_stride;
         pic.luma[at..at + 16].copy_from_slice(&samples[y * 16..y * 16 + 16]);
     }
-    let (cx, cy) = (mb_x * cw, mb_y * ch);
-    let stride = pic.chroma_stride;
+    let (cx, cy, chroma_row_stride) = pic.chroma_mb_geom(mb_addr);
+    let chroma_base = cy * pic.chroma_stride + cx;
     for comp in 0..2 {
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
         let base = 256 + comp * cw * ch;
         for y in 0..ch {
-            let at = (cy + y) * stride + cx;
+            let at = chroma_base + y * chroma_row_stride;
             plane[at..at + cw].copy_from_slice(&samples[base + y * cw..base + y * cw + cw]);
         }
     }
@@ -2117,13 +2759,14 @@ fn parse_luma_like(
     out: &mut LumaResidual,
 ) -> Result<()> {
     let cur_intra = pic.mb[mb_addr].intra;
+    let field_mb = pic.is_field_mb(mb_addr);
     let base = 16 * plane;
     let block = |front: &mut Front,
                  kind: ResKind,
                  left: Option<u8>,
                  above: Option<u8>|
      -> Result<cavlc::Levels> {
-        front.residual_block(kind, plane, BlockNb { left, above }, cur_intra)
+        front.residual_block(kind, plane, BlockNb { left, above }, cur_intra, field_mb)
     };
     if transform8 {
         // One 8x8 block per coded 8x8 (clause 7.3.5.3.1): CAVLC reads
@@ -2155,8 +2798,14 @@ fn parse_luma_like(
                 let (left, above) = pic.luma_nnz(mb_addr, 4 * i8 + i4, own, plane);
                 BlockNb { left, above }
             };
-            out.luma8[i8] =
-                front.residual_8x8(plane, pic.chroma444, block_nb, &mut seg_ctx, cur_intra)?;
+            out.luma8[i8] = front.residual_8x8(
+                plane,
+                pic.chroma444,
+                block_nb,
+                &mut seg_ctx,
+                cur_intra,
+                field_mb,
+            )?;
             // The nnz slots the oracle writes back: the CAVLC segment
             // totals with the block sum in the top-left slot, the CABAC
             // total in all four slots.
@@ -2250,12 +2899,13 @@ fn parse_residual(
         return Ok((own, dc));
     }
     let cur_intra = pic.mb[mb_addr].intra;
+    let field_mb = pic.is_field_mb(mb_addr);
     let block = |front: &mut Front,
                  kind: ResKind,
                  left: Option<u8>,
                  above: Option<u8>|
      -> Result<cavlc::Levels> {
-        front.residual_block(kind, 0, BlockNb { left, above }, cur_intra)
+        front.residual_block(kind, 0, BlockNb { left, above }, cur_intra, field_mb)
     };
     if cbp_chroma > 0 {
         for comp in 0..2 {
@@ -2290,8 +2940,6 @@ fn parse_residual(
 /// (clause 8.3.1.1).
 struct Intra4x4Modes<'a> {
     pic: &'a Picture,
-    mb_x: usize,
-    mb_y: usize,
     mb: usize,
     modes: [u8; 16],
 }
@@ -2299,36 +2947,47 @@ struct Intra4x4Modes<'a> {
 impl IntraModes for Intra4x4Modes<'_> {
     fn pred(&self, blk: usize) -> u8 {
         let (x, y) = LUMA_BLOCK_POS[blk];
-        let avail = self.pic.availability(self.mb_x, self.mb_y);
+        let cur = self.pic.mb[self.mb].slice;
+        let constrained = self.pic.constrained();
         let (mut mode_a, a_ok) = if x > 0 {
             (self.modes[luma_block_idx(x - 4, y)], true)
-        } else if avail.left {
-            let state = &self.pic.mb[self.mb - 1];
-            (
-                if state.intra4x4 {
-                    state.pred4x4[luma_block_idx(12, y)]
-                } else {
-                    2
-                },
-                true,
-            )
         } else {
-            (2, false)
+            match self.pic.neighbour_block(self.mb, -1, y as i32, 16, 16) {
+                Some((t, tx, ty))
+                    if self.pic.mb[t].slice == cur && (self.pic.mb[t].intra || !constrained) =>
+                {
+                    let state = &self.pic.mb[t];
+                    (
+                        if state.intra4x4 {
+                            state.pred4x4[luma_block_idx(tx, ty)]
+                        } else {
+                            2
+                        },
+                        true,
+                    )
+                }
+                _ => (2, false),
+            }
         };
         let (mut mode_b, b_ok) = if y > 0 {
             (self.modes[luma_block_idx(x, y - 4)], true)
-        } else if avail.top {
-            let state = &self.pic.mb[self.mb - self.pic.width_mbs];
-            (
-                if state.intra4x4 {
-                    state.pred4x4[luma_block_idx(x, 12)]
-                } else {
-                    2
-                },
-                true,
-            )
         } else {
-            (2, false)
+            match self.pic.neighbour_block(self.mb, x as i32, -1, 16, 16) {
+                Some((t, tx, ty))
+                    if self.pic.mb[t].slice == cur && (self.pic.mb[t].intra || !constrained) =>
+                {
+                    let state = &self.pic.mb[t];
+                    (
+                        if state.intra4x4 {
+                            state.pred4x4[luma_block_idx(tx, ty)]
+                        } else {
+                            2
+                        },
+                        true,
+                    )
+                }
+                _ => (2, false),
+            }
         };
         if !a_ok || !b_ok {
             mode_a = 2;
@@ -2360,8 +3019,6 @@ fn parse_intra4x4(
     qp: &mut u8,
     residual: &mut Residual,
 ) -> Result<()> {
-    let mb_x = mb_addr % pic.width_mbs;
-    let mb_y = mb_addr / pic.width_mbs;
     let bd = pic.qp_bd_offset();
     {
         let state = &mut pic.mb[mb_addr];
@@ -2374,8 +3031,6 @@ fn parse_intra4x4(
     // macroblock come from `modes`, the neighbours from the picture.
     let mut modes = Intra4x4Modes {
         pic,
-        mb_x,
-        mb_y,
         mb: mb_addr,
         modes: [2u8; 16],
     };
@@ -2427,6 +3082,8 @@ fn recon_intra4x4(
     let mb_y = mb_addr / pic.width_mbs;
     let avail = pic.availability(mb_x, mb_y);
     let max = pic.sample_max();
+    let field_mb = pic.is_field_mb(mb_addr);
+    let (x0, y0, row_stride) = pic.luma_mb_geom(mb_addr);
     let state = &pic.mb[mb_addr];
     let (modes, qp, chroma_mode) = (state.pred4x4, state.qp, state.chroma_mode);
     let (cbp_luma, cbp_chroma) = (state.cbp & 15, state.cbp >> 4);
@@ -2449,6 +3106,7 @@ fn recon_intra4x4(
                     false,
                     pic.depth,
                     bypass,
+                    field_mb,
                 )?;
                 Some(if bypass && modes[blk] <= 1 {
                     // Clause 8.5.1 step 3: vertical/horizontal residual DPCM.
@@ -2462,10 +3120,10 @@ fn recon_intra4x4(
                 None
             };
             let stride = pic.stride;
-            let at = (mb_y * 16 + by) * stride + mb_x * 16 + bx;
+            let at = y0 * stride + x0 + by * row_stride + bx;
             put_block(
                 &mut pic.plane_mut(plane)[at..],
-                stride,
+                row_stride,
                 &pred,
                 r.as_ref(),
                 max,
@@ -2502,8 +3160,6 @@ fn parse_intra8x8(
     qp: &mut u8,
     residual: &mut Residual,
 ) -> Result<()> {
-    let mb_x = mb_addr % pic.width_mbs;
-    let mb_y = mb_addr / pic.width_mbs;
     let bd = pic.qp_bd_offset();
     {
         let state = &mut pic.mb[mb_addr];
@@ -2517,8 +3173,6 @@ fn parse_intra8x8(
     // top-left block); the mode spreads over the block's 4x4 slots.
     let mut modes = Intra4x4Modes {
         pic,
-        mb_x,
-        mb_y,
         mb: mb_addr,
         modes: [2u8; 16],
     };
@@ -2574,6 +3228,8 @@ fn recon_intra8x8(
     let mb_x = mb_addr % pic.width_mbs;
     let mb_y = mb_addr / pic.width_mbs;
     let avail = pic.availability(mb_x, mb_y);
+    let field_mb = pic.is_field_mb(mb_addr);
+    let (x0, y0, row_stride) = pic.luma_mb_geom(mb_addr);
     let state = &pic.mb[mb_addr];
     // The 8x8 mode of block `blk` sits in all four of its 4x4 slots.
     let (modes, qp, chroma_mode) = (state.pred4x4, state.qp, state.chroma_mode);
@@ -2598,7 +3254,14 @@ fn recon_intra8x8(
             let r = if cbp_luma & (1 << blk) != 0 {
                 let scale = scaling.list8(plane, false)?;
                 if levels.luma8[blk].total > 0 {
-                    let r = residual8(&levels.luma8[blk].coeff, qp_p, scale, pic.depth, bypass)?;
+                    let r = residual8(
+                        &levels.luma8[blk].coeff,
+                        qp_p,
+                        scale,
+                        pic.depth,
+                        bypass,
+                        field_mb,
+                    )?;
                     Some(if bypass && mode <= 1 {
                         // Clause 8.5.3 step 3.
                         let mut m = r.matrix();
@@ -2614,10 +3277,10 @@ fn recon_intra8x8(
                 None
             };
             let stride = pic.stride;
-            let at = (mb_y * 16 + by) * stride + mb_x * 16 + bx;
+            let at = y0 * stride + x0 + by * row_stride + bx;
             put_block(
                 &mut pic.plane_mut(plane)[at..],
-                stride,
+                row_stride,
                 &pred,
                 r.as_ref(),
                 max,
@@ -2718,6 +3381,7 @@ fn recon_intra16x16(
     let state = &pic.mb[mb_addr];
     let (qp, chroma_mode) = (state.qp, state.chroma_mode);
     let (cbp_luma, cbp_chroma) = (state.cbp & 15 != 0, state.cbp >> 4);
+    let field_mb = pic.is_field_mb(mb_addr);
     let bypass = pic.transform_bypass(qp);
     for plane in 0..luma_planes(pic) {
         let levels = residual.plane(plane);
@@ -2725,9 +3389,9 @@ fn recon_intra16x16(
         let scale = scaling.list4(plane, false);
         let mut out = intra::predict_16x16_with_avail(pic, plane, mb_x, mb_y, mode, avail);
         let dc = if bypass {
-            transform::bypass_luma_dc(&levels.luma_dc.coeff, pic.depth)?
+            transform::bypass_luma_dc(&levels.luma_dc.coeff, pic.depth, field_mb)?
         } else {
-            transform::luma_dc_16x16(&levels.luma_dc.coeff, qp_p, scale, pic.depth)?
+            transform::luma_dc_16x16(&levels.luma_dc.coeff, qp_p, scale, pic.depth, field_mb)?
         };
         // The Intra_16x16 DC block is always coded (clause 7.3.5.3.1) and
         // its dequantised value is always lumaList[0] of every 4x4 block
@@ -2744,7 +3408,7 @@ fn recon_intra16x16(
             if cbp_luma {
                 coeff[1..].copy_from_slice(&levels.luma[blk].coeff[..15]);
             }
-            residual4(&coeff, qp_p, scale, true, depth, bypass)
+            residual4(&coeff, qp_p, scale, true, depth, bypass, field_mb)
         };
         if bypass && mode <= 1 {
             let mut r_mb = [[0i32; 16]; 16];
@@ -2769,7 +3433,7 @@ fn recon_intra16x16(
                 );
             }
         }
-        pic.write_16x16(plane, mb_x * 16, mb_y * 16, &out);
+        pic.write_16x16(plane, mb_addr, &out);
     }
     if pic.chroma444 {
         return Ok(());
@@ -2830,9 +3494,11 @@ fn reconstruct_chroma_with_avail(
     qp: u8,
     avail: MbAvailability,
 ) -> Result<()> {
+    let mb_addr = mb_y * pic.width_mbs + mb_x;
+    let field_mb = pic.is_field_mb(mb_addr);
     let max = pic.sample_max();
     let stride = pic.chroma_stride;
-    let (x0, y0) = (mb_x * 8, mb_y * pic.chroma_mb_height);
+    let (x0, y0, row_stride) = pic.chroma_mb_geom(mb_addr);
     let bypass = pic.transform_bypass(qp);
     let height = pic.chroma_mb_height;
     for comp in 0..2usize {
@@ -2852,7 +3518,9 @@ fn reconstruct_chroma_with_avail(
         ) as u32;
         let mut block = intra::predict_chroma_with_avail(pic, mb_x, mb_y, comp, chroma_mode, avail);
         if cbp_chroma > 0 && bypass && matches!(chroma_mode, 1 | 2) {
-            let mut r = chroma_residual(pic, residual, comp, cbp_chroma, qp_c, scale, bypass)?;
+            let mut r = chroma_residual(
+                pic, residual, comp, cbp_chroma, qp_c, scale, bypass, field_mb,
+            )?;
             // Clause 8.5.4 step 3: horPredFlag is 2 - intra_chroma_pred_mode.
             transform::bypass_dpcm(&mut r[..height], chroma_mode == 1);
             add_residual(block.as_flattened_mut(), 8, &r[..height], max);
@@ -2867,14 +3535,16 @@ fn reconstruct_chroma_with_avail(
                 qp_c,
                 scale,
                 bypass,
+                field_mb,
                 |bx, by, r| {
                     add_res(&mut block.as_flattened_mut()[by * 8 + bx..], 8, r, max);
                 },
             )?;
         }
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+        let base = y0 * stride + x0;
         for (y, row) in block.iter().take(height).enumerate() {
-            let at = (y0 + y) * stride + x0;
+            let at = base + y * row_stride;
             plane[at..at + 8].copy_from_slice(&row[..]);
         }
     }
@@ -2894,20 +3564,28 @@ fn unfiltered_8x8(
     mode: u8,
     avail: MbAvailability,
 ) -> [[u16; 8]; 8] {
+    let mb = mb_y * pic.width_mbs + mb_x;
+    let (mx, my, row_stride) = pic.luma_mb_geom(mb);
+    let step_y = if avail.cur_field { 2 } else { 1 };
     let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
-    let (x0, y0) = (mb_x * 16 + bx, mb_y * 16 + by);
+    let (x0, y0) = (mx + bx, my + by * step_y);
     let samples = pic.plane(plane);
     let mut out = [[0u16; 8]; 8];
     if mode == 0 && (by > 0 || avail.top) {
-        let at = (y0 - 1) * pic.stride + x0;
+        let top_y = if by > 0 {
+            y0 - step_y
+        } else {
+            my - avail.top_dy
+        };
+        let at = top_y * pic.stride + x0;
         for row in out.iter_mut() {
             row.copy_from_slice(&samples[at..at + 8]);
         }
         return out;
     }
-    if mode == 1 && (bx > 0 || avail.left) {
+    if mode == 1 && (bx > 0 || avail.left_block(by, 8, 16)) {
         for (y, row) in out.iter_mut().enumerate() {
-            row.fill(samples[(y0 + y) * pic.stride + x0 - 1]);
+            row.fill(samples[y0 * pic.stride + y * row_stride + x0 - 1]);
         }
         return out;
     }
@@ -2941,7 +3619,7 @@ mod high_depth_tests {
             })
             .collect();
         SLICE_BOUND_VISITS.with(|n| n.set(0));
-        let bounds = slice_bounds(&slices, 4096).unwrap();
+        let bounds = slice_bounds(&slices, 4096, false).unwrap();
         assert_eq!(bounds, (1..=4096).collect::<Vec<_>>());
         assert!(SLICE_BOUND_VISITS.with(|n| n.get()) <= 8192);
     }
@@ -3060,5 +3738,50 @@ mod high_depth_tests {
             assert_eq!(pic.cr, values[320..]);
             assert_eq!(pic.mb[0].qp, 12); // QPY=0, QP'Y=12 for PCM.
         }
+    }
+
+    #[test]
+    fn mbaff_neighbour_block_and_availability() {
+        let mut sps = crate::tests::test_sps();
+        sps.width_mbs = 2;
+        sps.height_map_units = 2; // 4 MB rows = 2 MBAFF pair rows.
+        sps.frame_only = false;
+        sps.mbaff = true;
+        let mut pic = Picture::new(&sps);
+        pic.mbaff = true;
+        for m in &mut pic.mb {
+            m.slice = 0;
+            m.intra = true;
+        }
+        // Row pair 0: col 0 = frame pair (mb 0, 2), col 1 = field pair (mb 1, 3).
+        // Row pair 1: col 0 = field pair (mb 4, 6), col 1 = field pair (mb 5, 7).
+        pic.mb[1].field_mb = true;
+        pic.mb[3].field_mb = true;
+        pic.mb[4].field_mb = true;
+        pic.mb[6].field_mb = true;
+        pic.mb[5].field_mb = true;
+        pic.mb[7].field_mb = true;
+
+        // Top field MB (1, 0) = mb 1: left is frame pair (0, 2); y=0 -> mb 0, y=12 -> mb 2.
+        assert_eq!(pic.neighbour_block(1, -1, 0, 16, 16), Some((0, 15, 0)));
+        assert_eq!(pic.neighbour_block(1, -1, 12, 16, 16), Some((2, 15, 8)));
+
+        // Bottom field MB (1, 1) = mb 3: left is frame pair; y=0 -> mb 0, y=12 -> mb 2.
+        assert_eq!(pic.neighbour_block(3, -1, 0, 16, 16), Some((0, 15, 0)));
+        assert_eq!(pic.neighbour_block(3, -1, 12, 16, 16), Some((2, 15, 8)));
+
+        // Field MB (1, 2) = mb 5: above pair is field pair (mb 1, 3), so top uses top field MB 1 with dy=2.
+        let av5 = pic.availability(1, 2);
+        assert!(av5.left && av5.top && av5.topleft);
+        assert_eq!(av5.top_dy, 2);
+        assert_eq!(av5.tl_dy, 2);
+        assert!(av5.cur_field && av5.left_field);
+
+        // Field MB (0, 2) = mb 4: above pair is frame pair (mb 0, 2), so top uses bottom MB 2 with dy=2.
+        let av4 = pic.availability(0, 2);
+        assert!(!av4.left && av4.top && av4.top_right);
+        assert_eq!(av4.top_dy, 2);
+        assert_eq!(av4.tr_dy, 2);
+        assert_eq!(pic.neighbour_block(4, 0, -1, 16, 16), Some((2, 0, 15)));
     }
 }

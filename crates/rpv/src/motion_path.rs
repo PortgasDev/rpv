@@ -34,7 +34,7 @@ const FRAMES: usize = 160;
 /// The panel's `still-lock` (one player per process); on in unit tests, which prove the lock.
 static STAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
 /// Whether a standing camera is held still: `still-lock`, or `RPV_STAND=0|1` for proofs.
-pub(crate) fn lock_on() -> bool {
+pub fn lock_on() -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     FORCED
         .get_or_init(|| std::env::var_os("RPV_STAND").map(|v| v != "0"))
@@ -114,6 +114,9 @@ pub struct CameraPath {
 }
 
 impl CameraPath {
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -362,16 +365,6 @@ impl CameraPath {
             None => [0.0; 2],
         };
         [o[0] as f32, o[1] as f32]
-    }
-    /// Two measured repeats between the drawings, with at most 1.5 ms of timestamp rounding.
-    pub(crate) fn on_threes(&self, a: i64, b: i64) -> bool {
-        let mut frames = self.frames.iter().filter(|f| a < f.pts && f.pts < b);
-        let (Some(first), Some(second), None) = (frames.next(), frames.next(), frames.next())
-        else {
-            return false;
-        };
-        let steps = [first.pts - a, second.pts - first.pts, b - second.pts];
-        !first.kept && !second.kept && steps.iter().all(|&s| s.abs_diff((b - a) / 3) <= 1_500_000)
     }
     /// Whether the shot of the picture at `a_pts` is known to have ended with fewer than [`BRIEF`]
     /// pictures (drawings swapped every few pictures over a moving camera): gliding between some of

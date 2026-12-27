@@ -336,6 +336,15 @@ class Decisions(unittest.TestCase):
             (1.0, 'Cut', 0, 0), (1.1, 'Motion', 0, -6), (1.2, 'Motion', .3, -6), (1.3, 'Still', 0, -5.5),
             (2.1, 'Still', 0, 0), (2.2, 'Motion', 0, .5), (2.3, 'Duplicate', 9, 9))]
         self.assertEqual(cr.roll_motion(rows, -6, 2_000_000_000), {'motion_unexpected': 2, 'motion_late': 1})
+        rows_with_edges = [
+            {'b_ns': str(int(0.5 * 1e9)), 'verdict': 'Hold', 'gx': '1.0', 'gy': '0.0'},
+            *rows,
+            {'b_ns': str(int(3.0 * 1e9)), 'verdict': 'Motion', 'gx': '1.0', 'gy': '0.0'},
+        ]
+        self.assertEqual(
+            cr.roll_motion(rows_with_edges, -6, 2_000_000_000, [1_000_000_000, 2_250_000_000]),
+            {'motion_unexpected': 2, 'motion_late': 1},
+        )
 
     def test_built_after_the_roll_ends(self):
         shown_pairs = {1_000: 'built', 2_000: 'built', 3_000: 'held', 4_000: 'built', 9_000: 'built'}
@@ -706,6 +715,125 @@ class Analysis(unittest.TestCase):
         code, scene, _ = self.run_analysis({'sh': (0.5, 0.0)}, metric='control')
         self.assertEqual(scene['gates']['path_differs']['candidate'], 21)
         self.assertEqual(scene['extra']['sh_differs'], 21)
+
+    def test_rife_canvas_is_pan_check_without_camflow_column(self):
+        def to_rife_canvas(folder, is_pan_override=None):
+            pairs_csv = Path(folder) / 'diag/pairs.csv'
+            lines = pairs_csv.read_text().splitlines()
+            out = ['b_ns,verdict,gx,gy,consistent,camera,diff_mean,diff_max,is_pan,run,m_cam,sigma_bg,stride']
+            for line in lines[1:]:
+                cols = line.split(',')
+                b_ns = int(cols[0])
+                flag = '1' if cols[1] == 'Motion' else '0'
+                if is_pan_override and b_ns in is_pan_override:
+                    flag = str(is_pan_override[b_ns])
+                out.append(','.join(cols[:8] + [flag, '1', '8.0', '0.1', '1']))
+            pairs_csv.write_text('\n'.join(out) + '\n')
+            dumps_csv = Path(folder) / 'diag/dumps.csv'
+            if dumps_csv.is_file():
+                dlines = dumps_csv.read_text().splitlines()
+                dout = [','.join(line.split(',')[:-1]) for line in dlines]
+                dumps_csv.write_text('\n'.join(dout) + '\n')
+
+        def run_rc(plain_override=None, dump_override=None):
+            tmp = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tmp)
+            write_plain(tmp / 'ref/plain', camflow=1)
+            write_dumps(tmp / 'ref/dumps', camflow=1)
+            write_plain(tmp / 'cand/plain', camflow=1)
+            write_dumps(tmp / 'cand/dumps', camflow=1)
+            to_rife_canvas(tmp / 'ref/plain')
+            to_rife_canvas(tmp / 'ref/dumps')
+            to_rife_canvas(tmp / 'cand/plain', plain_override)
+            to_rife_canvas(tmp / 'cand/dumps', dump_override)
+            scene = dict(name='rc_pan', metric='outline', complaint='', video='v', start=1., duration=1.,
+                         tracks=[0, 0], profile='original')
+            item = {'scene': scene, 'list': entry((2,), 2),
+                    'baseline': {'plain': str(tmp / 'ref/plain'), 'dumps': str(tmp / 'ref/dumps')},
+                    'candidate': {'plain': str(tmp / 'cand/plain'), 'dumps': str(tmp / 'cand/dumps')}}
+            (tmp / 'run.json').write_text(json.dumps({
+                'tier': 'quick', 'scenes': [item], 'candidate': {'sha256': 'c', 'models_sha256': 'm', 'pts': True},
+                'baseline': {'sha256': 'b', 'models_sha256': 'm', 'pts': True}}))
+            run = json.loads((tmp / 'run.json').read_text())
+            for role in ('baseline', 'candidate'):
+                for kind, folder in item[role].items():
+                    cr.finish(cr.job_for(scene, dict(run[role], bin='test', models='models'), folder, kind, item['list']))
+            code = cr.analyze(tmp)
+            report = json.loads((tmp / 'report.json').read_text())
+            return code, report['scenes'][0]
+
+        code, scene = run_rc()
+        self.assertEqual((code, scene['verdict']), (0, 'pass'), scene)
+        self.assertEqual(scene['gates']['camflow_missing']['candidate'], 0)
+        for p_ovr, d_ovr in [({T[3]: 0}, None), (None, {T[3]: 0})]:
+            code, scene = run_rc(p_ovr, d_ovr)
+            self.assertEqual((code, scene['verdict']), (1, 'regression'), scene)
+            self.assertEqual(scene['gates']['camflow_missing']['candidate'], 1)
+
+    def test_hold_only_frozen_entry_without_dumps(self):
+        def run_hold(cand_held):
+            tmp = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tmp)
+            write_plain(tmp / 'ref/plain', held=T[:-1], camflow=0)
+            write_plain(tmp / 'cand/plain', held=cand_held, camflow=0)
+            scene = dict(name='hold_only', metric='invented', complaint='', video='v', start=1., duration=1.,
+                         tracks=[0, 0], profile='original')
+            frozen_entry = dict(entry((), None), pairs=[])
+            item = {'scene': scene, 'list': frozen_entry,
+                    'baseline': {'plain': str(tmp / 'ref/plain'), 'dumps': None},
+                    'candidate': {'plain': str(tmp / 'cand/plain'), 'dumps': None}}
+            (tmp / 'run.json').write_text(json.dumps({
+                'tier': 'quick', 'scenes': [item], 'candidate': {'sha256': 'c', 'models_sha256': 'm', 'pts': True},
+                'baseline': {'sha256': 'b', 'models_sha256': 'm', 'pts': True}}))
+            run = json.loads((tmp / 'run.json').read_text())
+            for role in ('baseline', 'candidate'):
+                cr.finish(cr.job_for(scene, dict(run[role], bin='test', models='models'),
+                                     item[role]['plain'], 'plain', frozen_entry))
+            code = cr.analyze(tmp)
+            report = json.loads((tmp / 'report.json').read_text())
+            return code, report['scenes'][0]
+
+        code, scene = run_hold(T[:-1])
+        self.assertEqual((code, scene['verdict']), (0, 'pass'), scene)
+        self.assertEqual(scene['gates']['interpolated']['candidate'], 0)
+        self.assertEqual(scene['worst'], [])
+        code, scene = run_hold(T[:3])
+        self.assertEqual((code, scene['verdict']), (1, 'regression'), scene)
+        self.assertGreater(scene['gates']['interpolated']['candidate'], 2)
+
+    def test_hold_only_control_frozen_entry_without_dumps(self):
+        def run_ctrl(cand_held, hold_only):
+            tmp = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tmp)
+            write_plain(tmp / 'ref/plain', held=T[:-1], camflow=0)
+            write_plain(tmp / 'cand/plain', held=cand_held, camflow=0)
+            scene = dict(name='hold_ctrl', metric='control', complaint='', video='v', start=1., duration=1.,
+                         tracks=[0, 0], profile='original')
+            frozen_entry = dict(entry((), None), pairs=[])
+            if hold_only:
+                frozen_entry['hold_only'] = True
+            item = {'scene': scene, 'list': frozen_entry,
+                    'baseline': {'plain': str(tmp / 'ref/plain'), 'dumps': None},
+                    'candidate': {'plain': str(tmp / 'cand/plain'), 'dumps': None}}
+            (tmp / 'run.json').write_text(json.dumps({
+                'tier': 'quick', 'scenes': [item], 'candidate': {'sha256': 'c', 'models_sha256': 'm', 'pts': True},
+                'baseline': {'sha256': 'b', 'models_sha256': 'm', 'pts': True}}))
+            run = json.loads((tmp / 'run.json').read_text())
+            for role in ('baseline', 'candidate'):
+                cr.finish(cr.job_for(scene, dict(run[role], bin='test', models='models'),
+                                     item[role]['plain'], 'plain', frozen_entry))
+            code = cr.analyze(tmp)
+            report = json.loads((tmp / 'report.json').read_text())
+            return code, report['scenes'][0]
+
+        code, scene = run_ctrl(T[:-1], True)
+        self.assertEqual((code, scene['verdict']), (0, 'pass'), scene)
+        self.assertEqual(scene['gates']['display_changed']['candidate'], 0)
+        code, scene = run_ctrl(T[:2], True)
+        self.assertEqual((code, scene['verdict']), (1, 'regression'), scene)
+        self.assertGreater(scene['gates']['display_changed']['candidate'], 3)
+        code, scene = run_ctrl(T[:-1], False)
+        self.assertEqual((code, scene['verdict']), (3, 'invalid'), scene)
 
 
 if __name__ == '__main__':

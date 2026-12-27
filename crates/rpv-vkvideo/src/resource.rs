@@ -282,11 +282,6 @@ impl Buffer {
         }
         Ok(())
     }
-    pub fn as_slice(&self) -> Option<&[u8]> {
-        (!self.mapped.is_null()).then(|| unsafe {
-            std::slice::from_raw_parts(self.mapped as *const u8, self.size as usize)
-        })
-    }
     pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
         (!self.mapped.is_null())
             .then(|| unsafe { std::slice::from_raw_parts_mut(self.mapped, self.size as usize) })
@@ -399,6 +394,133 @@ impl Image {
     ) -> Result<Vec<Arc<Self>>> {
         Self::create(ctx, extent, format, Some(profile), layers, false)
     }
+    /// Allocates DPB-only reference images for `OutputMode::Distinct`.
+    /// When `separate_reference_images` is true and `layers` exceeds `max_array_layers`,
+    /// allocates `layers` separate 1-layer images instead of a single array image.
+    pub fn dpb_array(
+        ctx: &Arc<DeviceContext>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        profile: &vk::VideoProfileInfoKHR<'_>,
+        layers: u32,
+        separate_reference_images: bool,
+    ) -> Result<Vec<Arc<Self>>> {
+        let extent = planar_extent(extent, format)?;
+        let profiles = [*profile];
+        let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+        let usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+        let query = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .push(&mut list);
+        let mut properties = vk::ImageFormatProperties2::default();
+        unsafe {
+            ctx.instance.get_physical_device_image_format_properties2(
+                ctx.pdev,
+                &query,
+                &mut properties,
+            )
+        }
+        .map_err(|e| Error::Unsupported(format!("distinct DPB image: {e:?}")))?;
+        let max_layers = properties.image_format_properties.max_array_layers;
+        if extent.width > properties.image_format_properties.max_extent.width
+            || extent.height > properties.image_format_properties.max_extent.height
+        {
+            return Err(Error::Unsupported("DPB extent exceeds image limits".into()));
+        }
+        let (allocs, per_alloc_layers) = if separate_reference_images && layers > max_layers {
+            (layers, 1)
+        } else if layers <= max_layers {
+            (1, layers)
+        } else {
+            return Err(Error::Unsupported(
+                "DPB layer count exceeds image limits".into(),
+            ));
+        };
+        let mut images = Vec::with_capacity(layers as usize);
+        for _ in 0..allocs {
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(per_alloc_layers)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push(&mut list);
+            let mut backing = ImageBacking {
+                ctx: ctx.clone(),
+                handle: unsafe { ctx.device.create_image(&info, None) }.map_err(vk_error)?,
+                memory: vk::DeviceMemory::null(),
+            };
+            let req = unsafe { ctx.device.get_image_memory_requirements(backing.handle) };
+            backing.memory = unsafe {
+                ctx.device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(memory_type(
+                            ctx,
+                            req.memory_type_bits,
+                            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                        )?),
+                    None,
+                )
+            }
+            .map_err(vk_error)?;
+            unsafe {
+                ctx.device
+                    .bind_image_memory(backing.handle, backing.memory, 0)
+            }
+            .map_err(vk_error)?;
+            let backing = Arc::new(backing);
+            for layer in 0..per_alloc_layers {
+                let mut i = Self {
+                    ctx: ctx.clone(),
+                    handle: backing.handle,
+                    _backing: backing.clone(),
+                    layer,
+                    view: vk::ImageView::null(),
+                    luma: vk::ImageView::null(),
+                    chroma: vk::ImageView::null(),
+                    luma_storage: vk::ImageView::null(),
+                    chroma_storage: vk::ImageView::null(),
+                    extent,
+                    format,
+                    initialized: std::sync::atomic::AtomicBool::new(false),
+                };
+                i.view = i.create_view(format, vk::ImageAspectFlags::COLOR, usage)?;
+                images.push(Arc::new(i));
+            }
+        }
+        Ok(images)
+    }
+    /// Allocates decoded output images for `OutputMode::Distinct` (without DPB usage).
+    pub fn output_array(
+        ctx: &Arc<DeviceContext>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        profile: &vk::VideoProfileInfoKHR<'_>,
+        layers: u32,
+    ) -> Result<Vec<Arc<Self>>> {
+        Self::create_video(
+            ctx,
+            extent,
+            format,
+            Some(profile),
+            layers,
+            false,
+            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+        )
+    }
     pub fn plain(
         ctx: &Arc<DeviceContext>,
         extent: vk::Extent2D,
@@ -421,6 +543,22 @@ impl Image {
         layers: u32,
         storage: bool,
     ) -> Result<Vec<Arc<Self>>> {
+        let video_usage = if profile.is_some() {
+            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+        } else {
+            vk::ImageUsageFlags::empty()
+        };
+        Self::create_video(ctx, extent, format, profile, layers, storage, video_usage)
+    }
+    fn create_video(
+        ctx: &Arc<DeviceContext>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        profile: Option<&vk::VideoProfileInfoKHR<'_>>,
+        layers: u32,
+        storage: bool,
+        video_usage: vk::ImageUsageFlags,
+    ) -> Result<Vec<Arc<Self>>> {
         let extent = planar_extent(extent, format)?;
         let profiles = profile.map(|p| [*p]);
         let mut list = vk::VideoProfileListInfoKHR::default();
@@ -432,8 +570,7 @@ impl Image {
         let usage = vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC
             | if profile.is_some() {
-                vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                    | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                video_usage
             } else if storage {
                 vk::ImageUsageFlags::STORAGE
             } else {
@@ -532,12 +669,7 @@ impl Image {
                 initialized: std::sync::atomic::AtomicBool::new(false),
             };
             if profile.is_some() {
-                i.view = i.create_view(
-                    format,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                        | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
-                )?;
+                i.view = i.create_view(format, vk::ImageAspectFlags::COLOR, video_usage)?;
             }
             let (luma, chroma) = Self::plane_formats(format)
                 .ok_or_else(|| Error::Unsupported("unsupported planar format".into()))?;

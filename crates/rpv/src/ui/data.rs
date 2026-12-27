@@ -91,6 +91,8 @@ pub struct TrackItem {
     /// What tells tracks of one language apart: "Forçada", "Álamo AC3 2.0".
     pub detail: Option<String>,
     pub active: bool,
+    /// Currently shown as the simultaneous secondary subtitle (amber dot / "2" pill).
+    pub secondary: bool,
     /// The subtitle file beside the video ("Arquivo externo").
     pub external: bool,
 }
@@ -167,9 +169,10 @@ pub struct UiData {
     pub chapters: Vec<Chapter>,
     /// Active tracks, as "Português · Português".
     pub tracks: String,
-    /// 0 to 100.
+    /// 0 to 150 (100 is unity gain; 101..=150 uses soft-limited boost).
     pub volume: u8,
     pub muted: bool,
+    pub night_mode: bool,
     pub paused: bool,
     pub clock: ClockTime,
     pub fullscreen: bool,
@@ -201,6 +204,45 @@ pub struct UiData {
     pub update: UpdateUi,
     /// The measuring screen over the first video on a card not fitted yet.
     pub fit: Option<FitView>,
+    /// True when the open media has no video stream (Audio Mode).
+    pub audio_only: bool,
+    /// Metadata and optional cover art shown in Audio Mode.
+    pub audio_mode: Option<AudioModeView>,
+    /// Clickable amber status chips for active non-default overrides.
+    pub status_chips: Vec<StatusChip>,
+    /// Filename of the last saved screenshot (keeps [`Notice`] `Copy`).
+    pub screenshot_name: Option<String>,
+    /// Active A/B curtain split fraction (`0.0..=1.0`) when curtain comparison is enabled.
+    pub ab_split: Option<f32>,
+}
+
+/// Content displayed by the dedicated Audio Mode screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioModeView {
+    pub cover: Option<super::draw::Picture>,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Action triggered when clicking an active override status chip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChipAction {
+    ResetSpeed,
+    ResetSubDelay,
+    ResetAudioDelay,
+    ToggleLoop,
+    ToggleNightMode,
+    ToggleOnTop,
+    ResetAspect,
+    ExitAb,
+}
+
+/// One amber status pill representing an active temporary override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusChip {
+    pub label: String,
+    pub action: ChipAction,
 }
 
 /// The measuring screen: the card's load as it is measured, the settings given up where they
@@ -233,6 +275,8 @@ pub struct Recent {
     pub duration: Option<f64>,
     /// The last frame seen of it, when the player kept one.
     pub picture: Option<super::draw::Picture>,
+    /// True when this entry is the next episode queued after a finished one.
+    pub up_next: bool,
 }
 
 /// The start screen: the files left unfinished, newest first; the newest is the picture
@@ -252,6 +296,13 @@ pub struct LanguageChoice {
     pub ranked: bool,
 }
 
+/// Folder-level content memory state shown beneath the neural kind selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderContentUi {
+    CanRemember,
+    Remembered(crate::neural::Content),
+}
+
 /// What the settings panel shows (mockup 7).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsView {
@@ -267,6 +318,8 @@ pub struct SettingsView {
     pub families: Vec<String>,
     /// A styled subtitle track is on, so its look can be copied.
     pub can_copy: bool,
+    /// Optional 1-click folder memory toggle beneath the neural kind choices.
+    pub folder_content: Option<FolderContentUi>,
 }
 
 /// The languages of `list`, then those of the file's `kind` streams that it lacks.
@@ -320,6 +373,7 @@ impl SettingsView {
             looks: Vec::new(),
             families: Vec::new(),
             can_copy: false,
+            folder_content: None,
         }
     }
     /// The active look and where it is in [`SettingsView::looks`].
@@ -368,10 +422,12 @@ pub fn time_text(seconds: f64, like: Option<f64>) -> String {
 pub use super::text::language_name;
 use super::text::{Msg, UiLang};
 
-/// "Português · Português": the active audio and subtitle, by language, else by track title.
+/// "Português · Português" (or "Português · Português + English" with a secondary subtitle):
+/// the active audio and subtitle(s), by language, else by track title.
 pub fn tracks_text(
     audio: Option<(&Option<String>, &Option<String>)>,
     subtitle: Option<(&Option<String>, &Option<String>)>,
+    secondary_subtitle: Option<(&Option<String>, &Option<String>)>,
     lang: UiLang,
 ) -> String {
     let name = |(language, title): (&Option<String>, &Option<String>)| {
@@ -381,9 +437,15 @@ pub fn tracks_text(
             .or_else(|| title.clone())
     };
     let audio = audio.and_then(name);
-    let subtitle = match subtitle {
+    let primary = match subtitle {
         Some(track) => name(track).or_else(|| Some(Msg::Subtitles.text(lang).to_owned())),
         None => Some(Msg::NoSubtitles.text(lang).to_owned()),
+    };
+    let subtitle = match (primary, secondary_subtitle.map(name)) {
+        (Some(p), Some(Some(s))) => Some(format!("{p} + {s}")),
+        (Some(p), Some(None)) => Some(format!("{p} + {}", Msg::SecondarySubtitle.text(lang))),
+        (p, None) => p,
+        (None, Some(s)) => s,
     };
     [audio, subtitle]
         .into_iter()
@@ -403,6 +465,7 @@ pub enum Panel {
     Tracks,
     Info,
     Settings,
+    Help,
 }
 
 impl Panel {
@@ -424,6 +487,8 @@ pub enum Notice {
     AudioFallback,
     /// The subtitle now shown, or "Sem legenda" (`j`, `v`).
     Subtitle,
+    /// The secondary subtitle now shown, or "Sem legenda secundária" (`Alt+J`).
+    SecondarySubtitle,
     /// A jump of this many seconds (the arrows).
     Seek(i32),
     /// A changed setting could not be written to `rpv.conf`.
@@ -442,6 +507,22 @@ pub enum Notice {
     Interp(Option<crate::interp::Mode>),
     /// Dolby Vision Profile 5 (IPT-PQ-C2) is not decoded natively; colors may look wrong.
     DolbyVisionProfile5,
+    /// A PNG screenshot was saved (filename read from [`UiData::screenshot_name`]).
+    Screenshot,
+    /// Single-file EOF loop toggled (`L`).
+    Loop(bool),
+    /// Night Mode audio compressor toggled.
+    NightMode(bool),
+    /// Always-on-top window flag toggled (`T`).
+    OnTop(bool),
+    /// Display aspect override cycled (`A`).
+    Aspect(crate::display_shape::AspectOverride),
+    /// A/B comparison toggled (`B` / `Shift+B`).
+    Ab(bool),
+    /// Controls bar pinned open toggled (`O`).
+    HudPin(bool),
+    /// Temporary playback overrides reset (`Ctrl+R`).
+    Reset,
 }
 
 /// How long a notice stays on screen.
@@ -549,6 +630,8 @@ pub struct UiState {
     pub update_dismissed: bool,
     /// Deadline until which the floating update toast stays shown over active playback.
     pub update_toast_until: Option<Instant>,
+    /// True while the user pinned the controls bar visible (`O`).
+    pub hud_pinned: bool,
 }
 
 /// The settings' page of subtitle looks, open from the subtitle section.
@@ -605,9 +688,12 @@ impl UiState {
         self.hover = Some(at);
         self.visible_until = Some(now + IDLE);
     }
-    /// Shown while the mouse moved recently, while paused and while a panel is open.
+    /// Shown while the mouse moved recently, while paused, while pinned and while a panel is open.
     pub fn visible(&self, now: Instant, paused: bool) -> bool {
-        paused || self.panel.holds_controls() || self.visible_until.is_some_and(|t| now < t)
+        paused
+            || self.hud_pinned
+            || self.panel.holds_controls()
+            || self.visible_until.is_some_and(|t| now < t)
     }
     /// Shows `notice` for [`NOTICE`] from `now`, replacing the one on screen.
     pub fn notify(&mut self, notice: Notice, now: Instant) {
@@ -808,17 +894,53 @@ pub fn audio_codec_detail(stream: &rpv_core::StreamInfo, lang: UiLang) -> String
 /// Each entry reads as its language, with the region only where the file has that language in
 /// two regions ("Português (Brasil)" beside "Português (Portugal)"); what the title says beyond
 /// that ("Forçada", "SDH", "Original theatrical 4.0") is the detail, codec words left out.
+/// Builds a concise label `(name, detail)` for an external subtitle sidecar file.
+pub fn sidecar_label(
+    path: &std::path::Path,
+    video_stem: &str,
+    lang: UiLang,
+) -> (String, Option<String>) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()));
+    let fstem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let suffix = if video_stem.is_empty() {
+        ""
+    } else {
+        let lower_file = fstem.to_ascii_lowercase();
+        let lower_stem = video_stem.to_ascii_lowercase();
+        if lower_file.starts_with(&format!("{lower_stem}.")) {
+            &fstem[video_stem.len() + 1..]
+        } else {
+            ""
+        }
+    };
+    if !suffix.is_empty() {
+        (suffix.to_owned(), ext)
+    } else {
+        (Msg::ExternalFile.text(lang).to_owned(), ext)
+    }
+}
+
 /// Languages in `prefs` come first in that order, the rest alphabetically. Subtitles start with
-/// the file beside the video when there is one (`sidecar`: `Some(shown)`) and end with
+/// discovered external sidecar files (`sidecars`: `(name, detail, active)`) and end with
 /// "Sem legenda", active when no subtitle shows.
+#[allow(clippy::too_many_arguments)]
 pub fn track_items(
     streams: &[rpv_core::StreamInfo],
     kind: rpv_core::StreamKind,
     active: Option<u32>,
+    secondary_active: Option<u32>,
     prefs: &[String],
-    sidecar: Option<bool>,
+    sidecars: &[(String, Option<String>, bool)],
+    secondary_sidecar: Option<usize>,
     lang: UiLang,
 ) -> Vec<TrackItem> {
+    let any_sidecar_active = subtitle_sidecar_active(kind, sidecars);
     use super::text::language_entry;
     use super::track_names::{Region, detail, fold, read};
     let subtitle = kind == rpv_core::StreamKind::Subtitle;
@@ -880,7 +1002,10 @@ pub fn track_items(
                 id: Some(s.index),
                 name,
                 detail,
-                active: active == Some(s.index) && sidecar != Some(true),
+                active: active == Some(s.index) && !any_sidecar_active,
+                secondary: subtitle
+                    && secondary_active == Some(s.index)
+                    && secondary_sidecar.is_none(),
                 external: false,
             };
             (rank, item)
@@ -919,14 +1044,15 @@ pub fn track_items(
     items.sort_by_cached_key(|(rank, item)| (rank.unwrap_or(usize::MAX), fold(&item.name)));
     let mut items: Vec<TrackItem> = items.into_iter().map(|(_, item)| item).collect();
     if subtitle {
-        if let Some(shown) = sidecar {
+        for (idx, (name, detail, shown)) in sidecars.iter().enumerate().rev() {
             items.insert(
                 0,
                 TrackItem {
-                    id: None,
-                    name: Msg::ExternalFile.text(lang).to_owned(),
-                    detail: Some(".srt".to_owned()),
-                    active: shown,
+                    id: Some(idx as u32),
+                    name: name.clone(),
+                    detail: detail.clone(),
+                    active: *shown,
+                    secondary: secondary_sidecar == Some(idx),
                     external: true,
                 },
             );
@@ -935,11 +1061,19 @@ pub fn track_items(
             id: None,
             name: Msg::NoSubtitles.text(lang).to_owned(),
             detail: None,
-            active: active.is_none() && sidecar != Some(true),
+            active: active.is_none() && !any_sidecar_active,
+            secondary: false,
             external: false,
         });
     }
     items
+}
+
+fn subtitle_sidecar_active(
+    kind: rpv_core::StreamKind,
+    sidecars: &[(String, Option<String>, bool)],
+) -> bool {
+    kind == rpv_core::StreamKind::Subtitle && sidecars.iter().any(|s| s.2)
 }
 
 /// What the information panel says about the open file, the picture and the screen. Each
@@ -1582,19 +1716,19 @@ mod tests {
         let (por, jpn, none) = (Some("por".to_owned()), Some("jpn".to_owned()), None);
         let title = Some("Dekinai".to_owned());
         assert_eq!(
-            tracks_text(Some((&por, &none)), Some((&por, &title)), UiLang::Pt),
+            tracks_text(Some((&por, &none)), Some((&por, &title)), None, UiLang::Pt),
             "Português · Português"
         );
         assert_eq!(
-            tracks_text(Some((&jpn, &none)), None, UiLang::Pt),
+            tracks_text(Some((&jpn, &none)), None, None, UiLang::Pt),
             "Japonês · Sem legenda"
         );
         assert_eq!(
-            tracks_text(None, Some((&none, &title)), UiLang::Pt),
+            tracks_text(None, Some((&none, &title)), None, UiLang::Pt),
             "Dekinai"
         );
         assert_eq!(
-            tracks_text(None, Some((&none, &none)), UiLang::Pt),
+            tracks_text(None, Some((&none, &none)), None, UiLang::Pt),
             "Legenda"
         );
     }
@@ -1769,7 +1903,9 @@ mod tests {
                 &streams,
                 StreamKind::Audio,
                 Some(1),
+                None,
                 &["por".into()],
+                &[],
                 None,
                 UiLang::Pt
             ),
@@ -1780,13 +1916,24 @@ mod tests {
                 &streams,
                 StreamKind::Subtitle,
                 Some(3),
+                None,
                 &["por".into()],
+                &[],
                 None,
                 UiLang::Pt
             ),
             fixture.subtitles
         );
-        let off = track_items(&streams, StreamKind::Subtitle, None, &[], None, UiLang::Pt);
+        let off = track_items(
+            &streams,
+            StreamKind::Subtitle,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            UiLang::Pt,
+        );
         assert_eq!(
             off.iter()
                 .filter(|t| t.active)
@@ -1802,7 +1949,16 @@ mod tests {
             None,
             None,
         )];
-        let items = track_items(&bare, StreamKind::Audio, None, &[], None, UiLang::Pt);
+        let items = track_items(
+            &bare,
+            StreamKind::Audio,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            UiLang::Pt,
+        );
         assert_eq!(items[0].name, "Faixa 1");
         assert_eq!(items[0].detail.as_deref(), Some("Opus 2.0"));
         assert!(!items[0].active);
@@ -2074,9 +2230,11 @@ mod tests {
         );
         und_forced_title.forced = true;
         let und_items = track_items(
-            &[und_unnamed, und_titled, und_forced_title],
+            &[und_unnamed, und_titled.clone(), und_forced_title],
             rpv_core::StreamKind::Subtitle,
             None,
+            None,
+            &[],
             &[],
             None,
             UiLang::Pt,
@@ -2089,6 +2247,47 @@ mod tests {
         assert_eq!(find(12).name, "Forced");
         assert_eq!(find(12).detail, None);
 
+        // Multiple external sidecars preserve distinct indices, suffixes, and extensions.
+        let sidecars = [
+            ("en".into(), Some(".ass".into()), false),
+            ("pt-BR".into(), Some(".sup".into()), true),
+            ("Arquivo externo".into(), Some(".srt".into()), false),
+        ];
+        let with_ext = track_items(
+            &[und_titled],
+            rpv_core::StreamKind::Subtitle,
+            Some(11),
+            None,
+            &[],
+            &sidecars,
+            None,
+            UiLang::Pt,
+        );
+        assert_eq!(with_ext.len(), 5);
+        assert!(with_ext[0].external && with_ext[0].id == Some(0) && !with_ext[0].active);
+        assert_eq!(with_ext[0].detail.as_deref(), Some(".ass"));
+        assert!(with_ext[1].external && with_ext[1].id == Some(1) && with_ext[1].active);
+        assert_eq!(with_ext[1].name, "pt-BR");
+        assert_eq!(with_ext[1].detail.as_deref(), Some(".sup"));
+        assert!(with_ext[2].external && with_ext[2].id == Some(2) && !with_ext[2].active);
+        assert_eq!(with_ext[2].detail.as_deref(), Some(".srt"));
+        assert!(!with_ext[3].active && !with_ext[4].active);
+        let (lbl_name, lbl_ext) = sidecar_label(
+            std::path::Path::new("/tmp/movie.pt-BR.sup"),
+            "movie",
+            UiLang::Pt,
+        );
+        assert_eq!(
+            (lbl_name.as_str(), lbl_ext.as_deref()),
+            ("pt-BR", Some(".sup"))
+        );
+        let (exact_name, exact_ext) =
+            sidecar_label(std::path::Path::new("/tmp/movie.sup"), "movie", UiLang::Pt);
+        assert_eq!(
+            (exact_name.as_str(), exact_ext.as_deref()),
+            ("Arquivo externo", Some(".sup"))
+        );
+
         assert_eq!(missed_text(1204, UiLang::Pt), "1.204 quadros perdidos");
         assert_eq!(color_text(9, 16).as_deref(), Some("BT.2020 PQ"));
         assert_eq!(color_text(2, 2), None);
@@ -2100,11 +2299,11 @@ mod tests {
     fn data_texts_follow_the_interface_language() {
         let (por, jpn, none) = (Some("por".to_owned()), Some("jpn".to_owned()), None);
         assert_eq!(
-            tracks_text(Some((&jpn, &none)), None, UiLang::En),
+            tracks_text(Some((&jpn, &none)), None, None, UiLang::En),
             "Japanese · No subtitles"
         );
         assert_eq!(
-            tracks_text(Some((&por, &none)), Some((&por, &none)), UiLang::Ja),
+            tracks_text(Some((&por, &none)), Some((&por, &none)), None, UiLang::Ja),
             "ポルトガル語 · ポルトガル語"
         );
         assert_eq!(Notice::seek_text(-60, UiLang::Zh), "\u{2212}1 分钟");
@@ -2303,6 +2502,60 @@ mod tests {
             assert!(
                 (out_hz - 82.5).abs() < 0.01,
                 "expected 82.5 Hz, got {out_hz}"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_tracks_text_and_track_items_mark_secondary_in_all_languages() {
+        let (por, eng, none) = (
+            Some("por".to_owned()),
+            Some("eng".to_owned()),
+            None::<String>,
+        );
+        assert_eq!(
+            tracks_text(
+                Some((&por, &none)),
+                Some((&por, &none)),
+                Some((&eng, &none)),
+                UiLang::Pt
+            ),
+            "Português · Português + Inglês"
+        );
+        assert_eq!(
+            tracks_text(
+                Some((&por, &none)),
+                Some((&por, &none)),
+                Some((&eng, &none)),
+                UiLang::En
+            ),
+            "Portuguese · Portuguese + English"
+        );
+        let streams = bokurano();
+        let items = track_items(
+            &streams,
+            rpv_core::StreamKind::Subtitle,
+            Some(3),
+            Some(4),
+            &["por".into()],
+            &[],
+            None,
+            UiLang::Pt,
+        );
+        assert!(items.iter().find(|t| t.id == Some(3)).unwrap().active);
+        assert!(!items.iter().find(|t| t.id == Some(3)).unwrap().secondary);
+        assert!(!items.iter().find(|t| t.id == Some(4)).unwrap().active);
+        assert!(items.iter().find(|t| t.id == Some(4)).unwrap().secondary);
+        assert!(!items.iter().find(|t| t.id.is_none()).unwrap().secondary);
+
+        let en_sec = Msg::HelpSubSecondary.text(UiLang::En);
+        let en_none = Msg::NoSecondarySubtitle.text(UiLang::En);
+        for lang in [UiLang::Pt, UiLang::Zh, UiLang::Ja] {
+            assert_ne!(Msg::HelpSubSecondary.text(lang), en_sec);
+            assert_ne!(Msg::NoSecondarySubtitle.text(lang), en_none);
+            assert_ne!(
+                Msg::SecondarySubtitle.text(lang),
+                Msg::SecondarySubtitle.text(UiLang::En)
             );
         }
     }

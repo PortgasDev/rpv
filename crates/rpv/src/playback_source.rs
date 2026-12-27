@@ -299,6 +299,12 @@ impl Demuxer for Rebased {
         times.dedup();
         Some(times)
     }
+    fn refresh_growing(&mut self) -> Result<bool> {
+        self.inner.refresh_growing()
+    }
+    fn finalize_eof(&mut self) -> Result<()> {
+        self.inner.finalize_eof()
+    }
 }
 
 /// The container format of `path` by its leading bytes, as the player names it; `None` when
@@ -320,7 +326,7 @@ pub(super) fn container(path: &Path) -> Option<&'static str> {
         Kind::Dsf => "DSF",
         Kind::Dff => "DSDIFF",
         Kind::Flac => "FLAC",
-        Kind::Mpa => "MPEG áudio",
+        Kind::Mpa => "MPEG Audio",
         Kind::Wav => "WAV",
         Kind::Aiff => "AIFF",
         Kind::Raw => return None,
@@ -354,20 +360,59 @@ mod tests {
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
-    #[cfg(feature = "ffmpeg")]
     #[test]
-    fn rate_adjusted_mp4_edits_delegate_without_dropping_the_track() {
+    fn rate_adjusted_mp4_edits_run_natively_and_negative_rates_delegate() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/alac-tail.m4a");
-        let mut bytes = fs::read(path).unwrap();
-        let at = bytes.windows(4).position(|w| w == b"elst").unwrap();
-        bytes[at + 20..at + 24].copy_from_slice(&0x20000u32.to_be_bytes());
-        let tmp = std::env::temp_dir().join(format!("rpv-edit-rate-{}.mp4", std::process::id()));
-        fs::write(&tmp, bytes).unwrap();
+        let original = fs::read(path).unwrap();
+        let at = original.windows(4).position(|w| w == b"elst").unwrap();
+
+        let mut doubled = original.clone();
+        doubled[at + 20..at + 24].copy_from_slice(&0x20000u32.to_be_bytes());
+        let tmp = std::env::temp_dir().join(format!("rpv-edit-rate-2x-{}.mp4", std::process::id()));
+        fs::write(&tmp, doubled).unwrap();
         let source = open(&tmp);
         fs::remove_file(tmp).unwrap();
         let source = source.unwrap();
-        assert_eq!(source.backend, "ffmpeg");
+        assert_eq!(source.backend, "native");
         assert_eq!(source.demux.streams().len(), 1);
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            let mut reversed = original;
+            reversed[at + 20..at + 24].copy_from_slice(&0xFFFF_0000u32.to_be_bytes());
+            let tmp =
+                std::env::temp_dir().join(format!("rpv-edit-rate-neg-{}.mp4", std::process::id()));
+            fs::write(&tmp, reversed).unwrap();
+            let source = open(&tmp);
+            fs::remove_file(tmp).unwrap();
+            let source = source.unwrap();
+            assert_eq!(source.backend, "ffmpeg");
+            assert_eq!(source.demux.streams().len(), 1);
+        }
+    }
+    #[test]
+    fn detect_recognizes_f4v_and_3g2_brands() {
+        for (ext, brand) in [("f4v", b"f4v "), ("3g2", b"3g2a")] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&20u32.to_be_bytes());
+            bytes.extend_from_slice(b"ftyp");
+            bytes.extend_from_slice(brand);
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            bytes.extend_from_slice(brand);
+            let tmp = std::env::temp_dir().join(format!(
+                "rpv-detect-{}-{}.{}",
+                ext,
+                std::process::id(),
+                ext
+            ));
+            fs::write(&tmp, bytes).unwrap();
+            let kind = detect(&tmp).unwrap();
+            fs::remove_file(tmp).unwrap();
+            assert!(
+                matches!(kind, Some(Kind::Mp4)),
+                "failed for {ext} ({brand:?})"
+            );
+        }
     }
     #[test]
     fn rebased_keyframe_times_count_from_the_first_sample() {

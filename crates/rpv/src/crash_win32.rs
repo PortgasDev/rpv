@@ -234,61 +234,51 @@ pub fn state_dir() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-pub fn state_dir() -> Option<PathBuf> {
-    None
+fn state_dir_from(
+    xdg_state: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(v) = xdg_state.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v).join("rpv"));
+    }
+    home.filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("state").join("rpv"))
 }
 
-pub fn read_startup_sentinel() -> Option<StartupSentinel> {
-    if !sentinel_tracking_enabled() {
-        return None;
-    }
-    let path = state_dir()?.join("startup-in-progress.txt");
-    let raw = fs::read_to_string(path).ok()?;
+#[cfg(not(windows))]
+pub fn state_dir() -> Option<PathBuf> {
+    state_dir_from(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn read_startup_sentinel_in(dir: &Path) -> Option<StartupSentinel> {
+    let raw = fs::read_to_string(dir.join("startup-in-progress.txt")).ok()?;
     StartupSentinel::parse(&raw)
 }
 
-pub fn write_startup_sentinel(version: &str, level: u8) {
-    if !sentinel_tracking_enabled() {
-        return;
-    }
-    let Some(dir) = state_dir() else {
-        return;
-    };
-    let _ = fs::create_dir_all(&dir);
+fn write_startup_sentinel_in(dir: &Path, version: &str, level: u8, stage_id: u8) {
+    let _ = fs::create_dir_all(dir);
     let sentinel = StartupSentinel {
         version: version.to_owned(),
         level: level.min(MAX_SAFE_LEVEL),
-        stage: stage_name(stage()).to_owned(),
+        stage: stage_name(stage_id).to_owned(),
     };
     let _ = fs::write(dir.join("startup-in-progress.txt"), sentinel.format());
 }
 
-pub fn clear_startup_sentinel() {
-    if !sentinel_tracking_enabled() {
-        return;
-    }
-    if let Some(dir) = state_dir() {
-        let _ = fs::remove_file(dir.join("startup-in-progress.txt"));
-    }
+fn clear_startup_sentinel_in(dir: &Path) {
+    let _ = fs::remove_file(dir.join("startup-in-progress.txt"));
 }
 
-pub fn read_saved_safe_mode() -> Option<SavedSafeMode> {
-    if !sentinel_tracking_enabled() {
-        return None;
-    }
-    let path = state_dir()?.join("safe-mode.txt");
-    let raw = fs::read_to_string(path).ok()?;
+fn read_saved_safe_mode_in(dir: &Path) -> Option<SavedSafeMode> {
+    let raw = fs::read_to_string(dir.join("safe-mode.txt")).ok()?;
     SavedSafeMode::parse(&raw)
 }
 
-pub fn write_saved_safe_mode(driver: DriverId, level: u8) {
-    if !sentinel_tracking_enabled() {
-        return;
-    }
-    let Some(dir) = state_dir() else {
-        return;
-    };
-    let _ = fs::create_dir_all(&dir);
+fn write_saved_safe_mode_in(dir: &Path, driver: DriverId, level: u8) {
+    let _ = fs::create_dir_all(dir);
     let saved = SavedSafeMode {
         driver,
         level: level.min(MAX_SAFE_LEVEL),
@@ -296,12 +286,64 @@ pub fn write_saved_safe_mode(driver: DriverId, level: u8) {
     let _ = fs::write(dir.join("safe-mode.txt"), saved.format());
 }
 
+fn clear_saved_safe_mode_in(dir: &Path) {
+    let _ = fs::remove_file(dir.join("safe-mode.txt"));
+}
+
+pub fn read_startup_sentinel() -> Option<StartupSentinel> {
+    if !sentinel_tracking_enabled() {
+        return None;
+    }
+    read_startup_sentinel_in(&state_dir()?)
+}
+
+pub fn write_startup_sentinel(version: &str, level: u8) {
+    if !sentinel_tracking_enabled() {
+        return;
+    }
+    if let Some(dir) = state_dir() {
+        write_startup_sentinel_in(&dir, version, level, stage());
+    }
+}
+
+/// Resolves whether a graceful event-loop exit should clear `startup-in-progress.txt`.
+/// Native crashes never reach `exiting()`, so only genuine Vulkan/first-frame GPU startup
+/// failures preserve the sentinel for safe-mode escalation on the next launch.
+pub fn should_clear_startup_sentinel_on_exit(startup_gpu_error: bool, automated: bool) -> bool {
+    !startup_gpu_error && !automated
+}
+
+pub fn clear_startup_sentinel() {
+    if !sentinel_tracking_enabled() {
+        return;
+    }
+    if let Some(dir) = state_dir() {
+        clear_startup_sentinel_in(&dir);
+    }
+}
+
+pub fn read_saved_safe_mode() -> Option<SavedSafeMode> {
+    if !sentinel_tracking_enabled() {
+        return None;
+    }
+    read_saved_safe_mode_in(&state_dir()?)
+}
+
+pub fn write_saved_safe_mode(driver: DriverId, level: u8) {
+    if !sentinel_tracking_enabled() {
+        return;
+    }
+    if let Some(dir) = state_dir() {
+        write_saved_safe_mode_in(&dir, driver, level);
+    }
+}
+
 pub fn clear_saved_safe_mode() {
     if !sentinel_tracking_enabled() {
         return;
     }
     if let Some(dir) = state_dir() {
-        let _ = fs::remove_file(dir.join("safe-mode.txt"));
+        clear_saved_safe_mode_in(&dir);
     }
 }
 
@@ -494,6 +536,130 @@ pub fn format_crash_report(
     w.push_str(stage_name(stage));
     w.push_str("\n");
     w.pos
+}
+
+/// Human-readable label for fatal POSIX signals.
+#[cfg(unix)]
+pub fn signal_label(sig: i32) -> &'static str {
+    match sig {
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGILL => "SIGILL",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGABRT => "SIGABRT",
+        _ => "SIGNAL",
+    }
+}
+
+/// Formats an allocation-free POSIX fatal crash report line into `buf`.
+#[cfg(unix)]
+pub fn format_unix_crash_report(buf: &mut [u8], sig: i32, addr: usize, stage: u8) -> usize {
+    let mut w = StackWriter::new(buf);
+    w.push_str("rpv: FATAL native crash sig=");
+    w.push_u32_dec(sig.max(0) as u32);
+    w.push_str(" (");
+    w.push_str(signal_label(sig));
+    w.push_str(") addr=");
+    w.push_usize_hex(addr);
+    w.push_str(" stage=");
+    w.push_str(stage_name(stage));
+    w.push_str("\n");
+    w.pos
+}
+
+/// Installs an async-signal-safe POSIX fatal signal logger writing to stderr and `last-crash.txt`.
+#[cfg(unix)]
+pub fn install() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::AtomicBool;
+
+    const MAX_CRASH_PATH: usize = 512;
+    const ALT_STACK_SIZE: usize = 64 * 1024;
+    static mut CRASH_PATH_BUF: [u8; MAX_CRASH_PATH] = [0u8; MAX_CRASH_PATH];
+    static CRASH_PATH_READY: AtomicBool = AtomicBool::new(false);
+    static mut ALT_STACK: [u8; ALT_STACK_SIZE] = [0u8; ALT_STACK_SIZE];
+
+    unsafe extern "C" fn handler(
+        sig: libc::c_int,
+        info: *mut libc::siginfo_t,
+        _ctx: *mut libc::c_void,
+    ) {
+        let addr = if info.is_null() {
+            0
+        } else {
+            // SAFETY: sigaction registered SA_SIGINFO so kernel provides a valid siginfo_t.
+            unsafe { (*info).si_addr() as usize }
+        };
+        let mut buf = [0u8; 512];
+        let n = format_unix_crash_report(&mut buf, sig, addr, stage());
+        // SAFETY: async-signal-safe raw write to STDERR_FILENO.
+        unsafe {
+            let _ = libc::write(libc::STDERR_FILENO, buf.as_ptr().cast(), n);
+        }
+        if CRASH_PATH_READY.load(Ordering::Acquire) {
+            // SAFETY: CRASH_PATH_BUF is NUL-terminated and immutable after CRASH_PATH_READY release.
+            let fd = unsafe {
+                libc::open(
+                    (&raw const CRASH_PATH_BUF).cast(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+                    0o600 as libc::mode_t,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: async-signal-safe raw write/close to the freshly opened descriptor.
+                unsafe {
+                    let _ = libc::write(fd, buf.as_ptr().cast(), n);
+                    let _ = libc::close(fd);
+                }
+            }
+        }
+        // SA_RESETHAND restored the default disposition; re-raise to preserve exit code / core dump.
+        unsafe {
+            libc::raise(sig);
+        }
+    }
+
+    if let Some(dir) = state_dir() {
+        let _ = fs::create_dir_all(&dir);
+        let crash_path = dir.join("last-crash.txt");
+        let bytes = crash_path.as_os_str().as_bytes();
+        if !bytes.is_empty() && bytes.len() < MAX_CRASH_PATH && !bytes.contains(&0) {
+            // SAFETY: called once on the main thread before spawning worker threads.
+            unsafe {
+                CRASH_PATH_BUF[..bytes.len()].copy_from_slice(bytes);
+                CRASH_PATH_BUF[bytes.len()] = 0;
+            }
+            CRASH_PATH_READY.store(true, Ordering::Release);
+        }
+    }
+
+    // SAFETY: called once on the main thread before spawning worker threads.
+    let has_alt_stack = unsafe {
+        let ss = libc::stack_t {
+            ss_sp: (&raw mut ALT_STACK).cast(),
+            ss_flags: 0,
+            ss_size: ALT_STACK_SIZE,
+        };
+        libc::sigaltstack(&ss, std::ptr::null_mut()) == 0
+    };
+    let flags =
+        libc::SA_SIGINFO | libc::SA_RESETHAND | if has_alt_stack { libc::SA_ONSTACK } else { 0 };
+    for sig in [
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGILL,
+        libc::SIGFPE,
+        libc::SIGABRT,
+    ] {
+        // SAFETY: zeroed sigaction populated with valid handler pointer and empty mask.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler as *const () as usize;
+            sa.sa_flags = flags;
+            libc::sigemptyset(&mut sa.sa_mask);
+            let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
 }
 
 /// Installs an allocation-free Windows unhandled-exception logger writing to `STD_ERROR_HANDLE`.
@@ -817,5 +983,119 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_state_dir_prefers_xdg_state_home_and_falls_back_to_home() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            state_dir_from(
+                Some(OsStr::new("/tmp/xdg-state")),
+                Some(OsStr::new("/home/u"))
+            ),
+            Some(PathBuf::from("/tmp/xdg-state/rpv"))
+        );
+        assert_eq!(
+            state_dir_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.local/state/rpv"))
+        );
+        assert_eq!(
+            state_dir_from(None, Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.local/state/rpv"))
+        );
+        assert_eq!(state_dir_from(None, None), None);
+        assert_eq!(
+            state_dir_from(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
+    }
+
+    #[test]
+    fn sentinel_and_saved_safe_mode_persist_and_escalate_in_dir() {
+        let base =
+            std::env::temp_dir().join(format!("rpv-sentinel-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // First startup writes sentinel at level 0.
+        write_startup_sentinel_in(&base, "0.7.0", 0, Stage::FirstFrameQualityCompile as u8);
+        let s0 = read_startup_sentinel_in(&base).unwrap();
+        assert_eq!(s0.version, "0.7.0");
+        assert_eq!(s0.level, 0);
+        assert_eq!(startup_crash_escalation(Some(&s0), "0.7.0"), Some(1));
+
+        // Second crash escalates to level 2.
+        write_startup_sentinel_in(&base, "0.7.0", 1, Stage::GpuNew as u8);
+        let s1 = read_startup_sentinel_in(&base).unwrap();
+        assert_eq!(startup_crash_escalation(Some(&s1), "0.7.0"), Some(2));
+        // Version change resets escalation.
+        assert_eq!(startup_crash_escalation(Some(&s1), "0.8.0"), None);
+
+        // Saved safe-mode persists per driver and clears cleanly.
+        let driver = DriverId {
+            vendor_id: 0x10de,
+            device_id: 0x2208,
+            driver_version: 0x1234,
+        };
+        let next_driver = DriverId {
+            driver_version: 0x1235,
+            ..driver
+        };
+        write_saved_safe_mode_in(&base, driver, 1);
+        let saved = read_saved_safe_mode_in(&base).unwrap();
+        assert_eq!(
+            resolve_safe_level(None, None, Some(&saved), driver),
+            (1, SafeReason::SavedForDriver)
+        );
+        assert_eq!(
+            resolve_safe_level(None, None, Some(&saved), next_driver),
+            (0, SafeReason::None)
+        );
+
+        clear_startup_sentinel_in(&base);
+        clear_saved_safe_mode_in(&base);
+        assert!(read_startup_sentinel_in(&base).is_none());
+        assert!(read_saved_safe_mode_in(&base).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format_unix_crash_report_formats_signal_addr_stage_and_truncates_safely() {
+        let mut buf = [0u8; 256];
+        let n = format_unix_crash_report(
+            &mut buf,
+            libc::SIGSEGV,
+            0xdead_beef,
+            Stage::FirstFrameQualityDraw as u8,
+        );
+        let text = std::str::from_utf8(&buf[..n]).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "rpv: FATAL native crash sig={} (SIGSEGV) addr=0xdeadbeef stage=first_frame_quality_draw\n",
+                libc::SIGSEGV
+            )
+        );
+        assert_eq!(signal_label(libc::SIGBUS), "SIGBUS");
+        assert_eq!(signal_label(libc::SIGILL), "SIGILL");
+        assert_eq!(signal_label(libc::SIGFPE), "SIGFPE");
+        assert_eq!(signal_label(libc::SIGABRT), "SIGABRT");
+
+        let mut tiny = [0u8; 20];
+        let m = format_unix_crash_report(&mut tiny, libc::SIGABRT, 0x10, 0);
+        assert_eq!(m, 20);
+        assert_eq!(
+            std::str::from_utf8(&tiny[..m]).unwrap(),
+            "rpv: FATAL native cr"
+        );
+    }
+
+    #[test]
+    fn exiting_clears_startup_sentinel_unless_gpu_startup_failed_or_automated() {
+        assert!(should_clear_startup_sentinel_on_exit(false, false));
+        assert!(!should_clear_startup_sentinel_on_exit(true, false));
+        assert!(!should_clear_startup_sentinel_on_exit(false, true));
+        assert!(!should_clear_startup_sentinel_on_exit(true, true));
     }
 }

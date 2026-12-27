@@ -478,6 +478,17 @@ impl Decoder {
                 sy,
             )
         });
+        let block_qp = build_av1_block_qp(
+            &fd.mi_qindex,
+            fd.mi_stride,
+            fd.mi_cols,
+            fd.mi_rows,
+            fd.frame_width,
+            fd.upscaled_width,
+            fd.frame_height,
+            fd.bit_depth as u8,
+        )
+        .map(Arc::new);
         let frame = Arc::new(RefFrame {
             planes,
             progress: Default::default(),
@@ -495,6 +506,7 @@ impl Decoder {
             mf_ref_frames,
             mf_mvs,
             segment_ids,
+            block_qp,
             header: h,
         });
         self.frames[pic.slot as usize] = Some(frame.clone());
@@ -676,8 +688,9 @@ fn to_video<R: Rows>(
         hdr,
     );
     m.quantizer = f.header.quantizer(f.bit_depth);
+    m.cleanup_codec = Some(rpv_core::video_metadata::CleanupCodec::Av1);
     m.stream_grain = f.header.data.flags.apply_grain() != 0;
-    VideoFrame::new(VideoFrameParts {
+    let mut vf = VideoFrame::new(VideoFrameParts {
         pts,
         width: f.upscaled_width as u32,
         height: f.frame_height as u32,
@@ -685,7 +698,70 @@ fn to_video<R: Rows>(
         color,
         planes,
     })
-    .with_metadata(m)
+    .with_metadata(m);
+    vf.set_block_qp(f.block_qp.clone());
+    vf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_av1_block_qp(
+    mi_qindex: &[u8],
+    mi_stride: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    frame_width: usize,
+    upscaled_width: usize,
+    frame_height: usize,
+    bit_depth: u8,
+) -> Option<rpv_core::video_metadata::BlockQpMap> {
+    if mi_cols == 0 || mi_rows == 0 || upscaled_width == 0 || frame_height == 0 || frame_width == 0
+    {
+        return None;
+    }
+    let cols = upscaled_width.div_ceil(16);
+    let rows = frame_height.div_ceil(16);
+    let mut block_q = Vec::with_capacity(cols * rows);
+    for by in 0..rows {
+        let r0 = (by * 4).min(mi_rows - 1);
+        let r1 = ((by + 1) * 4).min(mi_rows).max(r0 + 1);
+        for bx in 0..cols {
+            let x0 = bx * 16;
+            let x1 = ((bx + 1) * 16).min(upscaled_width);
+            let (c0, c1) = if upscaled_width != frame_width {
+                let src0 = x0 * frame_width / upscaled_width;
+                let src1 = (x1 * frame_width).div_ceil(upscaled_width);
+                let c0 = (src0 / 4).min(mi_cols - 1);
+                let c1 = src1.div_ceil(4).min(mi_cols).max(c0 + 1);
+                (c0, c1)
+            } else {
+                let c0 = (bx * 4).min(mi_cols - 1);
+                let c1 = ((bx + 1) * 4).min(mi_cols).max(c0 + 1);
+                (c0, c1)
+            };
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for r in r0..r1 {
+                let base = r * mi_stride;
+                for c in c0..c1 {
+                    sum += u32::from(mi_qindex[base + c]);
+                    count += 1;
+                }
+            }
+            let q = if sum == 0 {
+                0
+            } else {
+                ((sum + count / 2) / count).min(255) as u8
+            };
+            block_q.push(q);
+        }
+    }
+    rpv_core::video_metadata::BlockQpMap::from_indexed(
+        rpv_core::video_metadata::CleanupCodec::Av1,
+        cols as u32,
+        rows as u32,
+        &block_q,
+        bit_depth,
+    )
 }
 
 fn pack<R: Rows>(src: &R, w: usize, h: usize, bytes: usize) -> rpv_core::Plane {

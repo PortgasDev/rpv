@@ -6,6 +6,15 @@ use std::{
 };
 
 #[derive(Clone)]
+pub struct SecondaryScene {
+    pub generation: u64,
+    pub header: String,
+    pub forced: Option<crate::sub_style::Forced>,
+    pub cues: Vec<crate::subtitle::Cue>,
+    pub position: crate::settings::SubPosition,
+}
+
+#[derive(Clone)]
 pub struct Scene {
     pub id: u64,
     pub generation: u64,
@@ -18,6 +27,40 @@ pub struct Scene {
     pub video: [u32; 2],
     /// Shape the container declares for the picture (see [`crate::display_shape`]).
     pub shape: Option<[u32; 2]>,
+    /// Target video YCbCr matrix for ASS `YCbCr Matrix` color conversion.
+    pub video_matrix: Option<rpv_ass::YcbcrMatrix>,
+    /// Optional secondary subtitle layer rendered simultaneously on the opposite edge.
+    pub secondary: Option<Box<SecondaryScene>>,
+}
+
+/// Maps resolved video color metadata to an ASS [`rpv_ass::YcbcrMatrix`] for subtitle color matching.
+pub fn video_ycbcr_matrix(color: rpv_image::ColorSpec, video: [u32; 2]) -> rpv_ass::YcbcrMatrix {
+    let full = matches!(color.range, rpv_image::Range::Full);
+    match (color.matrix, full) {
+        (1, false) => rpv_ass::YcbcrMatrix::Tv709,
+        (1, true) => rpv_ass::YcbcrMatrix::Pc709,
+        (4, false) => rpv_ass::YcbcrMatrix::TvFcc,
+        (4, true) => rpv_ass::YcbcrMatrix::PcFcc,
+        (5 | 6, false) => rpv_ass::YcbcrMatrix::Tv601,
+        (5 | 6, true) => rpv_ass::YcbcrMatrix::Pc601,
+        (7, false) => rpv_ass::YcbcrMatrix::Tv240m,
+        (7, true) => rpv_ass::YcbcrMatrix::Pc240m,
+        (9 | 10, false) => rpv_ass::YcbcrMatrix::Tv2020,
+        (9 | 10, true) => rpv_ass::YcbcrMatrix::Pc2020,
+        (_, full) => {
+            if video[1] >= 720 || video[0] >= 1280 {
+                if full {
+                    rpv_ass::YcbcrMatrix::Pc709
+                } else {
+                    rpv_ass::YcbcrMatrix::Tv709
+                }
+            } else if full {
+                rpv_ass::YcbcrMatrix::Pc601
+            } else {
+                rpv_ass::YcbcrMatrix::Tv601
+            }
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
@@ -148,14 +191,22 @@ impl SubtitleWorker {
     pub fn new() -> Self {
         let (jobs, input) = mpsc::sync_channel::<Job>(1);
         let (output, ready) = mpsc::sync_channel(64);
-        let thread = thread::Builder::new()
+        let (jobs, thread) = match thread::Builder::new()
             .name("rpv-subtitles".into())
             .spawn(move || render(input, output))
-            .expect("subtitle worker");
+        {
+            Ok(thread) => (Some(jobs), Some(thread)),
+            Err(err) => {
+                eprintln!(
+                    "rpv: subtitle worker unavailable ({err}); continuing without rich subtitles"
+                );
+                (None, None)
+            }
+        };
         Self {
-            jobs: Some(jobs),
+            jobs,
             ready,
-            thread: Some(thread),
+            thread,
             scene: None,
             current: None,
             frames: BTreeMap::new(),
@@ -184,8 +235,20 @@ impl SubtitleWorker {
                 old.generation == scene.generation
                     && old.header == scene.header
                     && old.forced == scene.forced
+                    && old.video_matrix == scene.video_matrix
                     && Arc::ptr_eq(&old.attachments, &scene.attachments)
-                    && active(old, time) == active(scene, time)
+                    && active_cues(&old.cues, time) == active_cues(&scene.cues, time)
+                    && match (&old.secondary, &scene.secondary) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            a.generation == b.generation
+                                && a.header == b.header
+                                && a.forced == b.forced
+                                && a.position == b.position
+                                && active_cues(&a.cues, time) == active_cues(&b.cues, time)
+                        }
+                        _ => false,
+                    }
             });
             if compatible {
                 let until = next_boundary(scene, time);
@@ -254,7 +317,13 @@ impl SubtitleWorker {
                     && time.saturating_add(220) < r.until
             });
         if !skip_wake {
-            if let Err(mpsc::TrySendError::Disconnected(_)) = self.jobs.as_ref()?.try_send(Job {
+            let Some(jobs) = self.jobs.as_ref() else {
+                // Worker failed to spawn; return empty frame so preroll never stalls.
+                self.current = None;
+                self.frames.clear();
+                return Some(Frame::default());
+            };
+            if let Err(mpsc::TrySendError::Disconnected(_)) = jobs.try_send(Job {
                 scene: Arc::clone(scene),
                 time,
                 step: step.clamp(1, 50),
@@ -343,6 +412,240 @@ pub fn lift_above(frame: Frame, limit: i32, screen_height: i32) -> Frame {
 pub fn video_rect(scene: &Scene) -> [i32; 4] {
     crate::display_shape::rect(scene.screen, scene.video, scene.shape)
 }
+type SharedAttachments = Arc<[(String, Arc<[u8]>)]>;
+type SubtitleConfig = (
+    String,
+    Option<crate::sub_style::Forced>,
+    SharedAttachments,
+    Option<crate::settings::SubPosition>,
+);
+type CachedFonts = (
+    SharedAttachments,
+    Vec<rpv_ass::Font>,
+    rpv_assrender::FontSelector,
+);
+
+#[derive(Default)]
+struct LayerState {
+    renderer: Option<rpv_assrender::Renderer>,
+    config: Option<SubtitleConfig>,
+    frame_size: Option<[u32; 2]>,
+    generation: Option<u64>,
+    scene: Option<u64>,
+    bounds: Vec<i64>,
+    has_bitmaps: bool,
+    has_webvtt: bool,
+    ruby: crate::subtitle_vtt::RubyFrames,
+}
+
+impl LayerState {
+    fn clear(&mut self) {
+        self.renderer = None;
+        self.config = None;
+        self.frame_size = None;
+        self.generation = None;
+        self.scene = None;
+        self.bounds.clear();
+        self.has_bitmaps = false;
+        self.has_webvtt = false;
+        self.ruby = crate::subtitle_vtt::RubyFrames::default();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync(
+        &mut self,
+        scene_id: u64,
+        source_gen: u64,
+        header: &str,
+        forced: &Option<crate::sub_style::Forced>,
+        attachments: &SharedAttachments,
+        cues: &[crate::subtitle::Cue],
+        rect: [i32; 4],
+        video_matrix: Option<rpv_ass::YcbcrMatrix>,
+        reposition: Option<crate::settings::SubPosition>,
+        cached_fonts: &mut Option<CachedFonts>,
+    ) -> bool {
+        let same_config = self.config.as_ref().is_some_and(|(h, f, a, p)| {
+            h == header && f == forced && Arc::ptr_eq(a, attachments) && *p == reposition
+        });
+        if !same_config {
+            let mut script = rpv_ass::parse_script(header);
+            if let Some(forced) = forced {
+                crate::sub_style::force(&mut script, forced);
+            }
+            if let Some(pos) = reposition {
+                crate::sub_style::reposition_script(&mut script, pos);
+            }
+            let fonts = match cached_fonts.as_ref() {
+                Some((a, embedded, selector))
+                    if Arc::ptr_eq(a, attachments) && *embedded == script.fonts =>
+                {
+                    selector.clone()
+                }
+                _ => {
+                    let selector =
+                        rpv_assrender::FontSelector::new_shared(attachments, &script.fonts);
+                    *cached_fonts =
+                        Some((attachments.clone(), script.fonts.clone(), selector.clone()));
+                    selector
+                }
+            };
+            self.renderer = Some(rpv_assrender::Renderer::new(&script, fonts));
+            self.config = Some((
+                header.to_owned(),
+                forced.clone(),
+                attachments.clone(),
+                reposition,
+            ));
+            self.generation = None;
+            self.frame_size = None;
+        }
+        let r = self.renderer.as_mut().unwrap();
+        r.set_video_matrix(video_matrix);
+        let size = [rect[2].max(1) as u32, rect[3].max(1) as u32];
+        if self.frame_size != Some(size) {
+            r.set_frame_size(size[0], size[1], size[0], size[1]);
+            self.frame_size = Some(size);
+        }
+        if self.generation != Some(source_gen) {
+            r.clear_events();
+            self.ruby = crate::subtitle_vtt::RubyFrames::default();
+            self.generation = Some(source_gen);
+            self.scene = None;
+        }
+        if self.ruby.set_frame_size(size) {
+            self.scene = None;
+        }
+        if self.scene != Some(scene_id) {
+            self.ruby.sync_events(r, cues);
+            self.scene = Some(scene_id);
+            self.bounds.clear();
+            self.bounds.reserve(cues.len() * 2);
+            self.has_bitmaps = false;
+            self.has_webvtt = false;
+            for c in cues {
+                let (start_ms, end_ms) = cue_bounds_ms(c);
+                self.bounds.push(start_ms);
+                self.bounds.push(end_ms);
+                self.has_bitmaps |= c.bitmap.is_some();
+                self.has_webvtt |= c.webvtt.is_some();
+            }
+            self.bounds.sort_unstable();
+            self.bounds.dedup();
+            return true;
+        }
+        false
+    }
+
+    fn render_into(
+        &mut self,
+        cursor: i64,
+        cues: &[crate::subtitle::Cue],
+        rect: [i32; 4],
+        bitmap_edge: Option<crate::settings::SubPosition>,
+        out: &mut Vec<Image>,
+    ) -> Option<i64> {
+        let r = self.renderer.as_mut()?;
+        let ass = if self.ruby.is_empty() {
+            r.render(cursor)
+        } else {
+            let mut layout = r.layout(cursor);
+            self.ruby.place(&mut layout);
+            self.ruby.paint(&mut layout, cursor);
+            r.render_layout(&layout)
+        };
+        let [x, y, _, _] = rect;
+        out.extend(ass.images.iter().map(|i| Image {
+            x: x + i.x,
+            y: y + i.y,
+            width: i.w,
+            height: i.h,
+            stride: i.stride,
+            display: [i.w, i.h],
+            bytes: i.mask.clone(),
+            color: i.color,
+            format: Format::R8,
+        }));
+        if self.has_bitmaps
+            && let Some(bitmap) = cues
+                .iter()
+                .rev()
+                .find(|c| {
+                    c.start * 1000.0 <= cursor as f64
+                        && (cursor as f64) < c.end * 1000.0
+                        && c.bitmap.is_some()
+                })
+                .and_then(|c| c.bitmap.as_ref())
+        {
+            out.extend(place_bitmap_images(bitmap, rect, bitmap_edge));
+        }
+        if self.ruby.is_empty() {
+            r.valid_until_ms().filter(|&vu| vu > cursor)
+        } else {
+            None
+        }
+    }
+}
+
+/// Projects a bitmap subtitle cue onto `rect`, optionally relocating the whole cue group to the
+/// requested `edge` (`Top` or `Bottom`) for secondary subtitles so primary and secondary never
+/// overlap.
+pub fn place_bitmap_images(
+    bitmap: &crate::subtitle::Bitmap,
+    rect: [i32; 4],
+    edge: Option<crate::settings::SubPosition>,
+) -> Vec<Image> {
+    let [x, y, w, h] = rect;
+    let sx = w as f64 / bitmap.canvas[0].max(1) as f64;
+    let sy = h as f64 / bitmap.canvas[1].max(1) as f64;
+    let mut placed: Vec<Image> = bitmap
+        .images
+        .iter()
+        .map(|i| {
+            let mut i = i.clone();
+            i.x = x + (i.x as f64 * sx).round() as i32;
+            i.y = y + (i.y as f64 * sy).round() as i32;
+            i.display = [
+                (i.width as f64 * sx).round() as u32,
+                (i.height as f64 * sy).round() as u32,
+            ];
+            i
+        })
+        .collect();
+    if let Some(target_edge) = edge
+        && !placed.is_empty()
+    {
+        let min_y = placed.iter().map(|i| i.y).min().unwrap_or(y);
+        let max_y = placed
+            .iter()
+            .map(|i| i.y + i.display[1] as i32)
+            .max()
+            .unwrap_or(y);
+        let group_center = (min_y + max_y) / 2;
+        let video_mid = y + h / 2;
+        let margin = (h as f64 * 0.04).round() as i32;
+        let shift = match target_edge {
+            crate::settings::SubPosition::Top if group_center >= video_mid => (y + margin) - min_y,
+            crate::settings::SubPosition::Bottom if group_center < video_mid => {
+                (y + h - margin) - max_y
+            }
+            _ => 0,
+        };
+        if shift != 0 {
+            let max_bottom = y + h;
+            let clamped = if shift < 0 {
+                shift.max(y - min_y)
+            } else {
+                shift.min(max_bottom - max_y)
+            };
+            for img in &mut placed {
+                img.y = (img.y + clamped).clamp(y, (max_bottom - img.display[1] as i32).max(y));
+            }
+        }
+    }
+    placed
+}
+
 fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     #[cfg(target_os = "linux")]
     {
@@ -377,96 +680,62 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
         }
     }
     let Ok(mut job) = input.recv() else { return };
-    let mut renderer: Option<rpv_assrender::Renderer> = None;
-    type SharedAttachments = Arc<[(String, Arc<[u8]>)]>;
-    type SubtitleConfig = (String, Option<crate::sub_style::Forced>, SharedAttachments);
-    type CachedFonts = (
-        SharedAttachments,
-        Vec<rpv_ass::Font>,
-        rpv_assrender::FontSelector,
-    );
-    let mut config: Option<SubtitleConfig> = None;
     let mut cached_fonts: Option<CachedFonts> = None;
-    let mut frame_size = None;
-    let mut generation = None;
-    let mut scene = None;
-    let mut scene_bounds: Vec<i64> = Vec::new();
-    let mut scene_has_bitmaps = false;
-    let mut scene_has_webvtt = false;
+    let mut primary = LayerState::default();
+    let mut secondary = LayerState::default();
+    let mut merged_bounds: Vec<i64> = Vec::new();
+    let mut merged_has_webvtt = false;
+    let mut merged_scene: Option<u64> = None;
     let mut cursor = job.time;
     let mut last_job_time: Option<i64> = None;
     let mut previous = Frame::default();
-    let mut ruby = crate::subtitle_vtt::RubyFrames::default();
     loop {
         let s = &job.scene;
-        let same_config = config.as_ref().is_some_and(|(h, f, a)| {
-            *h == s.header && *f == s.forced && Arc::ptr_eq(a, &s.attachments)
-        });
-        if !same_config {
-            let mut script = rpv_ass::parse_script(&s.header);
-            if let Some(forced) = &s.forced {
-                crate::sub_style::force(&mut script, forced);
+        let rect = video_rect(s);
+        let mut changed = primary.sync(
+            s.id,
+            s.generation,
+            &s.header,
+            &s.forced,
+            &s.attachments,
+            &s.cues,
+            rect,
+            s.video_matrix,
+            None,
+            &mut cached_fonts,
+        );
+        if let Some(sec) = &s.secondary {
+            changed |= secondary.sync(
+                s.id,
+                sec.generation,
+                &sec.header,
+                &sec.forced,
+                &s.attachments,
+                &sec.cues,
+                rect,
+                s.video_matrix,
+                Some(sec.position),
+                &mut cached_fonts,
+            );
+        } else if secondary.renderer.is_some() || secondary.scene.is_some() {
+            secondary.clear();
+            changed = true;
+        }
+        if changed || merged_scene != Some(s.id) {
+            merged_scene = Some(s.id);
+            merged_bounds.clear();
+            merged_bounds.extend_from_slice(&primary.bounds);
+            if s.secondary.is_some() {
+                merged_bounds.extend_from_slice(&secondary.bounds);
             }
-            let fonts = match &cached_fonts {
-                Some((a, embedded, selector))
-                    if Arc::ptr_eq(a, &s.attachments) && *embedded == script.fonts =>
-                {
-                    selector.clone()
-                }
-                _ => {
-                    let selector =
-                        rpv_assrender::FontSelector::new_shared(&s.attachments, &script.fonts);
-                    cached_fonts = Some((
-                        s.attachments.clone(),
-                        script.fonts.clone(),
-                        selector.clone(),
-                    ));
-                    selector
-                }
-            };
-            renderer = Some(rpv_assrender::Renderer::new(&script, fonts));
-            config = Some((s.header.clone(), s.forced.clone(), s.attachments.clone()));
-            generation = None;
-            frame_size = None;
-        }
-        let r = renderer.as_mut().unwrap();
-        let [_, _, w, h] = video_rect(s);
-        let size = [w.max(1) as u32, h.max(1) as u32];
-        if frame_size != Some(size) {
-            r.set_frame_size(size[0], size[1], size[0], size[1]);
-            frame_size = Some(size);
-        }
-        if generation != Some(s.generation) {
-            r.clear_events();
-            ruby = crate::subtitle_vtt::RubyFrames::default();
-            generation = Some(s.generation);
-            scene = None;
-        }
-        if ruby.set_frame_size(size) {
-            scene = None;
-        }
-        if scene != Some(s.id) {
-            ruby.sync_events(r, &s.cues);
-            scene = Some(s.id);
-            scene_bounds.clear();
-            scene_bounds.reserve(s.cues.len() * 2);
-            scene_has_bitmaps = false;
-            scene_has_webvtt = false;
-            for c in &s.cues {
-                let (start_ms, end_ms) = cue_bounds_ms(c);
-                scene_bounds.push(start_ms);
-                scene_bounds.push(end_ms);
-                scene_has_bitmaps |= c.bitmap.is_some();
-                scene_has_webvtt |= c.webvtt.is_some();
-            }
-            scene_bounds.sort_unstable();
-            scene_bounds.dedup();
-            let target =
-                start_cursor_cached(s, &scene_bounds, scene_has_webvtt, job.time, job.step);
-            cursor = target;
+            merged_bounds.sort_unstable();
+            merged_bounds.dedup();
+            merged_has_webvtt =
+                primary.has_webvtt || (s.secondary.is_some() && secondary.has_webvtt);
+            cursor = start_cursor_cached(s, &merged_bounds, merged_has_webvtt, job.time, job.step);
         } else {
             let target =
-                start_cursor_cached(s, &scene_bounds, scene_has_webvtt, job.time, job.step);
+                start_cursor_cached(s, &merged_bounds, merged_has_webvtt, job.time, job.step);
             if (job.rewind && job.time < cursor)
                 || last_job_time.is_some_and(|prev| job.time < prev)
             {
@@ -479,53 +748,13 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
         }
         last_job_time = Some(job.time);
         if cursor <= job.time + 200 {
-            let ass = if ruby.is_empty() {
-                r.render(cursor)
+            let mut images: Vec<Image> = Vec::new();
+            let p_static = primary.render_into(cursor, &s.cues, rect, None, &mut images);
+            let s_static = if let Some(sec) = &s.secondary {
+                secondary.render_into(cursor, &sec.cues, rect, Some(sec.position), &mut images)
             } else {
-                let mut layout = r.layout(cursor);
-                ruby.place(&mut layout);
-                ruby.paint(&mut layout, cursor);
-                r.render_layout(&layout)
+                None
             };
-            let [x, y, _, _] = video_rect(s);
-            let mut images: Vec<Image> = Vec::with_capacity(ass.images.len());
-            images.extend(ass.images.iter().map(|i| Image {
-                x: x + i.x,
-                y: y + i.y,
-                width: i.w,
-                height: i.h,
-                stride: i.stride,
-                display: [i.w, i.h],
-                bytes: i.mask.clone(),
-                color: i.color,
-                format: Format::R8,
-            }));
-            if scene_has_bitmaps
-                && let Some(bitmap) = s
-                    .cues
-                    .iter()
-                    .rev()
-                    .find(|c| {
-                        c.start * 1000.0 <= cursor as f64
-                            && (cursor as f64) < c.end * 1000.0
-                            && c.bitmap.is_some()
-                    })
-                    .and_then(|c| c.bitmap.as_ref())
-            {
-                let [_, _, w, h] = video_rect(s);
-                let sx = w as f64 / bitmap.canvas[0].max(1) as f64;
-                let sy = h as f64 / bitmap.canvas[1].max(1) as f64;
-                images.extend(bitmap.images.iter().map(|i| {
-                    let mut i = i.clone();
-                    i.x = x + (i.x as f64 * sx).round() as i32;
-                    i.y = y + (i.y as f64 * sy).round() as i32;
-                    i.display = [
-                        (i.width as f64 * sx).round() as u32,
-                        (i.height as f64 * sy).round() as u32,
-                    ];
-                    i
-                }));
-            }
             let mut next = Frame {
                 packed: None,
                 images: Arc::new(images),
@@ -535,13 +764,11 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
                 previous = next;
             }
             // Do not hold a past image across the start/end of any event, even if the worker is late.
-            let cue_until = next_boundary_cached(s, &scene_bounds, scene_has_webvtt, cursor);
-            let static_until = if ruby.is_empty() {
-                r.valid_until_ms()
-                    .filter(|&vu| vu > cursor)
-                    .map(|vu| cue_until.min(vu))
+            let cue_until = next_boundary_cached(s, &merged_bounds, merged_has_webvtt, cursor);
+            let static_until = if s.secondary.is_some() {
+                p_static.zip(s_static).map(|(a, b)| cue_until.min(a).min(b))
             } else {
-                None
+                p_static.map(|vu| cue_until.min(vu))
             };
             let until = static_until.unwrap_or(cue_until);
             match output.try_send(Ready {
@@ -627,7 +854,11 @@ fn next_boundary_cached(s: &Scene, bounds: &[i64], has_webvtt: bool, time: i64) 
     let idx = bounds.partition_point(|&t| t <= time);
     let mut best = bounds.get(idx).copied().unwrap_or(i64::MAX);
     if has_webvtt {
-        for c in &s.cues {
+        let extra = s
+            .cues
+            .iter()
+            .chain(s.secondary.iter().flat_map(|sec| sec.cues.iter()));
+        for c in extra {
             if let Some(vtt) = c.webvtt.as_ref()
                 && let Some(t) = vtt.next_boundary(time)
                 && t > time
@@ -663,24 +894,22 @@ fn cue_bounds_ms(c: &crate::subtitle::Cue) -> (i64, i64) {
 }
 
 fn next_boundary(s: &Scene, time: i64) -> i64 {
-    s.cues
+    let cues = s
+        .cues
         .iter()
+        .chain(s.secondary.iter().flat_map(|sec| sec.cues.iter()));
+    cues.clone()
         .flat_map(|c| {
             let (start_ms, end_ms) = cue_bounds_ms(c);
             [start_ms, end_ms]
         })
-        .chain(
-            s.cues
-                .iter()
-                .filter_map(|c| c.webvtt.as_ref()?.next_boundary(time)),
-        )
+        .chain(cues.filter_map(|c| c.webvtt.as_ref()?.next_boundary(time)))
         .filter(|&t| t > time)
         .min()
         .unwrap_or(i64::MAX)
 }
-fn active(s: &Scene, time: i64) -> Vec<(u64, usize, usize)> {
-    s.cues
-        .iter()
+fn active_cues(cues: &[crate::subtitle::Cue], time: i64) -> Vec<(u64, usize, usize)> {
+    cues.iter()
         .filter(|c| {
             let (start_ms, end_ms) = cue_bounds_ms(c);
             start_ms <= time && time < end_ms
@@ -695,6 +924,10 @@ fn active(s: &Scene, time: i64) -> Vec<(u64, usize, usize)> {
             )
         })
         .collect()
+}
+#[cfg(test)]
+fn active(s: &Scene, time: i64) -> Vec<(u64, usize, usize)> {
+    active_cues(&s.cues, time)
 }
 
 #[cfg(test)]
@@ -720,6 +953,8 @@ mod boundary_tests {
             screen: [1152, 864],
             video: [384, 288],
             shape: None,
+            video_matrix: None,
+            secondary: None,
         });
         let mask: Arc<Vec<u8>> = Arc::new(vec![255; 180 * 120]);
         let (jobs, _blocked_input) = mpsc::sync_channel(1);
@@ -823,6 +1058,8 @@ mod boundary_tests {
             screen: [100, 100],
             video: [100, 100],
             shape: None,
+            video_matrix: None,
+            secondary: None,
             cues: vec![crate::subtitle::Cue {
                 start: 1.0,
                 end: 1.1004,
@@ -935,6 +1172,8 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
+            secondary: None,
         });
         let f_initial = poll(&mut worker, &scene1, 18_400);
         assert!(
@@ -978,6 +1217,8 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
+            secondary: None,
         });
         let f_yellow = poll(&mut worker, &scene2, 18_400);
         assert!(
@@ -1012,6 +1253,8 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
+            secondary: None,
         });
         let f_start = poll(&mut worker, &scene3, 236_775);
         assert!(
@@ -1044,6 +1287,8 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
+            secondary: None,
         });
         let f_replaced = poll(&mut worker, &scene4, 237_500);
         assert!(
@@ -1110,6 +1355,8 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
+            video_matrix: None,
+            secondary: None,
         });
         let start_cursor = |s: &Scene, time: i64, step: i64| -> i64 {
             let mut bounds = Vec::with_capacity(s.cues.len() * 2);
@@ -1317,6 +1564,8 @@ mod packing_tests {
                 screen: [640, 360],
                 video: [640, 360],
                 shape: None,
+                video_matrix: None,
+                secondary: None,
             })
         };
         let scene1 = make_scene(1, 1, "First episode line");
@@ -1343,5 +1592,163 @@ mod packing_tests {
             thread::yield_now();
         };
         assert!(cleared.images.is_empty());
+    }
+
+    #[test]
+    fn unavailable_worker_returns_empty_frame_without_stalling_preroll() {
+        let (_output, ready) = mpsc::sync_channel(1);
+        let mut worker = SubtitleWorker {
+            jobs: None,
+            ready,
+            thread: None,
+            scene: None,
+            current: None,
+            frames: BTreeMap::new(),
+        };
+        let scene = Arc::new(Scene {
+            id: 1,
+            generation: 1,
+            header: String::new(),
+            forced: None,
+            attachments: Arc::default(),
+            cues: vec![],
+            screen: [1920, 1080],
+            video: [1920, 1080],
+            shape: None,
+            video_matrix: Some(rpv_ass::YcbcrMatrix::Tv709),
+            secondary: None,
+        });
+        let frame = worker.request(scene, 0, 16);
+        assert!(frame.is_some_and(|f| f.images.is_empty()));
+    }
+
+    #[test]
+    fn dual_layers_render_on_opposite_edges_and_lift_above_keeps_top_pinned() {
+        const HEADER: &str = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,DejaVu Sans,44,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,20,20,30,1\n[Events]\n";
+        let mk = |order: u32, text: &str| {
+            crate::subtitle::ass_packet(
+                &rpv_core::Packet {
+                    stream: 0,
+                    pts: Some(500),
+                    dts: None,
+                    duration: Some(4000),
+                    keyframe: true,
+                    data: format!("{order},0,Default,,0,0,0,,{text}").into_bytes(),
+                },
+                rpv_core::Rational { num: 1, den: 1000 },
+            )
+            .unwrap()
+        };
+        let scene = Arc::new(Scene {
+            id: 1,
+            generation: 1,
+            header: HEADER.into(),
+            forced: None,
+            attachments: Arc::default(),
+            cues: vec![mk(1, "Legenda principal")],
+            screen: [1280, 720],
+            video: [1280, 720],
+            shape: None,
+            video_matrix: None,
+            secondary: Some(Box::new(SecondaryScene {
+                generation: 1,
+                header: HEADER.into(),
+                forced: None,
+                cues: vec![mk(2, "Secondary top")],
+                position: crate::settings::SubPosition::Top,
+            })),
+        });
+        let mut worker = SubtitleWorker::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let frame = loop {
+            if let Some(f) = worker.request(scene.clone(), 1500, 16)
+                && !f.images.is_empty()
+            {
+                break f;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dual render timed out"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let min_y = frame.images.iter().map(|i| i.y).min().unwrap();
+        let max_y = frame
+            .images
+            .iter()
+            .map(|i| i.y + i.display[1] as i32)
+            .max()
+            .unwrap();
+        assert!(
+            min_y < 180,
+            "secondary should render near top, got min_y={min_y}"
+        );
+        assert!(
+            max_y > 540,
+            "primary should render near bottom, got max_y={max_y}"
+        );
+        let lifted = lift_above(frame, 600, 720);
+        let lifted_min_y = lifted.images.iter().map(|i| i.y).min().unwrap();
+        let lifted_max_y = lifted
+            .images
+            .iter()
+            .map(|i| i.y + i.display[1] as i32)
+            .max()
+            .unwrap();
+        assert_eq!(lifted_min_y, min_y, "top secondary layer must stay pinned");
+        assert!(
+            lifted_max_y <= 600,
+            "bottom primary layer must lift above bar"
+        );
+    }
+
+    #[test]
+    fn place_bitmap_images_moves_secondary_group_to_opposite_edge_and_clamps() {
+        let img = image(&[255; 4], 4, Format::Rgba);
+        let bitmap = crate::subtitle::Bitmap {
+            canvas: [1280, 720],
+            images: Arc::new(vec![
+                Image {
+                    x: 400,
+                    y: 620,
+                    width: 100,
+                    height: 40,
+                    stride: 400,
+                    display: [100, 40],
+                    ..img.clone()
+                },
+                Image {
+                    x: 400,
+                    y: 660,
+                    width: 100,
+                    height: 40,
+                    stride: 400,
+                    display: [100, 40],
+                    ..img
+                },
+            ]),
+        };
+        let moved_top = place_bitmap_images(
+            &bitmap,
+            [0, 0, 1280, 720],
+            Some(crate::settings::SubPosition::Top),
+        );
+        assert_eq!(moved_top[0].y, 29);
+        assert_eq!(moved_top[1].y, 69);
+
+        let moved_bottom = place_bitmap_images(
+            &crate::subtitle::Bitmap {
+                canvas: [1280, 720],
+                images: Arc::new(moved_top.clone()),
+            },
+            [0, 0, 1280, 720],
+            Some(crate::settings::SubPosition::Bottom),
+        );
+        let bottom_edge = moved_bottom
+            .iter()
+            .map(|i| i.y + i.display[1] as i32)
+            .max()
+            .unwrap();
+        assert_eq!(bottom_edge, 720 - 29);
     }
 }

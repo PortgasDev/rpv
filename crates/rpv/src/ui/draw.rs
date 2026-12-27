@@ -20,6 +20,15 @@ const KIND_SHAPE: u32 = 2;
 const KIND_GLYPH: u32 = 3;
 const KIND_PICTURE: u32 = 4;
 
+/// Animation layer encoded in bits 24..=25 of OSD item word 7 (`osd.wgsl`).
+pub const LAYER_STATIC: u32 = 0;
+pub const LAYER_HUD: u32 = 1;
+pub const LAYER_PANEL: u32 = 2;
+pub const LAYER_NOTICE: u32 = 3;
+
+/// `Shape::flags` bit: smooth cubic gradient falloff (used for HUD vignettes).
+pub const SHAPE_SMOOTH_CURVE: u32 = 1 << 17;
+
 type ScaledPictureCache =
     std::sync::Arc<std::sync::Mutex<Option<(u32, u32, std::sync::Arc<[u32]>)>>>;
 
@@ -152,6 +161,8 @@ pub struct Shape {
     pub color_b: u32,
     pub gradient_dir: GradientDir,
     pub mask: [u8; 2],
+    /// Optional `osd.wgsl` shape flags (`word 5` bits 17..20; `0` = default linear).
+    pub flags: u32,
 }
 
 impl Shape {
@@ -163,6 +174,7 @@ impl Shape {
             color_b: color,
             gradient_dir: GradientDir::Vertical,
             mask: [255, 255],
+            flags: 0,
         }
     }
     pub fn circle(center_x: i32, center_y: i32, diameter: u32, color: u32) -> Self {
@@ -187,7 +199,7 @@ impl Shape {
             self.rect.w,
             self.rect.h,
             self.color_b,
-            radius | (horizontal << 16),
+            radius | (horizontal << 16) | self.flags,
             self.color_a,
             KIND_SHAPE | (u32::from(self.mask[0]) << 8) | (u32::from(self.mask[1]) << 16),
         ]
@@ -535,7 +547,8 @@ enum Source {
 pub struct Canvas {
     pub width: u32,
     pub height: u32,
-    items: Vec<Item>,
+    layer: u32,
+    items: Vec<(u32, Item)>,
     glyphs: Vec<u8>,
     glyph_shelf: (u32, u32, u32),
     #[allow(clippy::type_complexity)]
@@ -551,6 +564,7 @@ impl Canvas {
         Self {
             width,
             height,
+            layer: LAYER_STATIC,
             items: Vec::new(),
             glyphs: Vec::new(),
             glyph_shelf: (0, 0, 0),
@@ -561,9 +575,12 @@ impl Canvas {
             picture_shelf: (0, 0, 0),
         }
     }
+    pub fn set_layer(&mut self, layer: u32) {
+        self.layer = layer & 3;
+    }
     pub fn shape(&mut self, shape: Shape) {
         if shape.rect.w > 0 && shape.rect.h > 0 {
-            self.items.push(Item::Shape(shape));
+            self.items.push((self.layer, Item::Shape(shape)));
         }
     }
     /// Sets `text` with its pen at `x` and its baseline at `baseline`; returns the advance.
@@ -577,11 +594,12 @@ impl Canvas {
     ) -> Result<i32, String> {
         let mut pen = 0.0;
         for (face, run) in fonts.runs(style, text)? {
-            pen += self.run(fonts, face, style, run, x as f32 + pen, baseline)?;
+            pen += self.run(fonts, face, style, run, x as f32 + pen, baseline, 0)?;
         }
         Ok(pen.abs().ceil() as i32)
     }
     /// Sets `text` in one rasterizer with its pen at `x`; returns the exact advance.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         fonts: &mut Fonts,
@@ -590,6 +608,7 @@ impl Canvas {
         text: &str,
         x: f32,
         baseline: i32,
+        shadow: u8,
     ) -> Result<f32, String> {
         let (face, layout) = match fonts.faces[face].1.layout(text, style.size) {
             Ok(layout) => (face, layout),
@@ -633,23 +652,28 @@ impl Canvas {
                     (sx, sy)
                 }
             };
-            self.items.push(Item::Glyph {
-                source: Source::Glyphs,
-                words: [
-                    (q.x + x) as u32,
-                    (q.y + baseline) as u32,
-                    q.width,
-                    q.height,
-                    sx,
-                    sy,
-                    style.color,
-                    KIND_GLYPH,
-                ],
-            });
+            self.items.push((
+                self.layer,
+                Item::Glyph {
+                    source: Source::Glyphs,
+                    words: [
+                        (q.x + x) as u32,
+                        (q.y + baseline) as u32,
+                        q.width,
+                        q.height,
+                        sx,
+                        sy,
+                        style.color,
+                        KIND_GLYPH | (u32::from(shadow) << 8),
+                    ],
+                },
+            ));
         }
         Ok(layout.advance)
     }
-    /// Like [`Canvas::text`], with `tracking` pixels after each character (CSS `letter-spacing`).
+    /// Like [`Canvas::text`], with `tracking` pixels after each character (CSS `letter-spacing`)
+    /// and an optional 1 px dark drop shadow (`0` = none).
+    #[allow(clippy::too_many_arguments)]
     pub fn tracked_text(
         &mut self,
         fonts: &mut Fonts,
@@ -659,12 +683,25 @@ impl Canvas {
         baseline: i32,
         tracking: f32,
     ) -> Result<f32, String> {
+        self.tracked_text_with_shadow(fonts, style, text, x, baseline, tracking, 0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn tracked_text_with_shadow(
+        &mut self,
+        fonts: &mut Fonts,
+        style: &TextStyle,
+        text: &str,
+        x: f32,
+        baseline: i32,
+        tracking: f32,
+        shadow: u8,
+    ) -> Result<f32, String> {
         let runs = fonts.runs(style, text)?;
         if tracking == 0.0 {
             // The pen starts on a whole pixel, as a single `text` call puts it.
             let mut pen = x.round();
             for (face, run) in runs {
-                pen += self.run(fonts, face, style, run, pen, baseline)?;
+                pen += self.run(fonts, face, style, run, pen, baseline, shadow)?;
             }
             return Ok(pen - x.round());
         }
@@ -684,7 +721,7 @@ impl Canvas {
                 let own = font.layout(&run[i..end], style.size)?.advance;
                 let at = font.layout(&run[..end], style.size)?.advance - own;
                 let here = start + at + tracking * n as f32;
-                self.run(fonts, face, style, &run[i..end], here, baseline)?;
+                self.run(fonts, face, style, &run[i..end], here, baseline, shadow)?;
                 pen = here + own + tracking;
             }
         }
@@ -699,6 +736,19 @@ impl Canvas {
         size: u32,
         stroke: f32,
         color: u32,
+    ) -> Result<(), String> {
+        self.icon_with_shadow(path, x, y, size, stroke, color, 0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_with_shadow(
+        &mut self,
+        path: &str,
+        x: i32,
+        y: i32,
+        size: u32,
+        stroke: f32,
+        color: u32,
+        shadow: u8,
     ) -> Result<(), String> {
         let mask = rpv_assrender::icon::rasterize(path, stroke, size);
         if mask.is_empty() {
@@ -721,12 +771,22 @@ impl Canvas {
             self.icons[to..to + mask.w as usize]
                 .copy_from_slice(&mask.data[from..from + mask.w as usize]);
         }
-        self.items.push(Item::Glyph {
-            source: Source::Icons,
-            words: [
-                x as u32, y as u32, mask.w, mask.h, sx, sy, color, KIND_GLYPH,
-            ],
-        });
+        self.items.push((
+            self.layer,
+            Item::Glyph {
+                source: Source::Icons,
+                words: [
+                    x as u32,
+                    y as u32,
+                    mask.w,
+                    mask.h,
+                    sx,
+                    sy,
+                    color,
+                    KIND_GLYPH | (u32::from(shadow) << 8),
+                ],
+            },
+        ));
         self.shelf = (sx + mask.w, sy, row.max(mask.h));
         Ok(())
     }
@@ -752,19 +812,22 @@ impl Canvas {
             self.pictures[to..to + w as usize].copy_from_slice(line);
         }
         let radius = radius.round().clamp(0.0, 255.0) as u32;
-        self.items.push(Item::Glyph {
-            source: Source::Pictures,
-            words: [
-                rect.x as u32,
-                rect.y as u32,
-                w,
-                h,
-                sx,
-                sy,
-                white(1.0),
-                KIND_PICTURE | (radius << 8),
-            ],
-        });
+        self.items.push((
+            self.layer,
+            Item::Glyph {
+                source: Source::Pictures,
+                words: [
+                    rect.x as u32,
+                    rect.y as u32,
+                    w,
+                    h,
+                    sx,
+                    sy,
+                    white(1.0),
+                    KIND_PICTURE | (radius << 8),
+                ],
+            },
+        ));
         self.picture_shelf = (sx + w, sy, row.max(h));
         Ok(())
     }
@@ -774,7 +837,7 @@ impl Canvas {
         let mut sources: Vec<Source> = self
             .items
             .iter()
-            .filter_map(|i| match i {
+            .filter_map(|(_, i)| match i {
                 Item::Glyph { source, .. } => Some(*source),
                 Item::Shape(_) => None,
             })
@@ -802,9 +865,14 @@ impl Canvas {
         let mut words =
             Vec::with_capacity(2 + 8 * self.items.len() + strips as usize * strip_words);
         words.extend([ATLAS_WIDTH, self.items.len() as u32]);
-        for item in &self.items {
+        for (layer, item) in &self.items {
+            let layer_bits = (layer & 3) << 24;
             match item {
-                Item::Shape(shape) => words.extend(shape.words()),
+                Item::Shape(shape) => {
+                    let mut w = shape.words();
+                    w[7] = (w[7] & !(3 << 24)) | layer_bits;
+                    words.extend(w);
+                }
                 Item::Glyph { source, words: w } => {
                     let offset = offsets.iter().find(|(s, _)| s == source).unwrap().1;
                     let mut w = *w;
@@ -812,6 +880,7 @@ impl Canvas {
                         Source::Pictures => offset + w[5] * 4,
                         Source::Glyphs | Source::Icons => offset + w[5],
                     };
+                    w[7] = (w[7] & !(3 << 24)) | layer_bits;
                     words.extend(w);
                 }
             }
@@ -843,6 +912,7 @@ pub fn paint(
     let mut canvas = Canvas::new(width, height);
     for item in items {
         match item {
+            DrawItem::Layer(layer) => canvas.set_layer(*layer),
             DrawItem::Shape(shape) => canvas.shape(*shape),
             DrawItem::Text {
                 style,
@@ -850,8 +920,11 @@ pub fn paint(
                 x,
                 baseline,
                 tracking,
+                shadow,
             } => {
-                canvas.tracked_text(fonts, style, text, *x, *baseline, *tracking)?;
+                canvas.tracked_text_with_shadow(
+                    fonts, style, text, *x, *baseline, *tracking, *shadow,
+                )?;
             }
             DrawItem::Icon {
                 path,
@@ -860,7 +933,8 @@ pub fn paint(
                 size,
                 stroke,
                 color,
-            } => canvas.icon(path, *x, *y, *size, *stroke, *color)?,
+                shadow,
+            } => canvas.icon_with_shadow(path, *x, *y, *size, *stroke, *color, *shadow)?,
             DrawItem::Picture {
                 picture,
                 rect,
@@ -953,6 +1027,7 @@ pub fn vignette(
                 color_b: black(along[i + 1].1),
                 gradient_dir,
                 mask: [byte(across[j].1), byte(across[j + 1].1)],
+                flags: 0,
             });
         }
     }
@@ -1058,6 +1133,7 @@ mod tests {
             color_b: white(0.0),
             gradient_dir: GradientDir::Horizontal,
             mask: [255, 64],
+            flags: 0,
         };
         let w = shape.words();
         assert_eq!(w[0] as i32, -4);
@@ -1088,7 +1164,7 @@ mod tests {
         let cells: Vec<Shape> = canvas
             .items
             .iter()
-            .map(|i| match i {
+            .map(|(_, i)| match i {
                 Item::Shape(s) => *s,
                 Item::Glyph { .. } => unreachable!(),
             })
@@ -1178,7 +1254,7 @@ mod tests {
         canvas
             .items
             .iter()
-            .filter(|i| matches!(i, Item::Glyph { .. }))
+            .filter(|(_, i)| matches!(i, Item::Glyph { .. }))
             .count()
     }
 

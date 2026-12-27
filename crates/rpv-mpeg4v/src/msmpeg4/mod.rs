@@ -376,7 +376,7 @@ impl Decoder {
         self.pictures += 1;
         let reference = self.reference.clone();
         let seq = self.seq.clone();
-        let mut picture = MsPicture::new(&seq, self.version, header, time, pts);
+        let mut picture = MsPicture::new(&seq, self.version, header, time, pts)?;
         let complete = picture.decode(&mut br, self.slice_height, reference.as_deref());
         if !complete && let Some(reference) = reference.as_deref() {
             picture.conceal(reference);
@@ -480,7 +480,13 @@ struct Mb {
 }
 
 impl<'a> MsPicture<'a> {
-    fn new(seq: &'a Seq, version: Version, header: Header, time: i64, pts: Option<i64>) -> Self {
+    fn new(
+        seq: &'a Seq,
+        version: Version,
+        header: Header,
+        time: i64,
+        pts: Option<i64>,
+    ) -> Result<Self> {
         let mb_width = seq.mb_width;
         let mb_height = seq.mb_height;
         let luma_stride = mb_width * 2 + 1;
@@ -494,8 +500,8 @@ impl<'a> MsPicture<'a> {
             ),
             _ => (8, 8),
         };
-        Self {
-            picture: Picture::new(seq, time, pts),
+        Ok(Self {
+            picture: Picture::new(seq, time, pts)?,
             version,
             header,
             mb_width,
@@ -516,7 +522,7 @@ impl<'a> MsPicture<'a> {
             mb_y: 0,
             ac_pred: false,
             decoded: 0,
-        }
+        })
     }
 
     fn finish(self) -> Frame {
@@ -598,7 +604,11 @@ impl<'a> MsPicture<'a> {
                 let Some(mb) = self.decode_mb(br) else {
                     return false;
                 };
-                self.reconstruct(&mb, reference);
+                if !self.reconstruct(&mb, reference) {
+                    return false;
+                }
+                let idx = self.picture.frame_mut().mb_index(self.mb_x, self.mb_y);
+                self.picture.frame_mut().qscale[idx] = self.header.qscale.clamp(1, 31) as u8;
                 self.decoded += 1;
                 self.mb_x += 1;
             }
@@ -944,22 +954,30 @@ impl<'a> MsPicture<'a> {
         }
     }
 
-    fn reconstruct(&mut self, mb: &Mb, reference: Option<&Frame>) {
+    fn reconstruct(&mut self, mb: &Mb, reference: Option<&Frame>) -> bool {
         let (mb_x, mb_y) = (self.mb_x, self.mb_y);
         if !mb.intra {
-            let reference = reference.expect("P pictures always have a reference");
+            let Some(reference) = reference else {
+                return false;
+            };
             let mvs = [mb.mv; 4];
-            self.picture.motion(
-                reference,
-                mb_x,
-                mb_y,
-                &mvs,
-                false,
-                false,
-                self.header.no_rounding,
-                None,
-                false,
-            );
+            if self
+                .picture
+                .motion(
+                    reference,
+                    mb_x,
+                    mb_y,
+                    &mvs,
+                    false,
+                    false,
+                    self.header.no_rounding,
+                    None,
+                    false,
+                )
+                .is_err()
+            {
+                return false;
+            }
         }
         let qmul = self.header.qscale << 1;
         let qadd = (self.header.qscale - 1) | 1;
@@ -985,6 +1003,7 @@ impl<'a> MsPicture<'a> {
                 idct::add(&mut block, &mut plane_mut(frame, plane)[offset..], stride);
             }
         }
+        true
     }
 
     /// Macroblocks after a damaged one copy the reference (I pictures keep

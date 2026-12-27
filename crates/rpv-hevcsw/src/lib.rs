@@ -904,6 +904,18 @@ fn color_of(sps: &rpv_hevc::syntax::Sps) -> ColorInfo {
 fn picture_metadata(sps: &Sps, pps: &Pps, picture: &rpv_hevc::Picture) -> rpv_core::VideoMetadata {
     let mut metadata = metadata_of(sps, picture.hdr);
     metadata.quantizer = picture.quantizer(sps, pps);
+    let ptl = &sps.profile.flags;
+    metadata.scan_mode = if ptl.general_interlaced_source_flag() != 0
+        && ptl.general_progressive_source_flag() == 0
+    {
+        rpv_core::ScanMode::InterlacedTff
+    } else if ptl.general_progressive_source_flag() != 0
+        && ptl.general_interlaced_source_flag() == 0
+    {
+        rpv_core::ScanMode::Progressive
+    } else {
+        rpv_core::ScanMode::Unknown
+    };
     metadata
 }
 

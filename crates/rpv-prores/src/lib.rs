@@ -950,6 +950,13 @@ fn assemble(header: &FrameHeader, fields: &mut [Field], pts: i64) -> VideoFrame 
         let mut m = rpv_core::VideoMetadata::decoded(header.color, 10);
         m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
         m.decoded.presence.range = false;
+        m.scan_mode = if !header.interlaced() {
+            rpv_core::ScanMode::Progressive
+        } else if header.top_field_first() {
+            rpv_core::ScanMode::InterlacedTff
+        } else {
+            rpv_core::ScanMode::InterlacedBff
+        };
         m
     })
 }

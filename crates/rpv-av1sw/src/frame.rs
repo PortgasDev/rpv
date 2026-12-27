@@ -265,6 +265,7 @@ pub struct RefFrame {
     pub mf_ref_frames: Vec<i8>,
     pub mf_mvs: Vec<[i32; 2]>,
     pub segment_ids: Vec<u8>,
+    pub block_qp: Option<std::sync::Arc<rpv_core::video_metadata::BlockQpMap>>,
     pub header: std::sync::Arc<rpv_av1::header::Header>,
 }
 

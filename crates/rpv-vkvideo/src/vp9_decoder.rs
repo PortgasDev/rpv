@@ -25,11 +25,7 @@ impl Vp9Decoder {
                 "Vulkan codec backend not implemented".into(),
             ));
         }
-        if std::env::var("RPV_VKVIDEO_OUTPUT").is_ok_and(|v| v != "coincide") {
-            return Err(Error::Unsupported(
-                "only coincident Vulkan output is implemented".into(),
-            ));
-        }
+        crate::output_mode_override()?;
         let parser = Parser::new(info)?;
         if let Some(p) = parser.initial_params() {
             session::capabilities(ctx, &p)?;
@@ -69,17 +65,11 @@ impl Vp9Decoder {
                         .as_ref()
                         .or_else(|| self.session.as_ref().map(|s| &s.params))
                         .is_some_and(|old| old.profile != p.profile || old.depth != p.depth);
-                    if changed && live.iter().any(|&v| v) {
-                        return Err(Error::Invalid(
-                            "VP9 format changed with live reference slots".into(),
-                        ));
-                    }
                     let c = session::capabilities(&self.ctx, p)?;
                     let grows = reserved.is_some_and(|r| p.width > r.width || p.height > r.height);
-                    if grows && live.iter().any(|&v| v) {
-                        return Err(Error::Invalid(
-                            "VP9 resize requires preserving references".into(),
-                        ));
+                    if changed || grows {
+                        live.fill(false);
+                        dimensions.fill(None);
                     }
                     if reserved.is_none() || changed || grows {
                         reserved = Some(session::reservation(c.max_extent, p.width, p.height));
@@ -140,7 +130,9 @@ impl Vp9Decoder {
             match e {
                 Event::Params(p) => {
                     if let Some(s) = &mut self.session {
-                        s.set_params(p)?;
+                        if s.set_params(p)? {
+                            self.live.fill(false);
+                        }
                     } else {
                         self.session = Some(Session::new(&self.ctx, p)?);
                     }
@@ -182,7 +174,7 @@ impl Vp9Decoder {
                 Event::Free { slot } => {
                     self.live[slot as usize] = false;
                     if let Some(s) = &mut self.session {
-                        s.slots[slot as usize] = None;
+                        s.clear_slot(slot as usize);
                     }
                 }
             }

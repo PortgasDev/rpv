@@ -214,14 +214,32 @@ pub struct UpdateMode {
     pub wait_pid: Option<u32>,
 }
 
-fn wait_for_pid(pid: u32) {
+const WAIT_PID_TIMEOUT_MS: u32 = 30_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitPidOutcome {
+    Exited,
+    TimedOut,
+    Unavailable,
+}
+
+fn wait_for_pid(pid: u32) -> WaitPidOutcome {
     // SAFETY: valid PID with SYNCHRONIZE access; closed immediately when WaitForSingleObject finishes.
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-    if !handle.is_null() {
-        unsafe {
-            WaitForSingleObject(handle, 10_000);
-            CloseHandle(handle);
-        }
+    if handle.is_null() {
+        return WaitPidOutcome::Unavailable;
+    }
+    let res = unsafe {
+        let status = WaitForSingleObject(handle, WAIT_PID_TIMEOUT_MS);
+        CloseHandle(handle);
+        status
+    };
+    if res == windows_sys::Win32::Foundation::WAIT_TIMEOUT {
+        WaitPidOutcome::TimedOut
+    } else if res == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+        WaitPidOutcome::Exited
+    } else {
+        WaitPidOutcome::Unavailable
     }
 }
 
@@ -240,7 +258,7 @@ fn append_setup_log(path: &std::path::Path, msg: &str) {
 }
 
 /// One install attempt: the carried setup written to a fresh private folder, run silently,
-/// then removed. Internal wrapper failures use codes `100..=104` so they never collide with
+/// then removed. Internal wrapper failures use codes `100..=105` so they never collide with
 /// Inno Setup's own exit codes (`1..=8`). Diagnostic lines are recorded in `%TEMP%\rpv-setup.log`.
 fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>, update: bool) -> u32 {
     let log_path = std::env::temp_dir().join("rpv-setup.log");
@@ -257,8 +275,33 @@ fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>, update: bool) -> u32 
         return EXIT_EMPTY_PAYLOAD;
     }
     if let Some(pid) = wait_pid {
-        wait_for_pid(pid);
+        let outcome = wait_for_pid(pid);
+        append_setup_log(
+            &log_path,
+            &format!("wait_for_pid pid={pid} outcome={outcome:?}"),
+        );
+        if outcome == WaitPidOutcome::TimedOut {
+            append_setup_log(
+                &log_path,
+                "error code=105 timed out waiting for rpv to exit",
+            );
+            return crate::scene::EXIT_WAIT_TIMEOUT;
+        }
     }
+    let backup = match crate::backup::ExeBackup::create(&player()) {
+        Ok(Some(b)) => {
+            append_setup_log(
+                &log_path,
+                &format!("backup created path={}", b.prev().display()),
+            );
+            Some(b)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            append_setup_log(&log_path, &format!("warning backup failed: {e}"));
+            None
+        }
+    };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -269,6 +312,9 @@ fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>, update: bool) -> u32 
             &log_path,
             &format!("error code=101 create_dir {}: {e}", dir.display()),
         );
+        if let Some(b) = backup {
+            let _ = b.commit();
+        }
         return EXIT_TEMP_DIR;
     }
     let exe = dir.join("rpv-inno.exe");
@@ -277,7 +323,7 @@ fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>, update: bool) -> u32 
         .create_new(true)
         .open(&exe)
         .and_then(|mut f| std::io::Write::write_all(&mut f, PAYLOAD));
-    let code = match written {
+    let mut code = match written {
         Err(e) => {
             append_setup_log(
                 &log_path,
@@ -328,6 +374,30 @@ fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>, update: bool) -> u32 
             }
         }
     };
+    if let Some(b) = backup {
+        let player_ok = player()
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0);
+        if code == 0 && player_ok {
+            if let Err(e) = b.commit() {
+                append_setup_log(&log_path, &format!("warning backup commit failed: {e}"));
+            }
+        } else {
+            let was_zero = code == 0;
+            match b.restore() {
+                Ok(true) => append_setup_log(&log_path, "backup restored previous rpv.exe"),
+                Ok(false) => append_setup_log(&log_path, "warning backup file missing on restore"),
+                Err(e) => append_setup_log(&log_path, &format!("error backup restore failed: {e}")),
+            }
+            if was_zero {
+                append_setup_log(
+                    &log_path,
+                    "error code=102 rpv.exe missing or empty after exit 0",
+                );
+                code = EXIT_EXTRACT;
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
     code
 }

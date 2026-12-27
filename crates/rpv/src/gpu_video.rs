@@ -81,7 +81,7 @@ fn needs_composition(new_frame: bool, dirty: bool, visible: bool, cached: Option
     new_frame || dirty || cached != Some(visible)
 }
 /// The `scaled` pipeline's push constants after the conversion's twelve words.
-const PARAMS: usize = 16;
+const PARAMS: usize = 20;
 
 impl Gpu {
     fn create_composition(&self) -> Res<Composition> {
@@ -545,7 +545,7 @@ impl Gpu {
                 return Err(e);
             },
         };
-        self.with_pipeline_cache(|cache| {
+        self.with_temp_pipeline_cache(|cache| {
             create_video_on(&self.device, cache, output, (image, memory), width, height)
         })
     }
@@ -668,7 +668,7 @@ impl Gpu {
         self.prepare_classic_video(frame)
     }
 
-    fn prepare_classic_video(&mut self, frame: &Frame) -> Res<()> {
+    pub(super) fn prepare_classic_video(&mut self, frame: &Frame) -> Res<()> {
         let rotation = frame.rotation_degrees();
         let [width, height] =
             rpv::display_shape::rotated_dimensions([frame.width(), frame.height()], rotation);
@@ -680,7 +680,7 @@ impl Gpu {
         }) {
             self.wait_all_fences()?;
             self.destroy_video();
-            let mut video = self.create_video(width, height)?;
+            let mut video = self.retry_after_shed(|g| g.create_video(width, height))?;
             video.shape = shape;
             video.rotation = rotation;
             self.video = Some(video);
@@ -695,7 +695,7 @@ impl Gpu {
             if let Some(old) = self.video.as_mut().unwrap().composition.take() {
                 self.destroy_composition(old);
             }
-            let composition = self.create_composition()?;
+            let composition = self.retry_after_shed(Self::create_composition)?;
             self.video.as_mut().unwrap().composition = Some(composition);
         }
         Ok(())
@@ -716,35 +716,148 @@ impl Gpu {
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
     ) -> Res<Vec<Row>> {
+        self.draw_video_with_synth_and_deint(
+            frame,
+            synth,
+            None,
+            None,
+            overlay,
+            allow_gentle_cleanup,
+        )
+    }
+
+    pub fn draw_video_with_synth_and_deint(
+        &mut self,
+        frame: &Frame,
+        synth: Option<SynthDraw<'_>>,
+        deint: Option<DeintRequest<'_>>,
+        comb_probe: Option<Option<&Frame>>,
+        overlay: Option<&[u32]>,
+        allow_gentle_cleanup: bool,
+    ) -> Res<Vec<Row>> {
         let hold = std::mem::take(&mut self.hold_still);
         self.still = false;
         self.black_drawn = false;
         if self.quality_enabled && frame.rotation_degrees() == 0 {
-            let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
-            if drawn.is_err()
-                && let Some(q) = self.quality.as_mut()
+            self.poll_quality_shader_job();
+            let inspected = self
+                .inspect_quality_key(frame, 0, allow_gentle_cleanup)
+                .ok()
+                .map(|(mut key, _)| {
+                    if let Some(req) = &deint {
+                        rpv::image_quality::apply_deinterlaced_source(
+                            &mut key,
+                            frame,
+                            req.picture_id,
+                        );
+                    }
+                    key
+                });
+            let progressive = match (self.quality.as_ref(), inspected.as_ref()) {
+                (None, Some(key)) if self.can_compile_quality_async(&key.settings, false) => {
+                    Some(key.settings.clone())
+                }
+                (Some(q), Some(key))
+                    if key.requires_pipeline(q.pipeline.settings())
+                        && !super::quality::quality_can_hold_frame(
+                            q.pipeline.settings(),
+                            &key.settings,
+                        )
+                        && self.can_compile_quality_async(&key.settings, false) =>
+                {
+                    Some(key.settings.clone())
+                }
+                _ => None,
+            };
+            if let (Some(q), Some(key)) = (self.quality.as_ref(), inspected.as_ref())
+                && key.requires_pipeline(q.pipeline.settings())
+                && super::quality::quality_can_hold_frame(q.pipeline.settings(), &key.settings)
+                && self.can_compile_quality_async(&key.settings, true)
             {
-                q.pipeline.forget_shift();
+                self.start_quality_shader_job(key.settings.clone());
             }
-            return drawn;
+            if let Some(settings) = progressive {
+                self.start_quality_shader_job(settings);
+                let was_linear = self.uses_linear_overlay();
+                self.quality_progressive_active = true;
+                self.quality_rotated = false;
+                if was_linear != self.uses_linear_overlay() {
+                    self.ensure_osd_format()?;
+                    if let Err(e) = self.ensure_subtitle_format() {
+                        eprintln!("rpv: subtitle pipeline format: {e}");
+                    }
+                    self.overlay_dirty = true;
+                    self.subtitle_dirty = true;
+                }
+            } else {
+                if self.quality_progressive_active || self.quality_rotated {
+                    let was_linear = self.uses_linear_overlay();
+                    self.quality_progressive_active = false;
+                    self.quality_rotated = false;
+                    self.wait_all_fences()?;
+                    self.destroy_video();
+                    self.video_pts = None;
+                    if was_linear != self.uses_linear_overlay() {
+                        self.ensure_osd_format()?;
+                        if let Err(e) = self.ensure_subtitle_format() {
+                            eprintln!("rpv: subtitle pipeline format: {e}");
+                        }
+                        self.overlay_dirty = true;
+                        self.subtitle_dirty = true;
+                    }
+                    self.must_present = true;
+                }
+                let drawn = self.draw_quality_with_deint(
+                    frame,
+                    synth,
+                    deint,
+                    comb_probe,
+                    overlay,
+                    allow_gentle_cleanup,
+                    hold,
+                );
+                if drawn.is_err()
+                    && let Some(q) = self.quality.as_mut()
+                {
+                    q.pipeline.forget_shift();
+                }
+                return drawn;
+            }
+        } else {
+            let was_linear = self.uses_linear_overlay();
+            self.quality_rotated = self.quality_enabled && frame.rotation_degrees() != 0;
+            self.quality_progressive_active = false;
+            if was_linear != self.uses_linear_overlay() {
+                self.ensure_osd_format()?;
+                if let Err(e) = self.ensure_subtitle_format() {
+                    eprintln!("rpv: subtitle pipeline format: {e}");
+                }
+                self.overlay_dirty = true;
+                self.subtitle_dirty = true;
+            }
         }
-        self.quality_rotated = self.quality_enabled;
         let f = self.frame;
         self.wait_slot_fence(f)?;
+        self.collect_deint_slot(f);
         self.quality_neural.camera_rife.in_flight_video[f].clear();
         if let Some(v) = self.video.as_mut() {
             v.retained[f] = None;
         }
         // A seek or an open on the classic path: "rife2x" starts over, as on the quality one.
         if self.video_pts.is_none() {
-            self.paired_event(rpv::neural_slices::PairedEvent::Seek);
             self.camera_rife_reset();
         }
         self.overlay_dirty |= self.subtitle_dirty;
         self.prepare_subtitles();
         let cr_synth = match synth {
             Some(SynthDraw::CameraRife(cs, frame_a, frame_b))
-                if self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()))
+                if (cs.shift.is_some()
+                    && self
+                        .quality_neural
+                        .shared_rife
+                        .as_ref()
+                        .is_some_and(|s| camera_rife::can_use_final_yuv(s.size)))
+                    || self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()))
                     || self
                         .quality_neural
                         .camera_rife
@@ -765,9 +878,11 @@ impl Gpu {
         let [disp_w, disp_h] = rpv::display_shape::rotated_dimensions([width, height], rotation);
         self.prepare_classic_video(frame)?;
         let shape = self.video.as_ref().unwrap().shape;
-        let picture = match cr_synth {
-            Some((cs, _, _)) => (cs.id, true),
-            None => (frame.identity(), matches!(frame, Frame::Gpu(_))),
+        let deint_active = cr_synth.is_none() && deint.is_some();
+        let picture = match (cr_synth, deint.as_ref()) {
+            (Some((cs, _, _)), _) => (cs.id, true),
+            (None, Some(req)) => (req.picture_id, matches!(frame, Frame::Gpu(_))),
+            (None, None) => (frame.identity(), matches!(frame, Frame::Gpu(_))),
         };
         let upload = needs_upload(
             self.video.as_ref().unwrap().picture,
@@ -788,14 +903,29 @@ impl Gpu {
             self.wait_all_fences()?;
             let v = self.video.as_ref().unwrap();
             let extent = v.composition.as_ref().unwrap().extent;
-            let shifted = self.create_shifted(v, extent)?;
+            let shifted = match self.create_shifted(v, extent) {
+                Ok(s) => Some(s),
+                Err(e) if is_vk_oom(&*e) => {
+                    if self.shed_optional_vram() {
+                        let v = self.video.as_ref().unwrap();
+                        match self.create_shifted(v, extent) {
+                            Ok(s) => Some(s),
+                            Err(e2) if is_vk_oom(&*e2) => None,
+                            Err(e2) => return Err(e2),
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             self.video
                 .as_mut()
                 .unwrap()
                 .composition
                 .as_mut()
                 .unwrap()
-                .shifted = Some(shifted);
+                .shifted = shifted;
         }
         let c = self.video.as_ref().unwrap().composition.as_ref().unwrap();
         let compose = needs_composition(upload, self.overlay_dirty, overlay.is_some(), c.visible)
@@ -806,7 +936,7 @@ impl Gpu {
             self.missed.hold(self.present_id + 1);
             return Ok(vec![]);
         }
-        let cpu = if upload && cr_synth.is_none() {
+        let cpu = if upload && cr_synth.is_none() && !deint_active {
             match frame {
                 Frame::Cpu(f_cpu) => Some(rpv::planar::layout_of(f_cpu)?),
                 _ => None,
@@ -832,7 +962,7 @@ impl Gpu {
                 if let Some(old) = self.video.as_mut().unwrap().upload.take() {
                     self.destroy_planes(old);
                 }
-                let p = self.create_planes(u, *total)?;
+                let p = self.retry_after_shed(|g| g.create_planes(u, *total))?;
                 let v = self.video.as_mut().unwrap();
                 v.upload = Some(p);
                 v.bound_views = [None; FRAMES_IN_FLIGHT];
@@ -846,6 +976,46 @@ impl Gpu {
             let (written_layout, _) = rpv::planar::write_into_slice(f_cpu, dst)?;
             self.uploaded_bytes += written_layout.payload;
         }
+        let mut prepared_deint = None;
+        let mut prepared_comb = None;
+        if deint_active && (upload || (compose && self.lock_shift.is_some())) {
+            let req = deint.as_ref().unwrap();
+            let run_comb = comb_probe.is_some();
+            if self.ensure_deinterlacer().is_ok() {
+                let props = unsafe {
+                    self.instance
+                        .get_physical_device_memory_properties(self.pdev)
+                };
+                let mem_fn = |bits: u32, flags: vk::MemoryPropertyFlags| -> Res<u32> {
+                    (0..props.memory_type_count)
+                        .find(|&i| {
+                            bits & (1 << i) != 0
+                                && props.memory_types[i as usize]
+                                    .property_flags
+                                    .contains(flags)
+                        })
+                        .ok_or_else(|| "no compatible Vulkan memory".into())
+                };
+                let d = self.deinterlacer.as_mut().unwrap();
+                match d.prepare_deinterlace(&self.device, &mem_fn, f, frame, req, run_comb) {
+                    Ok(p) => prepared_deint = Some(p),
+                    Err(e) => eprintln!("rpv: deinterlace prepare: {e}"),
+                }
+            }
+        } else if !deint_active
+            && let Some(probe_prev) = comb_probe
+            && let Frame::Gpu(g_cur) = frame
+            && self.ensure_deinterlacer().is_ok()
+        {
+            let prev_gpu = probe_prev.and_then(|pf| match pf {
+                Frame::Gpu(g) => Some(g),
+                Frame::Cpu(_) => None,
+            });
+            let d = self.deinterlacer.as_mut().unwrap();
+            if let Ok(pc) = d.prepare_comb_probe(f, g_cur, prev_gpu) {
+                prepared_comb = Some(pc);
+            }
+        }
         let cpu = cpu.map(|(u, _)| u);
         let (cw, ch, depth, packed, crop, top, gbr) = if let Some((_, frame_a, _)) = cr_synth {
             let spec = camera_rife::frame_spec(frame_a);
@@ -858,6 +1028,34 @@ impl Gpu {
                 1,
                 spec.is_gbr(),
             )
+        } else if prepared_deint.is_some() || (deint_active && !upload) {
+            match frame {
+                Frame::Cpu(fc) => {
+                    let (pk, sub, d) = rpv::image_quality::layout(fc.format);
+                    (
+                        width.div_ceil(1 << sub[0]),
+                        height.div_ceil(1 << sub[1]),
+                        u32::from(d),
+                        0,
+                        [0, 0],
+                        0,
+                        pk == rpv_image_vk::graph::Packing::Gbr,
+                    )
+                }
+                Frame::Gpu(fg) => (
+                    width.div_ceil(2),
+                    height.div_ceil(2),
+                    if fg.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                        8
+                    } else {
+                        10
+                    },
+                    0,
+                    [0, 0],
+                    0,
+                    false,
+                ),
+            }
         } else {
             match frame {
                 Frame::Cpu(_) => {
@@ -906,6 +1104,21 @@ impl Gpu {
             gbr
         };
         let _ = gbr_param;
+        let peak_nits = resolved
+            .metadata
+            .light
+            .and_then(|l| l.value.max_cll)
+            .filter(|&v| v > 0)
+            .map(f32::from)
+            .or_else(|| {
+                resolved
+                    .metadata
+                    .mastering
+                    .and_then(|m| m.value.max_luminance)
+                    .filter(|&v| v > 0)
+                    .map(|v| v as f32 / 10_000.0)
+            })
+            .unwrap_or(1000.0);
         let params = [
             width,
             height,
@@ -923,6 +1136,10 @@ impl Gpu {
             0,
             0,
             0,
+            u32::from(color.transfer),
+            u32::from(color.primaries),
+            peak_nits.to_bits(),
+            0,
         ];
         if cr_synth.is_none() && (upload || (compose && self.lock_shift.is_some())) {
             let v = self.video.as_mut().unwrap();
@@ -936,12 +1153,16 @@ impl Gpu {
                 Frame::Gpu(g) => Some(g.clone()),
                 _ => v.latest.clone(),
             };
-            let (views, layout) = match frame {
-                Frame::Gpu(g) => ([g.luma, g.chroma, g.chroma], vk::ImageLayout::GENERAL),
-                Frame::Cpu(_) => (
-                    v.upload.as_ref().unwrap().views,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                ),
+            let (views, layout) = if let Some(pd) = prepared_deint.as_ref() {
+                (pd.views, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            } else {
+                match frame {
+                    Frame::Gpu(g) => ([g.luma, g.chroma, g.chroma], vk::ImageLayout::GENERAL),
+                    Frame::Cpu(_) => (
+                        v.upload.as_ref().unwrap().views,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    ),
+                }
             };
             if v.bound_views[f] != Some((views, layout)) {
                 let infos = views.map(|view| {
@@ -984,6 +1205,15 @@ impl Gpu {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
                 self.record_subtitle_uploads(cb);
+                if let Some(pd) = prepared_deint.as_ref() {
+                    if let Some(d) = self.deinterlacer.as_mut() {
+                        d.record_deinterlace(&self.device, cb, pd);
+                    }
+                } else if let Some(pc) = prepared_comb.as_ref()
+                    && let Some(d) = self.deinterlacer.as_mut()
+                {
+                    d.record_comb_probe(&self.device, cb, pc);
+                }
                 if let Some(profile) = &mut self.profile {
                     // Its uploads wait at the stage the swapchain wait holds: no picture cost here.
                     profile.begin(
@@ -1226,6 +1456,7 @@ impl Gpu {
                         &vk::DependencyInfo::default().memory_barriers(&memory),
                     );
                     // Source holds the rotated pixels; only the destination takes the display shape.
+                    let shape = self.aspect_override.resolve(shape);
                     let [x, y, w, h] =
                         rpv::display_shape::rect([e.width, e.height], [disp_w, disp_h], shape);
                     // The camera lock moves the picture by a fraction of a pixel: drawn at the
@@ -1233,7 +1464,7 @@ impl Gpu {
                     let (source, size, filter) = match (self.lock_shift, cached.shifted.as_ref()) {
                         (Some(shift), Some(moved)) => {
                             let mut words = params;
-                            words[12..].copy_from_slice(&[
+                            words[12..16].copy_from_slice(&[
                                 w as u32,
                                 h as u32,
                                 (-shift[0]).to_bits(),
@@ -1337,31 +1568,62 @@ impl Gpu {
                         .semaphore(self.acquired[f])
                         .stage_mask(vk::PipelineStageFlags2::TRANSFER),
                 ];
-                if upload {
-                    if let Some((_, frame_a, frame_b)) = cr_synth {
-                        for ep in [frame_a, frame_b] {
-                            if let Frame::Gpu(g) = ep {
-                                if let Some(existing) =
-                                    waits.iter_mut().find(|w| w.semaphore == g.ready.0)
-                                {
-                                    existing.value = existing.value.max(g.ready.1);
-                                } else {
-                                    waits.push(
-                                        vk::SemaphoreSubmitInfo::default()
-                                            .semaphore(g.ready.0)
-                                            .value(g.ready.1)
-                                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                                    );
+                if let Some(pd) = prepared_deint.as_ref() {
+                    for &(sem, val) in &pd.wait_sems {
+                        if let Some(existing) = waits.iter_mut().find(|w| w.semaphore == sem) {
+                            existing.value = existing.value.max(val);
+                        } else {
+                            waits.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(sem)
+                                    .value(val)
+                                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                            );
+                        }
+                    }
+                } else {
+                    if upload {
+                        if let Some((_, frame_a, frame_b)) = cr_synth {
+                            for ep in [frame_a, frame_b] {
+                                if let Frame::Gpu(g) = ep {
+                                    if let Some(existing) =
+                                        waits.iter_mut().find(|w| w.semaphore == g.ready.0)
+                                    {
+                                        existing.value = existing.value.max(g.ready.1);
+                                    } else {
+                                        waits.push(
+                                            vk::SemaphoreSubmitInfo::default()
+                                                .semaphore(g.ready.0)
+                                                .value(g.ready.1)
+                                                .stage_mask(
+                                                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                                ),
+                                        );
+                                    }
                                 }
                             }
+                        } else if let Frame::Gpu(frame) = frame {
+                            waits.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(frame.ready.0)
+                                    .value(frame.ready.1)
+                                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                            );
                         }
-                    } else if let Frame::Gpu(frame) = frame {
-                        waits.push(
-                            vk::SemaphoreSubmitInfo::default()
-                                .semaphore(frame.ready.0)
-                                .value(frame.ready.1)
-                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                        );
+                    }
+                    if let Some(pc) = prepared_comb.as_ref() {
+                        for &(sem, val) in &pc.wait_sems {
+                            if let Some(existing) = waits.iter_mut().find(|w| w.semaphore == sem) {
+                                existing.value = existing.value.max(val);
+                            } else {
+                                waits.push(
+                                    vk::SemaphoreSubmitInfo::default()
+                                        .semaphore(sem)
+                                        .value(val)
+                                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                                );
+                            }
+                        }
                     }
                 }
                 let signals = [vk::SemaphoreSubmitInfo::default()
@@ -1509,7 +1771,7 @@ impl Gpu {
     }
     /// Diagnostic readback of the actual interpolation output before subtitles.
     pub fn interp_picture(&self) -> Res<Option<(Vec<u8>, [u32; 2])>> {
-        if self.quality_enabled && !self.quality_rotated {
+        if self.uses_linear_overlay() {
             return self.encoded_picture();
         }
         let Some(v) = &self.video else {
@@ -1537,6 +1799,413 @@ impl Gpu {
             self.read_back(size, None, Some((image, extent)))?,
             extent,
         )))
+    }
+    /// Captures the current video picture as tightly packed RGBA8 for screenshots.
+    /// When `with_subtitles` is false, re-encodes from a clean saved pre-OSD canvas when
+    /// available so neither HUD nor subtitles appear. Supports RGBA8, RGB10A2 and f16 linear.
+    pub fn screenshot_picture(
+        &mut self,
+        with_subtitles: bool,
+        overlay: Option<&[u32]>,
+    ) -> Res<Option<(Vec<u8>, [u32; 2])>> {
+        let has_subs = with_subtitles
+            && (!self.subtitle_frame.images.is_empty()
+                || overlay.is_some_and(super::osd::has_subtitle_items));
+        if self.quality.as_ref().is_some_and(|_| self.quality_enabled) {
+            let reencode_slot = {
+                let q = self.quality.as_ref().unwrap();
+                let need_clean = !with_subtitles && self.has_linear_overlay(overlay);
+                let need_sub_only = with_subtitles && !self.interface_after_encode();
+                if need_clean || need_sub_only {
+                    q.saved.iter().position(|s| {
+                        s.canvas.is_some()
+                            && (s.kept().is_some_and(|k| Some(k.raw) == q.encoded_id)
+                                || s.key
+                                    .as_ref()
+                                    .is_some_and(|k| Some(k.picture) == q.encoded_id))
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(slot) = reencode_slot {
+                self.wait_all_fences()?;
+                let cb = self.cmds[0];
+                let mut submitted = false;
+                let res: Res<()> = (|| {
+                    unsafe {
+                        self.device
+                            .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                        self.device.begin_command_buffer(
+                            cb,
+                            &vk::CommandBufferBeginInfo::default()
+                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                        )?;
+                        let (saved_img, saved_view, linear, linear_view, canvas) = {
+                            let q = self.quality.as_ref().unwrap();
+                            let c = q.saved[slot].canvas.as_ref().unwrap();
+                            let (lin, lin_view, ext) = q.pipeline.linear();
+                            (c.image, c.view, lin, lin_view, ext)
+                        };
+                        if has_subs {
+                            self.record_copy_canvas(
+                                cb,
+                                saved_img,
+                                vk::ImageLayout::GENERAL,
+                                linear,
+                                vk::ImageLayout::UNDEFINED,
+                                canvas,
+                            );
+                            self.draw_osd_kinds(
+                                cb,
+                                linear,
+                                linear_view,
+                                overlay.is_some(),
+                                super::osd::SUBTITLE_KINDS,
+                            )?;
+                            self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                        } else {
+                            self.quality
+                                .as_mut()
+                                .unwrap()
+                                .pipeline
+                                .record_encode_from(cb, saved_view)?;
+                        }
+                        self.device.end_command_buffer(cb)?;
+                        self.reset_and_submit_slot(
+                            0,
+                            &[vk::SubmitInfo2::default().command_buffer_infos(&[
+                                vk::CommandBufferSubmitInfo::default().command_buffer(cb),
+                            ])],
+                        )?;
+                        submitted = true;
+                        self.wait_slot_fence(0)?;
+                    }
+                    Ok(())
+                })();
+                if submitted {
+                    let _ = self.wait_slot_fence(0);
+                }
+                if let Some(q) = self.quality.as_mut() {
+                    q.saved_overlay = None;
+                    q.ab_linear_ready = false;
+                    q.ab_encoded = None;
+                    q.cache.invalidate();
+                }
+                self.must_present = true;
+                res?;
+            }
+            let (image, format, extent) = self.quality.as_ref().unwrap().pipeline.encoded();
+            let bpp: u64 = match format {
+                vk::Format::R8G8B8A8_UNORM | vk::Format::A2B10G10R10_UNORM_PACK32 => 4,
+                vk::Format::R16G16B16A16_SFLOAT => 8,
+                _ => return Ok(None),
+            };
+            let size = u64::from(extent[0]) * u64::from(extent[1]) * bpp;
+            let raw = self.read_back(size, None, Some((image, extent)))?;
+            return Ok(decode_encoded_to_rgba8(&raw, format, extent).map(|px| (px, extent)));
+        }
+        let Some(v) = &self.video else {
+            return Ok(None);
+        };
+        let extent = [v.width, v.height];
+        let size = v.output.size;
+        if has_subs
+            && self
+                .osd
+                .as_ref()
+                .is_some_and(|o| !o.linear && o.format == vk::Format::B8G8R8A8_UNORM)
+        {
+            self.wait_all_fences()?;
+            let sc_extent = [self.sc.extent.width, self.sc.extent.height];
+            let sc_size = u64::from(sc_extent[0]) * u64::from(sc_extent[1]) * 4;
+            let shape = self.aspect_override.resolve(v.shape);
+            let [dx, dy, dw, dh] = rpv::display_shape::rect(sc_extent, [v.width, v.height], shape);
+            let make_img = |w: u32,
+                            h: u32,
+                            usage: vk::ImageUsageFlags|
+             -> Res<(vk::Image, vk::DeviceMemory)> {
+                let img = unsafe {
+                    self.device.create_image(
+                        &vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(vk::Format::B8G8R8A8_UNORM)
+                            .extent(vk::Extent3D {
+                                width: w,
+                                height: h,
+                                depth: 1,
+                            })
+                            .mip_levels(1)
+                            .array_layers(1)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .tiling(vk::ImageTiling::OPTIMAL)
+                            .usage(usage)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                        None,
+                    )?
+                };
+                let req = unsafe { self.device.get_image_memory_requirements(img) };
+                let mem = match self
+                    .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .and_then(|ty| unsafe {
+                        Ok(self.device.allocate_memory(
+                            &vk::MemoryAllocateInfo::default()
+                                .allocation_size(req.size)
+                                .memory_type_index(ty),
+                            None,
+                        )?)
+                    }) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        unsafe { self.device.destroy_image(img, None) };
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = unsafe { self.device.bind_image_memory(img, mem, 0) } {
+                    unsafe {
+                        self.device.destroy_image(img, None);
+                        self.device.free_memory(mem, None);
+                    }
+                    return Err(e.into());
+                }
+                Ok((img, mem))
+            };
+            let (src_img, src_mem) = make_img(
+                v.width,
+                v.height,
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?;
+            let (img, mem) = match make_img(
+                sc_extent[0],
+                sc_extent[1],
+                vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_image(src_img, None);
+                        self.device.free_memory(src_mem, None);
+                    }
+                    return Err(e);
+                }
+            };
+            let view = unsafe {
+                self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(img)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(vk::Format::B8G8R8A8_UNORM)
+                        .subresource_range(COLOR_RANGE),
+                    None,
+                )
+            };
+            let view = match view {
+                Ok(view) => view,
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_image(img, None);
+                        self.device.free_memory(mem, None);
+                        self.device.destroy_image(src_img, None);
+                        self.device.free_memory(src_mem, None);
+                    }
+                    return Err(e.into());
+                }
+            };
+            let readback = match self.buffer(sc_size, vk::BufferUsageFlags::TRANSFER_DST) {
+                Ok(buf) => buf,
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_image_view(view, None);
+                        self.device.destroy_image(img, None);
+                        self.device.free_memory(mem, None);
+                        self.device.destroy_image(src_img, None);
+                        self.device.free_memory(src_mem, None);
+                    }
+                    return Err(e);
+                }
+            };
+            let cb = self.cmds[0];
+            let res: Res<Vec<u8>> = (|| unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let img_barrier = |image: vk::Image, old, new, src_s, src_a, dst_s, dst_a| {
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(src_s)
+                        .src_access_mask(src_a)
+                        .dst_stage_mask(dst_s)
+                        .dst_access_mask(dst_a)
+                        .old_layout(old)
+                        .new_layout(new)
+                        .image(image)
+                        .subresource_range(COLOR_RANGE)
+                };
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[
+                        img_barrier(
+                            src_img,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TOP_OF_PIPE,
+                            vk::AccessFlags2::NONE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                        img_barrier(
+                            img,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TOP_OF_PIPE,
+                            vk::AccessFlags2::NONE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                    ]),
+                );
+                let layers = vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1);
+                self.device.cmd_copy_buffer_to_image(
+                    cb,
+                    v.output.handle,
+                    src_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(layers)
+                        .image_extent(vk::Extent3D {
+                            width: v.width,
+                            height: v.height,
+                            depth: 1,
+                        })],
+                );
+                self.device.cmd_clear_color_image(
+                    cb,
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                    &[COLOR_RANGE],
+                );
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[
+                        img_barrier(
+                            src_img,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_READ,
+                        ),
+                        img_barrier(
+                            img,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                    ]),
+                );
+                let blit = vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: v.width as i32,
+                            y: v.height as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(layers)
+                    .dst_offsets([
+                        vk::Offset3D { x: dx, y: dy, z: 0 },
+                        vk::Offset3D {
+                            x: dx + dw,
+                            y: dy + dh,
+                            z: 1,
+                        },
+                    ]);
+                self.device.cmd_blit_image(
+                    cb,
+                    src_img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[blit],
+                    vk::Filter::LINEAR,
+                );
+                self.draw_osd_kinds(cb, img, view, overlay.is_some(), super::osd::SUBTITLE_KINDS)?;
+                self.device.cmd_copy_image_to_buffer(
+                    cb,
+                    img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    readback.handle,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(layers)
+                        .image_extent(vk::Extent3D {
+                            width: sc_extent[0],
+                            height: sc_extent[1],
+                            depth: 1,
+                        })],
+                );
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+                );
+                self.device.end_command_buffer(cb)?;
+                self.reset_and_submit_slot(
+                    0,
+                    &[vk::SubmitInfo2::default().command_buffer_infos(&[
+                        vk::CommandBufferSubmitInfo::default().command_buffer(cb),
+                    ])],
+                )?;
+                self.wait_slot_fence(0)?;
+                let mapped = self.device.map_memory(
+                    readback.memory,
+                    0,
+                    sc_size,
+                    vk::MemoryMapFlags::empty(),
+                )?;
+                let mut bytes =
+                    std::slice::from_raw_parts(mapped.cast::<u8>(), sc_size as usize).to_vec();
+                self.device.unmap_memory(readback.memory);
+                for px in bytes.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+                Ok(bytes)
+            })();
+            unsafe {
+                self.device.destroy_buffer(readback.handle, None);
+                self.device.free_memory(readback.memory, None);
+                self.device.destroy_image_view(view, None);
+                self.device.destroy_image(img, None);
+                self.device.free_memory(mem, None);
+                self.device.destroy_image(src_img, None);
+                self.device.free_memory(src_mem, None);
+            }
+            return res.map(|px| Some((px, sc_extent)));
+        }
+        let mut bytes = self.read_back(size, Some(v.output.handle), None)?;
+        for px in bytes.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        Ok(Some((bytes, extent)))
     }
     /// Hardware-scaled 16:9 center-cropped thumbnail (`384x216` tight RGB8) from the last
     /// encoded frame on the image-quality path; `Ok(None)` falls back to `encoded_picture`.
@@ -1821,8 +2490,125 @@ impl Gpu {
     }
 }
 
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = (bits >> 10) & 0x1f;
+    let mant = bits & 0x3ff;
+    let fbits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | (((e + 127) as u32) << 23) | (u32::from(m) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (u32::from(mant) << 13)
+    } else {
+        sign | ((u32::from(exp) + 112) << 23) | (u32::from(mant) << 13)
+    };
+    f32::from_bits(fbits)
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let x = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let s = if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+fn decode_encoded_to_rgba8(bytes: &[u8], format: vk::Format, extent: [u32; 2]) -> Option<Vec<u8>> {
+    let pixels = (extent[0] as usize).checked_mul(extent[1] as usize)?;
+    match format {
+        vk::Format::R8G8B8A8_UNORM => {
+            if bytes.len() != pixels.checked_mul(4)? {
+                return None;
+            }
+            Some(bytes.to_vec())
+        }
+        vk::Format::A2B10G10R10_UNORM_PACK32 => {
+            if bytes.len() != pixels.checked_mul(4)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for chunk in bytes.as_chunks::<4>().0 {
+                let px = u32::from_le_bytes(*chunk);
+                let r = (((px & 0x3ff) * 255 + 511) / 1023) as u8;
+                let g = ((((px >> 10) & 0x3ff) * 255 + 511) / 1023) as u8;
+                let b = ((((px >> 20) & 0x3ff) * 255 + 511) / 1023) as u8;
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            Some(out)
+        }
+        vk::Format::R16G16B16A16_SFLOAT => {
+            if bytes.len() != pixels.checked_mul(8)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for chunk in bytes.as_chunks::<8>().0 {
+                let mut r = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let mut g = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+                let mut b = f16_to_f32(u16::from_le_bytes([chunk[4], chunk[5]]));
+                let peak = r.max(g).max(b);
+                if peak.is_finite() && peak > 1.0 {
+                    let shoulder = 0.85 + 0.15 * (1.0 - (-(peak - 0.85) / 0.5).exp());
+                    let scale = shoulder / peak;
+                    r *= scale;
+                    g *= scale;
+                    b *= scale;
+                }
+                out.extend_from_slice(&[
+                    linear_to_srgb_u8(r),
+                    linear_to_srgb_u8(g),
+                    linear_to_srgb_u8(b),
+                    255,
+                ]);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{decode_encoded_to_rgba8, vk};
+
+    #[test]
+    fn decode_encoded_handles_rgb10a2_and_f16() {
+        let rgb10: u32 = 1023 | (512 << 10) | (3 << 30);
+        let out10 = decode_encoded_to_rgba8(
+            &rgb10.to_le_bytes(),
+            vk::Format::A2B10G10R10_UNORM_PACK32,
+            [1, 1],
+        )
+        .unwrap();
+        assert_eq!(out10, vec![255, 128, 0, 255]);
+
+        // f16: 1.0 = 0x3c00, 0.2140 = ~0x32d6 (~0.50 sRGB), 0.0 = 0x0000
+        let mut f16_px = Vec::new();
+        for bits in [0x3c00u16, 0x32d6u16, 0x0000u16, 0x3c00u16] {
+            f16_px.extend_from_slice(&bits.to_le_bytes());
+        }
+        let out16 =
+            decode_encoded_to_rgba8(&f16_px, vk::Format::R16G16B16A16_SFLOAT, [1, 1]).unwrap();
+        assert_eq!(out16[0], 255);
+        assert!((out16[1] as i32 - 127).abs() <= 2);
+        assert_eq!(out16[2], 0);
+        assert_eq!(out16[3], 255);
+    }
     use super::*;
     use ash::vk::Handle as _;
     use std::cell::RefCell;

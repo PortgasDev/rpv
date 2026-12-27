@@ -33,6 +33,21 @@ impl Input {
             window: READ_AHEAD_MIN,
         })
     }
+    pub fn is_file(&self) -> bool {
+        matches!(self.source, Source::File { .. })
+    }
+    /// Re-reads the underlying file length; returns `Ok(true)` if the file grew.
+    pub fn refresh_len(&mut self) -> Result<bool> {
+        let Source::File { file, .. } = &self.source else {
+            return Ok(false);
+        };
+        let new_len = file.metadata()?.len();
+        if new_len > self.len {
+            self.len = new_len;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     pub fn memory(data: Vec<u8>) -> Self {
         let len = data.len() as u64;
         Self {

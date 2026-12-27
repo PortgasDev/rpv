@@ -1456,7 +1456,12 @@ impl LayoutEngine {
         let mut line_of_char: Vec<usize> = vec![usize::MAX; chars.len()];
 
         for explicit_line in explicit_lines(&chars) {
-            let line_rtl = base_rtl || detect_line_rtl(&chars, &explicit_line.content);
+            let line_chars: Vec<char> = explicit_line
+                .content
+                .iter()
+                .map(|&index| chars[index].ch)
+                .collect();
+            let line_rtl = base_rtl || crate::bidi::detect_paragraph_rtl(&line_chars);
             let shape = shape_line(
                 &mut self.fonts,
                 &chars,
@@ -1489,7 +1494,7 @@ impl LayoutEngine {
             for (start, end) in wraps {
                 let segment = &explicit_line.content[start..end];
                 let line_index = line_asc.len();
-                let line = place_line(&shape, &chars, segment);
+                let line = place_line(&shape, &chars, segment, line_rtl);
                 let mut asc = 0.0f64;
                 let mut desc = 0.0f64;
                 let mut max_border_x = 0.0f64;
@@ -2324,6 +2329,8 @@ fn base_point(bbox: &BBox, alignment: i32) -> (f64, f64) {
 
 struct LineShape {
     runs: Vec<ShapedRun>,
+    /// Per-character resolved UAX #9 embedding level, indexed by the event's character index.
+    levels: Vec<u8>,
     /// Per-character advance including `\fsp`, indexed by the event's character index.
     char_widths: Vec<f64>,
     /// Per-character ink extent, relative to the character's pen, indexed by character index.
@@ -2406,7 +2413,12 @@ fn shape_line(
     screen_scale_x: f64,
     kerning: bool,
 ) -> LineShape {
-    let levels = bidi_levels(chars, indexes, base_rtl);
+    let line_chars: Vec<char> = indexes.iter().map(|&idx| chars[idx].ch).collect();
+    let levels = crate::bidi::resolve_levels(&line_chars, base_rtl);
+    let mut full_levels = vec![0u8; chars.len()];
+    for (&idx, &lvl) in indexes.iter().zip(&levels) {
+        full_levels[idx] = lvl;
+    }
     let scripts = resolved_scripts(chars);
     let mut runs: Vec<ShapedRun> = Vec::new();
     let mut char_widths: Vec<f64> = vec![0.0; chars.len()];
@@ -2425,8 +2437,13 @@ fn shape_line(
         while i < indexes.len() {
             let previous = &chars[indexes[i - 1]];
             let current = &chars[indexes[i]];
+            // Keep Arabic/Syriac/NKo/Mandaic contextual joining intact across inline style tags
+            // when face, size, level, script, and letter spacing match.
+            let join_across_tag = scripts[indexes[i]] == 5
+                && scripts[indexes[i - 1]] == 5
+                && previous.style.spacing == 0.0;
             if levels[i] != level
-                || current.starts_new_run
+                || (current.starts_new_run && !join_across_tag)
                 || current.face != previous.face
                 || current.size != previous.size
                 || current.drawing.is_some()
@@ -2492,7 +2509,7 @@ fn shape_line(
         let mut cluster_starts: Vec<(usize, usize)> = Vec::with_capacity(run_chars.len());
         for &index in run_chars {
             let ch = chars[index].ch;
-            if is_bidi_control(ch) {
+            if crate::bidi::is_bidi_control(ch) {
                 continue;
             }
             cluster_starts.push((text.len(), index));
@@ -2565,6 +2582,7 @@ fn shape_line(
     }
     LineShape {
         runs,
+        levels: full_levels,
         char_widths,
         char_ink,
     }
@@ -2814,8 +2832,18 @@ struct PlacedLine {
     glyphs: Vec<PlacedGlyph>,
 }
 
-/// Reorders runs into visual order and places the glyphs of one wrapped line.
-fn place_line(shape: &LineShape, chars: &[StyledChar], segment: &[usize]) -> PlacedLine {
+struct VisualRun<'a> {
+    level: u8,
+    glyphs: Vec<&'a RunGlyph>,
+}
+
+/// Reorders runs into visual order (UAX #9 L1 then L2) and places the glyphs of one wrapped line.
+fn place_line(
+    shape: &LineShape,
+    chars: &[StyledChar],
+    segment: &[usize],
+    line_rtl: bool,
+) -> PlacedLine {
     if segment.is_empty() {
         return PlacedLine { glyphs: vec![] };
     }
@@ -2832,11 +2860,74 @@ fn place_line(shape: &LineShape, chars: &[StyledChar], segment: &[usize]) -> Pla
         skipped.push(segment[last - 1]);
         last -= 1;
     }
-    let mut runs: Vec<&ShapedRun> = shape
+
+    let base_level = u8::from(line_rtl);
+    let seg_chars: Vec<char> = segment.iter().map(|&idx| chars[idx].ch).collect();
+    let mut seg_levels: Vec<u8> = segment.iter().map(|&idx| shape.levels[idx]).collect();
+    crate::bidi::apply_l1(&seg_chars, &mut seg_levels, base_level);
+    let l1_level = |char_index: usize, fallback: u8| -> u8 {
+        segment
+            .binary_search(&char_index)
+            .ok()
+            .map_or(fallback, |pos| seg_levels[pos])
+    };
+
+    let mut runs: Vec<VisualRun<'_>> = Vec::new();
+    for run in shape
         .runs
         .iter()
         .filter(|run| run.end_char >= segment_start && run.start_char <= segment_end)
-        .collect();
+    {
+        let kept: Vec<&RunGlyph> = run
+            .glyphs
+            .iter()
+            .filter(|g| {
+                g.char_index >= segment_start
+                    && g.char_index <= segment_end
+                    && !skipped.contains(&g.char_index)
+            })
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        if kept
+            .iter()
+            .all(|g| l1_level(g.char_index, run.level) == run.level)
+        {
+            runs.push(VisualRun {
+                level: run.level,
+                glyphs: kept,
+            });
+            continue;
+        }
+        // L1 changed one or more glyphs (e.g. trailing tab/ideographic space/isolate control)
+        // to the paragraph base level. Split into logical sub-runs by ascending char index while
+        // keeping HarfRust's exact glyph order inside each sub-run.
+        let mut ordered: Vec<(usize, usize, u8, &RunGlyph)> = kept
+            .into_iter()
+            .enumerate()
+            .map(|(orig_pos, g)| (g.char_index, orig_pos, l1_level(g.char_index, run.level), g))
+            .collect();
+        ordered.sort_by_key(|&(char_idx, orig_pos, _, _)| (char_idx, orig_pos));
+        let mut i = 0;
+        while i < ordered.len() {
+            let sub_level = ordered[i].2;
+            let start = i;
+            while i < ordered.len() && ordered[i].2 == sub_level {
+                i += 1;
+            }
+            let mut sub: Vec<(usize, &RunGlyph)> = ordered[start..i]
+                .iter()
+                .map(|&(_, orig_pos, _, g)| (orig_pos, g))
+                .collect();
+            sub.sort_by_key(|&(orig_pos, _)| orig_pos);
+            runs.push(VisualRun {
+                level: sub_level,
+                glyphs: sub.into_iter().map(|(_, g)| g).collect(),
+            });
+        }
+    }
+
     let max_level = runs.iter().map(|run| run.level).max().unwrap_or(0);
     for level in (1..=max_level).rev() {
         let mut i = 0;
@@ -2855,13 +2946,7 @@ fn place_line(shape: &LineShape, chars: &[StyledChar], segment: &[usize]) -> Pla
     let mut pen = 0.0f64;
     let mut glyphs = Vec::new();
     for run in runs {
-        for glyph in &run.glyphs {
-            if glyph.char_index < segment_start || glyph.char_index > segment_end {
-                continue;
-            }
-            if skipped.contains(&glyph.char_index) {
-                continue;
-            }
+        for glyph in run.glyphs {
             glyphs.push(PlacedGlyph {
                 char_index: glyph.char_index,
                 glyph_id: glyph.glyph_id,
@@ -2933,238 +3018,6 @@ fn script_of(ch: char) -> u8 {
         0x1780..=0x17FF => 17,                  // Khmer
         0x3100..=0x312F | 0x31A0..=0x31BF => 18, // Bopomofo
         _ => 0,
-    }
-}
-
-fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
-    )
-}
-
-/// UAX #9 P2/P3 paragraph direction auto-detection (first strong character outside isolates).
-fn detect_line_rtl(chars: &[StyledChar], indexes: &[usize]) -> bool {
-    let mut isolate_depth = 0usize;
-    for &index in indexes {
-        let ch = chars[index].ch;
-        match ch as u32 {
-            0x2066..=0x2068 => {
-                isolate_depth += 1;
-                continue;
-            }
-            0x2069 => {
-                isolate_depth = isolate_depth.saturating_sub(1);
-                continue;
-            }
-            _ => {}
-        }
-        if isolate_depth > 0 {
-            continue;
-        }
-        match bidi_class(ch) {
-            BidiClass::R | BidiClass::Al => return true,
-            BidiClass::L => return false,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn bidi_levels(chars: &[StyledChar], indexes: &[usize], base_rtl: bool) -> Vec<u8> {
-    let base: u8 = if base_rtl { 1 } else { 0 };
-    let next_even = |l: u8| ((l + 2) & !1).min(124);
-    let next_odd = |l: u8| ((l + 1) | 1).min(125);
-    let mut stack: Vec<(u8, Option<BidiClass>)> = vec![(base, None)];
-    let mut levels: Vec<Option<u8>> = Vec::with_capacity(indexes.len());
-    let mut last_strong = if base_rtl { BidiClass::R } else { BidiClass::L };
-    for &index in indexes {
-        let ch = chars[index].ch;
-        match ch as u32 {
-            0x202A | 0x2066 => {
-                let cur = stack.last().unwrap().0;
-                if stack.len() < 62 {
-                    stack.push((next_even(cur), None));
-                }
-                levels.push(Some(cur));
-                continue;
-            }
-            0x202B | 0x2067 => {
-                let cur = stack.last().unwrap().0;
-                if stack.len() < 62 {
-                    stack.push((next_odd(cur), None));
-                }
-                levels.push(Some(cur));
-                continue;
-            }
-            0x202D => {
-                let cur = stack.last().unwrap().0;
-                if stack.len() < 62 {
-                    stack.push((next_even(cur), Some(BidiClass::L)));
-                }
-                levels.push(Some(cur));
-                continue;
-            }
-            0x202E => {
-                let cur = stack.last().unwrap().0;
-                if stack.len() < 62 {
-                    stack.push((next_odd(cur), Some(BidiClass::R)));
-                }
-                levels.push(Some(cur));
-                continue;
-            }
-            0x2068 => {
-                let cur = stack.last().unwrap().0;
-                if stack.len() < 62 {
-                    stack.push((cur, None));
-                }
-                levels.push(Some(cur));
-                continue;
-            }
-            0x202C | 0x2069 => {
-                if stack.len() > 1 {
-                    stack.pop();
-                }
-                levels.push(Some(stack.last().unwrap().0));
-                continue;
-            }
-            _ => {}
-        }
-        let (cur, override_dir) = *stack.last().unwrap();
-        let class = override_dir.unwrap_or_else(|| bidi_class(ch));
-        let resolved = match class {
-            BidiClass::L => {
-                last_strong = BidiClass::L;
-                Some(if cur.is_multiple_of(2) { cur } else { cur + 1 })
-            }
-            BidiClass::R | BidiClass::Al => {
-                last_strong = class;
-                Some(if cur.is_multiple_of(2) { cur + 1 } else { cur })
-            }
-            BidiClass::En => {
-                let lvl = if cur.is_multiple_of(2) {
-                    if last_strong == BidiClass::Al {
-                        cur + 2
-                    } else {
-                        cur
-                    }
-                } else {
-                    cur + 1
-                };
-                Some(lvl)
-            }
-            BidiClass::An => Some(if cur.is_multiple_of(2) {
-                cur + 2
-            } else {
-                cur + 1
-            }),
-            BidiClass::Nsm => None,
-            BidiClass::B => Some(base),
-            BidiClass::On | BidiClass::Ws => None,
-        };
-        levels.push(resolved);
-    }
-    // Combining marks take the previous character's level.
-    let mut previous = base;
-    for (level, &index) in levels.iter_mut().zip(indexes) {
-        if bidi_class(chars[index].ch) == BidiClass::Nsm {
-            *level = Some(previous);
-        }
-        previous = level.unwrap_or(previous);
-    }
-    // Resolve neutral runs: equal neighbours keep their level, an odd pair stays odd (a space
-    // between Arabic and digits belongs to the Arabic run), everything else is paragraph level.
-    let mut i = 0;
-    while i < levels.len() {
-        if levels[i].is_some() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < levels.len() && levels[i].is_none() {
-            i += 1;
-        }
-        let before = if start == 0 {
-            base
-        } else {
-            levels[start - 1].unwrap_or(base)
-        };
-        let after = if i == levels.len() {
-            base
-        } else {
-            levels[i].unwrap_or(base)
-        };
-        let level = if before == after {
-            before
-        } else if before % 2 == 1 && after % 2 == 1 {
-            1
-        } else {
-            base
-        };
-        for slot in &mut levels[start..i] {
-            *slot = Some(level);
-        }
-    }
-    levels
-        .into_iter()
-        .map(|level| level.unwrap_or(base))
-        .collect()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BidiClass {
-    L,
-    R,
-    Al,
-    En,
-    An,
-    Nsm,
-    On,
-    Ws,
-    B,
-}
-
-fn bidi_class(ch: char) -> BidiClass {
-    let c = ch as u32;
-    match c {
-        0x0A | 0x0D | 0x2029 => BidiClass::B,
-        0x09
-        | 0x0B
-        | 0x0C
-        | 0x20
-        | 0x00A0
-        | 0x1680
-        | 0x2000..=0x200A
-        | 0x202F
-        | 0x205F
-        | 0x3000 => BidiClass::Ws,
-        0x30..=0x39 | 0x00B2 | 0x00B3 | 0x00B9 => BidiClass::En,
-        0x0660..=0x0669 | 0x066B | 0x066C | 0x06F0..=0x06F9 => BidiClass::An,
-        0x0300..=0x036F
-        | 0x0591..=0x05BD
-        | 0x05BF
-        | 0x05C1
-        | 0x05C2
-        | 0x05C4
-        | 0x05C5
-        | 0x05C7
-        | 0x0610..=0x061A
-        | 0x064B..=0x065F
-        | 0x0670
-        | 0x06D6..=0x06DC
-        | 0x06DF..=0x06E4
-        | 0x06E7
-        | 0x06E8
-        | 0x06EA..=0x06ED => BidiClass::Nsm,
-        0x200E => BidiClass::L,
-        0x200F => BidiClass::R,
-        0x061C => BidiClass::Al,
-        0x0590..=0x05FF | 0x07C0..=0x085F | 0xFB1D..=0xFB4F => BidiClass::R,
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
-            BidiClass::Al
-        }
-        _ if ch.is_alphabetic() => BidiClass::L,
-        _ => BidiClass::On,
     }
 }
 
@@ -3910,23 +3763,11 @@ mod tests {
                 pbo: 0.0,
             })
             .collect();
-        let indexes: Vec<usize> = (0..chars.len()).collect();
-        let levels = bidi_levels(&chars, &indexes, false);
+        let text_chars: Vec<char> = chars.iter().map(|c| c.ch).collect();
+        let levels = crate::bidi::resolve_levels(&text_chars, false);
         assert!(levels.iter().all(|level| *level == 1), "{levels:?}");
-        let latin = "abc"
-            .chars()
-            .map(|ch| StyledChar {
-                ch,
-                style: style.clone(),
-                starts_new_run: false,
-                face: None,
-                size: 20.0,
-                drawing: None,
-                drawing_scale: 0,
-                pbo: 0.0,
-            })
-            .collect::<Vec<_>>();
-        let levels = bidi_levels(&latin, &[0, 1, 2], false);
+        let latin: Vec<char> = "abc".chars().collect();
+        let levels = crate::bidi::resolve_levels(&latin, false);
         assert!(levels.iter().all(|level| *level == 0), "{levels:?}");
     }
 
@@ -4016,9 +3857,9 @@ Dialogue: 0,0:00:09.00,0:00:09.00,Default,,0,0,0,,never
                 pbo: 0.0,
             })
             .collect();
-        let indexes: Vec<usize> = (0..chars.len()).collect();
-        assert!(detect_line_rtl(&chars, &indexes));
-        let levels = bidi_levels(&chars, &indexes, true);
+        let text_chars: Vec<char> = chars.iter().map(|c| c.ch).collect();
+        assert!(crate::bidi::detect_paragraph_rtl(&text_chars));
+        let levels = crate::bidi::resolve_levels(&text_chars, true);
         // Arabic chars at level 1, embedded Latin "ABC" at even level 2!
         assert_eq!(levels[0], 1);
         assert_eq!(levels[6], 2);
@@ -4129,5 +3970,142 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,second\n"
                 && (a.glyphs[0].center_y - b.glyphs[0].center_y).abs() < 1e-6,
             "explicit \\org must not translate during \\move"
         );
+    }
+
+    #[test]
+    fn bidi_mixed_layout_orders_runs_and_keeps_arabic_joining_across_tags() {
+        let fonts = FontSelector::new(&[], &[]);
+        // Verify mixed Hebrew + Latin + numbers + brackets visual order via place_line & layout.
+        let text = "שלום (world) 12:30 כאן";
+        let style = GlyphStyle {
+            family: "Arial".into(),
+            font_size: 20.0,
+            font_size_em: false,
+            bold: 400,
+            italic: 0,
+            colors: [rpv_ass::Color::default(); 4],
+            pre_fade: [rpv_ass::Color::default(); 4],
+            fade: 0,
+            flags: crate::state::Flags::default(),
+            border_style: 1,
+            border_x: 0.0,
+            border_y: 0.0,
+            shadow_x: 0.0,
+            shadow_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            spacing: 0.0,
+            blur: 0.0,
+            be: 0,
+            frx: 0.0,
+            fry: 0.0,
+            frz: 0.0,
+            fax: 0.0,
+            fay: 0.0,
+            effect_kind: EffectKind::None,
+            effect_timing: 0,
+            effect_skip_timing: 0,
+            reset_effect: false,
+            encoding: 1,
+        };
+        let chars_vec: Vec<char> = text.chars().collect();
+        assert!(crate::bidi::detect_paragraph_rtl(&chars_vec));
+        let lvls = crate::bidi::resolve_levels(&chars_vec, true);
+        // "שלום" (0..4)=1, " (" (4..6)=1, "world" (6..11)=2, ") " (11..13)=1, "12:30" (13..18)=2, " כאן" (18..22)=1.
+        assert!(lvls[0..6].iter().all(|&l| l == 1), "{lvls:?}");
+        assert!(lvls[6..11].iter().all(|&l| l == 2), "{lvls:?}");
+        assert!(lvls[11..13].iter().all(|&l| l == 1), "{lvls:?}");
+        assert!(lvls[13..18].iter().all(|&l| l == 2), "{lvls:?}");
+        assert!(lvls[18..22].iter().all(|&l| l == 1), "{lvls:?}");
+
+        // L1 trailing tab/whitespace resets to paragraph base level in place_line.
+        let line_text = "שלום abc\t ";
+        let face = fonts
+            .select("Arial", 400, false, 'a')
+            .or_else(|| fonts.select("DejaVu Sans", 400, false, 'a'));
+        if let Some(face) = face {
+            let mut fm = FontManager::new(fonts.clone());
+            let styled: Vec<StyledChar> = line_text
+                .chars()
+                .map(|ch| StyledChar {
+                    ch,
+                    style: style.clone(),
+                    starts_new_run: false,
+                    face: fonts
+                        .select("DejaVu Sans", 400, false, ch)
+                        .or_else(|| Some(face.clone())),
+                    size: 20.0,
+                    drawing: None,
+                    drawing_scale: 0,
+                    pbo: 0.0,
+                })
+                .collect();
+            let indexes: Vec<usize> = (0..styled.len()).collect();
+            let shape = shape_line(&mut fm, &styled, &indexes, true, 1.0, false);
+            let placed = place_line(&shape, &styled, &indexes, true);
+            assert!(!placed.glyphs.is_empty());
+            // The trailing tab (index 8) must sit at the visual left edge (x <= first RTL/LTR glyph x)
+            // because L1 resets trailing S/WS to RTL base level 1.
+            let tab_glyph = placed.glyphs.iter().find(|g| g.char_index == 8);
+            let heb_glyph = placed.glyphs.iter().find(|g| g.char_index == 0);
+            if let (Some(tab), Some(heb)) = (tab_glyph, heb_glyph) {
+                assert!(
+                    tab.x <= heb.x,
+                    "trailing tab should reset to RTL left end: tab.x={} heb.x={}",
+                    tab.x,
+                    heb.x
+                );
+            }
+        }
+
+        // Arabic contextual joining across an inline color tag keeps a single HarfRust shaping run
+        // while build_event still assigns distinct GlyphLayout::run IDs for each color.
+        if let Some(ar_face) = fonts
+            .select("DejaVu Sans", 400, false, 'م')
+            .or_else(|| fonts.select("Noto Sans Arabic", 400, false, 'م'))
+            .or_else(|| fonts.select("FreeSans", 400, false, 'م'))
+        {
+            let mut fm = FontManager::new(fonts.clone());
+            let word = "مرحبا";
+            let styled: Vec<StyledChar> = word
+                .chars()
+                .enumerate()
+                .map(|(idx, ch)| {
+                    let mut st = style.clone();
+                    if idx >= 2 {
+                        st.colors[0].red = 255;
+                    }
+                    StyledChar {
+                        ch,
+                        style: st,
+                        starts_new_run: idx == 2,
+                        face: Some(ar_face.clone()),
+                        size: 24.0,
+                        drawing: None,
+                        drawing_scale: 0,
+                        pbo: 0.0,
+                    }
+                })
+                .collect();
+            let indexes: Vec<usize> = (0..styled.len()).collect();
+            let shape = shape_line(&mut fm, &styled, &indexes, true, 1.0, false);
+            assert_eq!(
+                shape.runs.len(),
+                1,
+                "Arabic word split by inline tag must stay in one shaping run for contextual joining"
+            );
+            let script = format!(
+                "{HEADER}Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,مر{{\\c&H0000FF&}}حبا\n"
+            );
+            let mut engine = renderer(&script, 0);
+            let frame = engine.layout(500);
+            assert_eq!(frame.events.len(), 1);
+            let unique_runs: std::collections::HashSet<u32> =
+                frame.events[0].glyphs.iter().map(|g| g.run).collect();
+            assert!(
+                unique_runs.len() >= 2,
+                "color-split Arabic glyphs must still produce separate paint runs: {unique_runs:?}"
+            );
+        }
     }
 }

@@ -90,6 +90,7 @@ pub struct WorkerPool {
     name: String,
     shared: Arc<(Mutex<Queue>, Condvar)>,
     workers: Vec<JoinHandle<()>>,
+    spawned: usize,
 }
 
 impl WorkerPool {
@@ -109,6 +110,7 @@ impl WorkerPool {
             name,
             shared,
             workers: Vec::with_capacity(count),
+            spawned: 0,
         };
         // `Drop` shuts down and joins any workers spawned before the failure.
         pool.spawn_range(0..count)?;
@@ -118,6 +120,11 @@ impl WorkerPool {
     /// Number of live worker threads in the pool (`1..=MAX_POOL_WORKERS`).
     pub fn len(&self) -> usize {
         self.workers.len()
+    }
+
+    /// Total number of worker threads spawned by this pool over its lifetime.
+    pub fn spawned(&self) -> usize {
+        self.spawned
     }
 
     pub fn is_empty(&self) -> bool {
@@ -198,6 +205,7 @@ impl WorkerPool {
                 .name(format!("{}-{id}", self.name))
                 .spawn(move || worker_loop(id, shared))?;
             self.workers.push(handle);
+            self.spawned += 1;
         }
         Ok(())
     }

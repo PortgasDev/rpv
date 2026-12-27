@@ -15,6 +15,7 @@ import io
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -31,7 +32,7 @@ CEILING = 25 * 10 ** 9
 MAX_STEP = 3.0
 CLIP_SECONDS = 4
 ANIMES = "/media/SSD/Animes/"
-FFPROBE = "/home/linuxbrew/.linuxbrew/bin/ffprobe"
+FFPROBE = shutil.which("ffprobe") or "/usr/bin/ffprobe"
 
 LACIE = "/run/media/pedro/LaCIE NTFS/Animes/"
 # Training contract: any file whose own probed step is <= MAX_STEP (Blu-ray or streaming master).

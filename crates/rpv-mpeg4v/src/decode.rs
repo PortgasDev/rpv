@@ -54,12 +54,13 @@ pub(crate) struct Picture<'a> {
 }
 
 impl<'a> Picture<'a> {
-    pub fn new(seq: &'a Seq, time: i64, pts: Option<i64>) -> Self {
+    pub fn new(seq: &'a Seq, time: i64, pts: Option<i64>) -> Result<Self> {
         let dc_b8 = seq.mb_width * 2 + 1;
         let luma = dc_b8 * (seq.mb_height * 2 + 2) + dc_b8;
         let chroma = seq.mb_width * seq.mb_height;
-        let frame = Frame::new(seq, time, pts).expect("frame size checked");
-        Self {
+        let frame = Frame::new(seq, time, pts)
+            .ok_or_else(|| Error::Invalid("invalid frame size".into()))?;
+        Ok(Self {
             seq,
             frame,
             dc_y: vec![1024; luma],
@@ -79,7 +80,7 @@ impl<'a> Picture<'a> {
             spark_extended: false,
             alternate_scan: false,
             pred_dir: vec![0; seq.mb_width * seq.mb_height],
-        }
+        })
     }
 
     pub fn finish(self) -> Frame {
@@ -297,7 +298,7 @@ impl<'a> Picture<'a> {
                 header.no_rounding,
                 None,
                 false,
-            );
+            )?;
         }
         self.reconstruct_h263(&blocks, &last, cbp, intra, mb_x, mb_y);
         Ok(())
@@ -658,8 +659,11 @@ impl<'a> Picture<'a> {
                                 fwd[i] = [mx, my];
                             }
                         } else if mcsel {
+                            let sprite = header.sprite.as_ref().ok_or_else(|| {
+                                Error::Invalid("missing GMC sprite parameters".into())
+                            })?;
                             let mx = sprite_amv(
-                                header.sprite.as_ref().expect("GMC sprite"),
+                                sprite,
                                 header.f_code,
                                 mb_x,
                                 mb_y,
@@ -667,7 +671,7 @@ impl<'a> Picture<'a> {
                                 self.seq.quarter_sample,
                             );
                             let my = sprite_amv(
-                                header.sprite.as_ref().expect("GMC sprite"),
+                                sprite,
                                 header.f_code,
                                 mb_x,
                                 mb_y,
@@ -869,9 +873,13 @@ impl<'a> Picture<'a> {
         }
 
         if skip && header.pict_type == 4 && self.seq.vol_sprite_usage == 2 {
+            let sprite = header
+                .sprite
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("missing GMC sprite parameters".into()))?;
             mcsel = true;
             let mx = sprite_amv(
-                header.sprite.as_ref().expect("GMC sprite"),
+                sprite,
                 header.f_code,
                 mb_x,
                 mb_y,
@@ -879,7 +887,7 @@ impl<'a> Picture<'a> {
                 self.seq.quarter_sample,
             );
             let my = sprite_amv(
-                header.sprite.as_ref().expect("GMC sprite"),
+                sprite,
                 header.f_code,
                 mb_x,
                 mb_y,
@@ -998,7 +1006,7 @@ impl<'a> Picture<'a> {
                         header.no_rounding,
                         header.sprite.as_ref(),
                         mcsel,
-                    );
+                    )?;
                 }
             }
             if has_bwd {
@@ -1017,7 +1025,7 @@ impl<'a> Picture<'a> {
                 } else {
                     self.motion(
                         reference, mb_x, mb_y, &bwd, is_8x8, has_fwd, false, None, false,
-                    );
+                    )?;
                 }
             }
         }
@@ -2325,21 +2333,16 @@ impl<'a> Picture<'a> {
         no_rounding: bool,
         sprite: Option<&crate::Sprite>,
         mcsel: bool,
-    ) {
+    ) -> Result<()> {
         if mcsel {
-            self.motion_gmc(
-                reference,
-                mb_x,
-                mb_y,
-                sprite.expect("GMC sprite"),
-                average,
-                no_rounding,
-            );
-            return;
+            let sprite =
+                sprite.ok_or_else(|| Error::Invalid("missing GMC sprite parameters".into()))?;
+            self.motion_gmc(reference, mb_x, mb_y, sprite, average, no_rounding);
+            return Ok(());
         }
         if self.seq.quarter_sample {
             self.motion_qpel(reference, mb_x, mb_y, mvs, is_8x8, average, no_rounding);
-            return;
+            return Ok(());
         }
         let width = self.seq.width as i32;
         let height = self.seq.height as i32;
@@ -2496,6 +2499,7 @@ impl<'a> Picture<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

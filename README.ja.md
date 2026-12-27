@@ -10,29 +10,40 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0"><img alt="最新リリース" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
-  <a href="#ffmpeg-なしのゼロベース設計"><img alt="Rust — FFmpeg なし" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0"><img alt="最新リリース" src="https://img.shields.io/badge/Release-v1.0.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="#ffmpeg-なしのゼロベース設計"><img alt="Rust: FFmpeg なし" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#動作環境"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 ライセンス" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
   <a href="https://ko-fi.com/pedronalis"><img alt="Ko-fi で rpv を支援する" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8F%B4%E3%81%99%E3%82%8B-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
 
+# rpv: 映画・ドラマ・アニメ向け GPU 高画質化・フレーム補間プレーヤー
+
 rpv は、パソコンにある動画（映画、ドラマ、アニメ、古い DVD のリッピング）を再生し、圧縮で傷んだ画質をグラフィックカードできれいにします。ブロックノイズ、バンディング、リンギングを取り除き、グレインは残します。アニメではさらに、私たちが自分で学習させたネットワークで、画面を 2 倍のサイズに再描画できます。カメラワークモードはパンを滑らかにし、アニメでは作画が本来のタイミングのまま動きます。
 
-Windows 10/11 向けは 39.7 MiB のインストーラー 1 つ（34.6 MiB のポータブル zip あり）、Linux 向けは 35.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
+Windows 10/11 向けは 27.0 MiB のインストーラー 1 つ（24.6 MiB のポータブル zip あり）、Linux 向けは 26.0 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[v1.0.0 リリース](https://github.com/pedronalis/rpv/releases/tag/v1.0.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
 <p align="center"><img alt="480p・720p アニメの GPU 修復ビフォー・アフター比較" src="docs/readme/before-after.png" width="900"></p>
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/ja/">1440p インタラクティブ比較スライダー</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">YouTube デモ動画</a> · <a href="https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html">480p を 1440p で見るガイド</a> · デモ用に rpv の 1440p GPU 出力から直接取得しています。</p>
 
+<p align="center"><img alt="60 fps 動き比較：オリジナル 24 fps vs RIFE 4.26 の滲み vs rpv カメラワークモード RIFE-Canvas" src="site/assets/vs-motion-camera.png" width="900"></p>
+
+<p align="center"><sub>1080p Orb EP1 のエンジン中間フレーム（t = 0.5、RIFE 4.26 上の RIFE-Canvas、ウォーム時 1.63 ms）：完全補間 RIFE 4.26 は 12 fps の口パク作画を滲ませますが、カメラワークモードは作画を鮮明に保ったまま 8.0 px/フレームの斜めパンを滑らかに補間します（破線の X ガイドで移動量を表示）。</sub></p>
+
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 <p align="center"><sub>カメラワーク補間：オリジナル（24 fps）vs rpv カメラワーク（60 fps）の連続パン比較。</sub></p>
+
+<p align="center">
+  <img alt="rpv 再生バー UI" src="docs/guide/img/playback-bar-en.png" width="440">
+  <img alt="rpv 設定パネル" src="docs/guide/img/settings-en.png" width="440">
+</p>
 
 ## 映画・ドラマ・アニメ
 
@@ -48,15 +59,11 @@ rpv はパソコンにあるどんな動画でも再生し、ファイルがア�
 
 ## rpv と mpv + Anime4K、SVP、madVR の比較
 
-rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結するプレーヤーです。Anime4K は mpv に読み込む GLSL シェーダー集です。SVP は手持ちのプレーヤーにフレーム補間を追加するもので、madVR は MPC-HC など対応プレーヤーの中で動く DirectShow レンダラーです。下に 2026-12-17 に同一タイムスタンプの 1440p 出力で撮影した比較（オリジナル、`mpv 0.41` + 公式 Anime4K v4 Mode A (HQ)、`rpv v0.3.0`）と、60 fps 中間フレーム比較（オリジナル 24 fps、完全補間 RIFE 4.26、rpv カメラワークモード `CamFlow v1`）を掲載します。SVP と madVR は実機比較を行っていないため、公式ページとリリースファイル（2026-12-14 確認）の仕様を記載しています。
+rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結するプレーヤーです。Anime4K は mpv に読み込む GLSL シェーダー集です。SVP は手持ちのプレーヤーにフレーム補間を追加するもので、madVR は MPC-HC など対応プレーヤーの中で動く DirectShow レンダラーです。下に 2026-12-17 に同一タイムスタンプの 1440p 出力で撮影した比較（オリジナル、`mpv 0.41` + 公式 Anime4K v4 Mode A (HQ)、`rpv v0.3.0`）と、60 fps 中間フレーム比較（オリジナル 24 fps、完全補間 RIFE 4.26、rpv カメラワークモード `RIFE-Canvas`）を掲載します。SVP と madVR は実機比較を行っていないため、公式ページとリリースファイル（2026-12-14 確認）の仕様を記載しています。
 
 <p align="center"><img alt="1440p 比較：オリジナル vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 2 倍再描画" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
 
-<p align="center"><sub>圧縮された 720p（3 倍切り抜き）と 480p（3.5 倍切り抜き）アニメの 1440p 比較：Anime4K Mode A (HQ) は肌や壁の自然なグレインまで平坦化しますが、rpv v0.3.0 はブロックノイズを除きつつグレインを残します。<a href="https://pedronalis.github.io/rpv/ja/">1440p Anime4K vs rpv スライダーを試す</a>。</sub></p>
-
-<p align="center"><img alt="60 fps 動き比較：オリジナル 24 fps vs RIFE 4.26 の手の残像 vs rpv カメラワークモード CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
-
-<p align="center"><sub>rpv v0.3.0 エンジンの中間フレーム（t = 0.5）：完全補間 RIFE 4.26 は 12 fps の作画切り替えで指を二重に滲ませますが、カメラワークモード（CamFlow v1、1080p ウォーム時 0.77 ms / VRAM 98 MiB）は作画を鮮明に保ったまま 7.1 px/フレームの斜めパンを滑らかに補間します。<a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a>、<a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英語）。</sub></p>
+<p align="center"><sub>圧縮された 720p（3 倍切り抜き）と 480p（3.5 倍切り抜き）アニメの 1440p 比較：Anime4K Mode A (HQ) は肌や壁の自然なグレインまで平坦化しますが、rpv v0.3.0 はブロックノイズを除きつつグレインを残します。<a href="https://pedronalis.github.io/rpv/ja/">1440p Anime4K vs rpv スライダーを試す</a>。<a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a>、<a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英語）。</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -76,7 +83,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 ## できること
 
-- **FFmpeg なしで、ほぼ何でも再生。** 純 Rust 製デマルチプレクサーとデコーダーが、FFmpeg に頼らず現代から旧世代までの各種コンテナ・映像・音声を処理します。音楽ファイルもアルバムアートと一緒に再生できます。
+- **FFmpeg なしで、43 拡張子を再生。** 純 Rust 製デマルチプレクサーとデコーダーが、FFmpeg に頼らず 43 拡張子（動画 19 種・音声 24 種）を処理します。音楽ファイルもアルバムアートと一緒に再生できます。
 - **グラフィックカードでデコード。** 対応環境では Vulkan Video ハードウェアデコードを使用し、非対応時は独自のソフトウェアデコーダーへ自動で切り替わります。
 - **どんな動画もきれいに。** シェーダーがブロックノイズ、バンディング、リンギングを抑え、グレインは残します。映画でもドラマでもアニメでも使えます。
 - **アニメを修復。** 独自のニューラルネットワークが、圧縮された映像のブロックノイズ、バンディング、リンギングを取り除きます。グレインは残したまま、2 倍の大きさで描き直すこともできます。
@@ -86,6 +93,12 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 - **4 つの言語。** English、Português、简体中文、日本語。インストーラーと設定で選べます。
 
 ## FFmpeg なしのゼロベース設計
+
+| パス / ビルド | 480p | 720p | 1080p | 備考 |
+| --- | ---: | ---: | ---: | --- |
+| `Redrawn 2x`（317 KB） | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti、Vulkan `rgba16f`、グレイン保持 |
+| `Camera`（`RIFE-Canvas` 4.26） | - | - | 1.63 ms | ウォーム時、12 fps 作画を維持 |
+| ウォーム起動 | - | - | 0.6〜1.0 s | シェーダーキャッシュ済み、FFmpeg 不要 |
 
 - **純 Rust 製デマルチプレクサー＆ソフトウェアデコーダー：** MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg、H.264（10bit Hi10p 含む）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora、AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA などを自前で処理。
 - **Vulkan Video ハードウェアデコード：** H.264、HEVC、AV1、VP9 は Vulkan Video（`ash`）でデコードし、非対応の映像は自動的に Rust ソフトウェアデコーダーへフォールバック。
@@ -99,7 +112,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 ## インストール
 
-**Windows：** `rpv-setup.exe`（39.7 MiB）をダウンロードして開きます。リリースページには 34.6 MiB のポータブル zip もあり、Scoop からもインストールできます：
+**Windows：** `rpv-setup.exe`（27.0 MiB）をダウンロードして開きます。リリースページには 24.6 MiB のポータブル zip もあり、Scoop からもインストールできます：
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
@@ -110,7 +123,7 @@ scoop install rpv
 
 <p align="center"><img alt="rpv のインストーラー" src="docs/readme/setup-ja.png" width="560"></p>
 
-**Linux：** `rpv-x86_64.AppImage`（35.9 MiB）をダウンロードして実行します。
+**Linux：** `rpv-x86_64.AppImage`（26.0 MiB）をダウンロードして実行します。
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -151,6 +164,7 @@ cargo build --release -p rpv
 - **[字幕とスタイル](docs/guide/subtitles.md)** · トラックパネル（`Tab`）、フォント検索、ASS スタイル複製。
 - **[ショートカット・設定・自動更新](docs/guide/shortcuts-and-config.md)** · キー操作、`rpv.conf`、自動アップデート。
 - **[情報オーバーレイ（`I`）と診断](docs/guide/troubleshooting.md)** · 各ステータス表示の意味とログの場所。
+- **[Kodi 外部プレーヤー設定（ローカルファイル）](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · 動画 19 拡張子に `"{1}" --fullscreen` を渡す `playercorefactory.xml`（英語）。
 
 ## ロードマップ
 
@@ -170,15 +184,16 @@ cargo build --release -p rpv
 ## クレジット
 
 - 「完全」モーションモードは、[RIFE 4.26](https://github.com/hzwer/Practical-RIFE) の重み（MIT）を rpv 独自の GPU コードで動かしています。
-- UI には [Newsreader](https://github.com/productiontype/Newsreader) フォント（SIL Open Font License）を使っています。
+- `rpv-restore2x-anime-v2` の重みは独自に学習したもので、オフライン蒸留では [AnimeJaNai](https://github.com/the-database/mpv-upscale-2x_animejanai)（CC BY-NC-SA 4.0）と [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)（BSD-3-Clause）を教師モデルとして使用しました。これらの教師モデルのコードや重みは rpv に同梱していません。
+- UI には [Newsreader](https://github.com/productiontype/Newsreader) フォント（SIL Open Font License 1.1）を使っています。
 - Windows インストーラーは [Inno Setup](https://jrsoftware.org/isinfo.php) でビルドしています（Inno Setup License）。
 
 ## ライセンスと貢献
 
-`rpv`（Rust エンジン、WGSL シェーダー、およびリリースに含まれる独自修復モデルの重みを含む）は **GNU General Public License v3.0 以降**（[LICENSE](LICENSE)、`GPL-3.0-or-later`）の自由なオープンソースソフトウェアです（Copyright (c) 2026 Pedro Guina Saltareli）。クレジット記載のサードパーティコンポーネント（`RIFE 4.26` は MIT、`Newsreader` フォントは SIL Open Font License 1.1）はそれぞれのライセンスに従います。バグ報告や貢献手順については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
+`rpv` の Rust エンジン、WGSL シェーダー、ドキュメントは **GNU General Public License v3.0 以降**（[LICENSE](LICENSE)、`GPL-3.0-or-later`）の自由なオープンソースソフトウェアです（Copyright (c) 2026 Pedro Guina Saltareli）。モデルの重みとサードパーティ部品の来歴は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に記載しています（`RIFE 4.26` は MIT、`Newsreader` フォントは SIL OFL 1.1、`rpv-restore2x-anime-v2` は CC BY-NC-SA 4.0 / BSD-3-Clause の教師出力を用いたオフライン学習）。バグ報告や貢献手順については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
 
 Windows 版のコード署名ポリシー（各リリースの承認者、ファイルのビルド方法、rpv のネットワーク接続）は [Code signing policy](README.md#code-signing-policy) をご覧ください。
 
 ## AI を活用した開発
 
-rpv の Rust コード、WGSL シェーダー、テストの多くは、人によるレビューと指示のもとで AI コーディングエージェントが書いています。リリース前には毎回、Vulkan 検証レイヤー（`VK_LAYER_KHRONOS_validation`）、CPU/GPU の自動テスト、隔離した Wayland コンポジターでのフレームペーシング確認、2 段階の目視ブラインド比較（3 倍に拡大した線画の切り抜きと 1440p のフルフレーム）を通しています。このリポジトリのコード、シェーダー、修復モデルの重みはすべて GPL-3.0-or-later で、クレジットに記載した MIT ライセンスの RIFE 4.26 の重みを除き、サードパーティの修復コードやモデルは含みません。
+rpv の Rust コード、WGSL シェーダー、テストの多くは、人によるレビューと指示のもとで AI コーディングエージェントが書いています。リリース前には毎回、Vulkan 検証レイヤー（`VK_LAYER_KHRONOS_validation`）、CPU/GPU の自動テスト、隔離した Wayland コンポジターでのフレームペーシング確認、2 段階の目視ブラインド比較（3 倍に拡大した線画の切り抜きと 1440p のフルフレーム）を通しています。配布されるコードと WGSL シェーダーはすべて GPL-3.0-or-later の自社製 Rust/WGSL であり、モデルの重みとオフライン学習の来歴は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にまとめています。

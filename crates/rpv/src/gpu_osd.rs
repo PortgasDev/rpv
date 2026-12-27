@@ -28,8 +28,8 @@ pub(super) struct OsdGpu {
     pool: vk::DescriptorPool,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    format: vk::Format,
-    linear: bool,
+    pub(super) format: vk::Format,
+    pub(super) linear: bool,
     pipeline: vk::Pipeline,
     /// Pipelines for the other `(format, linear)` canvas combinations, kept so a switch never compiles.
     spare: Vec<((vk::Format, bool), vk::Pipeline)>,
@@ -49,6 +49,9 @@ pub struct Uploads {
     pub total: std::time::Duration,
     pub max: std::time::Duration,
 }
+
+/// Per-layer GPU opacity and vertical offset animated without repacking the OSD buffer.
+pub use rpv::session::OsdLayers;
 
 /// Item kinds of `osd.wgsl`: subtitle glyphs and solid quads, then interface shapes, glyphs
 /// and pictures.
@@ -222,7 +225,7 @@ impl OsdGpu {
             let layouts = [descriptor_layout];
             let ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                .size(24)];
+                .size(48)];
             let layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
@@ -321,10 +324,10 @@ impl Gpu {
             }
         };
         let format = self.overlay_format();
-        let linear = self.quality_enabled;
+        let linear = self.uses_linear_overlay();
         let sc_format = self.sc.format;
         let interface_after_encode = self.interface_after_encode();
-        self.with_pipeline_cache(|cache| {
+        self.with_temp_pipeline_cache(|cache| {
             OsdGpu::new(
                 &self.device,
                 cache,
@@ -336,11 +339,18 @@ impl Gpu {
             )
         })
     }
+    fn degrade_osd_oom(&mut self) {
+        if let Some(osd) = self.osd.as_mut() {
+            osd.count = 0;
+        }
+        self.osd_degraded_frames = self.osd_degraded_frames.saturating_add(1);
+        self.osd_changed = true;
+    }
     /// Points the OSD at the overlay format, reusing a kept pipeline. The previous one
     /// is kept too, never destroyed, so no frame in flight has to be waited for.
     pub(super) fn ensure_osd_format(&mut self) -> Res<()> {
         let wanted = self.overlay_format();
-        let linear = self.quality_enabled;
+        let linear = self.uses_linear_overlay();
         let Some(osd) = self.osd.as_mut() else {
             return Ok(());
         };
@@ -351,11 +361,16 @@ impl Gpu {
             Some(i) => osd.spare.swap_remove(i).1,
             None => {
                 let layout = osd.layout;
-                let guard = self
-                    .pipeline_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                pipeline(&self.device, *guard, layout, linear, wanted)?
+                match self.with_temp_pipeline_cache(|cache| {
+                    pipeline(&self.device, cache, layout, linear, wanted)
+                }) {
+                    Ok(p) => p,
+                    Err(e) if super::is_vk_oom(&*e) => {
+                        self.degrade_osd_oom();
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
         let osd = self.osd.as_mut().unwrap();
@@ -371,7 +386,14 @@ impl Gpu {
             return Ok(());
         };
         if self.osd.is_none() {
-            self.osd = Some(self.create_osd()?);
+            match self.create_osd() {
+                Ok(osd) => self.osd = Some(osd),
+                Err(e) if super::is_vk_oom(&*e) => {
+                    self.degrade_osd_oom();
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
         }
         // Checked every frame: an HDR round trip can bring the SDR swapchain back in another
         // format while the overlay itself is unchanged.
@@ -395,9 +417,16 @@ impl Gpu {
                     self.osd.as_mut().unwrap().spare.swap_remove(idx).1
                 } else {
                     let layout = self.osd.as_ref().unwrap().layout;
-                    self.with_pipeline_cache(|cache| {
+                    match self.with_temp_pipeline_cache(|cache| {
                         pipeline(&self.device, cache, layout, false, format)
-                    })?
+                    }) {
+                        Ok(p) => p,
+                        Err(e) if super::is_vk_oom(&*e) => {
+                            self.degrade_osd_oom();
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    }
                 };
                 let osd = self.osd.as_mut().unwrap();
                 if let Some((old_format, old_pipe)) = osd.interface.replace((format, next)) {
@@ -441,6 +470,10 @@ impl Gpu {
                                 self.device.free_memory(b.memory, None);
                             }
                         }
+                        if super::is_vk_oom(&*e) {
+                            self.degrade_osd_oom();
+                            return Ok(());
+                        }
                         return Err(e);
                     }
                 };
@@ -462,6 +495,10 @@ impl Gpu {
                                 self.device.destroy_buffer(b.handle, None);
                                 self.device.free_memory(b.memory, None);
                             }
+                        }
+                        if super::is_vk_oom_result(e) {
+                            self.degrade_osd_oom();
+                            return Ok(());
                         }
                         return Err(e.into());
                     }
@@ -501,15 +538,19 @@ impl Gpu {
         let started = std::time::Instant::now();
         unsafe {
             if osd.mapped[f].is_null() {
-                osd.mapped[f] = self
-                    .device
-                    .map_memory(
-                        osd.buffers[f].memory,
-                        0,
-                        osd.buffers[f].size,
-                        vk::MemoryMapFlags::empty(),
-                    )?
-                    .cast::<u32>();
+                match self.device.map_memory(
+                    osd.buffers[f].memory,
+                    0,
+                    osd.buffers[f].size,
+                    vk::MemoryMapFlags::empty(),
+                ) {
+                    Ok(p) => osd.mapped[f] = p.cast::<u32>(),
+                    Err(e) if super::is_vk_oom_result(e) => {
+                        self.degrade_osd_oom();
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             std::ptr::copy_nonoverlapping(words.as_ptr(), osd.mapped[f], words.len());
         }
@@ -533,25 +574,28 @@ impl Gpu {
     /// Whether the interface items are drawn after encoding (see [`OsdGpu::interface`]). On an
     /// HDR swapchain they stay on the linear canvas, converted like subtitles.
     pub(super) fn interface_after_encode(&self) -> bool {
-        self.quality_enabled && self.sc.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+        self.uses_linear_overlay() && self.sc.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
     }
     pub(super) fn has_linear_overlay(&self, overlay: Option<&[u32]>) -> bool {
         !self.subtitle_frame.images.is_empty()
             || overlay
                 .is_some_and(|words| !self.interface_after_encode() || has_subtitle_items(words))
     }
-    fn osd_params(&self, kinds: u32) -> [f32; 6] {
+    fn osd_params(&self, kinds: u32) -> [f32; 12] {
         let e = self.sc.extent;
-        let video_height = if let Some(q) = self.quality.as_ref().filter(|_| self.quality_enabled) {
-            q.pipeline.settings().output[1] as f32
-        } else {
-            self.video.as_ref().map_or(e.height as f32, |v| {
-                // The picture's shown height, in today's float arithmetic for square pixels.
-                let [w, h] = rpv::display_shape::shape([v.width, v.height], v.shape);
-                h as f32 * (e.width as f32 / w as f32).min(e.height as f32 / h as f32)
-            })
-        };
+        let video_height =
+            if let Some(q) = self.quality.as_ref().filter(|_| self.uses_linear_overlay()) {
+                q.pipeline.settings().output[1] as f32
+            } else {
+                self.video.as_ref().map_or(e.height as f32, |v| {
+                    // The picture's shown height, in today's float arithmetic for square pixels.
+                    let shape = self.aspect_override.resolve(v.shape);
+                    let [w, h] = rpv::display_shape::shape([v.width, v.height], shape);
+                    h as f32 * (e.width as f32 / w as f32).min(e.height as f32 / h as f32)
+                })
+            };
         let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);
+        let l = self.osd_layers;
         [
             e.width as f32,
             e.height as f32,
@@ -559,6 +603,12 @@ impl Gpu {
             radius + 1.0,
             f32::from_bits(u32::from(self.quality_options.target.primaries)),
             f32::from_bits(kinds),
+            l.hud_alpha,
+            l.hud_dy,
+            l.panel_alpha,
+            l.panel_dy,
+            l.notice_alpha,
+            l.notice_dy,
         ]
     }
     pub(super) fn draw_black_osd(&self, cb: vk::CommandBuffer) {
@@ -581,7 +631,7 @@ impl Gpu {
         kinds: u32,
         primaries: u32,
     ) {
-        let Some(osd) = self.osd.as_ref() else {
+        let Some(osd) = self.osd.as_ref().filter(|o| o.count > 0) else {
             return;
         };
         let e = self.sc.extent;
@@ -623,7 +673,7 @@ impl Gpu {
                 osd.layout,
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
-                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 48),
             );
             self.device.cmd_draw(cb, 6, osd.count, 0, 0);
         }
@@ -638,9 +688,13 @@ impl Gpu {
         view: vk::ImageView,
     ) -> Res<bool> {
         let Some((osd, pipeline)) = self.osd.as_ref().and_then(|o| {
-            o.interface
-                .filter(|(format, _)| *format == self.sc.format)
-                .map(|(_, p)| (o, p))
+            (o.count > 0)
+                .then(|| {
+                    o.interface
+                        .filter(|(format, _)| *format == self.sc.format)
+                        .map(|(_, p)| (o, p))
+                })
+                .flatten()
         }) else {
             return Ok(false);
         };
@@ -708,7 +762,7 @@ impl Gpu {
                 osd.layout,
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
-                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 48),
             );
             self.device.cmd_draw(cb, 6, osd.count, 0, 0);
             self.device.cmd_end_rendering(cb);
@@ -733,6 +787,22 @@ impl Gpu {
         view: vk::ImageView,
         visible: bool,
     ) -> Res<()> {
+        let kinds = if self.interface_after_encode() {
+            SUBTITLE_KINDS
+        } else {
+            ALL_KINDS
+        };
+        self.draw_osd_kinds(cb, image, view, visible, kinds)
+    }
+
+    pub(super) fn draw_osd_kinds(
+        &self,
+        cb: vk::CommandBuffer,
+        image: vk::Image,
+        view: vk::ImageView,
+        visible: bool,
+        kinds: u32,
+    ) -> Res<()> {
         let e = self.sc.extent;
         unsafe {
             if visible || !self.subtitle_frame.images.is_empty() {
@@ -740,7 +810,7 @@ impl Gpu {
                     &self.device,
                     cb,
                     image,
-                    if self.quality_enabled {
+                    if self.uses_linear_overlay() {
                         (
                             vk::ImageLayout::GENERAL,
                             vk::PipelineStageFlags2::COMPUTE_SHADER
@@ -811,17 +881,13 @@ impl Gpu {
                         &[osd.sets[self.frame]],
                         &[],
                     );
-                    let params = self.osd_params(if self.interface_after_encode() {
-                        SUBTITLE_KINDS
-                    } else {
-                        ALL_KINDS
-                    });
+                    let params = self.osd_params(kinds);
                     self.device.cmd_push_constants(
                         cb,
                         osd.layout,
                         vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                         0,
-                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 48),
                     );
                     self.device.cmd_draw(cb, 6, osd.count, 0, 0);
                 }
@@ -835,7 +901,7 @@ impl Gpu {
                         vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     ),
-                    if self.quality_enabled {
+                    if self.uses_linear_overlay() {
                         (
                             vk::ImageLayout::GENERAL,
                             vk::PipelineStageFlags2::COMPUTE_SHADER,
@@ -849,7 +915,7 @@ impl Gpu {
                         )
                     },
                 );
-            } else if !self.quality_enabled {
+            } else if !self.uses_linear_overlay() {
                 barrier(
                     &self.device,
                     cb,
@@ -1126,5 +1192,17 @@ mod tests {
             osd_buffer_capacity(OSD_INITIAL_BYTES, OSD_MAX_BYTES + 4),
             None
         );
+    }
+
+    #[test]
+    fn osd_oom_error_is_classified_as_recoverable_while_device_lost_is_fatal() {
+        let oom: Box<dyn std::error::Error + 'static> =
+            Box::new(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        let host_oom: Box<dyn std::error::Error + 'static> =
+            Box::new(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        let lost: Box<dyn std::error::Error + 'static> = Box::new(vk::Result::ERROR_DEVICE_LOST);
+        assert!(super::super::is_vk_oom(&*oom));
+        assert!(super::super::is_vk_oom(&*host_oom));
+        assert!(!super::super::is_vk_oom(&*lost));
     }
 }

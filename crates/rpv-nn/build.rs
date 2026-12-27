@@ -239,7 +239,10 @@ fn main() {
     println!("cargo:rerun-if-changed=src/rife_wgsl.rs");
     for (name, source) in rife_wgsl::passes() {
         let label = format!("nn-rife-{name}.spv.z");
-        let spv_ver = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
+        let spv_ver = if source.contains("pack4xI8")
+            || source.contains("dot4I8Packed")
+            || source.contains("pack2x16float")
+        {
             (1, 6)
         } else {
             (1, 0)
@@ -247,6 +250,14 @@ fn main() {
         let (spv, hash) = compile(&source, &label, spv_ver);
         push_hash(&mut rife_acc, &label, &hash);
         std::fs::write(out.join(&label), spv).unwrap();
+    }
+    println!("cargo:rerun-if-changed=src/shaders/conv_fp16.wgsl");
+    {
+        let path = "src/shaders/conv_fp16.wgsl";
+        let source = std::fs::read_to_string(path).unwrap();
+        let (spv, hash) = compile(&source, path, (1, 6));
+        push_hash(&mut rife_acc, "conv_fp16", &hash);
+        std::fs::write(out.join("nn-conv_fp16.spv.z"), spv).unwrap();
     }
     println!("cargo:rerun-if-changed=src/coop_spv.rs");
     let coop_hash = sha256::sha256(&std::fs::read("src/coop_spv.rs").unwrap());

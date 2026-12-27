@@ -173,7 +173,12 @@ fn head(
 ) -> f32 {
     let line = 1.2 * cfg.head.size;
     let baseline = baseline_in(top, line, cfg.head.size);
-    let text = title.text(p.lang);
+    let label = if action == Some(Action::LooksBack) {
+        format!("‹ {}", title.text(p.lang))
+    } else {
+        title.text(p.lang).to_owned()
+    };
+    let text = label.as_str();
     let mut style = cfg.head;
     let target = FLOOR_TARGET * p.density();
     // A heading that answers a click keeps a whole target under its top.
@@ -541,9 +546,9 @@ fn swatches(
             dot(p, cx, cy, side + 16.0 * s, white(1.0));
             dot(p, cx, cy, side + 10.0 * s, rgba(8, 8, 12, 0.92));
         } else if rows.hovered(state, rect) {
-            dot(p, cx, cy, side + 6.0 * s, white(0.5));
+            dot(p, cx, cy, side + 6.0 * s, white(0.68));
         }
-        dot(p, cx, cy, side, white(0.38));
+        dot(p, cx, cy, side, white(0.56));
         dot(
             p,
             cx,

@@ -26,6 +26,7 @@ pub(crate) fn parameters(p: &Params) -> Result<()> {
     }
     Ok(())
 }
+#[allow(dead_code)]
 pub(crate) fn sequence_change(old: &Params, new: &Params, live: bool) -> Result<()> {
     if live && !std::sync::Arc::ptr_eq(old, new) {
         return Err(invalid());

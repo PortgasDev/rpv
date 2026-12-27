@@ -216,6 +216,21 @@ impl AudioDecoder for Decoder {
         Ok(())
     }
 
+    fn channel_mask(&self) -> Option<u64> {
+        // Matches FFmpeg libavcodec/tta.c tta_channel_layouts.
+        match self.header.channels {
+            1 => Some(0x0004),
+            2 => Some(0x0003),
+            3 => Some(0x000b),
+            4 => Some(0x0033),
+            5 => Some(0x0037),
+            6 => Some(0x003f),
+            7 => Some(0x013f),
+            8 => Some(0x06cf),
+            _ => None,
+        }
+    }
+
     fn receive(&mut self) -> Result<Option<AudioFrame>> {
         Ok(self.pending.pop_front())
     }

@@ -349,15 +349,18 @@ def decisions(window, ref, cand):
     return per[0], per[1], {'analysis_changed': int(changed), 'display_changed': int(flips)}
 
 
-def roll_motion(rows, roll_gy, roll_end):
-    """validate7.py's motion check over every analysed pair, in-betweens or not, to the end: the roll
+def roll_motion(rows, roll_gy, roll_end, window=None):
+    """validate7.py's motion check over analysed pairs (scoped to window when given): the roll
     must be exactly (0, roll_gy) up to roll_end and still after it."""
     unexpected = late = 0
     for r in rows:
         if r['verdict'] in ('Cut', 'Duplicate'):
             continue
+        b_ns = int(r['b_ns'])
+        if window is not None and not (window[0] <= b_ns <= window[1]):
+            continue
         gx, gy = float(r['gx']), float(r['gy'])
-        if int(r['b_ns']) <= roll_end:
+        if b_ns <= roll_end:
             unexpected += abs(gx) > .1 or abs(gy - roll_gy) > .1
         else:
             late += max(abs(gx), abs(gy)) > .125
@@ -728,13 +731,14 @@ def plan_runs(scenes, baseline, candidate, run_dir, lists):
     jobs, items = [prime_job(baseline), prime_job(candidate)], []
     for s in scenes:
         entry = frozen(lists, s)
-        dumps = f'dumps-{list_key(entry)}' if entry else None
+        need_dumps = bool(entry and (entry['pairs'] or 'held_pairs' in s))
+        dumps = f'dumps-{list_key(entry)}' if need_dumps else None
         dirs = {'baseline': baseline_dir(baseline, s), 'candidate': run_dir / 'scenes' / s['name']}
         item = {'scene': s, 'list': entry}
         for role, who in (('baseline', baseline), ('candidate', candidate)):
             item[role] = {'plain': str(dirs[role] / 'plain'), 'dumps': str(dirs[role] / dumps) if dumps else None}
             jobs.append(job_for(s, who, dirs[role] / 'plain', 'plain', entry))
-            if entry:
+            if need_dumps:
                 jobs.append(job_for(s, who, dirs[role] / dumps, 'dumps', entry))
         items.append(item)
     return jobs, items
@@ -1030,15 +1034,23 @@ class Side:
     """One build's two passes of a scene, as the analysis reads them."""
 
     def __init__(self, dirs):
-        self.plain, self.dumps = Path(dirs['plain']), Path(dirs['dumps'])
+        self.plain = Path(dirs['plain'])
         rows, self.marks = read_rows(self.plain)
         self.ordered = rows
         self.rows = {int(r['b_ns']): r for r in rows}
         self.shown = classify(real_pairs(rows), shown(self.plain))
-        drows, self.dump_marks = read_rows(self.dumps)
-        self.dump_rows = {int(r['b_ns']): r for r in drows}
-        self.diag = self.dumps / 'diag'
-        self.dumped, self.recorded = dump_index(self.dumps)
+        if dirs['dumps'] is None:
+            self.dumps = None
+            self.dump_marks = self.marks
+            self.dump_rows = {}
+            self.diag = self.plain / 'diag'
+            self.dumped, self.recorded = {}, set()
+        else:
+            self.dumps = Path(dirs['dumps'])
+            drows, self.dump_marks = read_rows(self.dumps)
+            self.dump_rows = {int(r['b_ns']): r for r in drows}
+            self.diag = self.dumps / 'diag'
+            self.dumped, self.recorded = dump_index(self.dumps)
 
     def plane(self, a, name, w, h):
         return luma(self.diag / f'{a}-{name}.yuv', w, h)
@@ -1236,7 +1248,7 @@ def analyze_pairs(item, result, ref, cand):
     both = sorted(per['candidate'])
     result['pairs'] = {'listed': len(entry['pairs']), 'baseline': len(per['baseline']),
                        'candidate': len(both), 'both': len(both)}
-    if not both:
+    if not both and (entry['pairs'] or (metric == 'control' and not entry.get('hold_only'))):
         return dict(result, verdict='invalid', invalid='no listed pair reached both builds')
     totals = {}
     for who in per:
@@ -1251,7 +1263,7 @@ def analyze_pairs(item, result, ref, cand):
     if metric == 'credits_roll':
         end = ns(scene['roll_end'])
         for who, side in (('baseline', ref), ('candidate', cand)):
-            totals[who].update(roll_motion(side.ordered, scene['roll_gy'], end),
+            totals[who].update(roll_motion(side.ordered, scene['roll_gy'], end, entry['window']),
                                built_after_end=built_after(side.shown, entry['window'], end))
     if 'source_pairs' in scene and any(extra[k] for k in ('path_differs', 'sh_differs', 'unjudged')):
         return dict(result, verdict='invalid', invalid='unmatched control picture')
@@ -1260,10 +1272,15 @@ def analyze_pairs(item, result, ref, cand):
         growth = sum(max(0, prim['candidate'][a][q] - prim['baseline'][a][q]) for a in must for q in FRACTIONS)
         held = sum(ref.shown[a] == 'built' and cand.shown[a] == 'held' for a in must)
         # Pixel equality alone cannot prove Camera actually ran in this picture mode.
-        missing = sum(cand.rows.get(b, {}).get('camflow') != '1' or
-                      cand.dump_rows.get(b, {}).get('camflow') != '1' or
-                      any(cand.dumped[a, q].get('camflow') != '1' for q in FRACTIONS)
-                      for a, b in entry['pairs'] if a in entry['must'])
+        if cand.marks:
+            missing = sum(cand.rows.get(b, {}).get('camflow') != '1' or
+                          cand.dump_rows.get(b, {}).get('camflow') != '1' or
+                          any(cand.dumped[a, q].get('camflow') != '1' for q in FRACTIONS)
+                          for a, b in entry['pairs'] if a in entry['must'])
+        else:
+            missing = sum(cand.rows.get(b, {}).get('is_pan') != '1' or
+                          cand.dump_rows.get(b, {}).get('is_pan') != '1'
+                          for a, b in entry['pairs'] if a in entry['must'])
         for name, n in [('bad_must_growth', growth), ('held_must', held), ('camflow_missing', missing)]:
             gates[name] = {'baseline': 0, 'candidate': n, 'floor': 0, 'ok': n == 0}
     for name in dict.fromkeys([*NO_MORE, *SCENE_NO_MORE.get(metric, ()), *NO_LESS]):
@@ -1275,6 +1292,11 @@ def analyze_pairs(item, result, ref, cand):
         for name in CONTROL_ZERO:
             gates[name] = {'baseline': 0, 'candidate': found[name], 'floor': floor_for(name, 0),
                            'ok': gate(name, 0, found[name])}
+    elif not entry['pairs']:
+        # No dumps to judge on a hold-only scene: flag if the candidate flips held pairs to built.
+        n = dec['display_changed']
+        gates['display_changed'] = {'baseline': 0, 'candidate': n, 'floor': floor_for('display_changed', 0),
+                                    'ok': n <= floor_for('display_changed', 0)}
     frames = {}
     if metric == 'credits_frame':
         frames = {who: frame_summary([per[who][a]['frame'] for a in both if per[who][a]['frame']]) for who in per}
@@ -1283,7 +1305,9 @@ def analyze_pairs(item, result, ref, cand):
         score = lambda a: changed_at.get(a, 0)  # noqa: E731
     else:
         score = lambda a: sum(prim['candidate'][a].values()) - sum(prim['baseline'][a].values())  # noqa: E731
-    worst = max(both, key=score)
+    figures = []
+    if both:
+        worst = max(both, key=score)
     invalid = None
     for who, s in (('reference', ref), ('candidate', cand)):
         bs = list(s.rows) or [0]
@@ -1295,16 +1319,16 @@ def analyze_pairs(item, result, ref, cand):
         top = max(prim['baseline'], key=lambda a: sum(prim['baseline'][a].values()))
         if sum(prim['baseline'][top].values()) > 0 and top not in cand.recorded:
             invalid = f"the reference's worst pair at {top / 1e9:.3f} s is missing in the candidate"
-    crops = Path(item['out']) / 'crops'
-    crops.mkdir(parents=True, exist_ok=True)
-    shown_pairs = [('worst', worst)] + ([('manifest', entry['worst'])] if entry['worst'] in both and
-                                         entry['worst'] != worst else [])
-    figures = []
-    for why, a in shown_pairs:
-        q = max(FRACTIONS, key=lambda q: prim['candidate'][a].get(q, 0) - prim['baseline'][a].get(q, 0))
-        row = ref.dumped[(a, q)]
-        figures.append({'why': why, 'a_ns': a, 'q12': q,
-                        'crop': save_crop(scene, a, q, int(row['w']), int(row['h']), cand.diag, ref.diag, crops)})
+    if both:
+        crops = Path(item['out']) / 'crops'
+        crops.mkdir(parents=True, exist_ok=True)
+        shown_pairs = [('worst', worst)] + ([('manifest', entry['worst'])] if entry['worst'] in both and
+                                             entry['worst'] != worst else [])
+        for why, a in shown_pairs:
+            q = max(FRACTIONS, key=lambda q: prim['candidate'][a].get(q, 0) - prim['baseline'][a].get(q, 0))
+            row = ref.dumped[(a, q)]
+            figures.append({'why': why, 'a_ns': a, 'q12': q,
+                            'crop': save_crop(scene, a, q, int(row['w']), int(row['h']), cand.diag, ref.diag, crops)})
     regressed = not all(g['ok'] for g in gates.values())
     verdict = 'regression' if regressed else 'invalid' if invalid else 'pass'
     result.update(baseline=totals['baseline'], candidate=totals['candidate'], gates=gates, decisions=dec,
@@ -1397,6 +1421,8 @@ def analyze(run_dir, keep_dumps=False):
         for role in ('baseline', 'candidate'):
             for kind in ('plain', 'dumps'):
                 d = i[role][kind]
+                if kind == 'dumps' and d is None and not i['list']['pairs'] and 'held_pairs' not in i['scene']:
+                    continue
                 if not d or not collected(d, pass_key(i['scene'], run[role], kind, i['list'])):
                     raise Harness(f'{d} has no matching collection for this run')
     with ProcessPoolExecutor(3, mp_context=multiprocessing.get_context('fork')) as pool:
@@ -1411,6 +1437,8 @@ def analyze(run_dir, keep_dumps=False):
     page(report, run_dir)
     if not keep_dumps:
         for i in items:
+            if not i['candidate']['dumps']:
+                continue
             d = Path(i['candidate']['dumps'])
             for raw in d.glob('diag/*.yuv'):
                 raw.unlink()

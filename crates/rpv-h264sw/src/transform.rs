@@ -55,6 +55,44 @@ const ZIGZAG_TO_POSITION: [(usize, usize); 16] = [
     (3, 3),
 ];
 
+/// Inverse 4x4 field scan (Table 8-14).
+const FIELD_TO_POSITION: [(usize, usize); 16] = [
+    (0, 0),
+    (1, 0),
+    (0, 1),
+    (2, 0),
+    (3, 0),
+    (1, 1),
+    (2, 1),
+    (3, 1),
+    (0, 2),
+    (1, 2),
+    (2, 2),
+    (3, 2),
+    (0, 3),
+    (1, 3),
+    (2, 3),
+    (3, 3),
+];
+
+#[inline]
+fn scan4(field: bool) -> &'static [(usize, usize); 16] {
+    if field {
+        &FIELD_TO_POSITION
+    } else {
+        &ZIGZAG_TO_POSITION
+    }
+}
+
+#[inline]
+fn scan8(field: bool) -> &'static [(usize, usize); 64] {
+    if field {
+        &FIELD8_TO_POSITION
+    } else {
+        &ZIGZAG8_TO_POSITION
+    }
+}
+
 /// The `v` matrix of equation 8-315: rows are `qP % 6`, columns follow the
 /// `(i % 2, j % 2)` case order of equation 8-314 (both even, both odd, mixed).
 const NORM_V: [[u32; 3]; 6] = [
@@ -111,6 +149,7 @@ fn scale_4x4(
     scale: &LevelScale,
     dc_pre_dequant: bool,
     depth: u32,
+    field: bool,
 ) -> Result<[[i32; 4]; 4]> {
     let limit = coefficient_limit(depth)?;
     if c.iter()
@@ -120,7 +159,7 @@ fn scale_4x4(
     }
     let m = (qp % 6) as usize;
     let mut d = [[0i32; 4]; 4];
-    for (idx, &(i, j)) in ZIGZAG_TO_POSITION.iter().enumerate() {
+    for (idx, &(i, j)) in scan4(field).iter().enumerate() {
         if dc_pre_dequant && i == 0 && j == 0 {
             d[0][0] = c[0];
             continue;
@@ -180,7 +219,7 @@ pub fn reconstruct_4x4(
     dc_pre_dequant: bool,
     depth: u32,
 ) -> Result<[[i32; 4]; 4]> {
-    let d = scale_4x4(c, qp, scale, dc_pre_dequant, depth)?;
+    let d = scale_4x4(c, qp, scale, dc_pre_dequant, depth, false)?;
     Ok(idct_4x4(&d))
 }
 
@@ -231,9 +270,10 @@ pub fn residual_4x4(
     scale: &LevelScale,
     dc_pre_dequant: bool,
     depth: u32,
+    field: bool,
 ) -> Result<Res<4>> {
     if c[1..].iter().any(|&v| v != 0) {
-        return scale_4x4(c, qp, scale, dc_pre_dequant, depth).map(Res::Coef);
+        return scale_4x4(c, qp, scale, dc_pre_dequant, depth, field).map(Res::Coef);
     }
     let limit = coefficient_limit(depth)?;
     if !(-limit..limit).contains(&i64::from(c[0])) {
@@ -261,9 +301,15 @@ pub fn residual_4x4(
 /// through the row and column butterflies of the 8x8 transform unchanged
 /// (`e0 = e2 = d00` and every other term zero), so each sample is
 /// `(d00 + 32) >> 6`. The range checks are those of `scale_8x8`.
-pub fn residual_8x8(c: &[i32; 64], qp: u32, scale: &LevelScale8, depth: u32) -> Result<Res<8>> {
+pub fn residual_8x8(
+    c: &[i32; 64],
+    qp: u32,
+    scale: &LevelScale8,
+    depth: u32,
+    field: bool,
+) -> Result<Res<8>> {
     if c[1..].iter().any(|&v| v != 0) {
-        return scale_8x8(c, qp, scale, depth).map(Res::Coef);
+        return scale_8x8(c, qp, scale, depth, field).map(Res::Coef);
     }
     let limit = coefficient_limit(depth)?;
     let level = i64::from(c[0]);
@@ -298,21 +344,21 @@ fn check_levels(c: &[i32], depth: u32) -> Result<()> {
 /// The residual of a 4x4 block when TransformBypassModeFlag is 1
 /// (clause 8.5.12): `rij = cij`, the inverse zig-zag scan of the levels
 /// without scaling or transform.
-pub fn bypass_4x4(c: &[i32; 16], depth: u32) -> Result<[[i32; 4]; 4]> {
+pub fn bypass_4x4(c: &[i32; 16], depth: u32, field: bool) -> Result<[[i32; 4]; 4]> {
     check_levels(c, depth)?;
     let mut r = [[0i32; 4]; 4];
-    for (idx, &(i, j)) in ZIGZAG_TO_POSITION.iter().enumerate() {
+    for (idx, &(i, j)) in scan4(field).iter().enumerate() {
         r[i][j] = c[idx];
     }
     Ok(r)
 }
 
 /// The residual of an 8x8 block when TransformBypassModeFlag is 1
-/// (clause 8.5.13): the inverse 8x8 zig-zag scan of the levels.
-pub fn bypass_8x8(c: &[i32; 64], depth: u32) -> Result<[[i32; 8]; 8]> {
+/// (clause 8.5.13): the inverse 8x8 zig-zag or field scan of the levels.
+pub fn bypass_8x8(c: &[i32; 64], depth: u32, field: bool) -> Result<[[i32; 8]; 8]> {
     check_levels(c, depth)?;
     let mut r = [[0i32; 8]; 8];
-    for (idx, &(i, j)) in ZIGZAG8_TO_POSITION.iter().enumerate() {
+    for (idx, &(i, j)) in scan8(field).iter().enumerate() {
         r[i][j] = c[idx];
     }
     Ok(r)
@@ -320,8 +366,8 @@ pub fn bypass_8x8(c: &[i32; 64], depth: u32) -> Result<[[i32; 8]; 8]> {
 
 /// The Intra_16x16 DC values when TransformBypassModeFlag is 1 (clause
 /// 8.5.10): `dcY = c`, in the raster order `luma_dc_16x16` returns.
-pub fn bypass_luma_dc(c: &[i32; 16], depth: u32) -> Result<[i32; 16]> {
-    let r = bypass_4x4(c, depth)?;
+pub fn bypass_luma_dc(c: &[i32; 16], depth: u32, field: bool) -> Result<[i32; 16]> {
+    let r = bypass_4x4(c, depth, field)?;
     Ok(std::array::from_fn(|k| r[k / 4][k % 4]))
 }
 
@@ -379,7 +425,13 @@ fn hadamard(i: usize, k: usize) -> i64 {
 /// zig-zag of the 16 scan-ordered levels, then the Hadamard transform of
 /// equation 8-320 and the scaling of equations 8-321/8-322; one dequantised
 /// DC per 4x4 block.
-pub fn luma_dc_16x16(c: &[i32; 16], qp: u32, scale: &LevelScale, depth: u32) -> Result<[i32; 16]> {
+pub fn luma_dc_16x16(
+    c: &[i32; 16],
+    qp: u32,
+    scale: &LevelScale,
+    depth: u32,
+    field: bool,
+) -> Result<[i32; 16]> {
     let limit = coefficient_limit(depth)?;
     if c.iter()
         .any(|v| i64::from(*v) < -limit || i64::from(*v) >= limit)
@@ -387,7 +439,7 @@ pub fn luma_dc_16x16(c: &[i32; 16], qp: u32, scale: &LevelScale, depth: u32) -> 
         return Err(invalid("DC input out of bit-depth range"));
     }
     let mut raster = [[0i64; 4]; 4];
-    for (idx, &(i, j)) in ZIGZAG_TO_POSITION.iter().enumerate() {
+    for (idx, &(i, j)) in scan4(field).iter().enumerate() {
         raster[i][j] = c[idx] as i64;
     }
     let mut f = [[0i64; 4]; 4];
@@ -568,6 +620,74 @@ pub const ZIGZAG8_TO_POSITION: [(usize, usize); 64] = [
     (7, 7),
 ];
 
+/// Inverse 8x8 field scan (Table 8-14).
+pub const FIELD8_TO_POSITION: [(usize, usize); 64] = [
+    (0, 0),
+    (1, 0),
+    (2, 0),
+    (0, 1),
+    (1, 1),
+    (3, 0),
+    (4, 0),
+    (2, 1),
+    (0, 2),
+    (3, 1),
+    (5, 0),
+    (6, 0),
+    (7, 0),
+    (4, 1),
+    (1, 2),
+    (0, 3),
+    (2, 2),
+    (5, 1),
+    (6, 1),
+    (7, 1),
+    (3, 2),
+    (1, 3),
+    (0, 4),
+    (2, 3),
+    (4, 2),
+    (5, 2),
+    (6, 2),
+    (7, 2),
+    (3, 3),
+    (1, 4),
+    (0, 5),
+    (2, 4),
+    (4, 3),
+    (5, 3),
+    (6, 3),
+    (7, 3),
+    (3, 4),
+    (1, 5),
+    (0, 6),
+    (2, 5),
+    (4, 4),
+    (5, 4),
+    (6, 4),
+    (7, 4),
+    (3, 5),
+    (1, 6),
+    (2, 6),
+    (4, 5),
+    (5, 5),
+    (6, 5),
+    (7, 5),
+    (3, 6),
+    (0, 7),
+    (1, 7),
+    (4, 6),
+    (5, 6),
+    (6, 6),
+    (7, 6),
+    (2, 7),
+    (3, 7),
+    (4, 7),
+    (5, 7),
+    (6, 7),
+    (7, 7),
+];
+
 /// The norm values `V8(m, i, j)` of the 8x8 level scale, as the reference
 /// stores them: six values per `qP % 6` row, selected per raster position
 /// through `SCAN8MAP`.
@@ -622,7 +742,13 @@ impl LevelScale8 {
 /// 8x8 shift constants): `c` in scan order, output raster indexed
 /// `[i][j]`. The per-coefficient rounding `(x + 32) >> 6` of the
 /// oracle's `qmul` table matches the spec formula for every QP.
-pub fn scale_8x8(c: &[i32; 64], qp: u32, scale: &LevelScale8, depth: u32) -> Result<[[i32; 8]; 8]> {
+pub fn scale_8x8(
+    c: &[i32; 64],
+    qp: u32,
+    scale: &LevelScale8,
+    depth: u32,
+    field: bool,
+) -> Result<[[i32; 8]; 8]> {
     let limit = coefficient_limit(depth)?;
     if c.iter()
         .any(|v| i64::from(*v) < -limit || i64::from(*v) >= limit)
@@ -631,7 +757,7 @@ pub fn scale_8x8(c: &[i32; 64], qp: u32, scale: &LevelScale8, depth: u32) -> Res
     }
     let m = (qp % 6) as usize;
     let mut d = [[0i32; 8]; 8];
-    for (idx, &(i, j)) in ZIGZAG8_TO_POSITION.iter().enumerate() {
+    for (idx, &(i, j)) in scan8(field).iter().enumerate() {
         let level = i64::from(c[idx]);
         if level == 0 {
             continue;
@@ -702,7 +828,7 @@ pub fn reconstruct_8x8(
     scale: &LevelScale8,
     depth: u32,
 ) -> Result<[[i32; 8]; 8]> {
-    let d = scale_8x8(c, qp, scale, depth)?;
+    let d = scale_8x8(c, qp, scale, depth, false)?;
     Ok(idct_8x8(&d))
 }
 
@@ -715,17 +841,17 @@ mod tests {
     #[test]
     fn bypass_places_levels_by_the_zigzag_without_scaling() {
         let c: [i32; 16] = std::array::from_fn(|k| k as i32 - 8);
-        let r = bypass_4x4(&c, 8).unwrap();
+        let r = bypass_4x4(&c, 8, false).unwrap();
         for (idx, &(i, j)) in ZIGZAG_TO_POSITION.iter().enumerate() {
             assert_eq!(r[i][j], c[idx]);
         }
-        let dc = bypass_luma_dc(&c, 8).unwrap();
+        let dc = bypass_luma_dc(&c, 8, false).unwrap();
         assert_eq!(dc[1], c[1], "raster (0, 1) is scan position 1");
         assert_eq!(dc[4], c[2], "raster (1, 0) is scan position 2");
         let mut c8 = [0i32; 64];
         c8[3] = 7;
-        assert_eq!(bypass_8x8(&c8, 10).unwrap()[2][0], 7);
-        assert!(bypass_4x4(&[1 << 15; 16], 8).is_err());
+        assert_eq!(bypass_8x8(&c8, 10, false).unwrap()[2][0], 7);
+        assert!(bypass_4x4(&[1 << 15; 16], 8, false).is_err());
     }
 
     #[test]
@@ -781,7 +907,7 @@ mod tests {
         let scale = LevelScale::new(&[16; 16]);
         let mut luma = [0; 16];
         luma[0] = 256;
-        let dc = luma_dc_16x16(&luma, 36, &scale, 10).unwrap();
+        let dc = luma_dc_16x16(&luma, 36, &scale, 10, false).unwrap();
         assert!(dc.iter().all(|v| *v == 40960));
         let dc = chroma_dc_2x2(&[256, 0, 0, 0], 30, &scale, 10).unwrap();
         assert!(dc.iter().all(|v| *v == 40960));
@@ -856,9 +982,26 @@ mod tests {
     fn luma_dc_hadamard_isolates_the_dc_term() {
         let c = [4i32; 16];
         let scale = LevelScale::new(&FLAT16);
-        let dc = luma_dc_16x16(&c, 12, &scale, 8).unwrap();
+        let dc = luma_dc_16x16(&c, 12, &scale, 8, false).unwrap();
         assert_eq!(dc[0], 640);
         assert!(dc[1..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn field_scans_are_bijections_matching_table_8_14() {
+        let mut seen4 = [false; 16];
+        for &(i, j) in &FIELD_TO_POSITION {
+            assert!(!seen4[i * 4 + j]);
+            seen4[i * 4 + j] = true;
+        }
+        assert!(seen4.iter().all(|&v| v));
+        let mut seen8 = [false; 64];
+        for &(i, j) in &FIELD8_TO_POSITION {
+            assert!(!seen8[i * 8 + j]);
+            seen8[i * 8 + j] = true;
+        }
+        assert!(seen8.iter().all(|&v| v));
+        assert_eq!(FIELD8_TO_POSITION[15], (0, 3));
     }
 
     #[test]
@@ -969,8 +1112,8 @@ mod tests {
                 for pre in [false, true] {
                     let mut c = [0i32; 16];
                     c[0] = dc;
-                    let fast = residual_4x4(&c, qp, &s4, pre, depth);
-                    let full = scale_4x4(&c, qp, &s4, pre, depth).map(|d| idct_4x4(&d));
+                    let fast = residual_4x4(&c, qp, &s4, pre, depth, false);
+                    let full = scale_4x4(&c, qp, &s4, pre, depth, false).map(|d| idct_4x4(&d));
                     assert_eq!(
                         fast.is_err(),
                         full.is_err(),
@@ -992,8 +1135,8 @@ mod tests {
 
                 let mut c = [0i32; 64];
                 c[0] = dc;
-                let fast = residual_8x8(&c, qp, &s8, depth);
-                let full = scale_8x8(&c, qp, &s8, depth).map(|d| idct_8x8(&d));
+                let fast = residual_8x8(&c, qp, &s8, depth, false);
+                let full = scale_8x8(&c, qp, &s8, depth, false).map(|d| idct_8x8(&d));
                 assert_eq!(fast.is_err(), full.is_err(), "8x8 dc={dc} qp={qp}");
                 if let (Ok(fast), Ok(full)) = (fast, full) {
                     assert!(matches!(fast, Res::Flat(_)));
@@ -1010,7 +1153,7 @@ mod tests {
 
                 // A block with one AC level takes the full transform.
                 c[1 + (rand() % 63) as usize] = 1;
-                if let Ok(r) = residual_8x8(&c, qp, &s8, depth) {
+                if let Ok(r) = residual_8x8(&c, qp, &s8, depth, false) {
                     assert!(matches!(r, Res::Coef(_)));
                 }
             }

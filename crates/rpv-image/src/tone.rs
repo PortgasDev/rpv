@@ -217,6 +217,8 @@ pub struct PeakConfig {
     pub rise_seconds: f64,
     pub fall_seconds: f64,
     pub scene_cut_ratio: f64,
+    pub scene_cut_avg_pq: f64,
+    pub min_peak_nits: f64,
 }
 impl Default for PeakConfig {
     fn default() -> Self {
@@ -226,8 +228,96 @@ impl Default for PeakConfig {
             rise_seconds: 0.2,
             fall_seconds: 1.0,
             scene_cut_ratio: 4.0,
+            scene_cut_avg_pq: 0.10,
+            min_peak_nits: 1.0,
         }
     }
+}
+impl PeakConfig {
+    pub fn for_target(target_peak_nits: f64) -> Self {
+        Self {
+            rise_seconds: 0.5,
+            fall_seconds: 1.5,
+            scene_cut_ratio: 4.0,
+            scene_cut_avg_pq: 0.10,
+            min_peak_nits: target_peak_nits.clamp(1.0, 10000.0),
+            ..Self::default()
+        }
+    }
+}
+/// Compresses out-of-gamut RGB channels smoothly without blowing out bright
+/// wide-gamut primaries to white: negative channels compress toward luminance
+/// (scale-invariant) and peak overshoot compresses toward the lowest channel.
+pub fn soft_gamut_compress(
+    rgb: [f64; 3],
+    luma_weights: [f64; 3],
+    black: f64,
+    white: f64,
+) -> [f64; 3] {
+    if !rgb.iter().all(|v| v.is_finite())
+        || !white.is_finite()
+        || !black.is_finite()
+        || white <= black
+    {
+        return rgb.map(|v| {
+            if v.is_finite() {
+                v.clamp(black, white)
+            } else {
+                black
+            }
+        });
+    }
+    const KNEE: f64 = 0.85;
+    const WIDTH: f64 = 0.15;
+    let span = white - black;
+    let c = rgb.map(|v| (v - black) / span);
+    let y = c[0] * luma_weights[0] + c[1] * luma_weights[1] + c[2] * luma_weights[2];
+    if y <= 1e-6 {
+        return [black; 3];
+    }
+    let mut changed = false;
+    let d = c.map(|v| v - y);
+    let r_lo = d
+        .into_iter()
+        .map(|dk| (-dk).max(0.0))
+        .fold(0.0_f64, f64::max)
+        / y;
+    let mut c1 = if r_lo > KNEE {
+        changed = true;
+        let u = (r_lo - KNEE) / WIDTH;
+        let scale = (KNEE + WIDTH * (u / (1.0 + u))) / r_lo;
+        d.map(|dk| (y + dk * scale).max(0.0))
+    } else {
+        c.map(|v| {
+            if v < 0.0 {
+                changed = true;
+                0.0
+            } else {
+                v
+            }
+        })
+    };
+    let lo = c1[0].min(c1[1]).min(c1[2]);
+    let hi = c1[0].max(c1[1]).max(c1[2]);
+    let a = lo.min(1.0);
+    let avail = 1.0 - a;
+    if avail <= 1e-6 {
+        return [white; 3];
+    }
+    let r_hi = (hi - a) / avail;
+    if r_hi > KNEE {
+        changed = true;
+        let u = (r_hi - KNEE) / WIDTH;
+        let scale = (KNEE + WIDTH * (u / (1.0 + u))) / r_hi;
+        c1 = c1.map(|v| (a + (v - a) * scale).clamp(0.0, 1.0));
+    } else if c1.iter().any(|&v| v > 1.0) {
+        changed = true;
+        c1 = c1.map(|v| v.clamp(0.0, 1.0));
+    }
+    if !changed {
+        return rgb;
+    }
+    c1.map(|v| (black + v * span).clamp(black, white))
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Peak {
@@ -238,7 +328,7 @@ pub struct Peak {
 #[derive(Clone, Debug)]
 pub struct PeakState {
     config: PeakConfig,
-    last: Option<(i64, Peak)>,
+    last: Option<(i64, Peak, f64)>,
 }
 impl PeakState {
     pub fn new(config: PeakConfig) -> Result<Self> {
@@ -251,6 +341,10 @@ impl PeakState {
             || !(0.001..=60.0).contains(&config.fall_seconds)
             || !config.scene_cut_ratio.is_finite()
             || !(1.01..=64.0).contains(&config.scene_cut_ratio)
+            || !config.scene_cut_avg_pq.is_finite()
+            || !(0.0..=1.0).contains(&config.scene_cut_avg_pq)
+            || !config.min_peak_nits.is_finite()
+            || !(1.0..=10000.0).contains(&config.min_peak_nits)
         {
             return Err(Error::Invalid("peak config"));
         }
@@ -267,7 +361,7 @@ impl PeakState {
             return Err(Error::Limit("histogram pixels"));
         }
         if !discontinuity
-            && let Some((last, peak)) = self.last
+            && let Some((last, peak, _)) = self.last
             && pts_ns == last
         {
             return Ok(peak);
@@ -281,18 +375,29 @@ impl PeakState {
                 count >= rank
             })
             .ok_or(Error::Invalid("histogram percentile"))?;
-        let measured = pq_decode((index + 1) as f64 / self.config.bins as f64).clamp(1.0, 10000.0);
+        let measured = pq_decode((index + 1) as f64 / self.config.bins as f64)
+            .clamp(self.config.min_peak_nits, 10000.0);
+        let avg_pq: f64 = histogram
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| f64::from(n) * ((i as f64 + 0.5) / self.config.bins as f64))
+            .sum::<f64>()
+            / total as f64;
         let mut peak = Peak {
             nits: measured,
             measured_nits: measured,
             reset: true,
         };
         if !discontinuity
-            && let Some((last, previous)) = self.last
+            && let Some((last, previous, prev_avg_pq)) = self.last
             && pts_ns > last
         {
             let ratio = (measured / previous.measured_nits).max(previous.measured_nits / measured);
-            if ratio < self.config.scene_cut_ratio {
+            let avg_delta = (avg_pq - prev_avg_pq).abs();
+            let is_cut = (ratio >= self.config.scene_cut_ratio
+                && avg_delta >= self.config.scene_cut_avg_pq)
+                || avg_delta >= self.config.scene_cut_avg_pq * 2.0;
+            if !is_cut {
                 let dt = ((i128::from(pts_ns) - i128::from(last)) as f64) / 1e9;
                 let tau = if measured > previous.nits {
                     self.config.rise_seconds
@@ -303,7 +408,7 @@ impl PeakState {
                 peak.reset = false;
             }
         }
-        self.last = Some((pts_ns, peak));
+        self.last = Some((pts_ns, peak, avg_pq));
         Ok(peak)
     }
 }

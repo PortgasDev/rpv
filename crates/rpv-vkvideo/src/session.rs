@@ -11,11 +11,6 @@ use std::sync::Arc;
 pub(crate) const MAX_BITSTREAM: usize = 64 * 1024 * 1024;
 pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps> {
     validate::h264_params(p)?;
-    if !ctx.requirements.unified_layouts {
-        return Err(Error::Unsupported(
-            "shared video image requires unifiedImageLayoutsVideo".into(),
-        ));
-    }
     let c = ctx
         .requirements
         .codecs
@@ -24,7 +19,10 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
             c.codec == rpv_core::Codec::H264
                 && c.profile == p.sps.profile
                 && c.bit_depth == 8
-                && c.coincide
+                && match c.output {
+                    crate::OutputMode::Coincide => ctx.requirements.unified_layouts && c.coincide,
+                    crate::OutputMode::Distinct => c.distinct,
+                }
         })
         .cloned()
         .ok_or_else(|| Error::Unsupported("H.264 profile unavailable".into()))?;
@@ -72,7 +70,7 @@ impl std::ops::DerefMut for Session {
         &mut self.gpu
     }
 }
-fn pool_layers(p: &Params) -> u32 {
+pub(crate) fn pool_layers(p: &Params) -> u32 {
     let sps_dpb = p
         .sps
         .vui
@@ -93,20 +91,17 @@ impl Session {
         s.set_params(s.params.clone())?;
         Ok(s)
     }
-    pub fn set_params(&mut self, params: Params) -> Result<()> {
+    pub fn set_params(&mut self, params: Params) -> Result<bool> {
         let caps = capabilities(&self.ctx, &params)?;
         if extent(&params) != extent(&self.params)
             || caps.profile != self.caps.profile
             || pool_layers(&params) > self.pool_layers()
         {
-            if self.slots.iter().any(Option::is_some) {
-                return Err(Error::Invalid(
-                    "H.264 coded format changed with live DPB slots".into(),
-                ));
-            }
+            self.gpu.wait()?;
+            self.reset();
             let replacement = Self::new(&self.ctx, params)?;
             *self = replacement;
-            return Ok(());
+            return Ok(true);
         }
         self.gpu.wait()?;
         let handle = params
@@ -130,13 +125,9 @@ impl Session {
                 }
             })
             .map_err(vk_error)?;
-        unsafe {
-            self.api
-                .destroy_video_session_parameters(self.parameters, None);
-        }
-        self.parameters = handle;
+        self.gpu.replace_parameters(handle);
         self.params = params;
-        Ok(())
+        Ok(false)
     }
     pub fn picture(&mut self, p: &Picture, validated: bool) -> Result<bool> {
         const MAX_REFS: usize = 16;
@@ -177,30 +168,50 @@ impl Session {
                 "H.264 reference count exceeds session limit".into(),
             ));
         }
-        let image = if p.header.flags.field_pic_flag() != 0
-            && p.header.flags.complementary_field_pair() != 0
-        {
-            self.slots
+        let distinct = self.gpu.is_distinct();
+        let is_second_field =
+            p.header.flags.field_pic_flag() != 0 && p.header.flags.complementary_field_pair() != 0;
+        let (out_image, dpb_image) = if is_second_field {
+            let out = self
+                .slots
                 .get(p.slot as usize)
                 .and_then(Option::as_ref)
                 .ok_or_else(|| Error::Invalid("complementary field without first field".into()))?
                 .lease
                 .image
-                .clone()
+                .clone();
+            let dpb = if distinct {
+                self.dpb_slots
+                    .get(p.slot as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| {
+                        Error::Invalid("complementary field without first field DPB".into())
+                    })?
+                    .clone()
+            } else {
+                out.clone()
+            };
+            (out, dpb)
         } else {
-            self.acquire()?
+            let out = self.acquire()?;
+            let dpb = if distinct {
+                self.acquire_dpb()?
+            } else {
+                out.clone()
+            };
+            (out, dpb)
         };
-        let dst = image.resource();
+        let dst = out_image.resource();
+        let dpb_res = dpb_image.resource();
         let (buffer, size) = self.gpu.prepare_bitstream(&p.bitstream)?;
         let mut resources = [vk::VideoPictureResourceInfoKHR::default(); MAX_REFS];
         let mut infos = [vk::VideoDecodeH264DpbSlotInfoKHR::default(); MAX_REFS];
         for (idx, (i, r)) in p.references.iter().enumerate() {
-            let frame = self
-                .slots
-                .get(*i as usize)
-                .and_then(Option::as_ref)
+            let img = self
+                .gpu
+                .reference_image(*i as usize)
                 .ok_or_else(|| Error::Invalid("inactive H.264 reference slot".into()))?;
-            resources[idx] = frame.lease.image.resource();
+            resources[idx] = img.resource();
             infos[idx] = vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(r);
         }
         let mut references = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS];
@@ -222,11 +233,11 @@ impl Session {
         let mut bound_len = n;
         if !resources[..n]
             .iter()
-            .any(|r| r.image_view_binding == dst.image_view_binding)
+            .any(|r| r.image_view_binding == dpb_res.image_view_binding)
         {
             bound[bound_len] = vk::VideoReferenceSlotInfoKHR::default()
                 .slot_index(-1)
-                .picture_resource(&dst);
+                .picture_resource(&dpb_res);
             bound_len += 1;
         }
         let mut flags = vk::native::StdVideoDecodeH264ReferenceInfoFlags {
@@ -248,7 +259,7 @@ impl Session {
         let mut dpb = vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(&reference);
         let setup = vk::VideoReferenceSlotInfoKHR::default()
             .slot_index(p.slot as i32)
-            .picture_resource(&dst)
+            .picture_resource(&dpb_res)
             .push(&mut dpb);
         let mut h264 = vk::VideoDecodeH264PictureInfoKHR::default()
             .std_picture_info(&p.header)
@@ -260,9 +271,14 @@ impl Session {
             .setup_reference_slot(&setup)
             .reference_slots(&references[..n])
             .push(&mut h264);
-        let successful = self
-            .gpu
-            .submit(&info, &bound[..bound_len], &image, buffer)?;
+        let successful = self.gpu.submit(
+            &info,
+            &bound[..bound_len],
+            &out_image,
+            &dpb_image,
+            is_second_field,
+            buffer,
+        )?;
         let a = &self.params.sps;
         let color = a.vui.as_ref().map_or(
             ColorInfo {
@@ -286,11 +302,12 @@ impl Session {
             a.vui.as_ref().and_then(|v| v.chroma_loc),
             p.hdr,
         );
-        let metadata = crate::compression::h264(metadata, &self.params, p);
+        let mut metadata = crate::compression::h264(metadata, &self.params, p);
+        metadata.scan_mode = p.scan_mode;
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
                 .frame(
-                    image,
+                    out_image,
                     p.pts,
                     a.width,
                     a.height,
@@ -299,6 +316,9 @@ impl Session {
                 )
                 .with_metadata(metadata),
         );
+        if distinct {
+            self.gpu.dpb_slots[p.slot as usize] = Some(dpb_image);
+        }
         Ok(successful)
     }
     pub fn reset(&mut self) {

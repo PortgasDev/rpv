@@ -1,6 +1,7 @@
 //! Reference picture list construction (spec clauses 8.2.4.1 to 8.2.4.3)
-//! for progressive frames: initial ordering by picture number or picture
-//! order count and the modification syntax of Table 7-7.
+//! for frames and field pictures: initial ordering by picture number or
+//! picture order count, field parity interleaving (8.2.4.2.5) and the
+//! modification syntax of Table 7-7.
 
 use rpv_core::{Error, Result};
 use rpv_h264::syntax::{Slice, Sps};
@@ -9,77 +10,293 @@ fn invalid(s: &str) -> Error {
     Error::Invalid(format!("H.264 ref lists: {s}"))
 }
 
+/// Parity of a reference picture list entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parity {
+    Frame = 0,
+    Top = 1,
+    Bottom = 2,
+}
+
+impl Parity {
+    pub fn from_bottom(bottom: bool) -> Self {
+        if bottom { Self::Bottom } else { Self::Top }
+    }
+
+    pub fn is_bottom(self) -> bool {
+        matches!(self, Self::Bottom)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_field(self) -> bool {
+        !matches!(self, Self::Frame)
+    }
+}
+
+/// An entry of a constructed reference list: metadata index plus parity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefEntry {
+    pub meta_idx: u32,
+    pub parity: Parity,
+}
+
 /// One reference picture of the current picture as the parser reports it.
-/// `frame_num` is the raw `frame_num` for short-term references and the
-/// long-term frame index for long-term ones.
-#[derive(Clone, Copy)]
+/// `frame_num` is the raw `frame_num`. `field_long` and `field_ref` hold
+/// `[top, bottom]` long-term indices and reference flags (equal for frames).
+#[derive(Clone, Copy, Debug)]
 pub struct RefMeta {
     pub slot: u8,
     pub frame_num: u16,
-    pub long: Option<u32>,
-    pub poc: i32,
+    pub field_long: [Option<u32>; 2],
+    pub field_ref: [bool; 2],
+    pub poc: [i32; 2],
     pub missing: bool,
 }
 
-/// An entry of a constructed reference list: an index into the reference
-/// metadata array, or `None` for "no reference picture".
-pub type Entry = Option<u32>;
-
-/// `FrameNumWrap` of a short-term reference (equation 8-27); for frames the
-/// picture number `PicNum` equals `FrameNumWrap` (equation 8-28).
-fn pic_num(meta: &RefMeta, curr_frame_num: u16, max_frame_num: u32) -> i32 {
-    if meta.frame_num > curr_frame_num {
-        meta.frame_num as i32 - max_frame_num as i32
-    } else {
-        meta.frame_num as i32
+impl RefMeta {
+    pub(crate) fn is_long(self, parity: Parity) -> Option<u32> {
+        match parity {
+            Parity::Top => self.field_long[0],
+            Parity::Bottom => self.field_long[1],
+            Parity::Frame => match (self.field_long[0], self.field_long[1]) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                _ => None,
+            },
+        }
     }
+
+    fn is_short(self, parity: Parity) -> bool {
+        match parity {
+            Parity::Top => self.field_ref[0] && self.field_long[0].is_none(),
+            Parity::Bottom => self.field_ref[1] && self.field_long[1].is_none(),
+            Parity::Frame => {
+                (self.field_ref[0] && self.field_long[0].is_none())
+                    && (self.field_ref[1] && self.field_long[1].is_none())
+            }
+        }
+    }
+
+    fn frame_sort_poc(self) -> i32 {
+        match (self.field_ref[0], self.field_ref[1]) {
+            (true, true) => self.poc[0].min(self.poc[1]),
+            (true, false) => self.poc[0],
+            (false, true) => self.poc[1],
+            (false, false) => self.poc[0].min(self.poc[1]),
+        }
+    }
+
+    fn short_sort_poc(self) -> i32 {
+        match (self.is_short(Parity::Top), self.is_short(Parity::Bottom)) {
+            (true, true) => self.poc[0].min(self.poc[1]),
+            (true, false) => self.poc[0],
+            (false, true) => self.poc[1],
+            (false, false) => self.poc[0].min(self.poc[1]),
+        }
+    }
+
+    fn min_short_frame_num_ok(self) -> bool {
+        self.is_short(Parity::Top) || self.is_short(Parity::Bottom)
+    }
+
+    fn min_long_idx(self) -> Option<u32> {
+        match (self.field_long[0], self.field_long[1]) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// An entry of a constructed reference list, or `None` for "no reference picture".
+pub type Entry = Option<RefEntry>;
+
+/// `FrameNumWrap` of a short-term reference (equation 8-27).
+fn frame_num_wrap(frame_num: u16, curr_frame_num: u16, max_frame_num: u32) -> i32 {
+    if frame_num > curr_frame_num {
+        frame_num as i32 - max_frame_num as i32
+    } else {
+        frame_num as i32
+    }
+}
+
+/// `PicNum` of a short-term entry (equations 8-28 and 8-29).
+fn pic_num_entry(
+    meta: &RefMeta,
+    parity: Parity,
+    curr_frame_num: u16,
+    max_frame_num: u32,
+    curr_field: Option<bool>,
+) -> i32 {
+    let wrap = frame_num_wrap(meta.frame_num, curr_frame_num, max_frame_num);
+    match curr_field {
+        None => wrap,
+        Some(curr_bottom) => 2 * wrap + i32::from(parity.is_bottom() == curr_bottom),
+    }
+}
+
+/// `LongTermPicNum` of a long-term entry (equations 8-28 and 8-30).
+fn long_term_pic_num_entry(
+    meta: &RefMeta,
+    parity: Parity,
+    curr_field: Option<bool>,
+) -> Option<i32> {
+    let lt = meta.is_long(parity)? as i32;
+    Some(match curr_field {
+        None => lt,
+        Some(curr_bottom) => 2 * lt + i32::from(parity.is_bottom() == curr_bottom),
+    })
+}
+
+/// Interleaves same-parity and opposite-parity fields starting with the
+/// same parity (clause 8.2.4.2.5).
+fn interleave_fields(same: Vec<RefEntry>, opp: Vec<RefEntry>) -> Vec<RefEntry> {
+    let mut out = Vec::with_capacity(same.len() + opp.len());
+    let mut si = same.into_iter();
+    let mut oi = opp.into_iter();
+    loop {
+        match (si.next(), oi.next()) {
+            (Some(s), Some(o)) => {
+                out.push(s);
+                out.push(o);
+            }
+            (Some(s), None) => {
+                out.push(s);
+                out.extend(si);
+                break;
+            }
+            (None, Some(o)) => {
+                out.push(o);
+                out.extend(oi);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Expands ordered reference frames into interleaved same/opposite parity
+/// field entries (clause 8.2.4.2.5).
+fn expand_fields<F>(
+    ordered_frames: &[u32],
+    refs: &[RefMeta],
+    curr_bottom: bool,
+    keep: F,
+) -> Vec<RefEntry>
+where
+    F: Fn(&RefMeta, usize) -> bool,
+{
+    let same_idx = usize::from(curr_bottom);
+    let opp_idx = usize::from(!curr_bottom);
+    let same_parity = Parity::from_bottom(curr_bottom);
+    let opp_parity = Parity::from_bottom(!curr_bottom);
+    let mut same = Vec::new();
+    let mut opp = Vec::new();
+    for &i in ordered_frames {
+        let r = &refs[i as usize];
+        if keep(r, same_idx) {
+            same.push(RefEntry {
+                meta_idx: i,
+                parity: same_parity,
+            });
+        }
+        if keep(r, opp_idx) {
+            opp.push(RefEntry {
+                meta_idx: i,
+                parity: opp_parity,
+            });
+        }
+    }
+    interleave_fields(same, opp)
 }
 
 /// Initial RefPicList0 for P slices in frames (clause 8.2.4.2.1): short-term
 /// references by descending PicNum, then long-term by ascending index.
-fn initial_p(refs: &[RefMeta], curr_frame_num: u16, max_frame_num: u32) -> Vec<Entry> {
+fn initial_p_frame(refs: &[RefMeta], curr_frame_num: u16, max_frame_num: u32) -> Vec<Entry> {
     let mut short: Vec<u32> = refs
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.long.is_none())
+        .filter(|(_, r)| r.is_short(Parity::Frame))
         .map(|(i, _)| i as u32)
         .collect();
     short.sort_by_key(|&i| {
-        std::cmp::Reverse(pic_num(&refs[i as usize], curr_frame_num, max_frame_num))
+        std::cmp::Reverse(frame_num_wrap(
+            refs[i as usize].frame_num,
+            curr_frame_num,
+            max_frame_num,
+        ))
     });
     let mut long: Vec<u32> = refs
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.long.is_some())
+        .filter(|(_, r)| r.is_long(Parity::Frame).is_some())
         .map(|(i, _)| i as u32)
         .collect();
-    long.sort_by_key(|&i| refs[i as usize].long);
-    short.extend(long);
-    short.into_iter().map(Some).collect()
+    long.sort_by_key(|&i| refs[i as usize].min_long_idx());
+    short
+        .into_iter()
+        .chain(long)
+        .map(|meta_idx| {
+            Some(RefEntry {
+                meta_idx,
+                parity: Parity::Frame,
+            })
+        })
+        .collect()
+}
+
+/// Initial RefPicList0 for P slices in fields (clauses 8.2.4.2.2 and 8.2.4.2.5).
+fn initial_p_field(
+    refs: &[RefMeta],
+    curr_frame_num: u16,
+    max_frame_num: u32,
+    curr_bottom: bool,
+) -> Vec<Entry> {
+    let mut short_frames: Vec<u32> = refs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.min_short_frame_num_ok())
+        .map(|(i, _)| i as u32)
+        .collect();
+    short_frames.sort_by_key(|&i| {
+        std::cmp::Reverse(frame_num_wrap(
+            refs[i as usize].frame_num,
+            curr_frame_num,
+            max_frame_num,
+        ))
+    });
+    let mut long_frames: Vec<u32> = refs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.min_long_idx().is_some())
+        .map(|(i, _)| i as u32)
+        .collect();
+    long_frames.sort_by_key(|&i| refs[i as usize].min_long_idx());
+    let mut out = expand_fields(&short_frames, refs, curr_bottom, |r, f| {
+        r.field_ref[f] && r.field_long[f].is_none()
+    });
+    out.extend(expand_fields(&long_frames, refs, curr_bottom, |r, f| {
+        r.field_long[f].is_some()
+    }));
+    out.into_iter().map(Some).collect()
 }
 
 /// Initial RefPicList0 and RefPicList1 for B slices in frames
-/// (clause 8.2.4.2.3): list 0 starts with the short-term references before
-/// the current picture in descending POC order and appends the rest in
-/// ascending order; list 1 starts with the ones after the current picture
-/// in ascending order and appends the rest in descending order. Long-term
-/// references follow by ascending index. Non-existing frames are excluded
-/// when `poc_type == 0`.
-fn initial_b(refs: &[RefMeta], curr_poc: i32, poc_type: u32, list: usize) -> Vec<Entry> {
+/// (clause 8.2.4.2.3).
+fn initial_b_frame(refs: &[RefMeta], curr_poc: i32, poc_type: u32, list: usize) -> Vec<Entry> {
     let usable = |i: usize| !(poc_type == 0 && refs[i].missing);
     let mut past: Vec<u32> = Vec::new();
     let mut future: Vec<u32> = Vec::new();
     for (i, r) in refs.iter().enumerate() {
-        if r.long.is_none() && usable(i) {
-            if r.poc < curr_poc {
+        if r.is_short(Parity::Frame) && usable(i) {
+            if r.frame_sort_poc() < curr_poc {
                 past.push(i as u32);
             } else {
                 future.push(i as u32);
             }
         }
     }
-    past.sort_by_key(|&i| std::cmp::Reverse(refs[i as usize].poc));
-    future.sort_by_key(|&i| refs[i as usize].poc);
+    past.sort_by_key(|&i| std::cmp::Reverse(refs[i as usize].frame_sort_poc()));
+    future.sort_by_key(|&i| refs[i as usize].frame_sort_poc());
     let mut out = if list == 0 {
         past.into_iter().chain(future).collect::<Vec<u32>>()
     } else {
@@ -88,18 +305,67 @@ fn initial_b(refs: &[RefMeta], curr_poc: i32, poc_type: u32, list: usize) -> Vec
     let mut long: Vec<u32> = refs
         .iter()
         .enumerate()
-        .filter(|(i, r)| r.long.is_some() && usable(*i))
+        .filter(|(i, r)| r.is_long(Parity::Frame).is_some() && usable(*i))
         .map(|(i, _)| i as u32)
         .collect();
-    long.sort_by_key(|&i| refs[i as usize].long);
+    long.sort_by_key(|&i| refs[i as usize].min_long_idx());
     out.extend(long);
+    out.into_iter()
+        .map(|meta_idx| {
+            Some(RefEntry {
+                meta_idx,
+                parity: Parity::Frame,
+            })
+        })
+        .collect()
+}
+
+/// Initial RefPicList0 and RefPicList1 for B slices in fields
+/// (clauses 8.2.4.2.4 and 8.2.4.2.5). Note `<= curr_poc` for past references.
+fn initial_b_field(
+    refs: &[RefMeta],
+    curr_poc: i32,
+    poc_type: u32,
+    list: usize,
+    curr_bottom: bool,
+) -> Vec<Entry> {
+    let usable = |i: usize| !(poc_type == 0 && refs[i].missing);
+    let mut past: Vec<u32> = Vec::new();
+    let mut future: Vec<u32> = Vec::new();
+    for (i, r) in refs.iter().enumerate() {
+        if r.min_short_frame_num_ok() && usable(i) {
+            if r.short_sort_poc() <= curr_poc {
+                past.push(i as u32);
+            } else {
+                future.push(i as u32);
+            }
+        }
+    }
+    past.sort_by_key(|&i| std::cmp::Reverse(refs[i as usize].short_sort_poc()));
+    future.sort_by_key(|&i| refs[i as usize].short_sort_poc());
+    let short_frames: Vec<u32> = if list == 0 {
+        past.into_iter().chain(future).collect()
+    } else {
+        future.into_iter().chain(past).collect()
+    };
+    let mut long_frames: Vec<u32> = refs
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| r.min_long_idx().is_some() && usable(*i))
+        .map(|(i, _)| i as u32)
+        .collect();
+    long_frames.sort_by_key(|&i| refs[i as usize].min_long_idx());
+    let mut out = expand_fields(&short_frames, refs, curr_bottom, |r, f| {
+        r.field_ref[f] && r.field_long[f].is_none()
+    });
+    out.extend(expand_fields(&long_frames, refs, curr_bottom, |r, f| {
+        r.field_long[f].is_some()
+    }));
     out.into_iter().map(Some).collect()
 }
 
 /// Applies one slice's reference list modification instructions
 /// (clauses 8.2.4.3.1 and 8.2.4.3.2) to an initial list of `size` entries.
-/// A picture that is not found leaves "no reference picture" at the slot,
-/// matching the software oracle's concealment of broken streams.
 fn modify(
     list: &mut Vec<Entry>,
     refs: &[RefMeta],
@@ -107,17 +373,28 @@ fn modify(
     size: usize,
     curr_frame_num: u16,
     max_frame_num: u32,
+    curr_field: Option<bool>,
 ) {
-    let max_pic_num = max_frame_num as i32;
-    let curr_pic_num = curr_frame_num as i32;
+    let (max_pic_num, curr_pic_num) = match curr_field {
+        None => (max_frame_num as i32, curr_frame_num as i32),
+        Some(_) => (2 * max_frame_num as i32, 2 * curr_frame_num as i32 + 1),
+    };
+    let candidates: &[Parity] = match curr_field {
+        None => &[Parity::Frame],
+        Some(b) => {
+            if b {
+                &[Parity::Bottom, Parity::Top]
+            } else {
+                &[Parity::Top, Parity::Bottom]
+            }
+        }
+    };
     let mut pic_num_pred = curr_pic_num;
     list.resize(size + 1, None);
     for (ref_idx, &(op, arg)) in instructions.iter().enumerate() {
         if ref_idx > size {
             return;
         }
-        // The comparison key of the moved picture for the duplicate removal
-        // (PicNumF / LongTermPicNumF in equations 8-37 and 8-38).
         let (target, moved_key) = match op {
             0 | 1 => {
                 let diff = arg as i32 + 1;
@@ -126,8 +403,6 @@ fn modify(
                 } else {
                     pic_num_pred + diff
                 };
-                // Equations 8-34/8-35 wrap around MaxPicNum; equation 8-36
-                // subtracts it again above CurrPicNum.
                 let no_wrap = if unwrapped < 0 {
                     unwrapped + max_pic_num
                 } else if unwrapped >= max_pic_num {
@@ -141,32 +416,54 @@ fn modify(
                 } else {
                     no_wrap
                 };
-                (
-                    refs.iter().position(|r| {
-                        r.long.is_none() && pic_num(r, curr_frame_num, max_frame_num) == pic_num_lx
-                    }),
-                    pic_num_lx,
-                )
+                let mut found = None;
+                'search: for (i, r) in refs.iter().enumerate() {
+                    for &p in candidates {
+                        if r.is_short(p)
+                            && pic_num_entry(r, p, curr_frame_num, max_frame_num, curr_field)
+                                == pic_num_lx
+                        {
+                            found = Some(RefEntry {
+                                meta_idx: i as u32,
+                                parity: p,
+                            });
+                            break 'search;
+                        }
+                    }
+                }
+                (found, pic_num_lx)
             }
-            _ => (refs.iter().position(|r| r.long == Some(arg)), arg as i32),
+            _ => {
+                let mut found = None;
+                'search_lt: for (i, r) in refs.iter().enumerate() {
+                    for &p in candidates {
+                        if long_term_pic_num_entry(r, p, curr_field) == Some(arg as i32) {
+                            found = Some(RefEntry {
+                                meta_idx: i as u32,
+                                parity: p,
+                            });
+                            break 'search_lt;
+                        }
+                    }
+                }
+                (found, arg as i32)
+            }
         };
-        // Shift the remaining entries up (equations 8-37 and 8-38) and drop
-        // duplicates of the moved picture.
         for c_idx in (ref_idx + 1..list.len()).rev() {
             list[c_idx] = list[c_idx - 1];
         }
-        list[ref_idx] = target.map(|t| t as u32);
+        list[ref_idx] = target;
         let ref_idx = ref_idx + 1;
         let mut n_idx = ref_idx;
         for c_idx in ref_idx..list.len() {
             let duplicate = list[c_idx].is_some_and(|e| {
-                let r = &refs[e as usize];
+                let r = &refs[e.meta_idx as usize];
                 if op == 2 {
-                    r.long.is_some_and(|l| l as i32 == moved_key)
+                    long_term_pic_num_entry(r, e.parity, curr_field) == Some(moved_key)
                 } else {
-                    // PicNumF of a long-term entry is MaxPicNum, which can
-                    // never equal the moved short-term picture number.
-                    r.long.is_none() && pic_num(r, curr_frame_num, max_frame_num) == moved_key
+                    r.is_short(e.parity)
+                        && pic_num_entry(r, e.parity, curr_frame_num, max_frame_num, curr_field)
+                            == moved_key
                 }
             });
             if !duplicate {
@@ -178,10 +475,7 @@ fn modify(
     list.truncate(size);
 }
 
-/// Builds the reference picture lists of one slice (clause 8.2.4). Returns
-/// `(list0, list1)`; list 1 is empty for P slices. Entries that end up
-/// without a reference picture fall back to the first entry of the
-/// initial list, the concealment the software oracle applies.
+/// Builds the reference picture lists of one slice (clause 8.2.4).
 pub fn build_lists(
     sps: &Sps,
     slice: &Slice,
@@ -192,25 +486,26 @@ pub fn build_lists(
         return Err(invalid("no reference picture for an inter slice"));
     }
     let max_frame_num = 1u32 << sps.log2_frame_num;
+    let curr_field = slice.field.then_some(slice.bottom);
     let size0 = slice.active_refs[0] as usize;
     let mut list0 = if slice.kind == 1 {
-        initial_b(refs, curr_poc, sps.poc_type, 0)
+        if let Some(bottom) = curr_field {
+            initial_b_field(refs, curr_poc, sps.poc_type, 0, bottom)
+        } else {
+            initial_b_frame(refs, curr_poc, sps.poc_type, 0)
+        }
+    } else if let Some(bottom) = curr_field {
+        initial_p_field(refs, slice.frame_num, max_frame_num, bottom)
     } else {
-        initial_p(refs, slice.frame_num, max_frame_num)
+        initial_p_frame(refs, slice.frame_num, max_frame_num)
     };
     let mut list1 = Vec::new();
     if slice.kind == 1 {
-        list1 = initial_b(refs, curr_poc, sps.poc_type, 1);
-        // The software oracle switches the first two entries of list 1
-        // when both lists are built identically (every entry the same
-        // picture, more than one entry) — which happens exactly when a B
-        // slice has no future references, so list 0 (past descending then
-        // future) and list 1 (future then past descending) collapse to the
-        // same sequence. The switch runs on the full initial lists and
-        // before the reference list modification, which can move its own
-        // picture to index 0 afterwards (HCMP1_HHI_A: the trailing B
-        // POC 496 overrides the switch back, the final POC 498 keeps the
-        // switched POC 492 in L1[0] while the spec alone would keep 496).
+        list1 = if let Some(bottom) = curr_field {
+            initial_b_field(refs, curr_poc, sps.poc_type, 1, bottom)
+        } else {
+            initial_b_frame(refs, curr_poc, sps.poc_type, 1)
+        };
         if list0.len() == list1.len() && list1.len() > 1 && list0 == list1 {
             list1.swap(0, 1);
         }
@@ -224,9 +519,13 @@ pub fn build_lists(
             size0,
             slice.frame_num,
             max_frame_num,
+            curr_field,
         );
     }
-    let default = default0.unwrap_or(0);
+    let default = default0.unwrap_or(RefEntry {
+        meta_idx: 0,
+        parity: curr_field.map_or(Parity::Frame, Parity::from_bottom),
+    });
     for entry in &mut list0 {
         if entry.is_none() {
             *entry = Some(default);
@@ -243,6 +542,7 @@ pub fn build_lists(
                 size1,
                 slice.frame_num,
                 max_frame_num,
+                curr_field,
             );
         }
         for entry in &mut list1 {
@@ -305,8 +605,9 @@ mod tests {
             .map(|&(frame_num, poc, long)| RefMeta {
                 slot: frame_num as u8,
                 frame_num,
-                long,
-                poc,
+                field_long: [long; 2],
+                field_ref: [true; 2],
+                poc: [poc; 2],
                 missing: false,
             })
             .collect()
@@ -314,7 +615,7 @@ mod tests {
 
     fn frame_nums(list: &[Entry], meta: &[RefMeta]) -> Vec<u16> {
         list.iter()
-            .map(|e| meta[e.unwrap() as usize].frame_num)
+            .map(|e| meta[e.unwrap().meta_idx as usize].frame_num)
             .collect()
     }
 
@@ -336,7 +637,7 @@ mod tests {
         assert_eq!(frame_nums(&list0, &meta), vec![303, 302, 300, 2, 1]);
         let longs: Vec<u32> = list0[3..]
             .iter()
-            .map(|e| meta[e.unwrap() as usize].long.unwrap())
+            .map(|e| meta[e.unwrap().meta_idx as usize].field_long[0].unwrap())
             .collect();
         assert_eq!(longs, [0, 3]);
     }
@@ -366,8 +667,11 @@ mod tests {
         let mut s = slice(1);
         s.active_refs = [5; 2];
         let (list0, list1) = build_lists(&sps(), &s, &meta, 0).unwrap();
-        let pocs =
-            |l: &[Entry]| -> Vec<i32> { l.iter().map(|e| meta[e.unwrap() as usize].poc).collect() };
+        let pocs = |l: &[Entry]| -> Vec<i32> {
+            l.iter()
+                .map(|e| meta[e.unwrap().meta_idx as usize].poc[0])
+                .collect()
+        };
         // List 0: past descending, then future ascending. List 1: future
         // ascending, then past descending.
         assert_eq!(pocs(&list0), vec![-2, -4, 4, 6, 8]);
@@ -445,5 +749,93 @@ mod tests {
         };
         let (list0, _) = build_lists(&sps, &s, &meta, 0).unwrap();
         assert_eq!(frame_nums(&list0, &meta), vec![0]);
+    }
+
+    #[test]
+    fn b_field_lists_include_equal_poc_in_past_and_interleave_parity() {
+        let meta = vec![
+            RefMeta {
+                slot: 0,
+                frame_num: 1,
+                field_long: [None; 2],
+                field_ref: [true; 2],
+                poc: [4, 5],
+                missing: false,
+            },
+            RefMeta {
+                slot: 1,
+                frame_num: 2,
+                field_long: [None; 2],
+                field_ref: [true; 2],
+                poc: [6, 7],
+                missing: false,
+            },
+        ];
+        let mut s = slice(1);
+        s.field = true;
+        s.bottom = true;
+        s.active_refs = [4; 2];
+        // curr_poc = 4 equals frame 0's POC (4), so frame 0 goes in past (<= curr_poc)
+        // and frame 1 (6) in future. Current is bottom, so same parity is Bottom first.
+        let (list0, list1) = build_lists(&sps(), &s, &meta, 4).unwrap();
+        let summary = |l: &[Entry]| -> Vec<(u16, Parity)> {
+            l.iter()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (meta[e.meta_idx as usize].frame_num, e.parity)
+                })
+                .collect()
+        };
+        assert_eq!(
+            summary(&list0),
+            vec![
+                (1, Parity::Bottom),
+                (1, Parity::Top),
+                (2, Parity::Bottom),
+                (2, Parity::Top),
+            ]
+        );
+        assert_eq!(
+            summary(&list1),
+            vec![
+                (2, Parity::Bottom),
+                (2, Parity::Top),
+                (1, Parity::Bottom),
+                (1, Parity::Top),
+            ]
+        );
+    }
+
+    #[test]
+    fn field_modification_selects_by_field_pic_num_and_parity() {
+        let meta = vec![
+            RefMeta {
+                slot: 0,
+                frame_num: 1,
+                field_long: [None; 2],
+                field_ref: [true; 2],
+                poc: [2, 3],
+                missing: false,
+            },
+            RefMeta {
+                slot: 1,
+                frame_num: 2,
+                field_long: [None; 2],
+                field_ref: [true; 2],
+                poc: [4, 5],
+                missing: false,
+            },
+        ];
+        let mut s = slice(0);
+        s.field = true;
+        s.bottom = true;
+        s.frame_num = 2; // curr_pic_num = 5
+        s.active_refs = [4; 2];
+        // Subtract 2 -> pic_num = 3 (odd => same parity = Bottom of frame 1).
+        s.modifications[0] = vec![(0, 1)];
+        let (list0, _) = build_lists(&sps(), &s, &meta, 5).unwrap();
+        let first = list0[0].unwrap();
+        assert_eq!(meta[first.meta_idx as usize].frame_num, 1);
+        assert_eq!(first.parity, Parity::Bottom);
     }
 }

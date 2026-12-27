@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zero FFmpeg, Rust + Vulkan, and Fixing 12 fps Anime Hands in 24 fps Pans | rpv</title>
+  <meta name="description" content="How rpv replaces FFmpeg with native Rust demuxers and Vulkan 1.3 shaders, and why camera-only RIFE-Canvas stops frame interpolation from doubling 12 fps anime hands.">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/blog/zero-ffmpeg-rust-vulkan-anime-pans.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <meta property="og:site_name" content="rpv">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="Zero FFmpeg, Rust + Vulkan, and Fixing 12 fps Anime Hands in 24 fps Pans">
+  <meta property="og:description" content="Why standard optical flow doubles anime fingers on pans, how RIFE-Canvas isolates camera motion, and what it took to ship a zero-FFmpeg player in Rust.">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/blog/zero-ffmpeg-rust-vulkan-anime-pans.html">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/vs-motion-camera.png">
+  <meta property="og:image:width" content="1920">
+  <meta property="og:image:height" content="1180">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Zero FFmpeg, Rust + Vulkan, and Fixing 12 fps Anime Hands in 24 fps Pans">
+  <meta name="twitter:description" content="Building a standalone GPL-3.0 video player in Rust and Vulkan 1.3 that cleans 480p anime without wiping grain or doubling 12 fps hands.">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/vs-motion-camera.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "Zero FFmpeg, Rust + Vulkan, and Fixing 12 fps Anime Hands in 24 fps Pans",
+        "description": "Architecture notes on building rpv in pure Rust and Vulkan 1.3 with zero FFmpeg, and smoothing 24 fps anime camera pans without smearing 12 fps character drawings.",
+        "author": {
+          "@type": "Person",
+          "name": "Pedro Guina Saltareli"
+        },
+        "datePublished": "2026-12-24",
+        "dateModified": "2026-12-27",
+        "image": "https://pedronalis.github.io/rpv/assets/vs-motion-camera.png",
+        "mainEntityOfPage": "https://pedronalis.github.io/rpv/blog/zero-ffmpeg-rust-vulkan-anime-pans.html",
+        "url": "https://pedronalis.github.io/rpv/blog/zero-ffmpeg-rust-vulkan-anime-pans.html"
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "rpv", "item": "https://pedronalis.github.io/rpv/" },
+          { "@type": "ListItem", "position": 2, "name": "Zero-FFmpeg Rust + Vulkan and Anime Pans", "item": "https://pedronalis.github.io/rpv/blog/zero-ffmpeg-rust-vulkan-anime-pans.html" }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f;
+      --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; line-height: 1.65; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 64px; }
+    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 24px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover { color: var(--accent); }
+    article { max-width: 760px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+    h1 { font-size: clamp(26px, 4vw, 36px); line-height: 1.2; margin-bottom: 14px; overflow-wrap: anywhere; }
+    .lead { color: var(--muted); font-size: 17px; margin-bottom: 22px; }
+    figure { margin: 22px 0; max-width: 100%; }
+    figure img { display: block; width: 100%; max-width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
+    figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; }
+    h2 { font-size: 22px; margin: 30px 0 12px; color: var(--text); line-height: 1.3; }
+    p { color: var(--muted); margin-bottom: 14px; overflow-wrap: anywhere; }
+    p a, li a { color: var(--accent); }
+    ul { margin: 0 0 16px 20px; color: var(--muted); }
+    li { margin-bottom: 8px; }
+    code { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; background: var(--surface-2); padding: 2px 5px; border-radius: 5px; border: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere; }
+    .box { margin-top: 28px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; }
+    .box h2 { margin-top: 0; font-size: 18px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+    .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
+    .table-wrap { overflow-x: auto; max-width: 100%; margin: 14px 0; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+    th { color: var(--accent); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+    td { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav aria-label="Breadcrumb">
+      <a href="../">rpv Home</a>
+      <a href="psnr-and-gpu-clocks.html">PSNR &amp; Clocks</a>
+      <a href="../guide/kodi-external-player.html">Kodi Setup</a>
+      <a href="../vs/lossless-scaling.html">vs Lossless Scaling</a>
+      <a href="../vs/svp.html">vs SVP</a>
+      <a href="../vs/anime4k.html">vs Anime4K</a>
+      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
+    </nav>
+
+    <main>
+      <article>
+        <div class="meta">2026-12-24 · Updated 2026-12-27 · Pedro Guina Saltareli · rpv v1.0.0 (GPL-3.0-or-later)</div>
+        <h1>Zero FFmpeg, Rust + Vulkan, and Fixing 12 fps Anime Hands in 24 fps Pans</h1>
+        <p class="lead">Hand-drawn anime breaks the basic assumption behind every video interpolator: backgrounds pan at 24 fps while characters move at 12 fps or hold still. Here is how rpv avoids ghost fingers and why I dropped FFmpeg to keep the entire GPU pipeline under one roof.</p>
+
+        <figure>
+          <img src="../assets/vs-motion-camera.webp" alt="Original 24 fps vs Full RIFE 4.26 smearing a 12 fps lip-flap drawing vs rpv Camera mode RIFE-Canvas keeping drawings crisp during a diagonal pan" width="1920" height="1180" fetchpriority="high">
+          <figcaption>Engine midpoint dumps (t = 0.5) from 1080p Orb EP1 (RIFE-Canvas on RIFE 4.26, 1.63 ms warm per interpolated instant). Full RIFE 4.26 smears a 12 fps lip-flap drawing, while Camera mode advances the 8.0 px/frame diagonal pan smoothly (dashed X-guides mark displacement) and leaves the drawn pose crisp.</figcaption>
+        </figure>
+
+        <h2>Why standard frame generation ruins older anime</h2>
+        <p>Live-action cameras sample the whole scene at the same rate. When optical flow computes a midpoint between frame A and frame B, every moving edge really belongs somewhere in between.</p>
+        <p>Traditional anime mixes cadences inside a single frame. A painted street background glides at 24 fps across a high-refresh OLED or IPS display, where sample-and-hold judder stands out immediately. Meanwhile, a character walking or waving moves on twos (12 fps) or threes (8 fps). When full-frame interpolation invents an average between a held hand and its next pose, you get translucent double fingers and wobbly line art.</p>
+
+        <h2>Separating camera pans from character animation</h2>
+        <p>Instead of asking a flow model to interpolate everything blindly, rpv splits the problem. Its Camera mode detects continuous global pan motion and interpolates that layer up to the display refresh rate (measured up to 165 Hz with adaptive stride), while letting stepped character drawings and static text change on their authored frames.</p>
+        <p>In <code>v0.5.0</code>, Camera mode runs on unified <code>RIFE-Canvas</code> (built on MIT-licensed RIFE 4.26 weights inside our own Vulkan 1.3 WGSL shaders). On an RTX 3080 Ti at 1080p, one warm interpolated instant finishes in 1.63 ms. When a shot has no camera pan, interpolation stays out of the way.</p>
+
+        <h2>Why zero FFmpeg?</h2>
+        <p>Most desktop players wrap FFmpeg and tack restoration or interpolation on at the end via external scripts, VapourSynth, or screen capture. That works well for general media compatibility, though it creates two awkward boundaries: subtitles often get baked into the image before interpolation, and packaging drags dozens of shared libraries into every platform build.</p>
+        <p>rpv is a local video player for movies, series, anime, and music (43 playable extensions: 19 video and 24 audio). Native Rust demuxers and software decoders read MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, and Ogg (including 10-bit H.264 Hi10p, HEVC, AV1, VP9, MPEG-2, and DivX/Xvid), paired with Vulkan Video hardware decoding via <code>ash</code>. Video frames stay in linear <code>rgba16f</code> GPU images through restoration and motion interpolation, and ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB subtitles draw last as separate GPU overlays so dialogue stays razor sharp even during fast pans.</p>
+        <p>The result is a single 26.0 MiB Linux AppImage (with <code>.zsync</code> delta updates) or a 27.0 MiB Windows installer, with zero external codec packs and zero runtime ONNX dependency.</p>
+
+        <div class="table-wrap"><table>
+          <thead>
+            <tr><th>Stage (RTX 3080 Ti, Linux Wayland)</th><th>480p</th><th>720p</th><th>1080p</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Redrawn 2x neural restore (317 KB INT8 WGSL)</td><td>0.63 ms</td><td>1.26 ms</td><td>4.30 ms</td></tr>
+            <tr><td>Camera mode (RIFE-Canvas on RIFE 4.26, warm)</td><td>-</td><td>-</td><td>1.63 ms</td></tr>
+            <tr><td>Warm start (post-install shader cache)</td><td>-</td><td>-</td><td>0.6 to 1.0 s</td></tr>
+          </tbody>
+        </table></div>
+
+        <h2>Why regression suites beat ad-hoc eyes</h2>
+        <p>Eight credits fixes over three days proved how fragile camera detection gets when you tune on one scene at a time. Fixing a slow opening pan broke scrolling end credits; fixing a rolling title broke a stationary hand beside a pan. Every motion change now replays a locked manifest of past complaints (<code>camflow-scenes.toml</code>) from raw engine dumps inside an isolated Hyprland compositor against a byte copy of the installed build before shipping.</p>
+        <p>And because idle GPUs drop into low-power P-states and run 2 to 3x slower for 0.30 to 0.45 s after a seek, rpv prioritizes restoration over heavy interpolation whenever frame headroom tightens. Read the <a href="psnr-and-gpu-clocks.html">PSNR and cold GPU clock post-mortem</a> for those exact numbers.</p>
+
+        <div class="box">
+          <h2>Limits and transparency</h2>
+          <p>rpv targets Windows 10/11 and Linux x86_64 with Vulkan 1.3 (no macOS build, local playback only with no export or streaming). 1,193 of 2,009 commits (59.4%) were written with AI coding agents under human review, checked against <code>VK_LAYER_KHRONOS_validation</code>, automated CPU/GPU test suites, and blind 1440p reviews. Shipped code and WGSL shaders are GPL-3.0-or-later; <code>RIFE 4.26</code> weights are MIT, and offline distillation of <code>rpv-restore2x-anime-v2</code> used AnimeJaNai (CC BY-NC-SA 4.0) and Real-ESRGAN (BSD-3-Clause) teachers without shipping their code or weights (see <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>).</p>
+          <div class="cta-row">
+            <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0">Download v1.0.0</a>
+            <a class="btn" href="../">Interactive 1440p slider</a>
+            <a class="btn" href="psnr-and-gpu-clocks.html">Read PSNR &amp; Clocks</a>
+            <a class="btn" href="https://github.com/pedronalis/rpv">Source on GitHub</a>
+          </div>
+        </div>
+      </article>
+    </main>
+  </div>
+</body>
+</html>

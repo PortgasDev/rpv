@@ -25,15 +25,21 @@ pub enum Key {
     ImageNeural,
     ImageGrain,
     ImageChromaGuided,
+    HdrOutput,
+    MeasurePeak,
     Hwdec,
     SubSize,
     SubPosition,
     AutoplayNext,
+    KeepOpen,
+    Volume,
+    NightMode,
     Resume,
     ClickPause,
     Pacing,
     Interp,
     CadenceDedup,
+    Deinterlace,
     StillLock,
     UiLang,
     SubStyle,
@@ -42,7 +48,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 26] = [
+    pub const ALL: [Key; 32] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -55,15 +61,21 @@ impl Key {
         Key::ImageNeural,
         Key::ImageGrain,
         Key::ImageChromaGuided,
+        Key::HdrOutput,
+        Key::MeasurePeak,
         Key::Hwdec,
         Key::SubSize,
         Key::SubPosition,
         Key::AutoplayNext,
+        Key::KeepOpen,
+        Key::Volume,
+        Key::NightMode,
         Key::Resume,
         Key::ClickPause,
         Key::Pacing,
         Key::Interp,
         Key::CadenceDedup,
+        Key::Deinterlace,
         Key::StillLock,
         Key::UiLang,
         Key::SubStyle,
@@ -86,15 +98,21 @@ impl Key {
             Key::ImageNeural => "image-neural",
             Key::ImageGrain => "image-grain",
             Key::ImageChromaGuided => "image-chroma-guided",
+            Key::HdrOutput => "hdr-output",
+            Key::MeasurePeak => "measure-peak",
             Key::Hwdec => "hwdec",
             Key::SubSize => "sub-size",
             Key::SubPosition => "sub-position",
             Key::AutoplayNext => "autoplay-next",
+            Key::KeepOpen => "keep-open",
+            Key::Volume => "volume",
+            Key::NightMode => "night-mode",
             Key::Resume => "resume",
             Key::ClickPause => "click-pause",
             Key::Pacing => "pacing",
             Key::Interp => "interp",
             Key::CadenceDedup => "cadence-dedup",
+            Key::Deinterlace => "deinterlace",
             Key::StillLock => "still-lock",
             Key::UiLang => "ui-lang",
             Key::SubStyle => "sub-style",
@@ -136,6 +154,15 @@ pub enum SubPosition {
     Top,
 }
 
+impl SubPosition {
+    pub fn opposite(self) -> Self {
+        match self {
+            SubPosition::Bottom => SubPosition::Top,
+            SubPosition::Top => SubPosition::Bottom,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Preferred audio languages, first wins: `jpn,ja,por,pt`.
@@ -162,12 +189,22 @@ pub struct Settings {
     pub image_grain: bool,
     /// Luma-guided chroma.
     pub image_chroma_guided: bool,
+    /// `auto`: output HDR10 on capable displays when playing PQ/HLG media with image quality on.
+    pub hdr_output: bool,
+    /// `auto`: dynamic HDR peak measurement with anti-pumping hysteresis (off until H10 proof passes).
+    pub measure_peak: bool,
     /// Decode on the graphics card when it can.
     pub hwdec: bool,
     pub sub_size: SubSize,
     pub sub_position: SubPosition,
     /// Count down to the next file of the folder at the end of one.
     pub autoplay_next: bool,
+    /// Hold the last frame open at EOF instead of closing the window.
+    pub keep_open: bool,
+    /// Software volume percent (`0..=150`, default `100`).
+    pub volume: u8,
+    /// Dynamic range compression for late-night listening.
+    pub night_mode: bool,
     /// Open a file where it was left.
     pub resume: bool,
     /// Pause/resume when left-clicking empty video background.
@@ -182,6 +219,8 @@ pub struct Settings {
     /// `auto`: drop the repeated picture of 24 fps material stored at ~29.97 and re-time the
     /// rest; file only, outside the panel.
     pub cadence_dedup: bool,
+    /// `auto`: deinterlace flagged or detected combed interlaced video on the GPU.
+    pub deinterlace: bool,
     /// The interface language; `None` (`auto`) follows the desktop's.
     pub ui_lang: Option<crate::ui::UiLang>,
     /// The subtitle look by name (see [`crate::sub_style`]); written escaped.
@@ -208,16 +247,22 @@ impl Default for Settings {
             image_neural: Default::default(),
             image_grain: false,
             image_chroma_guided: false,
+            hdr_output: true,
+            measure_peak: true,
             hwdec: true,
             sub_size: SubSize::Medium,
             sub_position: SubPosition::Bottom,
             autoplay_next: true,
+            keep_open: true,
+            volume: 100,
+            night_mode: false,
             resume: true,
             click_pause: true,
             still_lock: false,
             pacing: crate::pacing::Mode::Auto,
             interp: crate::interp::Mode::Steady,
             cadence_dedup: false,
+            deinterlace: true,
             ui_lang: None,
             sub_style: crate::sub_style::DEFAULT.into(),
             sub_style_ass: false,
@@ -313,6 +358,8 @@ impl Settings {
                 Key::ImageChromaGuided => {
                     s.image_chroma_guided = flag(value).unwrap_or(s.image_chroma_guided)
                 }
+                Key::HdrOutput => s.hdr_output = auto(value).unwrap_or(s.hdr_output),
+                Key::MeasurePeak => s.measure_peak = auto(value).unwrap_or(s.measure_peak),
                 Key::Hwdec => {
                     s.hwdec = match value.to_ascii_lowercase().as_str() {
                         "auto" => true,
@@ -335,6 +382,13 @@ impl Settings {
                     }
                 }
                 Key::AutoplayNext => s.autoplay_next = flag(value).unwrap_or(s.autoplay_next),
+                Key::KeepOpen => s.keep_open = flag(value).unwrap_or(s.keep_open),
+                Key::Volume => {
+                    if let Ok(v) = value.parse::<u16>() {
+                        s.volume = v.min(150) as u8;
+                    }
+                }
+                Key::NightMode => s.night_mode = flag(value).unwrap_or(s.night_mode),
                 Key::Resume => s.resume = flag(value).unwrap_or(s.resume),
                 Key::ClickPause => s.click_pause = flag(value).unwrap_or(s.click_pause),
                 Key::StillLock => s.still_lock = flag(value).unwrap_or(s.still_lock),
@@ -349,6 +403,7 @@ impl Settings {
                         crate::interp::Mode::parse(&value.to_ascii_lowercase()).unwrap_or(s.interp)
                 }
                 Key::CadenceDedup => s.cadence_dedup = auto(value).unwrap_or(s.cadence_dedup),
+                Key::Deinterlace => s.deinterlace = auto(value).unwrap_or(s.deinterlace),
                 Key::UiLang => {
                     let value = value.to_ascii_lowercase();
                     if value == "auto" {
@@ -408,6 +463,8 @@ impl Settings {
             Key::ImageNeural => self.image_neural.text().into(),
             Key::ImageGrain => flag_text(self.image_grain).into(),
             Key::ImageChromaGuided => flag_text(self.image_chroma_guided).into(),
+            Key::HdrOutput => if self.hdr_output { "auto" } else { "off" }.into(),
+            Key::MeasurePeak => if self.measure_peak { "auto" } else { "off" }.into(),
             Key::Hwdec => if self.hwdec { "auto" } else { "no" }.into(),
             Key::SubSize => match self.sub_size {
                 SubSize::Small => "small",
@@ -421,6 +478,9 @@ impl Settings {
             }
             .into(),
             Key::AutoplayNext => flag_text(self.autoplay_next).into(),
+            Key::KeepOpen => flag_text(self.keep_open).into(),
+            Key::Volume => self.volume.to_string(),
+            Key::NightMode => flag_text(self.night_mode).into(),
             Key::Resume => flag_text(self.resume).into(),
             Key::ClickPause => flag_text(self.click_pause).into(),
             Key::StillLock => flag_text(self.still_lock).into(),
@@ -432,6 +492,7 @@ impl Settings {
             .into(),
             Key::Interp => self.interp.name().into(),
             Key::CadenceDedup => if self.cadence_dedup { "auto" } else { "off" }.into(),
+            Key::Deinterlace => if self.deinterlace { "auto" } else { "off" }.into(),
             Key::UiLang => self.ui_lang.map_or("auto", |l| l.code()).into(),
             Key::SubStyle => crate::sub_style::escape(&self.sub_style),
             Key::SubStyleAss => if self.sub_style_ass { "on" } else { "off" }.into(),
@@ -442,7 +503,7 @@ impl Settings {
     /// How many choices `key` offers in the panel, in its order; 0 for the language lists.
     pub fn choices(key: Key) -> usize {
         match key {
-            Key::AudioLang | Key::SubLang | Key::SubStyle => 0,
+            Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => 0,
             Key::SubSize | Key::ImageDeband => 3,
             Key::Interp | Key::ImageNeural | Key::UiLang => 4,
             Key::ImageQuality => IMAGE_STEPS,
@@ -455,7 +516,7 @@ impl Settings {
     pub fn active(&self, key: Key) -> usize {
         let off = |on: bool| usize::from(!on);
         match key {
-            Key::AudioLang | Key::SubLang | Key::SubStyle => 0,
+            Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => 0,
             // The image ladder: Original, Basic, Without bands, Restored, Redrawn. A hand-edited
             // mix lands on the step its network and debanding say.
             Key::ImageQuality => match (self.image_quality, self.image_neural) {
@@ -478,16 +539,21 @@ impl Settings {
             Key::ImageNeural => self.image_neural as usize,
             Key::ImageGrain => off(self.image_grain),
             Key::ImageChromaGuided => off(self.image_chroma_guided),
+            Key::HdrOutput => off(self.hdr_output),
+            Key::MeasurePeak => off(self.measure_peak),
             Key::Hwdec => off(self.hwdec),
             Key::SubSize => self.sub_size as usize,
             Key::SubPosition => self.sub_position as usize,
             Key::AutoplayNext => off(self.autoplay_next),
+            Key::KeepOpen => off(self.keep_open),
+            Key::NightMode => off(self.night_mode),
             Key::Resume => off(self.resume),
             Key::ClickPause => off(self.click_pause),
             Key::StillLock => off(self.still_lock),
             Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
             Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
             Key::CadenceDedup => off(self.cadence_dedup),
+            Key::Deinterlace => off(self.deinterlace),
             Key::UiLang => self.ui_lang.unwrap_or_else(crate::ui::UiLang::from_env) as usize,
             Key::SubStyleAss => off(self.sub_style_ass),
             Key::AutoUpdate => off(self.auto_update),
@@ -502,7 +568,7 @@ impl Settings {
         }
         let on = index == 0;
         match key {
-            Key::AudioLang | Key::SubLang | Key::SubStyle => {}
+            Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => {}
             Key::ImageQuality => {
                 // Original only turns the image graph off: going back keeps the rest.
                 self.image_quality = index > 0;
@@ -535,12 +601,16 @@ impl Settings {
             }
             Key::ImageGrain => self.image_grain = on,
             Key::ImageChromaGuided => self.image_chroma_guided = on,
+            Key::HdrOutput => self.hdr_output = on,
+            Key::MeasurePeak => self.measure_peak = on,
             Key::Hwdec => self.hwdec = on,
             Key::SubSize => {
                 self.sub_size = [SubSize::Small, SubSize::Medium, SubSize::Large][index]
             }
             Key::SubPosition => self.sub_position = [SubPosition::Bottom, SubPosition::Top][index],
             Key::AutoplayNext => self.autoplay_next = on,
+            Key::KeepOpen => self.keep_open = on,
+            Key::NightMode => self.night_mode = on,
             Key::Resume => self.resume = on,
             Key::ClickPause => self.click_pause = on,
             Key::StillLock => self.still_lock = on,
@@ -549,6 +619,7 @@ impl Settings {
             }
             Key::Interp => self.interp = INTERP[index],
             Key::CadenceDedup => self.cadence_dedup = on,
+            Key::Deinterlace => self.deinterlace = on,
             Key::UiLang => self.ui_lang = Some(crate::ui::UiLang::ALL[index]),
             Key::SubStyleAss => self.sub_style_ass = on,
             Key::AutoUpdate => self.auto_update = on,
@@ -912,6 +983,44 @@ mod tests {
             super::Settings::default().value(super::Key::CadenceDedup),
             "off"
         );
+    }
+    #[test]
+    fn deinterlace_defaults_auto_and_round_trips() {
+        let mut s = super::Settings::default();
+        assert!(s.deinterlace);
+        assert_eq!(s.value(super::Key::Deinterlace), "auto");
+        assert_eq!(s.active(super::Key::Deinterlace), 0);
+        s.choose(super::Key::Deinterlace, 1);
+        assert!(!s.deinterlace);
+        assert_eq!(s.value(super::Key::Deinterlace), "off");
+        assert_eq!(s.active(super::Key::Deinterlace), 1);
+        let parsed = super::Settings::parse("deinterlace=off\ndeinterlace=bogus");
+        assert!(!parsed.deinterlace);
+        let parsed_on = super::Settings::parse("deinterlace = auto");
+        assert!(parsed_on.deinterlace);
+    }
+    #[test]
+    fn hdr_output_and_measure_peak_round_trip() {
+        let mut s = super::Settings::default();
+        assert!(s.hdr_output);
+        assert_eq!(s.value(super::Key::HdrOutput), "auto");
+        assert_eq!(s.active(super::Key::HdrOutput), 0);
+        s.choose(super::Key::HdrOutput, 1);
+        assert!(!s.hdr_output);
+        assert_eq!(s.value(super::Key::HdrOutput), "off");
+        assert_eq!(s.active(super::Key::HdrOutput), 1);
+        assert!(!super::Settings::parse("hdr-output=off\nhdr-output=bogus").hdr_output);
+        assert!(super::Settings::parse("hdr-output = auto").hdr_output);
+
+        assert_eq!(super::Key::MeasurePeak.name(), "measure-peak");
+        assert!(s.measure_peak);
+        assert_eq!(s.value(super::Key::MeasurePeak), "auto");
+        s.choose(super::Key::MeasurePeak, 1);
+        assert!(!s.measure_peak);
+        assert_eq!(s.value(super::Key::MeasurePeak), "off");
+        s.choose(super::Key::MeasurePeak, 0);
+        assert!(s.measure_peak);
+        assert_eq!(s.value(super::Key::MeasurePeak), "auto");
     }
     #[test]
     fn dering_flag_defaults_off_and_preserves_file_syntax() {
@@ -1562,5 +1671,16 @@ mod tests {
         assert!(dir.join(".rpv-settings.lock").exists());
         assert!(!Settings::parse(&fs::read_to_string(&path).unwrap()).resume);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn night_mode_defaults_off_and_round_trips() {
+        let defaults = Settings::default();
+        assert!(!defaults.night_mode);
+        let parsed = Settings::parse("night-mode=yes\n");
+        assert!(parsed.night_mode);
+        assert_eq!(parsed.value(Key::NightMode), "yes");
+        let off = Settings::parse(&format!("night-mode={}", defaults.value(Key::NightMode)));
+        assert!(!off.night_mode);
     }
 }

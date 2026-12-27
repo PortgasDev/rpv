@@ -712,12 +712,14 @@ JUDGED = ('R2J', 'R2Jg', 'R1J', 'R1Jg')   # the AnimeJaNai-target runs: pixel st
 SD = ('R2S', 'R2Sg', 'R2Sp', 'R2Sf')      # the same two stages on the AnimeJaNai SD Compact targets, the second one without the judge, and the full run of the first
 B1X = ('R1JB',)                          # R1L on target B of the 1080p diagnosis plus real 1080-line pairs
 SDNET = ('R2K', 'R2Kf')                  # the larger 2x network for sources up to 576 lines (step 7a) and its full run (7b)
+V25 = ('F1P', 'F1G', 'R2S2p', 'R2S2g', 'R2K2p', 'R2K2g')
+V3 = ('R2V3p', 'R2V3g')
 
 
 class Models(unittest.TestCase):
     def test_the_command_line_accepts_the_judged_models(self):
         for command, called in (('train', 'train'), ('measure', 'measure')):
-            for model in JUDGED + SD + B1X + SDNET:
+            for model in JUDGED + SD + B1X + SDNET + V25 + V3:
                 with self.subTest(command=command, model=model), mock.patch.object(lab.signal, 'signal'), \
                         mock.patch.object(lab, called, return_value=0) as run:
                     self.assertEqual(lab.main([command, model]), 0)
@@ -735,7 +737,7 @@ class Models(unittest.TestCase):
         self.assertIn('R2J: no config yet', [call.args[0] for call in shown.call_args_list])
 
     def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED + SD + B1X + SDNET)
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED + SD + B1X + SDNET + V25 + V3)
         for model in lab.MODELS:
             if model in JUDGED and not (lab.LAB / 'configs' / f'{model}.yml').exists():
                 continue   # accepted by the guard before the config is written
@@ -912,6 +914,142 @@ class SdNet(unittest.TestCase):
         self.assertEqual(lab.config_value(config, 'total_iter'), '150000')
         self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '5000')
         self.assertIn('milestones: [75000, 120000]', text)   # both inside the run, past the 20k pilot point
+
+
+class WorktreePretrainResolution(unittest.TestCase):
+    def test_resolve_pretrain_keeps_local_or_special_values_and_rewrites_worktree_fallback(self):
+        rel = 'experiments/rpv-R2G/models/net_g_ema_150000.safetensors'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt_lab = root / 'wt/lab/nn'
+            main_root = root / 'main'
+            wt_ckpt = wt_lab / 'trainer' / rel
+            main_ckpt = main_root / 'lab/nn/trainer' / rel
+            main_ckpt.parent.mkdir(parents=True)
+            main_ckpt.write_bytes(b'main')
+
+            cfg = f'path:\n  pretrain_network_g: {rel} # keep comment\n'
+            resolved = lab.resolve_pretrain_path(cfg, lab_dir=wt_lab, main_dir=main_root)
+            self.assertEqual(
+                resolved,
+                f'path:\n  pretrain_network_g: {main_ckpt.resolve()} # keep comment\n',
+            )
+
+            wt_ckpt.parent.mkdir(parents=True)
+            wt_ckpt.write_bytes(b'local')
+            self.assertEqual(
+                lab.resolve_pretrain_path(cfg, lab_dir=wt_lab, main_dir=main_root),
+                cfg,
+            )
+
+            for special in ('~', 'null', 'None', str(main_ckpt.resolve())):
+                special_cfg = f'path:\n  pretrain_network_g: {special}\n'
+                self.assertEqual(
+                    lab.resolve_pretrain_path(special_cfg, lab_dir=wt_lab, main_dir=main_root),
+                    special_cfg,
+                )
+
+    def test_r2v3p_and_r2s2p_resolve_to_existing_r2g_checkpoint(self):
+        for name in ('R2V3p.yml', 'R2S2p.yml'):
+            text = (lab.LAB / 'configs' / name).read_text()
+            resolved = lab.resolve_pretrain_path(text)
+            m = re.search(r'^\s*pretrain_network_g:\s*(\S+)', resolved, re.M)
+            self.assertIsNotNone(m, name)
+            target = Path(m.group(1))
+            if not target.is_absolute():
+                target = lab.LAB / 'trainer' / target
+            self.assertTrue(target.is_file(), f'{name} -> {target}')
+
+
+class TeacherV3AndQueueTests(unittest.TestCase):
+    def test_teacher_v3_args_and_execution_states(self):
+        self.assertEqual(
+            lab.parse_teacher_v3_args(['--weights', '/w.pth', '--root', '/r']),
+            ('/w.pth', '/r'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = FakeEnv(root / 'exp')
+            env.teacher_ticks = 2
+            env.teacher_code = 0
+            env.start_teacher_v3 = lambda args, lock, log: FakeTeacher(env, env.experiment)
+            watch = type('_W', (), {'check': lambda self: None})()
+            with mock.patch.object(lab, 'OUT', root / 'out'), \
+                 mock.patch.object(lab.offscreen, 'KernelWatch', lambda: watch):
+                rc = lab.teacher_v3(weights='/w.pth', root=str(root / 'ds'), env=env, chunk_seconds=100)
+                self.assertEqual(rc, 0)
+                last = json.loads((root / 'out/teacher-v3-last.json').read_text())
+                self.assertEqual(last['state'], 'done')
+
+    def test_v10_queue_latch_pause_yield_and_gate_fail_continues_to_vote(self):
+        qspec = importlib.util.spec_from_file_location('v10q', Path(__file__).with_name('phase9-v10-queue.py'))
+        q = importlib.util.module_from_spec(qspec)
+        qspec.loader.exec_module(q)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            state_p, pause_p, log_p, latch_p = t / 'state.json', t / 'PAUSE', t / 'q.log', t / 'XID'
+
+            # Latch -> fault (exit 3)
+            latch_p.write_text('xid')
+            rc = q.run_queue(state_p, pause_p, (latch_p,), lambda *_a: 0, log_p, lambda: None)
+            self.assertEqual(rc, 3)
+            self.assertEqual(json.loads(state_p.read_text())['state'], 'fault')
+            latch_p.unlink()
+
+            # Pause -> paused (exit 0)
+            pause_p.write_text('pause')
+            rc = q.run_queue(state_p, pause_p, (latch_p,), lambda *_a: 0, log_p, lambda: None)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(state_p.read_text())['state'], 'paused')
+            pause_p.unlink()
+
+            # Yield (75) on film_prep -> waiting_guard (exit 0), does not advance completed
+            calls = []
+            def yield_exec(cmd, _cwd):
+                calls.append(cmd)
+                return 75
+            rc = q.run_queue(state_p, pause_p, (latch_p,), yield_exec, log_p, lambda: None)
+            self.assertEqual(rc, 0)
+            st = json.loads(state_p.read_text())
+            self.assertEqual(st['state'], 'waiting_guard')
+            self.assertEqual(st['completed'], [])
+
+            # Numeric gate fail (exit 1) in finalize_film1x must still build vote_film pack
+            film_out = t / 'film1x'
+            vote_film = t / 'vote_film'
+            seen = []
+            def fake_finalize(cmd, _cwd):
+                joined = ' '.join(cmd)
+                seen.append(joined)
+                if 'export.py' in joined:
+                    (film_out / 'rpv-restore1x-film-v1.rpvnn').write_bytes(b'm')
+                    return 0
+                if 'gates.py' in joined and '--baseline' not in joined:
+                    (film_out / 'gates-baseline-anime-v1.json').write_text(json.dumps({'gates': {'texture': True}}))
+                    return 0
+                if 'gates.py' in joined and '--baseline' in joined:
+                    (film_out / 'gates-film-v1.json').write_text(json.dumps({'gates': {'texture': False}}))
+                    return 1
+                if 'vote_film.py' in joined:
+                    vote_film.mkdir(parents=True, exist_ok=True)
+                    (vote_film / 'index.html').write_text('<html></html>')
+                    (vote_film / 'key.json').write_text('{}')
+                    return 0
+                return 0
+            with mock.patch.object(q, 'FILM_OUT', film_out), mock.patch.object(q, 'VOTE_FILM_DIR', vote_film):
+                outcome, _detail, summary = q._step_finalize_film1x(fake_finalize)
+            self.assertEqual(outcome, 'done')
+            self.assertFalse(summary['candidate_gates']['pass'])
+            self.assertTrue((vote_film / 'index.html').is_file())
+            self.assertTrue(any('vote_film.py' in s for s in seen))
+
+            cmd = q.cpu_cmd('echo')
+            self.assertIn('--lock-root', cmd)
+            self.assertEqual(
+                cmd[cmd.index('--lock-root') + 1],
+                str(q.MAIN / 'target/cpu-proof-arbitration'),
+            )
 
 
 if __name__ == '__main__':

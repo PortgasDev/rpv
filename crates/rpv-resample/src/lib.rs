@@ -66,8 +66,10 @@ use std::sync::Arc;
 
 mod kernel;
 pub mod remix;
+pub mod wsola;
 
 pub use remix::{Layout, MAX_CHANNEL_MASK, Remix, default_channel_mask};
+pub use wsola::{MAX_TEMPO, MIN_TEMPO, Wsola};
 
 use kernel::{Kernel, MAX_TAPS, STOPBAND_DB};
 

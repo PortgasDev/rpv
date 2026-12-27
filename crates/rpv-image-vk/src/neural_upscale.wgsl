@@ -71,21 +71,8 @@ fn neural_convert_encode(at:vec2<u32>) {
 fn neural_convert_scale_h_preload(gid:vec2<u32>,local:u32) {
  let table=params[32u];
  let wg_x=(gid.x/16u)*16u;let wg_y=(gid.y/8u)*8u;
- if local==0u {
-  var low=0xffffffffu;var high=0u;
-  let last=min(wg_x+15u,dispatch.width-1u);
-  for(var idx=wg_x;idx<=last;idx++) {
-   let row=table+8u+4u*idx;let start=table+tables[row];
-   low=min(low,min(tables[row+2u],tables[row+3u]));
-   high=max(high,max(tables[row+2u],tables[row+3u]));
-   for(var k=0u;k<tables[row+1u];k++) {
-    let src_i=tables[start+2u*k];low=min(low,src_i);high=max(high,src_i);
-   }
-  }
-  tile_bounds=vec2(low,high);
- }
- workgroupBarrier();
- let low=tile_bounds.x;let span=tile_bounds.y-low+1u;
+ scale_tile_range=scale_group_range(table,wg_x);
+ let low=scale_tile_range.x;let span=scale_tile_range.y;
  if span<=48u {
   let y_max=params[5u]-1u;
   for(var i=local;i<span*8u;i+=128u) {
@@ -96,7 +83,7 @@ fn neural_convert_scale_h_preload(gid:vec2<u32>,local:u32) {
  workgroupBarrier();
 }
 fn neural_convert_scale_h_sample(at:vec2<u32>,idx:u32)->vec4<f32> {
- let low=tile_bounds.x;let span=tile_bounds.y-low+1u;
+ let low=scale_tile_range.x;let span=scale_tile_range.y;
  if span<=48u {return scale_tile[(at.y%8u)*span+(idx-low)];}
  return wide_pack(neural_convert_pixel_wide(vec2(idx,at.y)));
 }

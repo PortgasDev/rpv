@@ -196,12 +196,12 @@ fn key_off_or_a_zero_floor_gives_exactly_the_bytes_of_the_stages_without_the_gua
             (false, true, true, true),
             (true, true, true, false),
         ] {
-            let run = |guard: bool, floor: &[f64; 8]| {
+            let run = |guard: bool, denoise_on: bool, floor: &[f64; 8]| {
                 let mut s = settings(extent, depth, deband);
                 s.guard = guard;
                 s.clean = clean;
                 s.dering = dering;
-                s.denoise = denoise;
+                s.denoise = denoise_on;
                 run_floored(
                     ctx.clone(),
                     s,
@@ -213,15 +213,25 @@ fn key_off_or_a_zero_floor_gives_exactly_the_bytes_of_the_stages_without_the_gua
                     floor,
                 )
             };
-            let base = run(false, &[0.0; 8]);
-            assert_eq!(run(false, &FLOOR), base, "key off, floor present");
+            let base = run(false, denoise, &[0.0; 8]);
+            assert_eq!(run(false, denoise, &FLOOR), base, "key off, floor present");
+            // With guard on and no measured floor, denoise stays suppressed (never unguarded).
+            let idle_ref = if denoise {
+                run(false, false, &[0.0; 8])
+            } else {
+                base.clone()
+            };
             // The key reserves the second region for a floor that may arrive later, so the
             // readback can be longer; its shared prefix and both pictures are the same bytes.
-            let idle = run(true, &[0.0; 8]);
-            let (a, b) = (idle.0.as_ref().unwrap(), base.0.as_ref().unwrap());
+            let idle = run(true, denoise, &[0.0; 8]);
+            let (a, b) = (idle.0.as_ref().unwrap(), idle_ref.0.as_ref().unwrap());
             assert_eq!(a[..b.len()], b[..], "key on, zero floor: restored region");
-            assert_eq!((&idle.1, &idle.2), (&base.1, &base.2), "key on, zero floor");
-            let guarded = run(true, &FLOOR);
+            assert_eq!(
+                (&idle.1, &idle.2),
+                (&idle_ref.1, &idle_ref.2),
+                "key on, zero floor"
+            );
+            let guarded = run(true, denoise, &FLOOR);
             assert_ne!(guarded.1, base.1, "the guard must change the picture here");
         }
     }

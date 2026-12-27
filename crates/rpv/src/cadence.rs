@@ -334,7 +334,7 @@ fn stretch(
         check(cancel)?;
         let Some(packet) = demux.read_packet().map_err(|e| e.to_string())? else {
             decoder.finish().map_err(|e| e.to_string())?;
-            while let Some(frame) = decoder.decoder().receive().map_err(|e| e.to_string())? {
+            while let Some(frame) = decoder.receive().map_err(|e| e.to_string())? {
                 if take(frame, &mut differences) {
                     break;
                 }
@@ -346,11 +346,11 @@ fn stretch(
         }
         keyed = true;
         // A damaged picture ends the stretch's decoding, not the scan.
-        if decoder.decoder().send(&packet).is_err() {
+        if decoder.send(&packet).is_err() {
             break;
         }
         let mut full = false;
-        while let Some(frame) = decoder.decoder().receive().ok().flatten() {
+        while let Some(frame) = decoder.receive().ok().flatten() {
             if take(frame, &mut differences) {
                 full = true;
                 break;

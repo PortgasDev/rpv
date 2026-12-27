@@ -477,11 +477,19 @@ pub fn input_wgsl(i: usize) -> String {
     input_wgsl_mode(i, false)
 }
 
-#[allow(clippy::needless_range_loop)]
 pub fn input_wgsl_mode(i: usize, pad32: bool) -> String {
+    input_wgsl_ext(i, pad32, false)
+}
+
+pub fn input_wgsl_fp16(i: usize) -> String {
+    input_wgsl_ext(i, i > 0, true)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn input_wgsl_ext(i: usize, pad32: bool, fp16: bool) -> String {
     assert!(!(i == 0 && pad32));
     let s = SCALES[i];
-    let use_v4 = i == 0 || pad32;
+    let use_v4 = fp16 || i == 0 || pad32;
     let dst_ty = if use_v4 { "vec4<u32>" } else { "u32" };
     let mut out = header_with_extra(", ten: u32, uv: u32, t: f32") + &bindings(i, dst_ty);
     out += "@group(0) @binding(9) var<storage, read> prm: array<vec4<f32>>;
@@ -492,12 +500,20 @@ pub fn input_wgsl_mode(i: usize, pad32: bool) -> String {
     for j in 0..i {
         out += &block_planes(j, j + 1 == i, true);
     }
-    out += "fn pk(v: vec4<f32>, q: u32) -> u32 {
+    if fp16 {
+        out += "fn pk16(a: f32, b: f32) -> u32 {
+return pack2x16float(vec2<f32>(clamp(a, -65504.0, 65504.0), clamp(b, -65504.0, 65504.0)));
+}
+";
+    } else {
+        out += "fn pk(v: vec4<f32>, q: u32) -> u32 {
 let c = vec4<i32>(clamp(round((v * prm[2u * q]) / prm[2u * q + 1u]), vec4<f32>(-127.0), vec4<f32>(127.0)));
 return (bitcast<u32>(c.x) & 0xffu) | ((bitcast<u32>(c.y) & 0xffu) << 8u) | ((bitcast<u32>(c.z) & 0xffu) << 16u)
   | (bitcast<u32>(c.w) << 24u);
 }
-@compute @workgroup_size(8, 8, 1)
+";
+    }
+    out += "@compute @workgroup_size(8, 8, 1)
 fn main(
  @builtin(global_invocation_id) id: vec3<u32>,
  @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -611,7 +627,37 @@ flow = flow + {wt} * (fl{n} / {s}.0);
         })
         .collect();
     let quads = kinds.len().div_ceil(4);
-    if i == 0 {
+    if fp16 {
+        let mut pairs: Vec<String> = (0..kinds.len() / 2)
+            .map(|p| format!("pk16({}, {})", values[2 * p], values[2 * p + 1]))
+            .collect();
+        if i == 0 {
+            debug_assert_eq!(pairs.len(), 8);
+            out += "let o = (id.y * gw + id.x) * 2u;\n";
+            out += &format!(
+                "dst[o] = vec4<u32>({}, {}, {}, {});\n",
+                pairs[0], pairs[1], pairs[2], pairs[3]
+            );
+            out += &format!(
+                "dst[o + 1u] = vec4<u32>({}, {}, {}, {});\n",
+                pairs[4], pairs[5], pairs[6], pairs[7]
+            );
+        } else {
+            debug_assert_eq!(pairs.len(), 14);
+            pairs.push("0u".into());
+            pairs.push("0u".into());
+            out += "let o = (id.y * gw + id.x) * 4u;\n";
+            for v in 0..4 {
+                out += &format!(
+                    "dst[o + {v}u] = vec4<u32>({}, {}, {}, {});\n",
+                    pairs[4 * v],
+                    pairs[4 * v + 1],
+                    pairs[4 * v + 2],
+                    pairs[4 * v + 3]
+                );
+            }
+        }
+    } else if i == 0 {
         let words: Vec<String> = (0..4)
             .map(|q| {
                 format!(
@@ -869,7 +915,7 @@ let base = ((4u * y + 2u) * cw + 4u * x + 2u) * 4u;
 part = part + fit[base];
 if (auto_sigma) {
 let dev = fit[base + 1u].x;
-let bin = u32(clamp(floor(dev / 15.0), 0.0, 15.0));
+let bin = u32(clamp(floor(dev / 46.0), 0.0, 15.0));
 atomicAdd(&hist_bin[bin], 1u);
 }
 }
@@ -887,7 +933,7 @@ let n = min(mh, 64u);
 for (var i = 0u; i < n; i++) { sum = sum + mean_part[i]; }
 mean = sum / f32(count);
 if (auto_sigma) {
-let half_cnt = (count * 65u + 99u) / 100u;
+let half_cnt = (count + 1u) / 2u;
 var acc = 0u;
 var med = 0u;
 for (var b = 0u; b < 16u; b++) {
@@ -919,8 +965,9 @@ for (var chunk = 0u; chunk < 8u; chunk++) {
     let v = fit[(cy * cw + cx) * 4u];
     let t = fit[(cy * cw + cx) * 4u + 1u];
     let e = abs(v - mu);
-    sv = vec2<f32>(clamp((nc(v.w * ((e.x + e.y) + e.z)) - 18.0 - noise_dev) * 0.0625, 0.0, 1.0),
-      clamp(nc(5.0 * max(t.x - noise_tex, 0.0)) / (t.y + 192.0 + noise_tex) - 1.0, 0.0, 1.0));
+    let fr_raw = clamp(nc(5.0 * max(t.x - noise_tex, 0.0)) / (t.y + 192.0 + noise_tex) - 1.0, 0.0, 1.0);
+    let fr = select(fr_raw, fr_raw * clamp(v.w * 2.0, 0.0, 1.0), p.sigma_bg != 0.0);
+    sv = vec2<f32>(clamp((nc(v.w * ((e.x + e.y) + e.z)) - 18.0 - noise_dev) * 0.0625, 0.0, 1.0), fr);
    }
   }
   cell_strip[i] = sv;
@@ -953,15 +1000,32 @@ dst[id.y * hw + id.x] = vec4<f32>(f.x, f.y, 0.0, 0.0);
 /// Radius, in hold texels, of [`close_wgsl`]: a held region's holes up to twice this wide fill in.
 pub const CLOSE_R: u32 = 4;
 
+/// Resolution-scaled close radius in hold texels (32 px per hold texel at internal scale).
+/// Maps 480p -> 2, 720p -> 3, 1080p -> 4, 1440p -> 6, 4K+ -> 8 (max 26,624 B SMEM < 32 KB).
+pub fn close_radius(internal_h: u32) -> u32 {
+    if internal_h <= 540 {
+        2
+    } else if internal_h <= 864 {
+        3
+    } else if internal_h <= 1260 {
+        4
+    } else if internal_h <= 1728 {
+        6
+    } else {
+        8
+    }
+}
+
 /// Close pass (FORMAT, "Close pass"): the hold texels' `(Fa, Fr)` (binding 10, `.xy`) closed per channel, the
 /// largest over the (2R+1)^2 texels around each then the smallest of those around it, over the picture's texels only
 /// (`ceil(W / 32)` by `ceil(H / 32)`; outside ones are 0 to the first, 1 to the second), into `.zw`. A face whose
-/// two warps fit each other inside a held body would otherwise show both pictures through the hole. Each 8x8
-/// texels share the 24x24 around them; the reads (`.x`, `.y`) and writes (`.z`, `.w`) touch separate words.
-/// shortcut: R is in texels, so a 4K source closes holes up to 128 px of a 1080p picture's 256: scale R with the
-/// source height if 4K faces show the same doubling.
+/// two warps fit each other inside a held body would otherwise show both pictures through the hole.
 pub fn close_wgsl() -> String {
-    let r = CLOSE_R;
+    close_wgsl_for(CLOSE_R)
+}
+
+/// Close pass WGSL specialized for an explicit radius `r` in hold texels.
+pub fn close_wgsl_for(r: u32) -> String {
     let t = 8 + 4 * r;
     let d = 8 + 2 * r;
     let k = 2 * r + 1;
@@ -1628,11 +1692,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 
 /// TMU variant of [`input_wgsl_mode`]: reads `pic0/1` and `feat0/1` from `rgba16float` textures
 /// via hardware bilinear sampling (`textureSampleLevel` for `i >= 1`, exact `textureLoad` for `i == 0`).
-#[allow(clippy::needless_range_loop)]
 pub fn input_tmu_wgsl_mode(i: usize, pad32: bool) -> String {
+    input_tmu_wgsl_ext(i, pad32, false)
+}
+
+pub fn input_tmu_wgsl_fp16(i: usize) -> String {
+    input_tmu_wgsl_ext(i, i > 0, true)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn input_tmu_wgsl_ext(i: usize, pad32: bool, fp16: bool) -> String {
     assert!(!(i == 0 && pad32));
     let s = SCALES[i];
-    let use_v4 = i == 0 || pad32;
+    let use_v4 = fp16 || i == 0 || pad32;
     let dst_ty = if use_v4 { "vec4<u32>" } else { "u32" };
     let kinds = kinds(i);
     let quads = kinds.len().div_ceil(4);
@@ -1658,14 +1730,29 @@ pub fn input_tmu_wgsl_mode(i: usize, pad32: bool) -> String {
         let max_ew = (8 * s).div_ceil(SCALES[j]) + 2;
         out += &block_planes_cap(j, j + 1 == i, true, (max_ew * max_ew) as usize);
     }
-    out += &format!(
-        "var<workgroup> sm_mul: array<vec4<f32>, {quads}>;
-fn uv_of(px: f32, py: f32) -> vec2<f32> {{
+    if !fp16 {
+        out += &format!("var<workgroup> sm_mul: array<vec4<f32>, {quads}>;\n");
+    }
+    out += "fn uv_of(px: f32, py: f32) -> vec2<f32> {
  let cx = clamp(px, 0.0, f32(p.pw - 1u));
  let cy = clamp(py, 0.0, f32(p.ph - 1u));
  return vec2<f32>((cx + 0.5) / f32(p.pw), (cy + 0.5) / f32(p.ph));
-}}
-fn pk(v: vec4<f32>, q: u32) -> u32 {{
+}
+";
+    if fp16 {
+        out += "fn pk16(a: f32, b: f32) -> u32 {
+ return pack2x16float(vec2<f32>(clamp(a, -65504.0, 65504.0), clamp(b, -65504.0, 65504.0)));
+}
+@compute @workgroup_size(8, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+";
+    } else {
+        out += &format!(
+            "fn pk(v: vec4<f32>, q: u32) -> u32 {{
  let c = vec4<i32>(clamp(round(v * sm_mul[q]), vec4<f32>(-127.0), vec4<f32>(127.0)));
  return pack4xI8(c);
 }}
@@ -1677,10 +1764,13 @@ fn main(
 ) {{
 if (li < {quads}u) {{ sm_mul[li] = prm[2u * li] / prm[2u * li + 1u]; }}
 "
-    );
+        );
+    }
     let base = if s == 1 { 0 } else { s / 2 - 1 };
     if i == 0 {
-        out += "workgroupBarrier();\n";
+        if !fp16 {
+            out += "workgroupBarrier();\n";
+        }
     } else {
         let off_hi = if s == 1 { 0 } else { 1 };
         let px_lo = format!("(wg_id.x * 8u * {s}u + {base}u)");
@@ -1806,7 +1896,37 @@ let flow = fl;
             }
         })
         .collect();
-    if i == 0 {
+    if fp16 {
+        let mut pairs: Vec<String> = (0..kinds.len() / 2)
+            .map(|p| format!("pk16({}, {})", values[2 * p], values[2 * p + 1]))
+            .collect();
+        if i == 0 {
+            debug_assert_eq!(pairs.len(), 8);
+            out += "let o = (id.y * gw + id.x) * 2u;\n";
+            out += &format!(
+                "dst[o] = vec4<u32>({}, {}, {}, {});\n",
+                pairs[0], pairs[1], pairs[2], pairs[3]
+            );
+            out += &format!(
+                "dst[o + 1u] = vec4<u32>({}, {}, {}, {});\n",
+                pairs[4], pairs[5], pairs[6], pairs[7]
+            );
+        } else {
+            debug_assert_eq!(pairs.len(), 14);
+            pairs.push("0u".into());
+            pairs.push("0u".into());
+            out += "let o = (id.y * gw + id.x) * 4u;\n";
+            for v in 0..4 {
+                out += &format!(
+                    "dst[o + {v}u] = vec4<u32>({}, {}, {}, {});\n",
+                    pairs[4 * v],
+                    pairs[4 * v + 1],
+                    pairs[4 * v + 2],
+                    pairs[4 * v + 3]
+                );
+            }
+        }
+    } else if i == 0 {
         let words: Vec<String> = (0..4)
             .map(|q| {
                 format!(
@@ -2056,6 +2176,32 @@ fn sample_flow_at(sx: f32, sy: f32) -> vec4<f32> {
       + upflow3(px, py) * 2.0
       + upflow4(px, py);
 }
+struct CamSnap { fl: vec4<f32>, m: f32 }
+fn apply_cam_snap(sx: f32, sy: f32, pos_out: vec2<f32>, to_out: vec2<f32>, fl_in: vec4<f32>, m_in: f32) -> CamSnap {
+ let cam = vec2<f32>(p.h0 * sx + p.h1 * sy + p.h2, p.h3 * sx + p.h4 * sy + p.h5);
+ let cam_mag = length(cam);
+ if (cam_mag < 0.5) { return CamSnap(fl_in, m_in); }
+ let fl_cam = vec4<f32>(-p.t * cam, (1.0 - p.t) * cam);
+ let d_fl = max(length(fl_in.xy - fl_cam.xy), length(fl_in.zw - fl_cam.zw));
+ let u_fl = clamp((d_fl - 0.25) / 0.50, 0.0, 1.0);
+ let w_fl = 1.0 - u_fl * u_fl * (3.0 - 2.0 * u_fl);
+ if (w_fl <= 0.0) { return CamSnap(fl_in, m_in); }
+ let u_cam = clamp((cam_mag - 0.5) / 0.5, 0.0, 1.0);
+ let w_cam = u_cam * u_cam * (3.0 - 2.0 * u_cam);
+ let diff = abs(bil_pic0(sx + fl_cam.x, sy + fl_cam.y) - bil_pic1(sx + fl_cam.z, sy + fl_cam.w)) * 255.0;
+ let err = max(diff.x, max(diff.y, diff.z));
+ let u_err = clamp((err - 2.5) / 3.5, 0.0, 1.0);
+ let w_err = 1.0 - u_err * u_err * (3.0 - 2.0 * u_err);
+ let w_snap = w_cam * w_fl * w_err;
+ if (w_snap <= 0.0) { return CamSnap(fl_in, m_in); }
+ let a_pos = pos_out + fl_cam.xy * to_out;
+ let b_pos = pos_out + fl_cam.zw * to_out;
+ let in_a = a_pos.x >= 0.0 && a_pos.y >= 0.0 && a_pos.x <= f32(p.ow) && a_pos.y <= f32(p.oh);
+ let in_b = b_pos.x >= 0.0 && b_pos.y >= 0.0 && b_pos.x <= f32(p.ow) && b_pos.y <= f32(p.oh);
+ if (!in_a && !in_b) { return CamSnap(fl_in, m_in); }
+ let m_target = select(0.0, 1.0, in_a);
+ return CamSnap(mix4(fl_in, fl_cam, w_snap), mix1(m_in, m_target, w_snap));
+}
 var<workgroup> sm_base: array<vec3<f32>, 100>;
 @compute @workgroup_size(8, 8, 1)
 fn main(
@@ -2091,6 +2237,9 @@ fn main(
   fl = sample_flow_at(sx, sy);
   let mk = upmask4_b(clamp(sx, 0.0, f32(p.iw - 1u)), clamp(sy, 0.0, f32(p.ih - 1u))).x;
   m = 1.0 / (1.0 + exp(-mk));
+  let snap = apply_cam_snap(sx, sy, pos_out, to_out, fl, m);
+  fl = snap.fl;
+  m = snap.m;
   w0_c = catmull_rom_5tap(canvas0, pos_out + fl.xy * to_out).xyz;
   w1_c = catmull_rom_5tap(canvas1, pos_out + fl.zw * to_out).xyz;
   base_a = w0_c * m + w1_c * (1.0 - m);
@@ -2098,7 +2247,16 @@ fn main(
   let lx = f32(id.x - p.ox);
   let ly = f32(id.y - p.oy);
   pos_out = vec2<f32>(lx + 0.5, ly + 0.5);
-  base_a = textureSampleLevel(canvas0, samp, canvas_uv(pos_out), 0.0).xyz;
+  sx = pos_out.x * to_src.x - 0.5;
+  sy = pos_out.y * to_src.y - 0.5;
+  let du_cam = p.h0 * sx + p.h1 * sy + p.h2;
+  let dv_cam = p.h3 * sx + p.h4 * sy + p.h5;
+  let a_pos = clamp(
+   pos_out - p.t * vec2<f32>(du_cam, dv_cam) * to_out,
+   vec2<f32>(0.5),
+   vec2<f32>(f32(p.ow) - 0.5, f32(p.oh) - 0.5),
+  );
+  base_a = catmull_rom_5tap(canvas0, a_pos).xyz;
  }
  if (do_grain) {
   sm_base[(l.y + 1u) * 10u + (l.x + 1u)] = sqrt(max(base_a, vec3<f32>(0.0)));
@@ -2116,9 +2274,12 @@ fn main(
     let hpos = vec2<f32>(f32(gx - i32(p.ox)) + 0.5, f32(gy - i32(p.oy)) + 0.5);
     let hsx = hpos.x * to_src.x - 0.5;
     let hsy = hpos.y * to_src.y - 0.5;
-    let hfl = sample_flow_at(hsx, hsy);
+    let hfl_raw = sample_flow_at(hsx, hsy);
     let hmk = upmask4_b(clamp(hsx, 0.0, f32(p.iw - 1u)), clamp(hsy, 0.0, f32(p.ih - 1u))).x;
-    let hm = 1.0 / (1.0 + exp(-hmk));
+    let hm_raw = 1.0 / (1.0 + exp(-hmk));
+    let hsnap = apply_cam_snap(hsx, hsy, hpos, to_out, hfl_raw, hm_raw);
+    let hfl = hsnap.fl;
+    let hm = hsnap.m;
     let hc0 = catmull_rom_5tap(canvas0, hpos + hfl.xy * to_out).xyz;
     let hc1 = catmull_rom_5tap(canvas1, hpos + hfl.zw * to_out).xyz;
     hv = hc0 * hm + hc1 * (1.0 - hm);
@@ -2141,7 +2302,8 @@ fn main(
  let plain_t = raw0 * (1.0 - p.t) + raw1 * p.t;
  var wg = 0.0;
  let mv = sqrt(max(fl.x * fl.x + fl.y * fl.y, fl.z * fl.z + fl.w * fl.w));
- let u_mv = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
+ let mv_t5 = 0.5 * mv / max(max(p.t, 1.0 - p.t), 0.5);
+ let u_mv = clamp((mv_t5 - 1.0) / 2.0, 0.0, 1.0);
  if (u_mv < 1.0) {
   var d_max = 0.0;
   for (var dy = -1; dy <= 1; dy++) {
@@ -2156,32 +2318,34 @@ fn main(
   wg = (1.0 - td * td * (3.0 - 2.0 * td)) * (1.0 - u_mv * u_mv * (3.0 - 2.0 * u_mv));
  }
  var rgb = base_a * (1.0 - wg) + plain_t * wg;
- let eq = cells(sx, sy);
  var hs = vec2<f32>(0.0);
  if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
- let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv - 0.5, 0.0, 1.0);
  var fr = 0.0;
- if (lock > 0.0) {
-  let cw = p.pw / 8u;
-  let c1 = (ix + 5u) / 8u;
-  let sh = 2u * ((ix + 5u) % 8u);
-  var n = 0u;
-  for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
-   if (qo == 0u || qo > p.ph / 4u) { continue; }
-   let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
-   var lo = vec4<f32>(0.0);
-   var hi = vec4<f32>(0.0);
-   if (c1 > 0u) { lo = fit[at - 4u]; }
-   if (c1 < cw) { hi = fit[at]; }
-   for (var k = 0u; k < 4u; k++) {
-    let yo = qo * 4u + k;
-    if (yo < iy + 1u || yo > iy + 7u) { continue; }
-    let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
-    n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+ if ((p.flags & 512u) == 0u) {
+  let eq = cells(sx, sy);
+  let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv_t5 - 0.5, 0.0, 1.0);
+  if (lock > 0.0) {
+   let cw = p.pw / 8u;
+   let c1 = (ix + 5u) / 8u;
+   let sh = 2u * ((ix + 5u) % 8u);
+   var n = 0u;
+   for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
+    if (qo == 0u || qo > p.ph / 4u) { continue; }
+    let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
+    var lo = vec4<f32>(0.0);
+    var hi = vec4<f32>(0.0);
+    if (c1 > 0u) { lo = fit[at - 4u]; }
+    if (c1 < cw) { hi = fit[at]; }
+    for (var k = 0u; k < 4u; k++) {
+     let yo = qo * 4u + k;
+     if (yo < iy + 1u || yo > iy + 7u) { continue; }
+     let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
+     n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+    }
    }
+   fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
+   if (fr > 0.0) { rgb = rgb * (1.0 - fr) + plain_t * fr; }
   }
-  fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
-  if (fr > 0.0) { rgb = rgb * (1.0 - fr) + plain_t * fr; }
  }
  let h_pan = max(clamp((hs.x - 0.34) * 10.0, 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
  if (h_pan > 0.0) {
@@ -2461,7 +2625,16 @@ fn main(
   uv_base = s0.yz * m + s1.yz * (1.0 - m);
  } else if (in_pic) {
   pos = vec2<f32>(f32(id.x) + 0.5, f32(id.y) + 0.5);
-  let s0 = load_yuv_at(y0_tex, u0_tex, v0_tex, id.xy, pos, semiplanar, is_gbr, p.flags);
+  sx = pos.x * to_src.x - 0.5;
+  sy = pos.y * to_src.y - 0.5;
+  let du_cam = p.h0 * sx + p.h1 * sy + p.h2;
+  let dv_cam = p.h3 * sx + p.h4 * sy + p.h5;
+  let a_pos = clamp(
+   pos - p.t * vec2<f32>(du_cam, dv_cam) * to_out,
+   vec2<f32>(0.5),
+   vec2<f32>(f32(p.sw) - 0.5, f32(p.sh) - 0.5),
+  );
+  let s0 = sample_yuv_warped(y0_tex, u0_tex, v0_tex, a_pos, semiplanar, is_gbr, p.flags);
   y_base = s0.x;
   uv_base = s0.yz;
  }
@@ -2506,7 +2679,8 @@ fn main(
   let uv_plain = r0.yz * (1.0 - p.t) + r1.yz * p.t;
   var wg = 0.0;
   let mv = sqrt(max(fl.x * fl.x + fl.y * fl.y, fl.z * fl.z + fl.w * fl.w));
-  let u_mv = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
+  let mv_t5 = 0.5 * mv / max(max(p.t, 1.0 - p.t), 0.5);
+  let u_mv = clamp((mv_t5 - 1.0) / 2.0, 0.0, 1.0);
   if (u_mv < 1.0) {
    var d_max = 0.0;
    for (var dy = -1; dy <= 1; dy++) {
@@ -2522,34 +2696,36 @@ fn main(
   }
   y_out = y_out * (1.0 - wg) + y_plain * wg;
   uv_out = uv_out * (1.0 - wg) + uv_plain * wg;
-  let eq = cells(sx, sy);
   var hs = vec2<f32>(0.0);
   if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
-  let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv - 0.5, 0.0, 1.0);
   var fr = 0.0;
-  if (lock > 0.0) {
-   let cw = p.pw / 8u;
-   let c1 = (ix + 5u) / 8u;
-   let sh = 2u * ((ix + 5u) % 8u);
-   var n = 0u;
-   for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
-    if (qo == 0u || qo > p.ph / 4u) { continue; }
-    let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
-    var lo = vec4<f32>(0.0);
-    var hi = vec4<f32>(0.0);
-    if (c1 > 0u) { lo = fit[at - 4u]; }
-    if (c1 < cw) { hi = fit[at]; }
-    for (var k = 0u; k < 4u; k++) {
-     let yo = qo * 4u + k;
-     if (yo < iy + 1u || yo > iy + 7u) { continue; }
-     let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
-     n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+  if ((p.flags & 512u) == 0u) {
+   let eq = cells(sx, sy);
+   let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv_t5 - 0.5, 0.0, 1.0);
+   if (lock > 0.0) {
+    let cw = p.pw / 8u;
+    let c1 = (ix + 5u) / 8u;
+    let sh = 2u * ((ix + 5u) % 8u);
+    var n = 0u;
+    for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
+     if (qo == 0u || qo > p.ph / 4u) { continue; }
+     let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
+     var lo = vec4<f32>(0.0);
+     var hi = vec4<f32>(0.0);
+     if (c1 > 0u) { lo = fit[at - 4u]; }
+     if (c1 < cw) { hi = fit[at]; }
+     for (var k = 0u; k < 4u; k++) {
+      let yo = qo * 4u + k;
+      if (yo < iy + 1u || yo > iy + 7u) { continue; }
+      let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
+      n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+     }
     }
-   }
-   fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
-   if (fr > 0.0) {
-    y_out = y_out * (1.0 - fr) + y_plain * fr;
-    uv_out = uv_out * (1.0 - fr) + uv_plain * fr;
+    fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
+    if (fr > 0.0) {
+     y_out = y_out * (1.0 - fr) + y_plain * fr;
+     uv_out = uv_out * (1.0 - fr) + uv_plain * fr;
+    }
    }
   }
   let h_pan = max(clamp((hs.x - 0.34) * 10.0, 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
@@ -2651,7 +2827,7 @@ fn main(
     out
 }
 
-/// All 36 compiled RIFE passes (`rife.rs` includes them by index/name).
+/// All 50 compiled RIFE passes (`rife.rs` includes them by index/name).
 pub fn passes() -> Vec<(String, String)> {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl_mode(i, false))));
@@ -2675,17 +2851,36 @@ pub fn passes() -> Vec<(String, String)> {
     v.push(("final_canvas_fp32".into(), final_canvas_wgsl(false)));
     v.push(("final_canvas_fp16".into(), final_canvas_wgsl(true)));
     v.push(("final_yuv".into(), final_yuv_wgsl()));
+    v.extend((0..5).map(|i| (format!("input{i}_fp16"), input_wgsl_fp16(i))));
+    v.extend((0..5).map(|i| (format!("input{i}_tmu_fp16"), input_tmu_wgsl_fp16(i))));
+    v.push(("close_r2".into(), close_wgsl_for(2)));
+    v.push(("close_r3".into(), close_wgsl_for(3)));
+    v.push(("close_r6".into(), close_wgsl_for(6)));
+    v.push(("close_r8".into(), close_wgsl_for(8)));
     v
 }
 
 #[cfg(test)]
 mod tests {
-    use super::coarse_flow_step;
+    use super::{close_radius, coarse_flow_step};
 
     #[test]
     fn coarse_flow_step_matches_expected_resolutions() {
         assert_eq!(coarse_flow_step(1920, 1088), 6);
         assert_eq!(coarse_flow_step(1280, 768), 4);
         assert_eq!(coarse_flow_step(896, 512), 3);
+    }
+
+    #[test]
+    fn close_radius_scales_with_height() {
+        assert_eq!(close_radius(480), 2);
+        assert_eq!(close_radius(540), 2);
+        assert_eq!(close_radius(720), 3);
+        assert_eq!(close_radius(864), 3);
+        assert_eq!(close_radius(1080), 4);
+        assert_eq!(close_radius(1260), 4);
+        assert_eq!(close_radius(1440), 6);
+        assert_eq!(close_radius(1728), 6);
+        assert_eq!(close_radius(2160), 8);
     }
 }

@@ -23,7 +23,7 @@ pub fn chroma_guided(
     {
         return Err(Error::Limit("guided chroma geometry"));
     }
-    if !matches!(depth, 8 | 10) {
+    if !matches!(depth, 8 | 10 | 12) {
         return Err(Error::Invalid("guided chroma depth"));
     }
     let offset = location.offset([1, 1])?;

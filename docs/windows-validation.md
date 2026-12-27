@@ -41,3 +41,23 @@ a real Windows 10/11 machine before cutting a stable Windows release.
 - [ ] Verify `rpv.exe` and `rpv-setup.exe` have zero FFmpeg runtime DLL imports (`avcodec`, `avformat`, `avutil`, `swscale`, `swresample`).
 - [ ] Confirm in-app updater rejects a release with missing or tampered `SHA256SUMS.txt.sig` and displays the localized signature error ("Assinatura inválida" / "Invalid signature").
 - [ ] Record Windows Defender SmartScreen reputation status (unsigned vs Authenticode-signed release binary).
+
+## 8. Community reporting template (GitHub Discussion #42)
+
+Ask every Windows, AMD, and Intel tester to post these exact fields (copy-ready block):
+
+```text
+OS and version: (e.g., Windows 11 24H2 build 26100)
+GPU and driver version: (e.g., AMD RX 7800 XT, Adrenalin 25.x.x / NVIDIA RTX 4070, 57x.xx)
+rpv --version output:
+Install method: (rpv-setup.exe / portable zip / Microsoft Store MSIX / AppImage)
+
+Checks:
+- MKV/MP4 playback & episode switch: (pass / fail + notes)
+- WASAPI audio after sleep or device switch: (pass / fail + notes)
+- Restoration + Camera (RIFE-Canvas) pan smoothness: (pass / fail + notes)
+- Vulkan 1.3 startup dialog if tested without driver: (pass / fail / n/a)
+- Screenshot of the I diagnostic overlay: (attach image)
+
+Optional: How did you find rpv?
+```

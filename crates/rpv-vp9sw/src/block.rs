@@ -243,6 +243,7 @@ pub(crate) struct Cfg {
     pub seg_pred: [u8; 3],
     pub feat_enabled: [[bool; 4]; 8],
     pub feat: [[i32; 4]; 8],
+    pub seg_q_idx: [u8; 8],
     pub qmul: [[[i32; 2]; 2]; 8],
     pub lflvl: [[[u8; 2]; 4]; 8],
     pub lf_level: u8,

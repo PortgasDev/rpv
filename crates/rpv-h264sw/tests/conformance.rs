@@ -1,9 +1,10 @@
 //! Native decoder against FFmpeg framemd5 on the pinned H.264 corpus.
 //! Each file reports exact equality, a separately classified scope exclusion,
-//! or a failure. The supported scope is progressive 4:2:0/4:2:2/4:4:4 at 8/10
-//! bits with CAVLC/CABAC, 4x4/8x8 transforms and High 4:4:4 Predictive
-//! transform bypass. Every in-scope failure rejects the run; the complete
-//! sweep must retain at least 111 exact vectors.
+//! or a failure. The supported scope is complete (non-corrupt) progressive,
+//! PAFF and MBAFF interlaced 4:2:0/4:2:2/4:4:4 at 8/10 bits with CAVLC/CABAC,
+//! 4x4/8x8 transforms and High 4:4:4 Predictive transform bypass. Every
+//! in-scope failure rejects the run; the complete sweep must retain at least
+//! 189 exact vectors.
 
 mod common;
 
@@ -90,8 +91,10 @@ fn ffmpeg_command() -> Command {
 /// The FFmpeg oracle: `(size, md5)` of every output frame, decoded to
 /// the pixel format that matches the software decoder's output.
 fn framemd5(path: &Path, pix_fmt: &str) -> Vec<(u64, String)> {
-    let output = ffmpeg_command()
-        .args(["-v", "error", "-threads", "2", "-i"])
+    let mut cmd = ffmpeg_command();
+    cmd.args(["-v", "error", "-threads", "2"]);
+    let output = cmd
+        .arg("-i")
         .arg(path)
         .args(["-map", "0:v:0", "-f", "framemd5", "-pix_fmt"])
         .arg(pix_fmt)
@@ -229,8 +232,10 @@ fn oracle_frames(path: &Path, pix: &str) -> Vec<(u64, String)> {
 /// PSNR (dB) of the software decode against the FFmpeg decode over the
 /// `first` output frames, comparing sample by sample in packed yuv420p.
 fn prefix_psnr(path: &Path, own: &[Vec<u8>], first: usize, pix: &str) -> f64 {
-    let output = ffmpeg_command()
-        .args(["-v", "error", "-threads", "2", "-i"])
+    let mut cmd = ffmpeg_command();
+    cmd.args(["-v", "error", "-threads", "2"]);
+    let output = cmd
+        .arg("-i")
         .arg(path)
         .args(["-map", "0:v:0", "-frames:v", &first.to_string()])
         .args(["-f", "rawvideo", "-pix_fmt"])
@@ -264,15 +269,12 @@ fn prefix_psnr(path: &Path, own: &[Vec<u8>], first: usize, pix: &str) -> f64 {
 
 /// Preserve native sampling and depth; never resample 4:2:2 to make an oracle.
 fn oracle_pix_fmt(path: &Path) -> String {
-    let Ok(data) = std::fs::read(path) else {
-        return "yuv420p".into();
-    };
-    let Ok(nals) = rpv_core::bits::nal_units(&data, 0) else {
+    let Some(nals) = vector_nals(path) else {
         return "yuv420p".into();
     };
     for nal in nals {
         if nal.first().copied().unwrap_or(0) & 31 == 7
-            && let Ok(sps) = rpv_h264::syntax::parse_sps(nal)
+            && let Ok(sps) = rpv_h264::syntax::parse_sps(&nal)
         {
             return pix_fmt_of(&sps);
         }
@@ -391,16 +393,48 @@ fn vector_nals(path: &Path) -> Option<Vec<Vec<u8>>> {
     Some(nals)
 }
 
+/// Whether the demuxer flags any video packet of a container with
+/// `AV_PKT_FLAG_CORRUPT` (e.g. a physically truncated EOF packet).
+fn container_has_corrupt_packet(path: &Path) -> bool {
+    let ffprobe = std::env::var_os("RPV_FFPROBE").unwrap_or_else(|| "/usr/bin/ffprobe".into());
+    let Ok(output) = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=flags",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.contains('C'))
+}
+
 /// Whether the task declares one elementary stream inside the supported
-/// scope: CAVLC or CABAC, progressive 4:2:0/4:2:2/4:4:4, 8/10 bit, 4x4/8x8
-/// transforms or High 4:4:4 Predictive transform bypass without a positive
-/// chroma QP offset, no FMO and no
+/// scope: CAVLC or CABAC, complete (non-corrupt) progressive, PAFF or MBAFF
+/// 4:2:0/4:2:2/4:4:4, 8/10 bit, 4x4/8x8 transforms or High 4:4:4 Predictive
+/// transform bypass without a positive chroma QP offset, no FMO and no
 /// SP/SI slices. This is decided from the vector's own parameter
 /// sets and slice headers, independently of what the decoder accepts, so a
 /// parse failure in an unsupported stream cannot count against the proof.
 /// `None` when the scope cannot be determined (the sweep then stays strict
 /// and treats any divergence as a failure).
 fn declared_supported(path: &Path) -> Option<bool> {
+    let data = std::fs::read(path).ok()?;
+    // Only probe container files for AV_PKT_FLAG_CORRUPT; Annex B files avoid
+    // spawning ffprobe on all 198 elementary streams.
+    if rpv_core::bits::nal_units(&data, 0).is_err() && container_has_corrupt_packet(path) {
+        return Some(false);
+    }
     let nals = vector_nals(path)?;
     let nals = nals.iter().map(Vec::as_slice);
     let mut sps = std::collections::BTreeMap::new();
@@ -415,8 +449,6 @@ fn declared_supported(path: &Path) -> Option<bool> {
                     || s.qp_bypass && s.profile != 244
                     || !matches!(s.depth_luma, 8 | 10)
                     || s.depth_luma != s.depth_chroma
-                    || !s.frame_only
-                    || s.mbaff
                 {
                     return Some(false);
                 }
@@ -548,8 +580,13 @@ fn sweep(paths: &[PathBuf], full: bool) {
     // 4:2:0 transform bypass, x264 core 68) and
     // reinit-small_420_8-to-large_444_10.h264 (4:2:0 8 bit, then 4:4:4
     // 10 bit CABAC from x264 core 129): 111.
+    // Batch 2A-1 adds PAFF field-coded decoding and the 4 remaining
+    // frame_mbs_only_flag=0 frame vectors (40 vectors total): 151.
+    // Batch 2A-2 adds MBAFF and mixed PAFF+MBAFF interlaced decoding (38 complete
+    // vectors): 189. The 10 excluded vectors are 4 FMO, 2 monochrome, 2 SP/SI,
+    // 1 9-bit, and SonyXAVC.MXF (corrupt EOF 7th packet, checked separately).
     if full {
-        assert!(equal >= 111, "too few vectors equal to the oracle");
+        assert!(equal >= 189, "too few vectors equal to the oracle");
     }
 }
 
@@ -564,4 +601,104 @@ fn conformance_sweep() {
         full = false;
     }
     sweep(&paths, full);
+}
+
+#[test]
+#[ignore = "verifies SonyXAVC 6 valid frames against FFmpeg elementary-stream oracle and strict rejection of truncated 7th packet"]
+fn sony_xavc_valid_prefix_matches_es_oracle_and_rejects_truncated_tail() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../test-data/fate-samples/h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF",
+    );
+    assert!(path.exists(), "missing SonyXAVC sample: {}", path.display());
+
+    // Use the elementary-stream FFmpeg oracle (1 field per packet): FFmpeg 9.0.3
+    // reuses the top field's PPS scaling matrix on the bottom field when two
+    // complementary fields with different pps_id share one MXF AVPacket.
+    let es = ffmpeg_command()
+        .args(["-v", "error", "-i"])
+        .arg(&path)
+        .args(["-map", "0:v:0", "-c:v", "copy", "-f", "h264", "-"])
+        .output()
+        .expect("extract SonyXAVC elementary stream");
+    assert!(es.status.success(), "ffmpeg copy failed");
+
+    let mut md5_cmd = ffmpeg_command()
+        .args([
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-f",
+            "framemd5",
+            "-pix_fmt",
+            "yuv422p10le",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ffmpeg framemd5");
+    md5_cmd
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&es.stdout)
+        .expect("write ES to ffmpeg");
+    let oracle_out = md5_cmd.wait_with_output().expect("wait ffmpeg framemd5");
+    assert!(oracle_out.status.success(), "ffmpeg ES framemd5 failed");
+    let oracle: Vec<(u64, String)> = String::from_utf8_lossy(&oracle_out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let fields: Vec<&str> = l.split(',').map(str::trim).collect();
+            (fields[4].parse().unwrap(), fields[5].to_string())
+        })
+        .collect();
+    assert_eq!(oracle.len(), 6, "expected 6 complete frames from SonyXAVC");
+
+    for threads in [1, 2, 4] {
+        let mut demux = BridgeDemuxer::open(&path).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .cloned()
+            .unwrap();
+        let mut dec = Decoder::new(&info).unwrap();
+        dec.set_threads(threads).unwrap();
+        let mut frames = Vec::new();
+        while let Some(mut pkt) = demux.read_packet().unwrap() {
+            if pkt.stream != info.index {
+                continue;
+            }
+            pkt.pts = Some(frames.len() as i64);
+            dec.send(&pkt).unwrap();
+            while let Some(frame) = dec.receive().unwrap() {
+                frames.push(packed(&frame));
+            }
+        }
+        assert!(
+            matches!(dec.finish(), Err(Error::Invalid(_))),
+            "threads={threads}: truncated 7th packet must fail strictly"
+        );
+        while let Some(frame) = dec.receive().unwrap() {
+            frames.push(packed(&frame));
+        }
+        assert_eq!(frames.len(), 6, "threads={threads}: preserved frame count");
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(
+                (frame.len() as u64, md5(frame)),
+                oracle[i],
+                "threads={threads}: frame {i} mismatch"
+            );
+        }
+    }
 }

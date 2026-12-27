@@ -22,8 +22,8 @@
  "blocks": [
   {
    "index": 0,
-   "file": "block0.rpvnn",
-   "sha256": "d7f95008e844065018b9f744fbbcfa527f70452e0945455813261287e92d4329",
+   "file": "block0-f16.rpvnn",
+   "sha256": "497f33a1f64aab82bc4530c1938555c6f96bb0cb1eb1886e00fcbc304c93346d",
    "s": 16,
    "c": 192,
    "cin": 16,
@@ -172,8 +172,8 @@
   },
   {
    "index": 1,
-   "file": "block1.rpvnn",
-   "sha256": "686f2b38b63caf5936dcbc721158800695ca810ba2bfd0624f201b0cbca7df81",
+   "file": "block1-f16.rpvnn",
+   "sha256": "980f344cd843fe538687b652e82ab3fa09b08fb73541c2614d8bb9e4a502083c",
    "s": 8,
    "c": 128,
    "cin": 28,
@@ -424,8 +424,8 @@
   },
   {
    "index": 2,
-   "file": "block2.rpvnn",
-   "sha256": "6a61464bf4dc6e1d2d420221a172101f45f12489c46dc4601536d01b54ed17c4",
+   "file": "block2-f16.rpvnn",
+   "sha256": "cdb0885e938df481aef952f01a11ef2cec3607e19f869b516a0415d0771e9d4e",
    "s": 4,
    "c": 96,
    "cin": 28,
@@ -676,8 +676,8 @@
   },
   {
    "index": 3,
-   "file": "block3.rpvnn",
-   "sha256": "41c9597708a3d5fd574ef7153a763a06dde62f9468b003eccfcd04ef8ee803de",
+   "file": "block3-f16.rpvnn",
+   "sha256": "f7f6aeac23d2cf48e99a9bb6d46de18c0fe850f40df0558dfba085585780d196",
    "s": 2,
    "c": 64,
    "cin": 28,
@@ -928,8 +928,8 @@
   },
   {
    "index": 4,
-   "file": "block4.rpvnn",
-   "sha256": "ff41daccac82ab495220ca5cdafbbd6a92d9bbc443d7efd5af0f2ff371db4558",
+   "file": "block4-f16.rpvnn",
+   "sha256": "ee9672638c159c94a60f0d973068bb861666262165075ddf852cbf8b452df456",
    "s": 1,
    "c": 32,
    "cin": 28,

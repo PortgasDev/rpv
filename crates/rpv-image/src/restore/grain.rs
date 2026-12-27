@@ -368,7 +368,7 @@ fn validate_frames(frames: &[Frame<'_>]) -> Result<()> {
         return Err(Error::Limit("grain frames"));
     }
     for f in frames {
-        if !matches!(f.depth, 8 | 10)
+        if !matches!(f.depth, 8 | 10 | 12)
             || f.quantizer_step.is_some_and(|q| !q.is_finite() || q <= 0.0)
         {
             return Err(Error::Invalid("grain frame"));
@@ -631,5 +631,80 @@ mod selection_tests {
                 .collect(),
         );
         assert_eq!(selection.bins[1], [4, 0, 1]);
+    }
+
+    #[test]
+    fn twelve_bit_frames_match_eight_bit_scaled_by_sixteen() {
+        let (w, h) = (128, 128);
+        let (cw, ch) = (w / 2, h / 2);
+        let mut seed = 42u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) % 7) as f64 - 3.0
+        };
+        let y8: Vec<f64> = (0..w * h)
+            .map(|_| (128.0 + next()).clamp(0.0, 255.0))
+            .collect();
+        let cb8: Vec<f64> = (0..cw * ch)
+            .map(|_| (128.0 + next()).clamp(0.0, 255.0))
+            .collect();
+        let cr8: Vec<f64> = (0..cw * ch)
+            .map(|_| (128.0 + next()).clamp(0.0, 255.0))
+            .collect();
+        let y12: Vec<f64> = y8.iter().map(|v| v * 16.0).collect();
+        let cb12: Vec<f64> = cb8.iter().map(|v| v * 16.0).collect();
+        let cr12: Vec<f64> = cr8.iter().map(|v| v * 16.0).collect();
+
+        let f8 = Frame {
+            planes: [
+                Plane {
+                    data: &y8,
+                    width: w,
+                    height: h,
+                },
+                Plane {
+                    data: &cb8,
+                    width: cw,
+                    height: ch,
+                },
+                Plane {
+                    data: &cr8,
+                    width: cw,
+                    height: ch,
+                },
+            ],
+            depth: 8,
+            quantizer_step: None,
+        };
+        let f12 = Frame {
+            planes: [
+                Plane {
+                    data: &y12,
+                    width: w,
+                    height: h,
+                },
+                Plane {
+                    data: &cb12,
+                    width: cw,
+                    height: ch,
+                },
+                Plane {
+                    data: &cr12,
+                    width: cw,
+                    height: ch,
+                },
+            ],
+            depth: 12,
+            quantizer_step: None,
+        };
+
+        let (m8, floor8) = measure_with_floor(&[f8]).unwrap();
+        let (m12, floor12) = measure_with_floor(&[f12]).unwrap();
+        assert_eq!(encode(&m8), encode(&m12));
+        for (a, b) in floor8.iter().zip(&floor12) {
+            assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+        }
     }
 }

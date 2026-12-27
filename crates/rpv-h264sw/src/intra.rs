@@ -45,8 +45,11 @@ pub fn predict_4x4_with_avail(
 ) -> [[u16; 4]; 4] {
     let samples = pic.plane(plane);
     let stride = pic.stride;
+    let mb = mb_y * pic.width_mbs + mb_x;
+    let (x0, y0, row_stride) = pic.luma_mb_geom(mb);
+    let step_y = if avail.cur_field { 2 } else { 1 };
     let (bx, by) = LUMA_BLOCK_POS[blk];
-    let (gx, gy) = (mb_x * 16 + bx, mb_y * 16 + by);
+    let (gx, gy) = (x0 + bx, y0 + by * step_y);
 
     let top4 = by > 0 || avail.top;
     // Blocks 3, 7, 11, 13 and 15 never use real top-right samples (clause 8.3.1.2 / 6.4.12);
@@ -58,13 +61,20 @@ pub fn predict_4x4_with_avail(
     };
     let mut t = [0u32; 8];
     if top4 {
-        let row = &samples[(gy - 1) * stride + gx..];
+        let top_y = if by > 0 {
+            gy - step_y
+        } else {
+            y0 - avail.top_dy
+        };
+        let row = &samples[top_y * stride + gx..];
         for i in 0..4 {
             t[i] = u32::from(row[i]);
         }
         if topright_real {
+            let tr_y = if blk == 5 { y0 - avail.tr_dy } else { top_y };
+            let tr_row = &samples[tr_y * stride + gx..];
             for i in 4..8 {
-                t[i] = u32::from(row[i]);
+                t[i] = u32::from(tr_row[i]);
             }
         } else {
             let edge = t[3];
@@ -73,23 +83,28 @@ pub fn predict_4x4_with_avail(
     }
     let top8 = top4;
 
-    let left4 = bx > 0 || avail.left;
+    let left4 = bx > 0 || avail.left_block(by, 4, 16);
     let mut l = [0u32; 4];
     if left4 {
         let base = gy * stride + gx - 1;
         for (i, slot) in l.iter_mut().enumerate() {
-            *slot = u32::from(samples[base + i * stride]);
+            *slot = u32::from(samples[base + i * row_stride]);
         }
     }
 
     let tl_ok = match (bx > 0, by > 0) {
         (true, true) => true,
         (false, false) => avail.topleft,
-        (false, true) => avail.left,
+        (false, true) => avail.left_sample(by - 1, 16),
         (true, false) => avail.top,
     };
     let tl = if tl_ok {
-        u32::from(samples[(gy - 1) * stride + gx - 1])
+        let tl_y = match (bx > 0, by > 0) {
+            (false, false) => y0 - avail.tl_dy,
+            (true, false) => y0 - avail.top_dy,
+            (_, true) => gy - step_y,
+        };
+        u32::from(samples[tl_y * stride + gx - 1])
     } else {
         0
     };
@@ -255,15 +270,15 @@ pub fn predict_16x16_with_avail(
 ) -> [[u16; 16]; 16] {
     let samples = pic.plane(plane);
     let stride = pic.stride;
-    let x0 = mb_x * 16;
-    let y0 = mb_y * 16;
+    let mb = mb_y * pic.width_mbs + mb_x;
+    let (x0, y0, row_stride) = pic.luma_mb_geom(mb);
     let top_ok = avail.top;
-    let left_ok = avail.left;
+    let left_ok = avail.left_block(0, 16, 16);
     let mut out = [[0u16; 16]; 16];
     match mode {
         // Vertical, 8-116.
         0 if top_ok => {
-            let top = &samples[(y0 - 1) * stride + x0..][..16];
+            let top = &samples[(y0 - avail.top_dy) * stride + x0..][..16];
             for row in &mut out {
                 row.copy_from_slice(top);
             }
@@ -273,32 +288,34 @@ pub fn predict_16x16_with_avail(
             let mut base = y0 * stride + x0 - 1;
             for row in &mut out {
                 row.fill(samples[base]);
-                base += stride;
+                base += row_stride;
             }
         }
         // Plane, 8-122 to 8-127; requires the full border including the corner.
         3 if top_ok && left_ok && avail.topleft => {
-            let top: [u16; 16] = samples[(y0 - 1) * stride + x0..][..16]
+            let top: [u16; 16] = samples[(y0 - avail.top_dy) * stride + x0..][..16]
                 .try_into()
                 .expect("top row has 16 samples");
             let mut left = [0u16; 16];
             let mut base = y0 * stride + x0 - 1;
             for slot in &mut left {
                 *slot = samples[base];
-                base += stride;
+                base += row_stride;
             }
-            let tl = samples[(y0 - 1) * stride + x0 - 1];
+            let tl = samples[(y0 - avail.tl_dy) * stride + x0 - 1];
             crate::simd::intra_16x16_plane(&top, &left, tl, pic.sample_max(), &mut out);
         }
         // DC, 8-118 to 8-121.
         _ => {
-            let sum_top = || crate::simd::intra_16x16_sum(&samples[(y0 - 1) * stride + x0..][..16]);
+            let sum_top = || {
+                crate::simd::intra_16x16_sum(&samples[(y0 - avail.top_dy) * stride + x0..][..16])
+            };
             let sum_left = || -> u32 {
                 let mut sum = 0u32;
                 let mut base = y0 * stride + x0 - 1;
                 for _ in 0..16 {
                     sum += u32::from(samples[base]);
-                    base += stride;
+                    base += row_stride;
                 }
                 sum
             };
@@ -328,13 +345,13 @@ pub fn predict_chroma_with_avail(
     mode: u8,
     avail: MbAvailability,
 ) -> [[u16; 8]; 16] {
-    let x0 = mb_x * 8;
+    let mb = mb_y * pic.width_mbs + mb_x;
+    let (x0, y0, row_stride) = pic.chroma_mb_geom(mb);
     let height = pic.chroma_mb_height;
-    let y0 = mb_y * height;
     let plane = if comp == 0 { &pic.cb } else { &pic.cr };
-    let stride = pic.stride / 2;
+    let stride = pic.chroma_stride;
     let top_ok = avail.top;
-    let left_ok = avail.left;
+    let left_ok = avail.left_block(0, height, height);
     let mut out = [[0u16; 8]; 16];
     match mode {
         // Horizontal, 8-142.
@@ -342,39 +359,39 @@ pub fn predict_chroma_with_avail(
             let mut base = y0 * stride + x0 - 1;
             for row in out.iter_mut().take(height) {
                 row.fill(plane[base]);
-                base += stride;
+                base += row_stride;
             }
         }
         // Vertical, 8-143.
         2 if top_ok => {
-            let top = &plane[(y0 - 1) * stride + x0..][..8];
+            let top = &plane[(y0 - avail.top_dy) * stride + x0..][..8];
             for row in out.iter_mut().take(height) {
                 row.copy_from_slice(top);
             }
         }
         // Plane, 8-144 to 8-149 (ChromaArrayType 1: xCF = yCF = 0).
         3 if top_ok && left_ok && avail.topleft => {
-            let top: [u16; 8] = plane[(y0 - 1) * stride + x0..][..8]
+            let top: [u16; 8] = plane[(y0 - avail.top_dy) * stride + x0..][..8]
                 .try_into()
                 .expect("chroma top row has 8 samples");
             let mut left = [0u16; 16];
             let mut base = y0 * stride + x0 - 1;
             for slot in left.iter_mut().take(height) {
                 *slot = plane[base];
-                base += stride;
+                base += row_stride;
             }
-            let tl = plane[(y0 - 1) * stride + x0 - 1];
+            let tl = plane[(y0 - avail.tl_dy) * stride + x0 - 1];
             crate::simd::intra_chroma_plane(&top, &left, tl, height, pic.sample_max(), &mut out);
         }
         // DC, 8-132 to 8-141, per 4x4 chroma block.
         _ => {
-            let top_row = top_ok.then(|| &plane[(y0 - 1) * stride + x0..][..8]);
+            let top_row = top_ok.then(|| &plane[(y0 - avail.top_dy) * stride + x0..][..8]);
             let mut left_col = [0u16; 16];
-            if left_ok {
+            if avail.left_top || avail.left_bot {
                 let mut base = y0 * stride + x0 - 1;
                 for slot in left_col.iter_mut().take(height) {
                     *slot = plane[base];
-                    base += stride;
+                    base += row_stride;
                 }
             }
             let mid = (1u32 << (pic.depth_chroma - 1)) as u16;
@@ -386,7 +403,7 @@ pub fn predict_chroma_with_avail(
                         + u32::from(r[bx + 2])
                         + u32::from(r[bx + 3])
                 });
-                let left_sum = left_ok.then(|| {
+                let left_sum = avail.left_block(by, 4, height).then(|| {
                     u32::from(left_col[by])
                         + u32::from(left_col[by + 1])
                         + u32::from(left_col[by + 2])
@@ -412,7 +429,7 @@ pub fn predict_chroma_with_avail(
                 } else if let Some(ts) = top_sum {
                     ((ts + 2) >> 2) as u16
                 } else {
-                    (1u32 << (pic.depth - 1)) as u16
+                    mid
                 };
                 for y in 0..4 {
                     out[by + y][bx..bx + 4].fill(value);
@@ -462,14 +479,17 @@ pub fn predict_8x8_with_avail(
 ) -> [[u16; 8]; 8] {
     let samples = pic.plane(plane);
     let stride = pic.stride;
+    let mb = mb_y * pic.width_mbs + mb_x;
+    let (x0, y0, row_stride) = pic.luma_mb_geom(mb);
+    let step_y = if avail.cur_field { 2 } else { 1 };
     let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
-    let (gx, gy) = (mb_x * 16 + bx, mb_y * 16 + by);
+    let (gx, gy) = (x0 + bx, y0 + by * step_y);
     let top_ok = by == 0 && avail.top || by > 0;
-    let left_ok = bx == 0 && avail.left || bx > 0;
+    let left_ok = bx == 0 && avail.left_block(by, 8, 16) || bx > 0;
     let topleft_ok = match (bx, by) {
         (0, 0) => avail.topleft,
         (8, 0) => avail.top,
-        (0, 8) => avail.left,
+        (0, 8) => avail.left_sample(7, 16),
         _ => true,
     };
     let topright_ok = match (bx, by) {
@@ -480,14 +500,20 @@ pub fn predict_8x8_with_avail(
     };
 
     let mut topv = [0u32; 16];
+    let top_y = if by > 0 {
+        gy - step_y
+    } else {
+        y0.saturating_sub(avail.top_dy)
+    };
     if top_ok {
-        let row = &samples[(gy - 1) * stride + gx..];
+        let row = &samples[top_y * stride + gx..];
         for (k, slot) in topv[..8].iter_mut().enumerate() {
             *slot = u32::from(row[k]);
         }
     }
     if topright_ok {
-        let row = &samples[(gy - 1) * stride + gx + 8..];
+        let tr_y = if blk == 1 { y0 - avail.tr_dy } else { top_y };
+        let row = &samples[tr_y * stride + gx + 8..];
         for (k, slot) in topv[8..].iter_mut().enumerate() {
             *slot = u32::from(row[k]);
         }
@@ -502,11 +528,17 @@ pub fn predict_8x8_with_avail(
         let mut base = gy * stride + gx - 1;
         for slot in &mut leftv {
             *slot = u32::from(samples[base]);
-            base += stride;
+            base += row_stride;
         }
     }
     let tl = if topleft_ok {
-        u32::from(samples[(gy - 1) * stride + gx - 1])
+        let tl_y = match (bx, by) {
+            (0, 0) => y0 - avail.tl_dy,
+            (8, 0) => y0 - avail.top_dy,
+            (_, 8) => gy - step_y,
+            _ => gy - step_y,
+        };
+        u32::from(samples[tl_y * stride + gx - 1])
     } else {
         0
     };

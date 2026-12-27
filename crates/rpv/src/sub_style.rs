@@ -1394,6 +1394,144 @@ pub fn dialogue_family(script: &rpv_ass::Script, main: &str) -> (String, Vec<Str
     (base_name, family)
 }
 
+/// Remaps an ASS/SSA alignment integer to the opposite vertical edge while preserving horizontal
+/// column (left/center/right) and leaving middle-row alignments unchanged.
+fn remap_alignment(format: rpv_ass::ScriptFormat, alignment: i32, target: SubPosition) -> i32 {
+    match (format, target) {
+        (rpv_ass::ScriptFormat::Ass, SubPosition::Top) => match alignment {
+            0 => 8,
+            1 => 7,
+            2 => 8,
+            3 => 9,
+            other => other,
+        },
+        (rpv_ass::ScriptFormat::Ass, SubPosition::Bottom) => match alignment {
+            0 => 2,
+            7 => 1,
+            8 => 2,
+            9 => 3,
+            other => other,
+        },
+        (rpv_ass::ScriptFormat::Ssa, SubPosition::Top) => match alignment {
+            0 => 6,
+            1 => 5,
+            2 => 6,
+            3 => 7,
+            other => other,
+        },
+        (rpv_ass::ScriptFormat::Ssa, SubPosition::Bottom) => match alignment {
+            0 => 2,
+            5 => 1,
+            6 => 2,
+            7 => 3,
+            other => other,
+        },
+    }
+}
+
+/// Moves non-rotated bottom/top styles of `script` to `target` for secondary subtitle display.
+pub fn reposition_script(script: &mut rpv_ass::Script, target: SubPosition) {
+    let format = script.format;
+    for style in &mut script.styles {
+        if style.angle.abs() > 1.0 {
+            continue;
+        }
+        style.alignment = remap_alignment(format, style.alignment, target);
+    }
+}
+
+fn remap_tag_alignment(align: rpv_ass::Alignment, target: SubPosition) -> rpv_ass::Alignment {
+    match align {
+        rpv_ass::Alignment::Numpad(n) => rpv_ass::Alignment::Numpad(remap_alignment(
+            rpv_ass::ScriptFormat::Ass,
+            i32::from(n),
+            target,
+        ) as u8),
+        rpv_ass::Alignment::Legacy(n) => rpv_ass::Alignment::Legacy(remap_alignment(
+            rpv_ass::ScriptFormat::Ssa,
+            i32::from(n),
+            target,
+        ) as u8),
+    }
+}
+
+fn reposition_tags(tags: &mut [rpv_ass::Tag], target: SubPosition) -> bool {
+    let mut changed = false;
+    for tag in tags {
+        match tag {
+            rpv_ass::Tag::Alignment(Some(align)) => {
+                let next = remap_tag_alignment(*align, target);
+                if next != *align {
+                    *align = next;
+                    changed = true;
+                }
+            }
+            rpv_ass::Tag::Transform(t) => {
+                if reposition_tags(&mut t.tags, target) {
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Moves inline `\an`/`\a` alignment tags of non-sign ASS cues to `target`, reusing unchanged
+/// `Arc` events from `previous` so the subtitle worker avoids redundant re-rasterization.
+pub fn reposition_cues(
+    cues: &[crate::subtitle::Cue],
+    target: SubPosition,
+    previous: &[crate::subtitle::Cue],
+) -> Vec<crate::subtitle::Cue> {
+    let mut head: std::collections::HashMap<(u64, u32), usize> =
+        std::collections::HashMap::with_capacity(previous.len());
+    let mut next = vec![usize::MAX; previous.len()];
+    for (idx, p) in previous.iter().enumerate().rev() {
+        if let Some(a) = p.ass.as_ref()
+            && let Some(prev_head) = head.insert((p.start.to_bits(), a.read_order), idx)
+        {
+            next[idx] = prev_head;
+        }
+    }
+    cues.iter()
+        .map(|cue| {
+            let Some(ass) = cue.ass.as_ref().filter(|a| !is_sign(&a.event)) else {
+                return cue.clone();
+            };
+            let has_align = ass.event.spans.iter().any(|s| match s {
+                rpv_ass::Span::Tags(tags) => tags.iter().any(|t| match t {
+                    rpv_ass::Tag::Alignment(Some(a)) => remap_tag_alignment(*a, target) != *a,
+                    rpv_ass::Tag::Transform(tr) => tr.tags.iter().any(|tt| {
+                        matches!(tt, rpv_ass::Tag::Alignment(Some(a)) if remap_tag_alignment(*a, target) != *a)
+                    }),
+                    _ => false,
+                }),
+                _ => false,
+            });
+            if !has_align {
+                return cue.clone();
+            }
+            let mut moved = cue.clone();
+            let event = &mut std::sync::Arc::make_mut(moved.ass.as_mut().unwrap()).event;
+            for span in &mut event.spans {
+                if let rpv_ass::Span::Tags(tags) = span {
+                    reposition_tags(tags, target);
+                }
+            }
+            let mut cur = head.get(&(cue.start.to_bits(), ass.read_order)).copied();
+            while let Some(idx) = cur {
+                let p = &previous[idx];
+                if p.ass.as_ref().is_some_and(|o| o.event == *event) {
+                    return p.clone();
+                }
+                cur = (next[idx] != usize::MAX).then_some(next[idx]);
+            }
+            moved
+        })
+        .collect()
+}
+
 /// Puts `forced` on the dialogue style family of `script`, before the renderer is built.
 /// Variant dialogue styles (such as `italics` for internal thoughts or `Default_Top` for
 /// overlapping lines) receive the user's look while preserving their relative italic/bold
@@ -3282,5 +3420,80 @@ Style: OS,Impact,50,&H0000FFFF,&H000000FF,&H00201000,&H00000000,0,0,0,0,100,100,
         let copied = copy_with_detected(MULTI_HEAD, tracked.as_deref(), &[], "Bokurano").unwrap();
         assert_eq!(copied.family, "Continuum Bold");
         assert!(!copied.bold);
+    }
+
+    #[test]
+    fn reposition_script_flips_edges_keeps_middle_and_skips_rotated() {
+        const S: &str = "[Script Info]\nScriptType: v4.00+\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Bot,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\nStyle: BotL,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,1,10,10,10,1\nStyle: TopR,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,9,10,10,10,1\nStyle: Mid,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,5,10,10,10,1\nStyle: Rot,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,15,1,1,0,2,10,10,10,1\n[Events]\n";
+        let mut script = rpv_ass::parse_script(S);
+        reposition_script(&mut script, SubPosition::Top);
+        assert_eq!(script.styles[0].alignment, 8);
+        assert_eq!(script.styles[1].alignment, 7);
+        assert_eq!(script.styles[2].alignment, 9);
+        assert_eq!(script.styles[3].alignment, 5);
+        assert_eq!(script.styles[4].alignment, 2);
+        // Idempotent when applied again to the same target.
+        reposition_script(&mut script, SubPosition::Top);
+        assert_eq!(script.styles[0].alignment, 8);
+        // Flipping back to Bottom flips top rows only.
+        reposition_script(&mut script, SubPosition::Bottom);
+        assert_eq!(script.styles[0].alignment, 2);
+        assert_eq!(script.styles[1].alignment, 1);
+        assert_eq!(script.styles[2].alignment, 3);
+        assert_eq!(script.styles[3].alignment, 5);
+        assert_eq!(script.styles[4].alignment, 2);
+
+        // SSA legacy alignments (bottom 1/2/3 <-> top 5/6/7).
+        const SSA: &str = "[Script Info]\nScriptType: v4.00\n[V4 Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\nStyle: Default,Arial,20,16777215,255,0,0,0,0,1,1,0,2,10,10,10,0,1\n[Events]\n";
+        let mut ssa = rpv_ass::parse_script(SSA);
+        reposition_script(&mut ssa, SubPosition::Top);
+        assert_eq!(ssa.styles[0].alignment, 6);
+        reposition_script(&mut ssa, SubPosition::Bottom);
+        assert_eq!(ssa.styles[0].alignment, 2);
+    }
+
+    #[test]
+    fn reposition_cues_moves_dialogue_alignment_skips_signs_and_reuses_arcs() {
+        let dialogue = ass_packet_cue(1, 0, 2000, "Default", "", "{\\an2}Hello");
+        let sign_pos = ass_packet_cue(2, 0, 2000, "Default", "", "{\\an2\\pos(100,100)}Sign");
+        let sign_move = ass_packet_cue(3, 0, 2000, "Default", "", "{\\an2\\move(0,0,10,10)}Move");
+        let sign_draw = ass_packet_cue(4, 0, 2000, "Default", "", "{\\an2\\p1}m 0 0 l 10 10");
+        let cues = vec![dialogue, sign_pos, sign_move, sign_draw];
+        let moved = reposition_cues(&cues, SubPosition::Top, &[]);
+        let first_tags = moved[0]
+            .ass
+            .as_ref()
+            .unwrap()
+            .event
+            .spans
+            .iter()
+            .find_map(|s| {
+                if let rpv_ass::Span::Tags(tags) = s {
+                    Some(tags.as_slice())
+                } else {
+                    None
+                }
+            });
+        assert!(matches!(
+            first_tags,
+            Some([rpv_ass::Tag::Alignment(Some(rpv_ass::Alignment::Numpad(8)))])
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            moved[1].ass.as_ref().unwrap(),
+            cues[1].ass.as_ref().unwrap()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            moved[2].ass.as_ref().unwrap(),
+            cues[2].ass.as_ref().unwrap()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            moved[3].ass.as_ref().unwrap(),
+            cues[3].ass.as_ref().unwrap()
+        ));
+        let reused = reposition_cues(&cues, SubPosition::Top, &moved);
+        assert!(std::sync::Arc::ptr_eq(
+            reused[0].ass.as_ref().unwrap(),
+            moved[0].ass.as_ref().unwrap()
+        ));
     }
 }

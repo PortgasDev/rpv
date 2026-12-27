@@ -21,6 +21,9 @@ pub struct Options {
     pub neural: crate::neural::NeuralKey,
     pub grain: bool,
     pub chroma_guided: bool,
+    /// Dynamic peak tracking with anti-pumping hysteresis on HDR inputs (`measure-peak`).
+    pub measure_peak: bool,
+    pub aspect: crate::display_shape::AspectOverride,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -35,6 +38,8 @@ impl Default for Options {
             neural: Default::default(),
             grain: false,
             chroma_guided: false,
+            measure_peak: true,
+            aspect: crate::display_shape::AspectOverride::Auto,
         }
     }
 }
@@ -66,7 +71,7 @@ pub struct Key {
 fn wants_edge(settings: &Settings, upscaled_master: bool) -> bool {
     let (s, out) = (settings.source, settings.output);
     let supported = s.subsampling == [1, 1]
-        && matches!(s.depth, 8 | 10)
+        && matches!(s.depth, 8 | 10 | 12)
         && s.packing != Packing::Gbr
         && !matches!(settings.color.transfer, 16 | 18);
     let enlarged = out[0] > s.visible[0] && out[1] > s.visible[1];
@@ -92,8 +97,8 @@ impl Key {
     pub fn set_neural(&mut self, on: bool, double: bool) -> bool {
         let s = self.settings.source;
         self.settings.neural = on
-            && s.subsampling == [1, 1]
-            && matches!(s.depth, 8 | 10)
+            && matches!(s.subsampling, [1, 1] | [1, 0] | [0, 0])
+            && matches!(s.depth, 8 | 10 | 12)
             && s.packing != Packing::Gbr
             && !matches!(self.settings.color.transfer, 16 | 18);
         self.settings.edge = if self.settings.neural {
@@ -119,7 +124,7 @@ impl Key {
         if self.metadata.stream_grain
             || matches!(self.settings.color.transfer, 16 | 18)
             || s.subsampling != [1, 1]
-            || !matches!(s.depth, 8 | 10)
+            || !matches!(s.depth, 8 | 10 | 12)
             || s.packing == Packing::Gbr
         {
             return;
@@ -135,6 +140,42 @@ impl Key {
     pub fn requires_pipeline(&self, current: &Settings) -> bool {
         self.settings != *current
     }
+}
+/// Adjusts a `Key` so the quality graph reads deinterlaced native planar views (`R8_UNORM` /
+/// `R16_UNORM`, low-aligned, `crop = [0, 0]`, `extent = visible`) under a field-distinct identity.
+pub fn apply_deinterlaced_source(key: &mut Key, frame: &Frame, picture_id: u64) {
+    let visible = [frame.width(), frame.height()];
+    let (packing, subsampling, depth) = match frame {
+        Frame::Cpu(f) => {
+            let (p, sub, d) = layout(f.format);
+            (
+                if p == Packing::Gbr {
+                    Packing::Gbr
+                } else {
+                    Packing::Planar
+                },
+                sub,
+                d,
+            )
+        }
+        Frame::Gpu(f) => {
+            let d = if f.format == ash::vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                8
+            } else {
+                10
+            };
+            (Packing::Planar, [1, 1], d)
+        }
+    };
+    key.picture = picture_id;
+    key.settings.source = Source {
+        extent: visible,
+        crop: [0, 0],
+        visible,
+        subsampling,
+        packing,
+        depth,
+    };
 }
 #[derive(Default)]
 pub struct Cache {
@@ -344,7 +385,8 @@ pub fn request_with(
     };
     // A declared shape scales the two axes by different ratios; the plan and its scaler
     // take each axis on its own (weights, polar centres, edge and network triggers).
-    let [x, y, w, h] = crate::display_shape::rect(canvas, visible, metadata.display_shape);
+    let shape = options.aspect.resolve(metadata.display_shape);
+    let [x, y, w, h] = crate::display_shape::rect(canvas, visible, shape);
     let output = [w as u32, h as u32];
     let origin = [x as u32, y as u32];
     let full_hd = u64::from(source.extent[0]) * u64::from(source.extent[1]) <= 1920 * 1088;
@@ -389,9 +431,16 @@ pub fn request_with(
             edge: false,
             neural: false,
             chroma_guided: options.chroma_guided,
-            // As the mpv reference (--hdr-compute-peak=no): the static
-            // metadata, or the nominal fallback, sets the source peak.
-            measure_peak: false,
+            measure_peak: options.measure_peak
+                && matches!(color.transfer, 16 | 18)
+                && options.target.black_nits < 1.0,
+            soft_gamut: matches!(color.transfer, 16 | 18)
+                && color.primaries != options.target.primaries
+                && !matches!(
+                    options.target.transfer,
+                    rpv_image::OutputTransfer::H273(16 | 18)
+                )
+                && options.target.primaries == 1,
             linear_fp16: false,
         },
     };
@@ -593,11 +642,10 @@ mod tests {
         key.settings = settings;
         key.set_grain(Some(&g), 0.0, 1.0);
         assert!(key.grain.is_empty());
-        for format in [
-            PixelFormat::Yuv420p12,
-            PixelFormat::Yuv422p,
-            PixelFormat::Yuv444p,
-        ] {
+        let mut key12 = request(&Frame::Cpu(frame(PixelFormat::Yuv420p12)), [128, 128], 0).unwrap();
+        key12.set_grain(Some(&g), 1.0, 1.0);
+        assert!(!key12.grain.is_empty());
+        for format in [PixelFormat::Yuv422p, PixelFormat::Yuv444p] {
             let mut key = request(&Frame::Cpu(frame(format)), [128, 128], 0).unwrap();
             key.set_grain(Some(&g), 1.0, 1.0);
             assert!(key.grain.is_empty());
@@ -729,9 +777,22 @@ mod tests {
         let mut hdr = key.clone();
         hdr.settings.color.transfer = 16;
         assert!(!hdr.set_neural(true, true) && !hdr.settings.edge);
-        let mut planar = key;
-        planar.settings.source.subsampling = [0, 0];
-        assert!(!planar.set_neural(true, false));
+        let mut y422 = key.clone();
+        y422.settings.source.subsampling = [1, 0];
+        assert!(y422.set_neural(true, false));
+        let mut y444 = key.clone();
+        y444.settings.source.subsampling = [0, 0];
+        assert!(y444.set_neural(true, false));
+        let mut d12 = key.clone();
+        d12.settings.source.depth = 12;
+        assert!(d12.set_neural(true, false));
+        let mut y440 = key.clone();
+        y440.settings.source.subsampling = [0, 1];
+        assert!(!y440.set_neural(true, false));
+        let mut gbr = key;
+        gbr.settings.source.subsampling = [0, 0];
+        gbr.settings.source.packing = Packing::Gbr;
+        assert!(!gbr.set_neural(true, false));
     }
     #[test]
     fn cache_includes_picture_metadata_canvas_and_overlay_and_commits_only_on_submit() {

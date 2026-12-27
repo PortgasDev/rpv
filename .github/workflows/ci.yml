@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -18,7 +21,7 @@ jobs:
     name: Lint, pure tests & Linux FFmpeg-free check
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Linux build dependencies
         run: |
@@ -74,7 +77,7 @@ jobs:
       - name: Install git for a real checkout
         run: dnf install -y --setopt=install_weak_deps=False git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The container runs as root over a workspace owned by the runner user.
       - name: Trust the checkout
@@ -113,7 +116,7 @@ jobs:
             playback::native_audio_tests::unsupported_preferred_audio playback_source::tests::mixed_ogg \
             playback::native_audio_tests::theora_holds playback::resume_eof_tests::sidecars_follow \
             playback::sample_tests::late_audio_survives playback::sample_tests::missing_mpeg_timestamps \
-            fit:: audio:: controls:: ed25519:: hdr_output:: hdr_win32:: image_quality:: \
+            fit:: audio:: controls:: crash_win32:: ed25519:: hdr_output:: hdr_win32:: image_quality:: \
             motion_path:: neural:: neural_slices:: overlay:: pacing:: pipeline_cache:: \
             plan_cost:: selection:: settings:: stats:: sub_style:: subtitle:: \
             subtitle_decode:: subtitle_vtt:: tracks:: ui:: update::
@@ -122,7 +125,7 @@ jobs:
     name: Windows x86_64 cross-check & FFmpeg-free check
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install MinGW-w64 toolchain
         run: |
@@ -157,7 +160,7 @@ jobs:
     name: Packaging, AppStream, desktop & metadata checks
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install metadata validators
         run: |

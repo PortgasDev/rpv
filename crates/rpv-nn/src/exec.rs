@@ -6,7 +6,7 @@ use crate::{
     plan::tensor_bytes,
     variant::{Epi, Key},
 };
-use ash::vk::{self, TaggedStructure as _};
+use ash::vk;
 use rpv_image_vk::production::DeviceOwner;
 use std::{
     collections::HashMap,
@@ -14,12 +14,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Arithmetic of the convolutions: float32, or the int8 simulation of `lab/nn/FORMAT.md` (a model without an
-/// `int8` header key has no int8 form).
+/// Arithmetic of the convolutions: float32, int8 simulation, or FP16 `VK_KHR_cooperative_matrix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Precision {
     Fp32,
     Int8,
+    Fp16,
 }
 
 const PUSH_WORDS: usize = 24;
@@ -48,6 +48,8 @@ const CONCATQ: usize = 6;
 const BUNDLE: usize = 7;
 const CONV_SAME3: usize = 8;
 const CONV_GROUP1: usize = 9;
+const CONV_FP16_NON_COOP_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv_fp16.spv.z"));
 
 /// Row band grain: a step that costs more than this is recorded as bands of rows of its output.
 pub const BAND_GRAIN_MS: f64 = 0.5;
@@ -96,6 +98,8 @@ fn is_conv(pipeline: usize) -> bool {
 pub(crate) enum PipelineId {
     Base(usize),
     Variant(Key, u32, bool, u8, bool),
+    VariantFp16(Key, u8, bool),
+    ConvFp16NonCoop,
     Fused2(u32, u32, bool, bool),
 }
 
@@ -151,6 +155,13 @@ impl PipelineBank {
     }
 
     fn gate_pipeline(&self) -> Result<GatePipeline> {
+        self.gate_pipeline_cancellable(None)
+    }
+
+    fn gate_pipeline_cancellable(
+        &self,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<GatePipeline> {
         let mut slot = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(gp) = *slot {
             return Ok(gp);
@@ -185,48 +196,26 @@ impl PipelineBank {
                     return Err(e.into());
                 }
             };
-            let module = match d
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-            {
-                Ok(m) => m,
-                Err(e) => {
-                    d.destroy_pipeline_layout(layout, None);
-                    d.destroy_descriptor_set_layout(set_layout, None);
-                    return Err(e.into());
-                }
-            };
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            let cache_guard = self
-                .owner
-                .pipeline_cache()
-                .map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-            let cache = cache_guard
-                .as_deref()
-                .copied()
-                .unwrap_or(vk::PipelineCache::null());
-            let made = d.create_compute_pipelines(
-                cache,
-                &[vk::ComputePipelineCreateInfo::default()
-                    .layout(layout)
-                    .stage(stage)],
-                None,
-            );
-            drop(cache_guard);
-            d.destroy_shader_module(module, None);
-            let pipeline = match made {
-                Ok(v) => v[0],
-                Err((partial, e)) => {
-                    for p in partial {
-                        d.destroy_pipeline(p, None);
+            let pipeline =
+                match rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+                    &*self.owner,
+                    &[rpv_image_vk::production::ComputePipelineSpec {
+                        layout,
+                        words: &words,
+                        entry: c"main",
+                        flags: vk::PipelineCreateFlags::empty(),
+                        required_subgroup_size: None,
+                    }],
+                    false,
+                    stop,
+                ) {
+                    Ok(v) => v[0],
+                    Err(e) => {
+                        d.destroy_pipeline_layout(layout, None);
+                        d.destroy_descriptor_set_layout(set_layout, None);
+                        return Err(e.into());
                     }
-                    d.destroy_pipeline_layout(layout, None);
-                    d.destroy_descriptor_set_layout(set_layout, None);
-                    return Err(e.into());
-                }
-            };
+                };
             let gp = GatePipeline {
                 set_layout,
                 layout,
@@ -250,6 +239,14 @@ impl PipelineBank {
                 need_sg32,
                 true,
             ),
+            PipelineId::VariantFp16(k, grid_hint, pad_src_32) => (
+                coop_spv::emit_conv_fp16(k, grid_hint, pad_src_32),
+                need_sg32,
+                true,
+            ),
+            PipelineId::ConvFp16NonCoop => {
+                (crate::decode_spv(CONV_FP16_NON_COOP_SPV)?, false, true)
+            }
             PipelineId::Fused2(ch, k_tile, neg1_a, neg1_b) => (
                 coop_spv::emit_conv2_fused(ch, k_tile, neg1_a, neg1_b),
                 need_sg32,
@@ -266,7 +263,20 @@ impl PipelineBank {
         })
     }
 
-    fn precompile(&self, ids: &[PipelineId]) -> Result<()> {
+    #[allow(dead_code)]
+    pub(crate) fn precompile(&self, ids: &[PipelineId]) -> Result<()> {
+        self.precompile_cancellable(ids, None)
+    }
+
+    pub(crate) fn precompile_cancellable(
+        &self,
+        ids: &[PipelineId],
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let cancelled = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
         let missing: Vec<PipelineId> = {
             let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             let mut missing = Vec::new();
@@ -280,12 +290,11 @@ impl PipelineBank {
         if missing.is_empty() {
             return Ok(());
         }
-        if missing.len() == 1 {
-            self.get_or_create(missing[0])?;
-            return Ok(());
-        }
         let mut prepared = Vec::with_capacity(missing.len());
         for &id in &missing {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             prepared.push(self.prepare_spv(id)?);
         }
         let specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = prepared
@@ -305,7 +314,12 @@ impl PipelineBank {
             )
             .collect();
         let built = unsafe {
-            rpv_image_vk::production::compile_compute_pipelines_cached(&*self.owner, &specs, false)?
+            rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+                &*self.owner,
+                &specs,
+                false,
+                stop,
+            )?
         };
         let d = self.owner.device();
         let mut map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
@@ -322,7 +336,16 @@ impl PipelineBank {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn get_or_create(&self, id: PipelineId) -> Result<vk::Pipeline> {
+        self.get_or_create_cancellable(id, None)
+    }
+
+    fn get_or_create_cancellable(
+        &self,
+        id: PipelineId,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<vk::Pipeline> {
         {
             let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&p) = map.get(&id) {
@@ -332,49 +355,22 @@ impl PipelineBank {
         let d = self.owner.device();
         let (words, req_sg32, dispatch_base) = self.prepare_spv(id)?;
         let pipeline = unsafe {
-            let module =
-                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
-            let mut sg32_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(32);
-            let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            if req_sg32 {
-                stage = stage.push(&mut sg32_info);
-            }
-            let cache_guard = self
-                .owner
-                .pipeline_cache()
-                .map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-            let cache = cache_guard
-                .as_deref()
-                .copied()
-                .unwrap_or(vk::PipelineCache::null());
-            let made = d.create_compute_pipelines(
-                cache,
-                &[vk::ComputePipelineCreateInfo::default()
-                    // The convolutions run in row bands by `vkCmdDispatchBase`.
-                    .flags(if dispatch_base {
+            rpv_image_vk::production::compile_compute_pipelines_cached_cancellable(
+                &*self.owner,
+                &[rpv_image_vk::production::ComputePipelineSpec {
+                    layout: self.layout,
+                    words: &words,
+                    entry: c"main",
+                    flags: if dispatch_base {
                         vk::PipelineCreateFlags::DISPATCH_BASE
                     } else {
                         vk::PipelineCreateFlags::empty()
-                    })
-                    .layout(self.layout)
-                    .stage(stage)],
-                None,
-            );
-            drop(cache_guard);
-            d.destroy_shader_module(module, None);
-            match made {
-                Ok(v) => v[0],
-                Err((partial, e)) => {
-                    for p in partial {
-                        d.destroy_pipeline(p, None);
-                    }
-                    return Err(e.into());
-                }
-            }
+                    },
+                    required_subgroup_size: req_sg32.then_some(32),
+                }],
+                false,
+                stop,
+            )?[0]
         };
         let mut map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&existing) = map.get(&id) {
@@ -537,6 +533,7 @@ pub(crate) struct PreparedPlan {
     #[allow(dead_code)]
     pub(crate) coop_k_tile: u32,
     pub(crate) pad_input_32: bool,
+    pub(crate) packed_elem_bytes: u64,
 }
 
 impl PreparedPlan {
@@ -559,6 +556,24 @@ impl PreparedPlan {
 
     pub(crate) fn step_count(&self) -> usize {
         self.steps.len()
+    }
+
+    /// Collects every base and variant `PipelineId` referenced by this prepared plan.
+    pub(crate) fn pipeline_ids(&self) -> Vec<PipelineId> {
+        let mut base_used = [false; SHADERS.len()];
+        for dispatch in self.steps.iter().flatten() {
+            if dispatch.pipeline < SHADERS.len() {
+                base_used[dispatch.pipeline] = true;
+            }
+        }
+        let mut needed_ids = Vec::with_capacity(base_used.len() + self.used.len());
+        for (idx, &needed) in base_used.iter().enumerate() {
+            if needed {
+                needed_ids.push(PipelineId::Base(idx));
+            }
+        }
+        needed_ids.extend_from_slice(&self.used);
+        needed_ids
     }
 }
 
@@ -862,6 +877,8 @@ fn build_steps(
     coop_k_tile: &[u32],
     small_grid: &[u8],
     pad_input_32: bool,
+    fp16: bool,
+    fp16_coop: bool,
     prelu_neg1: &[bool],
     used: &[PipelineId],
     weights: usize,
@@ -941,13 +958,21 @@ fn build_steps(
                 continue;
             }
             let key = forms.key(model, i);
-            let pid = PipelineId::Variant(
-                key,
-                coop_k_tile[i],
-                prelu_neg1[i],
-                small_grid[i],
-                pad_input_32 && i == 0,
-            );
+            let pid = if fp16 {
+                if fp16_coop {
+                    PipelineId::VariantFp16(key, small_grid[i], pad_input_32 && i == 0)
+                } else {
+                    PipelineId::ConvFp16NonCoop
+                }
+            } else {
+                PipelineId::Variant(
+                    key,
+                    coop_k_tile[i],
+                    prelu_neg1[i],
+                    small_grid[i],
+                    pad_input_32 && i == 0,
+                )
+            };
             let pipeline = SHADERS.len() + used.iter().position(|&id| id == pid).unwrap();
             let src = if key.fin { buf(a) } else { layout.packed_of[a] };
             let tail = forms.tail[i];
@@ -974,7 +999,27 @@ fn build_steps(
                 c1[0],
                 c1[1],
             ];
-            let groups = if coop_k_tile[i] > 0 {
+            let groups = if fp16 {
+                words.extend([ow, oh, 1.0f32.to_bits()]);
+                if fp16_coop {
+                    coop_spv::dispatch_groups_fp16(key, ow, oh, small_grid[i])
+                } else {
+                    let cin_eff = if pad_input_32 && i == 0 && key.cin < 32 {
+                        32
+                    } else {
+                        key.cin
+                    };
+                    let epi_u32 = match key.epi {
+                        Epi::None => 0u32,
+                        Epi::Lrelu => 1u32,
+                        Epi::ResL => 2u32,
+                        other => panic!("unsupported ConvFp16NonCoop epilogue: {other:?}"),
+                    };
+                    let io_flags = u32::from(key.fout) | (u32::from(key.pout) << 1);
+                    words.extend([cin_eff, key.cout, key.k, key.stride, epi_u32, io_flags]);
+                    [ow.div_ceil(16), oh.div_ceil(4), key.cout.div_ceil(16)]
+                }
+            } else if coop_k_tile[i] > 0 {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
                 coop_spv::dispatch_groups(key, coop_k_tile[i], ow, oh, small_grid[i])
             } else if key.original() {
@@ -1261,7 +1306,7 @@ impl Plan {
     ) -> Result<Plan> {
         let bank = Arc::new(PipelineBank::new(owner.clone())?);
         Self::new_with_bank_full(
-            owner, model, input, precision, budget, bank, false, true, true,
+            owner, model, input, precision, budget, bank, false, true, true, None,
         )
     }
 
@@ -1275,7 +1320,7 @@ impl Plan {
     ) -> Result<Plan> {
         let bank = Arc::new(PipelineBank::new(owner.clone())?);
         Self::new_with_bank_full(
-            owner, model, input, precision, budget, bank, true, true, true,
+            owner, model, input, precision, budget, bank, true, true, true, None,
         )
     }
 
@@ -1304,6 +1349,31 @@ impl Plan {
         luma_only: bool,
         ping_pong_output: bool,
     ) -> Result<Plan> {
+        Self::new_with_bank_options_cancellable(
+            owner,
+            model,
+            input,
+            precision,
+            budget,
+            bank,
+            luma_only,
+            ping_pong_output,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_bank_options_cancellable(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        bank: Arc<PipelineBank>,
+        luma_only: bool,
+        ping_pong_output: bool,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Plan> {
         Self::new_with_bank_full(
             owner,
             model,
@@ -1314,6 +1384,7 @@ impl Plan {
             luma_only,
             ping_pong_output,
             ping_pong_output,
+            stop,
         )
     }
 
@@ -1338,8 +1409,28 @@ impl Plan {
         budget: u64,
         keep_input: bool,
     ) -> Result<PreparedPlan> {
-        Self::prepare_options(
-            owner, model, input, precision, budget, keep_input, false, true,
+        Self::prepare_options_ext(
+            owner, model, input, precision, budget, keep_input, false, true, None,
+        )
+    }
+
+    pub(crate) fn prepare_block_fp16(
+        owner: &dyn DeviceOwner,
+        model: &Model,
+        input: [u32; 2],
+        budget: u64,
+        conv0_in_unscale: &[f32],
+    ) -> Result<PreparedPlan> {
+        Self::prepare_options_ext(
+            owner,
+            model,
+            input,
+            Precision::Fp16,
+            budget,
+            false,
+            false,
+            true,
+            Some(conv0_in_unscale),
         )
     }
 
@@ -1354,33 +1445,62 @@ impl Plan {
         luma_only: bool,
         allow_pad_32: bool,
     ) -> Result<PreparedPlan> {
+        Self::prepare_options_ext(
+            owner,
+            model,
+            input,
+            precision,
+            budget,
+            keep_input,
+            luma_only,
+            allow_pad_32,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_options_ext(
+        owner: &dyn DeviceOwner,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        keep_input: bool,
+        luma_only: bool,
+        allow_pad_32: bool,
+        conv0_in_unscale: Option<&[f32]>,
+    ) -> Result<PreparedPlan> {
         let int8 = precision == Precision::Int8;
-        if int8 && !model.has_int8 {
+        let fp16 = precision == Precision::Fp16;
+        if (int8 || fp16) && !model.has_int8 {
             return Err(inv("the model has no int8 form"));
         }
+        let fp16_coop = fp16 && owner.coop_matrix_fp16() && !no_coop();
         owner
             .check()
             .map_err(|e| inv(format!("device is not usable: {e}")))?;
         // A device created without shaderInt8 and shaderIntegerDotProduct never gets a packed variant (its
         // pipelines would need them); the generic loop is the same arithmetic in float, 80-300 times slower.
-        let variants = !generic_only() && owner.int8_dot_enabled();
-        let mut forms = if int8 {
+        let variants = fp16 || (!generic_only() && owner.int8_dot_enabled());
+        let mut forms = if int8 || fp16 {
             Forms::int8_with_luma(model, variants, luma_only)?
         } else {
             Forms::floats(model)
         };
-        let coop_tile = if int8 && variants && !no_coop() {
+        let coop_tile = if fp16 {
+            16
+        } else if int8 && variants && !no_coop() {
             owner.coop_matrix_k_tile()
         } else {
             0
         };
-        if coop_tile > 0 {
+        if !fp16 && coop_tile > 0 {
             let fuse = crate::fuse2_mode().unwrap_or(false);
             forms.fuse_pairs(model, fuse, fuse);
         }
         let pad_input_32 = allow_pad_32
-            && coop_tile == 32
-            && int8
+            && (fp16 || coop_tile == 32)
+            && (int8 || fp16)
             && variants
             && forms.variant.first().copied().unwrap_or(false)
             && !forms.fin.first().copied().unwrap_or(true)
@@ -1390,12 +1510,37 @@ impl Plan {
                 Some(Op::Conv2d { cin, stride, k, .. })
                     if *cin > 16
                         && *cin < 32
-                        && coop_spv::eligible(forms.key(model, 0))
+                        && (if fp16 {
+                            coop_spv::eligible_fp16(forms.key(model, 0), true)
+                        } else {
+                            coop_spv::eligible(forms.key(model, 0))
+                        })
                         && (1..=3).contains(k)
                         && (1..=2).contains(stride)
             );
-        let layout =
-            model.plan_with_input_pinned(input, budget, &forms, keep_input, pad_input_32)?;
+        if fp16 {
+            for i in 0..model.nodes.len() {
+                if forms.variant[i] && !forms.skipped[i] {
+                    let k = forms.key(model, i);
+                    let p32 = pad_input_32 && i == 0;
+                    if !coop_spv::eligible_fp16(k, p32) {
+                        return Err(inv(format!(
+                            "layer {i} ({}) ineligible for FP16 coop",
+                            k.name()
+                        )));
+                    }
+                }
+            }
+        }
+        let packed_elem_bytes = if fp16 { 2u64 } else { 1u64 };
+        let layout = model.plan_with_input_pinned(
+            input,
+            budget,
+            &forms,
+            keep_input,
+            pad_input_32,
+            packed_elem_bytes,
+        )?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms
             .variant
@@ -1405,7 +1550,12 @@ impl Plan {
             .collect();
         let coop_conv: Vec<u32> = (0..model.nodes.len())
             .map(|i| {
-                if forms.variant[i] && coop_tile > 0 && coop_spv::eligible(forms.key(model, i)) {
+                if fp16 && forms.variant[i] {
+                    16
+                } else if forms.variant[i]
+                    && coop_tile > 0
+                    && coop_spv::eligible(forms.key(model, i))
+                {
                     coop_tile
                 } else {
                     0
@@ -1421,7 +1571,11 @@ impl Plan {
                 } else if coop_conv[i] > 0 {
                     let key = forms.key(model, i);
                     if key.stride == 1 {
-                        let [gx, gy, gz] = coop_spv::dispatch_groups(key, coop_conv[i], ow, oh, 3);
+                        let [gx, gy, gz] = if fp16 {
+                            coop_spv::dispatch_groups_fp16(key, ow, oh, 3)
+                        } else {
+                            coop_spv::dispatch_groups(key, coop_conv[i], ow, oh, 3)
+                        };
                         if (!ow.is_multiple_of(32) && ow.is_multiple_of(16) && gz <= 2)
                             || u64::from(gx) * u64::from(gy) * u64::from(gz) < 320
                         {
@@ -1439,7 +1593,7 @@ impl Plan {
             .collect();
         let prelu_neg1: Vec<bool> = (0..model.nodes.len())
             .map(|i| {
-                if coop_conv[i] > 0 && forms.tail[i].epi == Epi::Prelu {
+                if !fp16 && coop_conv[i] > 0 && forms.tail[i].epi == Epi::Prelu {
                     let Operand::Const(c) = model.nodes[forms.tail[i].consts[0]].inputs[1] else {
                         unreachable!()
                     };
@@ -1452,12 +1606,29 @@ impl Plan {
                 }
             })
             .collect();
-        let (blob, offsets) = pack::weight_blob(model, int8, &packed_weights, &coop_conv)?;
+        let (blob, offsets) = pack::weight_blob_ext(
+            model,
+            int8,
+            fp16,
+            &packed_weights,
+            &coop_conv,
+            conv0_in_unscale,
+        )?;
         let weights = layout.buffer_bytes.len();
-        let in_scales = model.in_scales(int8);
+        let in_scales = model.in_scales(int8 || fp16);
         let mut used: Vec<PipelineId> = Vec::new();
         for i in (0..model.nodes.len()).filter(|&i| forms.variant[i] && !forms.skipped[i]) {
-            let id = if let Some((j, _)) = forms.fused_pair[i] {
+            let id = if fp16 {
+                if fp16_coop {
+                    PipelineId::VariantFp16(
+                        forms.key(model, i),
+                        small_grid[i],
+                        pad_input_32 && i == 0,
+                    )
+                } else {
+                    PipelineId::ConvFp16NonCoop
+                }
+            } else if let Some((j, _)) = forms.fused_pair[i] {
                 let Op::Conv2d { cout: ch, .. } = model.nodes[i].op else {
                     unreachable!()
                 };
@@ -1484,6 +1655,8 @@ impl Plan {
             &coop_conv,
             &small_grid,
             pad_input_32,
+            fp16,
+            fp16_coop,
             &prelu_neg1,
             &used,
             weights,
@@ -1516,9 +1689,11 @@ impl Plan {
             output_idx,
             coop_k_tile: coop_tile,
             pad_input_32,
+            packed_elem_bytes,
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn finalize(
         owner: Arc<dyn DeviceOwner>,
         bank: Arc<PipelineBank>,
@@ -1527,6 +1702,29 @@ impl Plan {
         buffer_bindings: Vec<[vk::Buffer; 2]>,
         owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
         allocated: u64,
+    ) -> Result<Plan> {
+        Self::finalize_cancellable(
+            owner,
+            bank,
+            scratch,
+            prepared,
+            buffer_bindings,
+            owned_buffers,
+            allocated,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finalize_cancellable(
+        owner: Arc<dyn DeviceOwner>,
+        bank: Arc<PipelineBank>,
+        scratch: Option<Arc<ScratchPool>>,
+        prepared: PreparedPlan,
+        buffer_bindings: Vec<[vk::Buffer; 2]>,
+        owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+        allocated: u64,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Plan> {
         Self::finalize_with_shared(
             owner,
@@ -1537,6 +1735,7 @@ impl Plan {
             owned_buffers,
             Vec::new(),
             allocated,
+            stop,
         )
     }
 
@@ -1550,6 +1749,7 @@ impl Plan {
         owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
         shared_memories: Vec<vk::DeviceMemory>,
         allocated: u64,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Plan> {
         let layout = &prepared.layout;
         let input_buf = if prepared.input_packed {
@@ -1564,7 +1764,7 @@ impl Plan {
             } else {
                 c.div_ceil(4)
             };
-            u64::from(h) * u64::from(w) * u64::from(cq) * 4
+            u64::from(h) * u64::from(w) * u64::from(cq) * 4 * prepared.packed_elem_bytes
         } else {
             tensor_bytes(layout.shapes[0])?
         };
@@ -1608,24 +1808,21 @@ impl Plan {
                 base_used[dispatch.pipeline] = true;
             }
         }
-        let mut needed_ids = Vec::with_capacity(base_used.len() + prepared.used.len());
+        let needed_ids = prepared.pipeline_ids();
+        plan.bank.precompile_cancellable(&needed_ids, stop)?;
         for (idx, &needed) in base_used.iter().enumerate() {
             if needed {
-                needed_ids.push(PipelineId::Base(idx));
-            }
-        }
-        needed_ids.extend_from_slice(&prepared.used);
-        plan.bank.precompile(&needed_ids)?;
-        for (idx, &needed) in base_used.iter().enumerate() {
-            if needed {
-                plan.pipelines
-                    .push(plan.bank.get_or_create(PipelineId::Base(idx))?);
+                plan.pipelines.push(
+                    plan.bank
+                        .get_or_create_cancellable(PipelineId::Base(idx), stop)?,
+                );
             } else {
                 plan.pipelines.push(vk::Pipeline::null());
             }
         }
         for &id in &prepared.used {
-            plan.pipelines.push(plan.bank.get_or_create(id)?);
+            plan.pipelines
+                .push(plan.bank.get_or_create_cancellable(id, stop)?);
         }
         let dual_slot = buffer_bindings.iter().any(|p| p[0] != p[1]);
         let slots = if dual_slot { 2usize } else { 1usize };
@@ -1726,7 +1923,7 @@ impl Plan {
         luma_only: bool,
     ) -> Result<Plan> {
         Self::new_with_bank_full(
-            owner, model, input, precision, budget, bank, luma_only, false, false,
+            owner, model, input, precision, budget, bank, luma_only, false, false, None,
         )
     }
 
@@ -1741,7 +1938,11 @@ impl Plan {
         luma_only: bool,
         keep_input: bool,
         ping_pong_output: bool,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Plan> {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
         let prepared = Self::prepare_options(
             &*owner, model, input, precision, budget, keep_input, luma_only, false,
         )?;
@@ -1847,6 +2048,7 @@ impl Plan {
             owned_buffers,
             shared_memories,
             allocated,
+            stop,
         )?;
         plan.keep_input = keep_input;
         Ok(plan)
@@ -2712,6 +2914,19 @@ impl Plan {
         queue_family: u32,
         precision: Precision,
     ) -> Result<f64> {
+        Self::self_test_cancellable(owner, queue, queue_family, precision, None)
+    }
+
+    pub fn self_test_cancellable(
+        owner: Arc<dyn DeviceOwner>,
+        queue: vk::Queue,
+        queue_family: u32,
+        precision: Precision,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<f64> {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
         let (model_bytes, input_bytes, output_bytes, rel, abs, size) = match precision {
             Precision::Fp32 => (
                 &include_bytes!("../selftest/model.rpvnn")[..],
@@ -2729,6 +2944,9 @@ impl Plan {
                 1e-3,
                 [5, 7],
             ),
+            Precision::Fp16 => {
+                return Err(inv("self_test does not support Fp16"));
+            }
         };
         let floats = |b: &[u8]| -> Vec<f32> {
             b.as_chunks::<4>()
@@ -2740,7 +2958,13 @@ impl Plan {
         let input = floats(input_bytes);
         let want = floats(output_bytes);
         let model = Model::parse(model_bytes, &crate::sha256(model_bytes))?;
-        let mut plan = Plan::new(owner, &model, size, precision, NN_BUDGET)?;
+        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        let mut plan = Plan::new_with_bank_options_cancellable(
+            owner, &model, size, precision, NN_BUDGET, bank, false, false, stop,
+        )?;
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
         let got = plan.run_once(queue, queue_family, &input, false)?;
         if got.len() != want.len() {
             return Err(inv("self test: output size differs"));

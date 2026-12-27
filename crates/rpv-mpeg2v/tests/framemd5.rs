@@ -9,6 +9,17 @@ fn synthetic_frame_matches_reference_bytes() {
     assert_eq!(frames.len(), 1);
     let frame = &frames[0];
     assert_eq!((frame.width, frame.height), (64, 64));
+    let meta = frame.metadata();
+    assert_eq!(
+        meta.cleanup_codec,
+        Some(rpv_core::video_metadata::CleanupCodec::Mpeg2)
+    );
+    assert!(meta.quantizer.is_some());
+    let bqp = frame.block_qp().expect("MPEG-2 block QP map");
+    assert_eq!(bqp.cols, frame.width.div_ceil(16));
+    assert_eq!(bqp.rows, frame.height.div_ceil(16));
+    assert_eq!(bqp.codec, rpv_core::video_metadata::CleanupCodec::Mpeg2);
+    assert_eq!(bqp.step_q2.len(), (bqp.cols * bqp.rows) as usize);
     let expected = std::fs::read("tests/data/syn.yuv").unwrap();
     assert_eq!(support::frame_bytes(frame), expected);
 }

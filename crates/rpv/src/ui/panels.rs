@@ -7,12 +7,13 @@
 //! left out whole and the rows near a cut edge fade, row by row.
 
 use super::data::{
-    LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiData, UiState, UpdateUi,
+    FolderContentUi, LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiData, UiState,
+    UpdateUi,
 };
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
-    Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, HitRect, Measure, Page,
-    SOFT, baseline_in, choice_names, fit, wrap_parts,
+    Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TEXT, HitRect,
+    Measure, Page, SOFT, baseline_in, choice_names, fit, wrap_parts,
 };
 use super::text::Msg;
 use crate::settings::Key;
@@ -157,6 +158,19 @@ impl Rows {
         // Anything drawn after the last row stays as it is.
         p.items.extend(items[item..].iter().cloned());
         p.hits.extend(hits[hit..].iter().copied());
+        if max > 0.0 {
+            let content_h = (end - self.top).max(room + 1.0);
+            let bar_w = (3.0 * p.density()).max(2.0);
+            let thumb_h = (room * (room / content_h)).clamp(p.f(36.0, 24.0), room);
+            let frac = (scroll / max).clamp(0.0, 1.0);
+            let thumb_y = self.top + frac * (room - thumb_h);
+            let thumb_x = (right - bar_w).round();
+            p.shape(Shape::solid(
+                p.rect(thumb_x, thumb_y, thumb_x + bar_w, thumb_y + thumb_h),
+                bar_w / 2.0,
+                white(0.28),
+            ));
+        }
     }
 }
 
@@ -169,6 +183,7 @@ fn faded(color: u32, alpha: f32) -> u32 {
 /// `item` moved down by `dy` pixels, its ink times `alpha`.
 pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
     match item {
+        DrawItem::Layer(_) => item,
         DrawItem::Shape(mut s) => {
             s.rect.y += dy;
             s.color_a = faded(s.color_a, alpha);
@@ -181,6 +196,7 @@ pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
             x,
             baseline,
             tracking,
+            shadow,
         } => {
             style.color = faded(style.color, alpha);
             DrawItem::Text {
@@ -189,6 +205,7 @@ pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
                 x,
                 baseline: baseline + dy,
                 tracking,
+                shadow,
             }
         }
         DrawItem::Icon {
@@ -198,6 +215,7 @@ pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
             size,
             stroke,
             color,
+            shadow,
         } => DrawItem::Icon {
             path,
             x,
@@ -205,6 +223,7 @@ pub(super) fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
             size,
             stroke,
             color: faded(color, alpha),
+            shadow,
         },
         DrawItem::Picture {
             picture,
@@ -391,6 +410,7 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
         &[
             Block::Ladder(Key::ImageQuality),
             Block::Op(Key::ImageEdgeUpscale, Msg::EdgeUpscaling),
+            Block::Op(Key::HdrOutput, Msg::HdrOutput),
             Block::Op(Key::Hwdec, Msg::HardwareDecoding),
         ],
     ),
@@ -400,6 +420,7 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
             Block::Ladder(Key::Interp),
             Block::Op(Key::Pacing, Msg::Pacing),
             Block::Op(Key::CadenceDedup, Msg::DropRepeated),
+            Block::Op(Key::Deinterlace, Msg::Deinterlace),
             Block::Op(Key::StillLock, Msg::SteadyStill),
         ],
     ),
@@ -423,6 +444,7 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
         Msg::Playback,
         &[
             Block::Op(Key::AutoplayNext, Msg::Autoplay),
+            Block::Op(Key::KeepOpen, Msg::KeepOpen),
             Block::Op(Key::Resume, Msg::Resume),
             Block::Op(Key::ClickPause, Msg::ClickPause),
             Block::Op(Key::AutoUpdate, Msg::AutoUpdate),
@@ -503,6 +525,7 @@ pub(super) fn settings(
         let top = (318.0 * p.v(1.0)).max(start);
         return super::looks::page(p, state, view, &cfg, (top, bottom), measure);
     }
+    let tight_wide = !one && p.class == Class::Wide && p.height / p.density() <= 760.0;
     let (columns, top, heads): (Vec<Column>, f32, bool) = if one {
         let edge = p.v(EDGE);
         let width = if p.class == Class::Tall {
@@ -554,7 +577,15 @@ pub(super) fn settings(
         (vec![(edge, width, vec![open])], top, false)
     } else if p.class == Class::Wide {
         // Keep all three columns above the bar without scrolling on 16:9 screens.
-        cfg.pad = p.f(12.0, 6.0);
+        // Keep the 6 px pad floor so clickable rows stay >= FLOOR_TARGET (32 px).
+        cfg.pad = if tight_wide {
+            p.f(10.0, 6.0)
+        } else {
+            p.f(12.0, 6.0)
+        };
+        if tight_wide {
+            cfg.row_gap = p.f(4.0, 2.0);
+        }
         // Centred at its 16:9 width on an ultrawide window.
         let box_w = w.min(2560.0 * u);
         let left = (w - box_w) / 2.0 + 180.0 * u;
@@ -562,14 +593,19 @@ pub(super) fn settings(
         let (a, b, gap) = (600.0 * u, 690.0 * u, 100.0 * u);
         let columns = vec![
             (left, a, vec![0]),
-            (left + a + gap, b, vec![1]),
+            (left + a + gap, b, vec![1, 3]),
             (
                 left + a + b + 2.0 * gap,
                 width - a - b - 2.0 * gap,
-                vec![2, 3, 4],
+                vec![2, 4],
             ),
         ];
-        (columns, (230.0 * u).max(start), true)
+        let wide_top = if tight_wide {
+            start
+        } else {
+            (230.0 * u).max(start)
+        };
+        (columns, wide_top, true)
     } else {
         let side = p.f(180.0, 24.0);
         let gap = p.f(100.0, 32.0);
@@ -589,13 +625,22 @@ pub(super) fn settings(
             let (title, blocks) = &SECTIONS[section];
             if heads {
                 if n > 0 {
-                    y += p.f(40.0, 18.0);
+                    y += if tight_wide {
+                        p.f(20.0, 10.0)
+                    } else {
+                        p.f(40.0, 18.0)
+                    };
                 }
                 let line = 1.2 * cfg.head.size;
                 let baseline = baseline_in(y, line, cfg.head.size);
                 p.text(cfg.head, title.text(p.lang), x + 2.0 * u, baseline, 0.0);
                 rows.end(p, y, baseline, y + line);
-                y += line + p.f(18.0, 6.0);
+                y += line
+                    + if tight_wide {
+                        p.f(10.0, 4.0)
+                    } else {
+                        p.f(18.0, 6.0)
+                    };
             }
             for block in blocks.iter() {
                 y = match *block {
@@ -751,9 +796,14 @@ fn ladder(
         let baseline = baseline_in(y, line, style.size);
         p.text(style, name, word_x, baseline, 0.0);
         if step == Step::Refused {
-            // The font's strikeout, a quarter em over the baseline.
+            // Center strikeout on CJK ideographs (0.38 em) vs Latin lowercase x-height (0.25 em).
             let thick = (3.0 * lk).max(1.5 * d);
-            let mid = baseline - 0.25 * style.size;
+            let lift = if matches!(p.lang, super::text::UiLang::Ja | super::text::UiLang::Zh) {
+                0.38
+            } else {
+                0.25
+            };
+            let mid = baseline - lift * style.size;
             let right = word_x + measure(&style, name, 0.0);
             p.fill(
                 word_x,
@@ -786,6 +836,57 @@ fn ladder(
             let bottom = bottom + p.f(6.0, 2.0);
             rows.end(p, y, baseline, bottom);
             y = bottom;
+            if let Some(folder_ui) = view.folder_content {
+                let size = cfg.choice.size;
+                let line_h = size.max(FLOOR_TARGET * p.density());
+                let area = p.rect(word_x, y, x + width, y + line_h);
+                let hovered = rows.hovered(state, area);
+                let (label, has_dot, alpha) = match folder_ui {
+                    FolderContentUi::CanRemember => (
+                        Msg::RememberFolder.text(p.lang).to_owned(),
+                        false,
+                        if hovered { SOFT } else { FAINT },
+                    ),
+                    FolderContentUi::Remembered(c) => {
+                        let kind_word = match c {
+                            crate::neural::Content::Anime => Msg::Anime.text(p.lang),
+                            crate::neural::Content::Film => Msg::Film.text(p.lang),
+                            crate::neural::Content::Unknown => Msg::KindAuto.text(p.lang),
+                        };
+                        (Msg::RememberedFolder.fill(p.lang, kind_word), true, 1.0)
+                    }
+                };
+                let style = TextStyle {
+                    color: white(alpha),
+                    ..cfg.choice
+                };
+                let baseline = baseline_in(y, line_h, style.size);
+                let dot_side = 9.0 * size / 27.0;
+                let dot_mark = if has_dot {
+                    2.0 * dot_side + 2.0 * p.density()
+                } else {
+                    0.0
+                };
+                if has_dot {
+                    dot(
+                        p,
+                        word_x + dot_side / 2.0,
+                        baseline - 0.28 * size,
+                        dot_side,
+                        white(1.0),
+                    );
+                }
+                let text_x = word_x + dot_mark;
+                let shown = fit(&label, &style, (x + width - text_x).max(0.0), measure);
+                p.text(style, &shown, text_x, baseline, 0.0);
+                p.hits.push(HitRect {
+                    rect: area,
+                    action: Action::RememberFolderContent,
+                });
+                let row_bottom = y + line_h + p.f(4.0, 2.0);
+                rows.end(p, y, baseline, row_bottom);
+                y = row_bottom;
+            }
         }
     }
     y + p.f(30.0, 8.0)
@@ -809,59 +910,68 @@ fn update_row(
         Some(v) => format!("{} {v}", Msg::VersionLabel.text(lang)),
         None => Msg::VersionLabel.text(lang).to_owned(),
     };
-    let (label, mark, alpha, act) = match &data.update {
-        UpdateUi::Available(v) => (
-            Msg::UpdateAvailable.fill(lang, v),
-            dot_mark,
-            Some(1.0),
-            Some(Action::UpdateApply),
-        ),
-        UpdateUi::Downloading(v, Some(pct)) => (
-            Msg::UpdateDownloading.fill(lang, format!("{v} · {pct}%")),
+    let (label, mark, alpha, act) = if crate::update::managed_package().is_some() {
+        (
+            Msg::UpdateManaged.text(lang).to_owned(),
             0.0,
-            Some(DIM),
+            Some(FAINT),
             None,
-        ),
-        UpdateUi::Downloading(v, None) => (
-            Msg::UpdateDownloadingPlain.fill(lang, v),
-            0.0,
-            Some(DIM),
-            None,
-        ),
-        UpdateUi::Installing(_) => (
-            Msg::UpdateInstalling.text(lang).to_owned(),
-            0.0,
-            Some(DIM),
-            None,
-        ),
-        UpdateUi::Failed(kind) => (
-            format!(
-                "{} · {}",
-                super::text::update_error_msg(*kind).text(lang),
-                Msg::UpdateRetry.text(lang)
+        )
+    } else {
+        match &data.update {
+            UpdateUi::Available(v) => (
+                Msg::UpdateAvailable.fill(lang, v),
+                dot_mark,
+                Some(1.0),
+                Some(Action::UpdateApply),
             ),
-            0.0,
-            Some(1.0),
-            Some(Action::UpdateApply),
-        ),
-        UpdateUi::Checking => (
-            Msg::UpdateChecking.text(lang).to_owned(),
-            0.0,
-            Some(DIM),
-            None,
-        ),
-        UpdateUi::UpToDate => (
-            Msg::UpdateUpToDate.text(lang).to_owned(),
-            0.0,
-            None,
-            Some(Action::UpdateCheck),
-        ),
-        UpdateUi::None => (
-            Msg::UpdateCheck.text(lang).to_owned(),
-            0.0,
-            None,
-            Some(Action::UpdateCheck),
-        ),
+            UpdateUi::Downloading(v, Some(pct)) => (
+                Msg::UpdateDownloading.fill(lang, format!("{v} · {pct}%")),
+                0.0,
+                Some(DIM),
+                None,
+            ),
+            UpdateUi::Downloading(v, None) => (
+                Msg::UpdateDownloadingPlain.fill(lang, v),
+                0.0,
+                Some(DIM),
+                None,
+            ),
+            UpdateUi::Installing(_) => (
+                Msg::UpdateInstalling.text(lang).to_owned(),
+                0.0,
+                Some(DIM),
+                None,
+            ),
+            UpdateUi::Failed(kind) => (
+                format!(
+                    "{} · {}",
+                    super::text::update_error_msg(*kind).text(lang),
+                    Msg::UpdateRetry.text(lang)
+                ),
+                0.0,
+                Some(1.0),
+                Some(Action::UpdateApply),
+            ),
+            UpdateUi::Checking => (
+                Msg::UpdateChecking.text(lang).to_owned(),
+                0.0,
+                Some(DIM),
+                None,
+            ),
+            UpdateUi::UpToDate => (
+                Msg::UpdateUpToDate.text(lang).to_owned(),
+                0.0,
+                None,
+                Some(Action::UpdateCheck),
+            ),
+            UpdateUi::None => (
+                Msg::UpdateCheck.text(lang).to_owned(),
+                0.0,
+                None,
+                Some(Action::UpdateCheck),
+            ),
+        }
     };
     let room = (width - mark).max(0.0);
     let shown = fit(&label, &cfg.choice, room, measure);
@@ -895,6 +1005,8 @@ pub(super) fn op(
     measure: &mut Measure,
 ) -> f32 {
     let start = p.items.len();
+    let hits_start = p.hits.len();
+    let locked_update = key == Key::AutoUpdate && crate::update::managed_package().is_some();
     let size = cfg.choice.size;
     // The choices: their words, each with the room before it (a dot or a rank) and its color.
     let languages: Option<&[LanguageChoice]> = match key {
@@ -929,6 +1041,8 @@ pub(super) fn op(
             // The language row shows the language the interface speaks, whatever set it.
             let active = if key == Key::UiLang {
                 p.lang as usize
+            } else if locked_update {
+                1
             } else {
                 view.values.active(key)
             };
@@ -948,8 +1062,14 @@ pub(super) fn op(
         (x, width, top),
         measure,
     );
-    if key == Key::ImageEdgeUpscale && !view.values.image_quality {
-        // The contour upscale belongs to the image graph, which "Original" turns off.
+    if matches!(key, Key::ImageEdgeUpscale | Key::HdrOutput) && !view.values.image_quality {
+        // The contour upscale and HDR output belong to the image graph, which "Original" turns off.
+        for item in &mut p.items[start..] {
+            *item = moved(item.clone(), 0, 0.45);
+        }
+    }
+    if locked_update {
+        p.hits.truncate(hits_start);
         for item in &mut p.items[start..] {
             *item = moved(item.clone(), 0, 0.45);
         }
@@ -1146,6 +1266,7 @@ pub(super) fn tracks_one(
     p: &mut Page,
     state: &UiState,
     columns: &[(&str, &[TrackItem], bool)],
+    night_mode: bool,
     measure: &mut Measure,
 ) {
     let edge = p.v(EDGE);
@@ -1175,8 +1296,10 @@ pub(super) fn tracks_one(
                 0.0
             }
     };
-    let list: f32 =
-        items.iter().map(entry).sum::<f32>() + gap * items.len().saturating_sub(1) as f32;
+    let night_h = if audio { p.f(68.0, 36.0) } else { 0.0 };
+    let list: f32 = items.iter().map(entry).sum::<f32>()
+        + gap * items.len().saturating_sub(1) as f32
+        + if audio { gap + night_h } else { 0.0 };
     let height = head.size + below_tabs + list;
     let (header, bar) = (p.header, p.bar_top());
     let top = (header + (bar - header - height) / 2.0).max(header + p.f(40.0, 16.0));
@@ -1236,33 +1359,63 @@ pub(super) fn tracks_one(
     } else {
         0.0
     };
-    let mut rows = Rows::new_scrolled(
-        p,
-        list_top,
-        list_bottom,
-        state.scroll.clamp(0.0, max_scroll),
-    );
+    let selectable_subs = if audio {
+        0
+    } else {
+        items
+            .iter()
+            .filter(|t| t.id.is_some() || t.external)
+            .count()
+    };
+    let show_secondary = !audio && selectable_subs >= 2;
+    let pill_size = p.f(34.0, 22.0);
+    let pill_gap = p.f(16.0, 10.0);
+    let pill_hit_w = super::layout::secondary_pill_metrics(density, pill_size).3;
+    let pill_reserve = if show_secondary {
+        pill_hit_w + pill_gap
+    } else {
+        0.0
+    };
+    let scroll_dy = state.scroll.clamp(0.0, max_scroll);
+    let mut rows = Rows::new_scrolled(p, list_top, list_bottom, scroll_dy);
     let mut y = list_top;
     for item in items {
         let height = entry(item);
         let action = super::layout::pick(item, audio);
-        let rect = p.rect(left - dot_x, y - gap / 2.0, right, y + height + gap / 2.0);
-        let (name_alpha, detail_alpha) = if item.active {
+        let has_pill = show_secondary && !item.active && (item.id.is_some() || item.external);
+        let rect_right = if has_pill { right - pill_hit_w } else { right };
+        let rect = p.rect(
+            left - dot_x,
+            y - gap / 2.0,
+            rect_right,
+            y + height + gap / 2.0,
+        );
+        let (name_alpha, detail_alpha) = if item.active || item.secondary {
             (1.0, DIM)
         } else if rows.hovered(state, rect) {
             (DIM, SOFT)
         } else {
             (FAINT, FAINT)
         };
-        if item.active {
+        if item.active || item.secondary {
             let at = y + name_style.size * 0.452 + 0.01 * name_style.size + mark / 2.0;
-            dot(p, left - dot_x + mark / 2.0, at, mark, white(1.0));
+            let dot_color = if item.active {
+                white(1.0)
+            } else {
+                rgba(245, 194, 96, 1.0)
+            };
+            dot(p, left - dot_x + mark / 2.0, at, mark, dot_color);
         }
+        let row_room = if show_secondary && !item.active && (item.id.is_some() || item.external) {
+            (right - left - pill_reserve).max(0.0)
+        } else {
+            right - left
+        };
         let style = TextStyle {
             color: white(name_alpha),
             ..name_style
         };
-        let name = fit(&item.name, &style, right - left, measure);
+        let name = fit(&item.name, &style, row_room, measure);
         let mut baseline = baseline_in(y, 1.02 * style.size, style.size);
         p.text(style, &name, left, baseline, 0.0);
         if let Some(detail) = &item.detail {
@@ -1270,7 +1423,7 @@ pub(super) fn tracks_one(
                 color: white(detail_alpha),
                 ..detail_style
             };
-            let detail = fit(detail, &style, right - left, measure);
+            let detail = fit(detail, &style, row_room, measure);
             let line_top = y + 1.02 * name_style.size + detail_gap;
             baseline = baseline_in(line_top, 1.3 * style.size, style.size);
             p.text(style, &detail, left, baseline, 0.0);
@@ -1278,8 +1431,219 @@ pub(super) fn tracks_one(
         if let Some(action) = action {
             p.hits.push(HitRect { rect, action });
         }
+        if show_secondary
+            && !item.active
+            && (item.id.is_some() || item.external)
+            && let Some((pill_hit, _)) = super::layout::draw_secondary_pill(
+                p,
+                item,
+                (
+                    right,
+                    y + name_style.size * 0.452 + 0.01 * name_style.size + mark / 2.0,
+                    pill_size,
+                    scroll_dy,
+                ),
+                state.hover,
+                Some((list_top, list_bottom)),
+                measure,
+            )
+        {
+            p.hits.push(pill_hit);
+        }
         rows.end(p, y, baseline, y + height);
         y += height + gap;
     }
+    if audio {
+        let rect = p.rect(left - dot_x, y - gap / 2.0, right, y + night_h + gap / 2.0);
+        let hov = rows.hovered(state, rect);
+        let alpha = if night_mode {
+            1.0
+        } else if hov {
+            DIM
+        } else {
+            FAINT
+        };
+        let size = (mark * 0.85).max(8.0 * density);
+        let mid = y + night_h * 0.5;
+        let cx = left - dot_x + size / 2.0;
+        if night_mode {
+            dot(p, cx, mid, size, rgba(245, 194, 96, 1.0));
+        } else {
+            dot(p, cx, mid, size, white(if hov { SOFT } else { FAINT }));
+            dot(p, cx, mid, (size - 3.0).max(2.0), rgba(14, 14, 16, 0.92));
+        }
+        let night_style = p.style_min(38.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
+        let label = fit(
+            Msg::NightMode.text(p.lang),
+            &night_style,
+            right - left,
+            measure,
+        );
+        let baseline = baseline_in(y, night_h, night_style.size);
+        p.text(night_style, &label, left, baseline, 0.0);
+        p.hits.push(HitRect {
+            rect,
+            action: Action::ToggleNightMode,
+        });
+        rows.end(p, y, baseline, y + night_h);
+    }
     rows.show(p, state.scroll, left - dot_x, right);
+}
+
+// ------------------------------------------------------------------------------ help modal
+
+/// Keyboard shortcuts help modal (`?` / `F1`), driven by [`super::shortcuts::SHORTCUTS`].
+/// Uses tonal surfaces and uniform 1 px borders (no thick colored sidebars).
+pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
+    use super::shortcuts::{Group, SHORTCUTS};
+    let (w, _h, u, d) = (p.width, p.height, p.v(1.0), p.density());
+    let edge = p.v(EDGE);
+    let top_min = p.header + p.f(32.0, 14.0);
+    let bottom_max = p.bar_top() - p.f(28.0, 14.0);
+    let one = one_column(p);
+    let panel_w = if one {
+        (w - 2.0 * edge).max(200.0 * d)
+    } else {
+        (w - 2.0 * edge).min(1760.0 * u).max(600.0 * d)
+    };
+    let panel_x = ((w - panel_w) / 2.0).round();
+    let pad_x = p.f(44.0, 20.0);
+    let pad_y = p.f(34.0, 14.0);
+    let title_style = p
+        .style_min(52.0, FLOOR_PRIMARY, 360.0, white(1.0))
+        .opsz(72.0);
+    let head_style = p.style_min(30.0, FLOOR_PRIMARY, 420.0, white(DIM)).italic();
+    let key_style = p.style_min(22.0, 14.0, 500.0, white(0.95));
+    let label_style = p.style_min(24.0, 14.0, 400.0, white(SOFT));
+    let col_gap = p.f(72.0, 28.0);
+    let inner_w = (panel_w - 2.0 * pad_x).max(160.0 * d);
+    let col_w = if one {
+        inner_w
+    } else {
+        ((inner_w - col_gap) / 2.0).max(160.0 * d)
+    };
+    let row_h = p.f(44.0, 23.0);
+    let head_h = p.f(42.0, 22.0);
+    let group_gap = p.f(24.0, 10.0);
+    let col_groups: Vec<Vec<Group>> = if one {
+        vec![Group::ALL.to_vec()]
+    } else {
+        vec![
+            vec![Group::Playback, Group::Navigation, Group::ImageCapture],
+            vec![Group::AudioSubtitles, Group::WindowPanels],
+        ]
+    };
+    let col_height = |groups: &[Group]| -> f32 {
+        let mut ch = 0.0;
+        for (gi, &g) in groups.iter().enumerate() {
+            if gi > 0 {
+                ch += group_gap;
+            }
+            let count = SHORTCUTS.iter().filter(|s| s.group == g).count();
+            ch += head_h + count as f32 * row_h;
+        }
+        ch
+    };
+    let content_h = col_groups
+        .iter()
+        .map(|gs| col_height(gs))
+        .fold(0.0f32, f32::max);
+    let title_h = title_style.size * 1.15;
+    let title_gap = p.f(24.0, 10.0);
+    let desired_h = pad_y * 2.0 + title_h + title_gap + content_h;
+    let max_h = (bottom_max - top_min).max(140.0 * d);
+    let panel_h = desired_h.min(max_h);
+    let panel_y = (top_min + (max_h - panel_h) / 2.0).round();
+    let radius = p.f(18.0, 10.0);
+
+    let outer = p.rect(panel_x, panel_y, panel_x + panel_w, panel_y + panel_h);
+    let inner = p.rect(
+        panel_x + 1.0,
+        panel_y + 1.0,
+        panel_x + panel_w - 1.0,
+        panel_y + panel_h - 1.0,
+    );
+    p.shape(Shape::solid(outer, radius, white(0.14)));
+    p.shape(Shape::solid(
+        inner,
+        (radius - 1.0).max(0.0),
+        rgba(14, 15, 20, 0.92),
+    ));
+    p.hits.push(HitRect {
+        rect: outer,
+        action: Action::Inside,
+    });
+
+    let title_x = panel_x + pad_x;
+    let title_base = baseline_in(panel_y + pad_y, title_h, title_style.size);
+    p.text(
+        title_style,
+        Msg::HelpTitle.text(p.lang),
+        title_x,
+        title_base,
+        0.0,
+    );
+
+    let list_top = panel_y + pad_y + title_h + title_gap;
+    let list_bottom = panel_y + panel_h - pad_y;
+    let mut rows = Rows::new_scrolled(p, list_top, list_bottom, state.scroll);
+    let key_pad_x = p.f(12.0, 6.0);
+    let key_h = p.f(30.0, 20.0);
+    let key_r = p.f(7.0, 4.0);
+    for (ci, groups) in col_groups.iter().enumerate() {
+        let cx = panel_x + pad_x + ci as f32 * (col_w + col_gap);
+        let mut y = list_top;
+        for (gi, &group) in groups.iter().enumerate() {
+            if gi > 0 {
+                y += group_gap;
+            }
+            let hbase = baseline_in(y, head_h, head_style.size);
+            p.text(head_style, group.label(p.lang), cx, hbase, 0.0);
+            p.fill(
+                cx,
+                y + head_h - p.f(6.0, 3.0),
+                cx + col_w,
+                y + head_h - p.f(6.0, 3.0) + d,
+                white(0.14),
+            );
+            rows.end(p, y, hbase, y + head_h);
+            y += head_h;
+            for sc in SHORTCUTS.iter().filter(|s| s.group == group) {
+                let rbase = baseline_in(y, row_h, label_style.size);
+                let keys = sc.keys_text(p.lang);
+                let kw = measure(&key_style, keys, 0.0);
+                let cap_w = (kw + 2.0 * key_pad_x).min(col_w * 0.48);
+                let cap_top = y + (row_h - key_h) / 2.0;
+                let cap_outer = p.rect(cx, cap_top, cx + cap_w, cap_top + key_h);
+                let cap_inner = p.rect(
+                    cx + 1.0,
+                    cap_top + 1.0,
+                    (cx + cap_w - 1.0).max(cx + 1.0),
+                    (cap_top + key_h - 1.0).max(cap_top + 1.0),
+                );
+                p.shape(Shape::solid(cap_outer, key_r, white(0.18)));
+                p.shape(Shape::solid(
+                    cap_inner,
+                    (key_r - 1.0).max(0.0),
+                    rgba(24, 26, 34, 0.88),
+                ));
+                let kbase = baseline_in(cap_top, key_h, key_style.size);
+                let ktext = fit(
+                    keys,
+                    &key_style,
+                    (cap_w - 2.0 * key_pad_x).max(0.0),
+                    measure,
+                );
+                p.text(key_style, &ktext, cx + key_pad_x, kbase, 0.0);
+
+                let lx = cx + cap_w + p.f(18.0, 10.0);
+                let lroom = (cx + col_w - lx).max(0.0);
+                let ltext = fit(sc.label.text(p.lang), &label_style, lroom, measure);
+                p.text(label_style, &ltext, lx, rbase, 0.0);
+                rows.end(p, y, rbase.max(kbase), y + row_h);
+                y += row_h;
+            }
+        }
+    }
+    rows.show(p, state.scroll, panel_x + pad_x, panel_x + panel_w - pad_x);
 }

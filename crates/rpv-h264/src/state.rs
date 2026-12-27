@@ -1,5 +1,5 @@
 use crate::{
-    Event, Params, Picture, nal_units,
+    Event, FieldRef, Params, Picture, ReferenceEntry, nal_units,
     syntax::{self, Poc, Pps, Slice, Sps},
 };
 use ash::vk::native as stdv;
@@ -27,12 +27,26 @@ struct Entry {
     pts: i64,
     /// The access unit carried a pts (else `pts` is its dts or 0).
     timed: bool,
-    reference: bool,
-    long: Option<u32>,
+    field_ref: [FieldRef; 2],
     pending: bool,
     fields: [bool; 2],
     field: bool,
+    /// For PAFF field pairs, whether the chronologically first field was bottom.
+    first_field_bottom: Option<bool>,
     missing: bool,
+}
+impl Entry {
+    fn is_ref(&self) -> bool {
+        self.field_ref[0].is_ref() || self.field_ref[1].is_ref()
+    }
+    fn has_short(&self) -> bool {
+        self.field_ref[0].is_short() || self.field_ref[1].is_short()
+    }
+    fn is_short_frame(&self) -> bool {
+        self.has_short()
+            && self.field_ref[0].long_term().is_none()
+            && self.field_ref[1].long_term().is_none()
+    }
 }
 #[derive(Clone)]
 struct Pending {
@@ -45,6 +59,7 @@ struct Pending {
     keyframe: bool,
     recovery: Option<crate::sei::RecoveryPoint>,
     x264_build: Option<u32>,
+    pic_timing_nal: Option<Vec<u8>>,
     params: Params,
     bytes: Vec<u8>,
     offsets: Vec<u32>,
@@ -75,6 +90,7 @@ pub struct Parser {
     generation: u64,
     pending: Option<Pending>,
     recovery: Option<crate::sei::RecoveryPoint>,
+    pic_timing_nal: Option<Vec<u8>>,
     /// Output timestamps of pictures without pts.
     best_effort: rpv_core::best_effort::BestEffort,
     /// Most pictures seen waiting to be output ahead of a later-decoded one:
@@ -111,6 +127,7 @@ impl Parser {
             generation: 0,
             pending: None,
             recovery: None,
+            pic_timing_nal: None,
             best_effort: Default::default(),
             seen_reorder: 0,
             x264_build: None,
@@ -311,6 +328,7 @@ impl Parser {
                         hdr: self.hdr,
                         recovery: self.recovery.take(),
                         x264_build: self.x264_build,
+                        pic_timing_nal: self.pic_timing_nal.take(),
                         slices: Vec::new(),
                         slice: slice.clone(),
                         params: Params { sps, pps },
@@ -342,6 +360,9 @@ impl Parser {
                     if let Some(build) = crate::sei::x264_build(nal) {
                         self.x264_build = Some(build);
                     }
+                    if crate::sei::has_pic_timing(nal) && nal.len() <= 4096 {
+                        self.pic_timing_nal = Some(nal.to_vec());
+                    }
                 }
                 9..=11 => {
                     self.finish_pending(&mut out)?;
@@ -371,10 +392,11 @@ impl Parser {
             keyframe,
             recovery,
             x264_build,
+            pic_timing_nal,
             hdr,
         } = pending;
         let sps = &p.sps;
-        let complementary = self
+        let complementary_entry = self
             .dpb
             .iter()
             .find(|e| {
@@ -383,7 +405,8 @@ impl Parser {
                     && e.fields[usize::from(!s.bottom)]
                     && !e.fields[usize::from(s.bottom)]
             })
-            .map(|e| e.slot);
+            .map(|e| (e.slot, e.first_field_bottom));
+        let complementary = complementary_entry.map(|(slot, _)| slot);
         // A second field completes a frame already counted.
         if complementary.is_none() {
             self.best_effort.decoded(dts);
@@ -428,11 +451,11 @@ impl Parser {
                         poc,
                         pts: 0,
                         timed: true,
-                        reference: true,
-                        long: None,
+                        field_ref: [FieldRef::ShortTerm; 2],
                         pending: false,
                         fields: [true; 2],
                         field: false,
+                        first_field_bottom: None,
                         missing: true,
                     };
                     let header = picture_header(&inferred, sps.id, p.pps.id, poc);
@@ -444,36 +467,85 @@ impl Parser {
                         offsets: Vec::new(),
                         slot,
                         references: Vec::new(),
+                        field_refs: Vec::new(),
                         pts: 0,
                         missing: true,
                         keyframe: false,
                         recovery: None,
                         x264_build,
+                        pic_struct: None,
+                        scan_mode: rpv_core::ScanMode::Unknown,
                     }));
                     self.dpb.push(e);
                     frame = (frame + 1) % max;
                 }
             }
         }
-        let poc = self.poc.compute(sps, &s)?;
+        let (raw_poc, stored_poc, mmco5_offset) = self.poc.compute_with_mmco5(sps, &s)?;
+        let has_mmco5 = s.mmco.iter().any(|m| m.0 == 5);
         let references = self
             .dpb
             .iter()
-            .filter(|e| e.reference)
+            .filter(|e| e.is_ref())
             .map(|e| (e.slot, reference_info(e)))
+            .collect();
+        let field_refs = self
+            .dpb
+            .iter()
+            .filter(|e| e.is_ref())
+            .map(|e| ReferenceEntry {
+                slot: e.slot,
+                frame_num: e.frame_num,
+                poc: e.poc,
+                field_ref: e.field_ref,
+                coded_as_field: e.field,
+                missing: e.missing,
+            })
             .collect();
         let slot = if let Some(slot) = complementary {
             slot
         } else {
             self.allocate(out)?
         };
-        let mut header = picture_header(&s, sps.id, p.pps.id, poc);
+        let mut header = picture_header(&s, sps.id, p.pps.id, raw_poc);
         header.flags.set_is_intra(all_intra as u32);
         header
             .flags
             .set_complementary_field_pair(complementary.is_some() as u32);
         // Where a seek can resume: the decoder drops what comes before such a picture.
         let resumable = s.idr || all_intra && (keyframe || recovery.is_some());
+        let pic_struct = pic_timing_nal
+            .as_deref()
+            .and_then(|nal| crate::sei::pic_struct(nal, sps));
+        let scan_mode = if s.field {
+            let first_bottom = match complementary_entry {
+                Some((_, Some(b))) => b,
+                Some((_, None)) => !s.bottom,
+                None => s.bottom,
+            };
+            if first_bottom {
+                rpv_core::ScanMode::InterlacedBff
+            } else {
+                rpv_core::ScanMode::InterlacedTff
+            }
+        } else if let Some(ps) = pic_struct {
+            match ps {
+                0 | 7 | 8 => rpv_core::ScanMode::Progressive,
+                1 | 3 | 5 => rpv_core::ScanMode::InterlacedTff,
+                2 | 4 | 6 => rpv_core::ScanMode::InterlacedBff,
+                _ => rpv_core::ScanMode::Unknown,
+            }
+        } else if !sps.frame_only {
+            if raw_poc[0] < raw_poc[1] {
+                rpv_core::ScanMode::InterlacedTff
+            } else if raw_poc[1] < raw_poc[0] {
+                rpv_core::ScanMode::InterlacedBff
+            } else {
+                rpv_core::ScanMode::Unknown
+            }
+        } else {
+            rpv_core::ScanMode::Unknown
+        };
         out.push(Event::Decode(Picture {
             hdr,
             header,
@@ -482,38 +554,64 @@ impl Parser {
             offsets,
             slot,
             references,
+            field_refs,
             pts,
             missing: false,
             keyframe: all_intra && keyframe,
             recovery: if all_intra { recovery } else { None },
             x264_build,
+            pic_struct,
+            scan_mode,
         }));
-        if s.mmco.iter().any(|m| m.0 == 5) {
+        if has_mmco5 {
             self.output_all(out);
             self.first_order = None;
         }
-        let long = self.mark(&s, sps, out);
+        let long = self.mark(&s, sps, complementary, out);
+        let cur_ref = if !s.reference {
+            FieldRef::Unused
+        } else if let Some(lt) = long {
+            FieldRef::LongTerm(lt)
+        } else {
+            FieldRef::ShortTerm
+        };
+        if has_mmco5 {
+            for e in &mut self.dpb {
+                e.poc[0] -= mmco5_offset;
+                e.poc[1] -= mmco5_offset;
+                e.frame_num = 0;
+            }
+        }
         if let Some(i) = self.dpb.iter().position(|e| e.slot == slot) {
             let e = &mut self.dpb[i];
             e.fields[usize::from(s.bottom)] = true;
-            e.poc[usize::from(s.bottom)] = poc[usize::from(s.bottom)];
-            e.reference |= s.reference;
+            e.poc[usize::from(s.bottom)] = stored_poc[usize::from(s.bottom)];
+            e.field_ref[usize::from(s.bottom)] = cur_ref;
             e.pending = true;
+            if !e.timed && timed {
+                e.pts = pts;
+                e.timed = true;
+            }
         } else {
+            let field_ref = if s.field {
+                if s.bottom {
+                    [FieldRef::Unused, cur_ref]
+                } else {
+                    [cur_ref, FieldRef::Unused]
+                }
+            } else {
+                [cur_ref, cur_ref]
+            };
             self.dpb.push(Entry {
                 slot,
-                frame_num: if s.mmco.iter().any(|m| m.0 == 5) {
-                    0
-                } else {
-                    s.frame_num
-                },
-                poc,
+                frame_num: if has_mmco5 { 0 } else { s.frame_num },
+                poc: stored_poc,
                 pts,
                 timed,
-                reference: s.reference,
-                long,
+                field_ref,
                 pending: true,
                 field: s.field,
+                first_field_bottom: s.field.then_some(s.bottom),
                 fields: if s.field {
                     if s.bottom {
                         [false, true]
@@ -527,11 +625,7 @@ impl Parser {
             });
         }
         if s.reference {
-            self.last_ref = Some(if s.mmco.iter().any(|m| m.0 == 5) {
-                0
-            } else {
-                s.frame_num
-            });
+            self.last_ref = Some(if has_mmco5 { 0 } else { s.frame_num });
         }
         let order = |e: &Entry| e.poc[0].min(e.poc[1]);
         if let Some(current) = self.dpb.iter().find(|e| e.slot == slot).map(order) {
@@ -602,7 +696,13 @@ impl Parser {
         self.collect(out);
         Ok(())
     }
-    fn mark(&mut self, s: &Slice, sps: &Sps, out: &mut Vec<Event>) -> Option<u32> {
+    fn mark(
+        &mut self,
+        s: &Slice,
+        sps: &Sps,
+        complementary: Option<u8>,
+        out: &mut Vec<Event>,
+    ) -> Option<u32> {
         if !s.reference {
             return None;
         }
@@ -611,12 +711,12 @@ impl Parser {
         }
         let max = 1u32 << sps.log2_frame_num;
         if !s.adaptive {
-            // A complementary field pair occupies one frame reference.
-            if !self
-                .dpb
-                .iter()
-                .any(|e| e.frame_num == s.frame_num && s.field && e.reference)
-            {
+            // A complementary second field whose first field is already a
+            // reference shares its frame slot and skips the sliding window.
+            let skip = s.field
+                && complementary
+                    .is_some_and(|slot| self.dpb.iter().any(|e| e.slot == slot && e.is_ref()));
+            if !skip {
                 self.sliding(sps.max_refs.max(1), s.frame_num, max, out);
             }
             return None;
@@ -625,53 +725,120 @@ impl Parser {
         for &(op, a, b) in &s.mmco {
             match op {
                 1 | 3 => {
-                    let target = if s.field {
-                        ((2 * s.frame_num as u32 + 1).wrapping_sub(a + 1) / 2) % max
-                    } else {
-                        (s.frame_num as u32 + max - (a + 1) % max) % max
-                    };
-                    if op == 3 {
-                        for e in &mut self.dpb {
-                            if e.long == Some(b) {
-                                e.reference = false;
+                    if s.field {
+                        let max_pic = 2 * max;
+                        let curr_pic_num = 2 * s.frame_num as u32 + 1;
+                        let pic_num_x = (curr_pic_num + max_pic - (a + 1) % max_pic) % max_pic;
+                        let target_frame_num = pic_num_x / 2;
+                        let same_parity = (pic_num_x & 1) == 1;
+                        let target_field = if same_parity {
+                            usize::from(s.bottom)
+                        } else {
+                            usize::from(!s.bottom)
+                        };
+                        let target_slot = self
+                            .dpb
+                            .iter()
+                            .find(|e| {
+                                e.frame_num as u32 == target_frame_num
+                                    && e.field_ref[target_field].is_short()
+                            })
+                            .map(|e| e.slot);
+                        if op == 3 {
+                            for e in &mut self.dpb {
+                                for f in 0..2 {
+                                    if e.field_ref[f] == FieldRef::LongTerm(b)
+                                        && !(Some(e.slot) == target_slot && f != target_field)
+                                    {
+                                        e.field_ref[f] = FieldRef::Unused;
+                                    }
+                                }
                             }
                         }
-                    }
-                    if let Some(e) = self
-                        .dpb
-                        .iter_mut()
-                        .find(|e| e.reference && e.long.is_none() && e.frame_num as u32 == target)
-                    {
-                        if op == 1 {
-                            e.reference = false;
-                        } else {
-                            e.long = Some(b);
+                        if let Some(slot) = target_slot
+                            && let Some(e) = self.dpb.iter_mut().find(|e| e.slot == slot)
+                        {
+                            e.field_ref[target_field] = if op == 1 {
+                                FieldRef::Unused
+                            } else {
+                                FieldRef::LongTerm(b)
+                            };
+                        }
+                    } else {
+                        let target = (s.frame_num as u32 + max - (a + 1) % max) % max;
+                        if op == 3 {
+                            for e in &mut self.dpb {
+                                for f in 0..2 {
+                                    if e.field_ref[f] == FieldRef::LongTerm(b) {
+                                        e.field_ref[f] = FieldRef::Unused;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(e) = self
+                            .dpb
+                            .iter_mut()
+                            .find(|e| e.has_short() && e.frame_num as u32 == target)
+                        {
+                            for f in 0..2 {
+                                if e.field_ref[f].is_short() {
+                                    e.field_ref[f] = if op == 1 {
+                                        FieldRef::Unused
+                                    } else {
+                                        FieldRef::LongTerm(b)
+                                    };
+                                }
+                            }
                         }
                     }
                 }
                 2 => {
-                    for e in &mut self.dpb {
-                        if e.long == Some(if s.field { a / 2 } else { a }) {
-                            e.reference = false;
+                    if s.field {
+                        let target_lt = a / 2;
+                        let same_parity = (a & 1) == 1;
+                        let target_field = if same_parity {
+                            usize::from(s.bottom)
+                        } else {
+                            usize::from(!s.bottom)
+                        };
+                        for e in &mut self.dpb {
+                            if e.field_ref[target_field] == FieldRef::LongTerm(target_lt) {
+                                e.field_ref[target_field] = FieldRef::Unused;
+                            }
+                        }
+                    } else {
+                        for e in &mut self.dpb {
+                            for f in 0..2 {
+                                if e.field_ref[f] == FieldRef::LongTerm(a) {
+                                    e.field_ref[f] = FieldRef::Unused;
+                                }
+                            }
                         }
                     }
                 }
                 4 => {
                     for e in &mut self.dpb {
-                        if e.long.is_some_and(|n| n >= a) {
-                            e.reference = false;
+                        for f in 0..2 {
+                            if e.field_ref[f].long_term().is_some_and(|n| n >= a) {
+                                e.field_ref[f] = FieldRef::Unused;
+                            }
                         }
                     }
                 }
                 5 => {
                     for e in &mut self.dpb {
-                        e.reference = false;
+                        e.field_ref = [FieldRef::Unused; 2];
                     }
                 }
                 6 => {
                     for e in &mut self.dpb {
-                        if e.long == Some(a) {
-                            e.reference = false;
+                        if s.field && Some(e.slot) == complementary {
+                            continue;
+                        }
+                        for f in 0..2 {
+                            if e.field_ref[f] == FieldRef::LongTerm(a) {
+                                e.field_ref[f] = FieldRef::Unused;
+                            }
                         }
                     }
                     current_long = Some(a);
@@ -683,12 +850,12 @@ impl Parser {
         current_long
     }
     fn sliding(&mut self, max_refs: u8, current: u16, max_frame: u32, out: &mut Vec<Event>) {
-        if self.dpb.iter().filter(|e| e.reference).count() >= max_refs as usize
+        if self.dpb.iter().filter(|e| e.is_ref()).count() >= max_refs as usize
             && let Some(i) = self
                 .dpb
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.reference && e.long.is_none())
+                .filter(|(_, e)| e.is_short_frame())
                 .min_by_key(|(_, e)| {
                     if e.frame_num > current {
                         e.frame_num as i64 - max_frame as i64
@@ -698,13 +865,17 @@ impl Parser {
                 })
                 .map(|(i, _)| i)
         {
-            self.dpb[i].reference = false;
+            for f in 0..2 {
+                if self.dpb[i].field_ref[f].is_short() {
+                    self.dpb[i].field_ref[f] = FieldRef::Unused;
+                }
+            }
         }
         self.collect(out);
     }
     fn collect(&mut self, out: &mut Vec<Event>) {
         self.dpb.retain(|e| {
-            if !e.reference && !e.pending {
+            if !e.is_ref() && !e.pending {
                 out.push(Event::Free { slot: e.slot });
                 false
             } else {
@@ -801,6 +972,7 @@ impl Parser {
     pub fn reset(&mut self) {
         self.hdr = self.initial_hdr;
         self.recovery = None;
+        self.pic_timing_nal = None;
         self.pending = None;
         self.dpb.clear();
         self.poc = Poc::default();
@@ -881,14 +1053,202 @@ fn reference_info(e: &Entry) -> stdv::StdVideoDecodeH264ReferenceInfo {
         _bitfield_1: stdv::__BindgenBitfieldUnit::new([0; 1]),
         __bindgen_padding_0: [0; 3],
     };
-    flags.set_top_field_flag((e.field && e.fields[0]) as u32);
-    flags.set_bottom_field_flag((e.field && e.fields[1]) as u32);
-    flags.set_used_for_long_term_reference(e.long.is_some() as u32);
+    let long = e.field_ref[0].long_term().or(e.field_ref[1].long_term());
+    flags.set_top_field_flag((e.field && e.field_ref[0].is_ref()) as u32);
+    flags.set_bottom_field_flag((e.field && e.field_ref[1].is_ref()) as u32);
+    flags.set_used_for_long_term_reference(long.is_some() as u32);
     flags.set_is_non_existing(e.missing as u32);
     stdv::StdVideoDecodeH264ReferenceInfo {
         flags,
-        FrameNum: e.long.map(|n| n as u16).unwrap_or(e.frame_num),
+        FrameNum: long.map(|n| n as u16).unwrap_or(e.frame_num),
         reserved: 0,
         PicOrderCnt: e.poc,
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    fn test_sps() -> Sps {
+        Sps {
+            profile: 100,
+            constraints: 0,
+            level: 41,
+            id: 0,
+            chroma: 1,
+            separate_plane: false,
+            depth_luma: 8,
+            depth_chroma: 8,
+            qp_bypass: false,
+            scaling_present: false,
+            scaling: stdv::StdVideoH264ScalingLists {
+                scaling_list_present_mask: 0,
+                use_default_scaling_matrix_mask: 0,
+                ScalingList4x4: [[16; 16]; 6],
+                ScalingList8x8: [[16; 64]; 6],
+            },
+            log2_frame_num: 4,
+            poc_type: 0,
+            log2_poc: 6,
+            delta_always_zero: false,
+            offset_non_ref: 0,
+            offset_top_bottom: 0,
+            offsets: Vec::new(),
+            max_refs: 2,
+            gaps_allowed: false,
+            width_mbs: 4,
+            height_map_units: 2,
+            frame_only: false,
+            mbaff: false,
+            direct_8x8: true,
+            crop: [0; 4],
+            width: 64,
+            height: 64,
+            vui: None,
+        }
+    }
+
+    fn field_slice(frame_num: u16, bottom: bool, poc_lsb: u32, reference: bool) -> Slice {
+        Slice {
+            first_mb: 0,
+            kind: 0,
+            pps_id: 0,
+            frame_num,
+            field: true,
+            bottom,
+            idr: false,
+            idr_id: 0,
+            reference,
+            poc_lsb,
+            delta_bottom: 0,
+            delta: [0; 2],
+            no_prior_output: false,
+            long_term: false,
+            adaptive: false,
+            mmco: Vec::new(),
+            modifications: [Vec::new(), Vec::new()],
+            active_refs: [1; 2],
+            direct_spatial: true,
+            init_idc: 0,
+            weights: None,
+            qp_delta: 0,
+            disable_deblock: 0,
+            alpha_offset: 0,
+            beta_offset: 0,
+            header_bits: 0,
+        }
+    }
+
+    #[test]
+    fn field_mmco_tracks_parity_and_preserves_complementary_long_term() {
+        let sps = test_sps();
+        let mut p = Parser::new(&StreamInfo {
+            index: 0,
+            kind: rpv_core::StreamKind::Video,
+            codec: Codec::H264,
+            time_base: rpv_core::Rational { num: 1, den: 30 },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata: Vec::new(),
+            width: 64,
+            height: 64,
+            sample_rate: 0,
+            channels: 0,
+        })
+        .unwrap();
+        p.dpb.push(Entry {
+            slot: 0,
+            frame_num: 1,
+            poc: [2, 3],
+            pts: 0,
+            timed: true,
+            field_ref: [FieldRef::ShortTerm, FieldRef::ShortTerm],
+            pending: false,
+            fields: [true; 2],
+            field: true,
+            first_field_bottom: Some(false),
+            missing: false,
+        });
+        let mut out = Vec::new();
+        // Current bottom field of frame_num=2 has curr_pic_num = 5.
+        // op=3, a=2 -> pic_num_x = 2 (even => opposite parity = top of frame 1), b=0.
+        let mut s = field_slice(2, true, 10, true);
+        s.adaptive = true;
+        s.mmco = vec![(3, 2, 0)];
+        p.mark(&s, &sps, None, &mut out);
+        assert_eq!(
+            p.dpb[0].field_ref,
+            [FieldRef::LongTerm(0), FieldRef::ShortTerm]
+        );
+        // Mark the complementary bottom field of frame 1 as LongTerm(0) too;
+        // top field must stay LongTerm(0)!
+        // a=1 -> pic_num_x = 3 (odd => same parity = bottom of frame 1).
+        s.mmco = vec![(3, 1, 0)];
+        p.mark(&s, &sps, None, &mut out);
+        assert_eq!(
+            p.dpb[0].field_ref,
+            [FieldRef::LongTerm(0), FieldRef::LongTerm(0)]
+        );
+        // op=1 on frame 2 top (no-op) vs op=2 unmarking only bottom LT(0) (a=1 => same parity).
+        s.mmco = vec![(2, 1, 0)];
+        p.mark(&s, &sps, None, &mut out);
+        assert_eq!(
+            p.dpb[0].field_ref,
+            [FieldRef::LongTerm(0), FieldRef::Unused]
+        );
+    }
+
+    #[test]
+    fn mmco5_emits_raw_poc_and_stores_zeroed_poc() {
+        let sps = test_sps();
+        let mut poc = Poc::default();
+        let mut s = field_slice(2, false, 8, true);
+        s.mmco = vec![(5, 0, 0)];
+        let (raw, stored, offset) = poc.compute_with_mmco5(&sps, &s).unwrap();
+        assert_eq!(raw, [8, 8]);
+        assert_eq!(stored, [0, 0]);
+        assert_eq!(offset, 8);
+    }
+
+    #[test]
+    fn complementary_nonref_second_field_clears_slot_ref() {
+        let sps = test_sps();
+        let mut p = Parser::new(&StreamInfo {
+            index: 0,
+            kind: rpv_core::StreamKind::Video,
+            codec: Codec::H264,
+            time_base: rpv_core::Rational { num: 1, den: 30 },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata: Vec::new(),
+            width: 64,
+            height: 64,
+            sample_rate: 0,
+            channels: 0,
+        })
+        .unwrap();
+        p.dpb.push(Entry {
+            slot: 0,
+            frame_num: 1,
+            poc: [2, 0],
+            pts: 0,
+            timed: true,
+            field_ref: [FieldRef::ShortTerm, FieldRef::Unused],
+            pending: true,
+            fields: [true, false],
+            field: true,
+            first_field_bottom: Some(false),
+            missing: false,
+        });
+        let s = field_slice(1, true, 3, false);
+        let mut out = Vec::new();
+        let long = p.mark(&s, &sps, Some(0), &mut out);
+        assert_eq!(long, None);
+        assert_eq!(p.dpb[0].field_ref, [FieldRef::ShortTerm, FieldRef::Unused]);
     }
 }

@@ -19,7 +19,7 @@ class ReleaseLinksTest(unittest.TestCase):
         source = Path(os.environ.get("RPV_RELEASE_LINK_FIXTURE", ROOT))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for directory in ("site", "packaging"):
+            for directory in ("site", "packaging", ".github/workflows"):
                 shutil.copytree(source / directory, root / directory)
             for file in (
                 *[path.name for path in source.glob("README*.md")],
@@ -72,9 +72,12 @@ class ReleaseLinksTest(unittest.TestCase):
                         self.assertIn("v0.3.0", text)
             guides = [
                 page for page in (root / "site").rglob("*.html")
-                if page.parent.name in {"guide", "guia"}
+                if page.parent.name in {"guide", "guia"} and page.name != "kodi-external-player.html"
             ]
             self.assertEqual(len(guides), 4)
+            kodi = (root / "site/guide/kodi-external-player.html").read_text()
+            self.assertIn(f"{RELEASES}/tag/v0.4.1", kodi)
+            self.assertNotIn(f"{RELEASES}/latest", kodi)
             for page in guides:
                 with self.subTest(guide=page.name):
                     before = (source / page.relative_to(root)).read_text()
@@ -112,6 +115,13 @@ class ReleaseLinksTest(unittest.TestCase):
             checked = run("check-release-metadata.py")
             self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
             self.assertIn("site/vs/svp.html", checked.stderr)
+            svp.write_text(before)
+            ci_yml = root / ".github/workflows/ci.yml"
+            ci_before = ci_yml.read_text()
+            ci_yml.write_text(re.sub(r"actions/checkout@[0-9a-f]{40}", "actions/checkout@v4", ci_before, count=1))
+            checked = run("check-release-metadata.py")
+            self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+            self.assertIn(".github/workflows/ci.yml", checked.stderr)
 
 
 if __name__ == "__main__":

@@ -132,6 +132,7 @@ pub(crate) struct Frame {
     pub ac_pred: Vec<bool>,
     /// Motion vectors in half-pel units, one per 8x8 block.
     pub mv: Vec<[i16; 2]>,
+    pub scan_mode: rpv_core::ScanMode,
 }
 
 impl Frame {
@@ -166,6 +167,7 @@ impl Frame {
             cbp: vec![0; mb_count],
             ac_pred: vec![false; mb_count],
             mv: vec![[0, 0]; (seq.mb_width * 2) * (seq.mb_height * 2)],
+            scan_mode: rpv_core::ScanMode::Progressive,
         })
     }
 
@@ -232,12 +234,22 @@ impl TimeState {
 }
 
 #[derive(Clone)]
+struct QueuedFrame {
+    frame: Arc<Frame>,
+    epoch: u64,
+    is_non_b: bool,
+    seq: u64,
+}
+
+#[derive(Clone)]
 pub struct Decoder {
     seq: Option<Seq>,
     time: TimeState,
     ref_a: Option<Arc<Frame>>,
     ref_b: Option<Arc<Frame>>,
-    queue: VecDeque<Arc<Frame>>,
+    queue: VecDeque<QueuedFrame>,
+    non_b_epoch: u64,
+    queue_seq: u64,
     buffer: Vec<u8>,
     buffer_pts: Option<i64>,
     /// Stamp for a picture without a PTS: FFmpeg's best effort, the DTS of the packet
@@ -266,6 +278,8 @@ impl Decoder {
             ref_a: None,
             ref_b: None,
             queue: VecDeque::new(),
+            non_b_epoch: 0,
+            queue_seq: 0,
             buffer: Vec::new(),
             buffer_pts: None,
             output_dts: None,
@@ -339,14 +353,22 @@ impl Decoder {
             return Ok(());
         }
         self.decoded_pictures += 1;
-        let mut picture = Picture::new(&seq, header.time, pts);
+        let mut picture = Picture::new(&seq, header.time, pts)?;
         if seq.data_partitioning && header.pict_type != 3 {
             picture.decode_partitioned(&header, &mut br, forward)?;
         } else {
             picture.decode(&header, &mut br, forward, backward)?;
         }
-        let frame = Arc::new(picture.finish());
-        self.queue_frame(frame.clone())?;
+        let mut finished = picture.finish();
+        finished.scan_mode = if seq.progressive {
+            rpv_core::ScanMode::Progressive
+        } else if header.top_field_first {
+            rpv_core::ScanMode::InterlacedTff
+        } else {
+            rpv_core::ScanMode::InterlacedBff
+        };
+        let frame = Arc::new(finished);
+        self.queue_frame(frame.clone(), header.pict_type == 3)?;
         if header.pict_type != 3 {
             // Keep the two-reference pipeline: the previous future reference
             // becomes the past reference, and the new picture is the future
@@ -358,7 +380,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn queue_frame(&mut self, frame: Arc<Frame>) -> Result<()> {
+    fn queue_frame(&mut self, frame: Arc<Frame>, is_b: bool) -> Result<()> {
         let bytes = |f: &Frame| {
             f.y.len()
                 + f.u.len()
@@ -376,11 +398,21 @@ impl Decoder {
                 + std::mem::size_of_val(f.field_mv.as_slice())
                 + std::mem::size_of_val(f.mv.as_slice())
         };
-        let queued: usize = self.queue.iter().map(|f| bytes(f)).sum();
+        let queued: usize = self.queue.iter().map(|q| bytes(&q.frame)).sum();
         if self.queue.len() >= 64 || queued.saturating_add(bytes(&frame)) > MAX_FRAME_BYTES {
             return Err(Error::Invalid("MPEG-4 unconsumed output limit".into()));
         }
-        self.queue.push_back(frame);
+        if !is_b {
+            self.non_b_epoch += 1;
+        }
+        let seq = self.queue_seq;
+        self.queue_seq += 1;
+        self.queue.push_back(QueuedFrame {
+            frame,
+            epoch: self.non_b_epoch,
+            is_non_b: !is_b,
+            seq,
+        });
         Ok(())
     }
 
@@ -454,7 +486,10 @@ impl Decoder {
             self.ref_a = None;
             self.ref_b = None;
         }
-        let seq = self.seq.clone().expect("H.263 sequence");
+        let seq = self
+            .seq
+            .clone()
+            .ok_or_else(|| Error::Invalid("H.263 sequence missing".into()))?;
         let forward = self.ref_b.as_deref().or(self.ref_a.as_deref());
         let time = self.time.picture_number as i64;
         self.time.picture_number += 1;
@@ -475,13 +510,13 @@ impl Decoder {
             alternate_scan: false,
             sprite: None,
         };
-        let mut picture = Picture::new(&seq, time, self.buffer_pts);
+        let mut picture = Picture::new(&seq, time, self.buffer_pts)?;
         picture.decode_h263(&vop, &mut br, forward, extended)?;
         if self.spark && br.position() > data.len() * 8 {
             return Err(Error::Invalid("truncated Spark picture".into()));
         }
         let frame = Arc::new(picture.finish());
-        self.queue_frame(frame.clone())?;
+        self.queue_frame(frame.clone(), header.pict_type == 3)?;
         if !disposable && header.pict_type != 3 {
             self.ref_a = self.ref_b.take().or(self.ref_a.take());
             self.ref_b = Some(frame);
@@ -509,7 +544,7 @@ impl Decoder {
             u.extend_from_slice(&frame.u[row * cstride..row * cstride + cwidth]);
             v.extend_from_slice(&frame.v[row * cstride..row * cstride + cwidth]);
         }
-        Some(VideoFrame::new(rpv_core::VideoFrameParts {
+        let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
             pts: frame.pts.unwrap_or(frame.time),
             width: width as u32,
             height: height as u32,
@@ -534,7 +569,35 @@ impl Decoder {
                     data: v,
                 },
             ],
-        }))
+        });
+        vf.set_scan_mode(frame.scan_mode);
+        let mb_count = frame.mb_width * frame.mb_height;
+        let mut nonzero: Vec<u8> = frame.qscale.iter().copied().filter(|&q| q != 0).collect();
+        if !nonzero.is_empty() && frame.qscale.len() == mb_count {
+            nonzero.sort_unstable();
+            let median_qs = nonzero[nonzero.len() / 2];
+            let steps: Vec<f64> = frame
+                .qscale
+                .iter()
+                .map(|&q| 2.0 * f64::from(if q == 0 { median_qs } else { q }))
+                .collect();
+            let mut m = vf.metadata();
+            m.cleanup_codec = Some(rpv_core::video_metadata::CleanupCodec::Mpeg4);
+            m.quantizer = rpv_core::Quantizer::mpeg(
+                rpv_core::video_metadata::CleanupCodec::Mpeg4,
+                2.0 * f64::from(median_qs),
+            );
+            vf = vf.with_metadata(m);
+            let map = rpv_core::video_metadata::BlockQpMap::from_steps(
+                rpv_core::video_metadata::CleanupCodec::Mpeg4,
+                frame.mb_width as u32,
+                frame.mb_height as u32,
+                &steps,
+            )
+            .and_then(|map| map.crop_luma(0, 0, width, height));
+            vf.set_block_qp(map.map(std::sync::Arc::new));
+        }
+        Some(vf)
     }
 }
 
@@ -588,24 +651,26 @@ impl VideoDecoder for Decoder {
                 self.queue
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, frame)| frame.time)
+                    .min_by_key(|(_, q)| (q.epoch, q.is_non_b, q.seq))
                     .map(|(index, _)| index)
             } else {
-                let limit = self.time.last_non_b_time;
+                let current_epoch = self.non_b_epoch;
                 self.queue
                     .iter()
                     .enumerate()
-                    .filter(|(_, frame)| frame.time < limit)
-                    .min_by_key(|(_, frame)| frame.time)
+                    .filter(|(_, q)| !q.is_non_b || q.epoch < current_epoch)
+                    .min_by_key(|(_, q)| (q.epoch, q.is_non_b, q.seq))
                     .map(|(index, _)| index)
             };
             let Some(index) = index else {
                 return Ok(None);
             };
-            let frame = self.queue.remove(index).expect("index in range");
-            if let Some(mut out) = Self::convert(&frame) {
+            let Some(queued) = self.queue.remove(index) else {
+                return Ok(None);
+            };
+            if let Some(mut out) = Self::convert(&queued.frame) {
                 if let Some(dts) = self.output_dts {
-                    if frame.pts.is_none() {
+                    if queued.frame.pts.is_none() {
                         out.pts = dts;
                     }
                     self.output_dts = Some(dts.max(out.pts) + self.dts_step);
@@ -1505,4 +1570,31 @@ fn parse_vop_header(
 
 pub fn codecs() -> [Codec; 1] {
     [Codec::Mpeg4Asp]
+}
+
+#[cfg(test)]
+mod gmc_regression_tests {
+    use super::*;
+
+    #[test]
+    fn gmc_sprite_vop_without_sprite_params_returns_error_instead_of_panicking() {
+        let mut seq = Seq::new();
+        seq.set_size(16, 16).unwrap();
+        seq.vol_sprite_usage = 2;
+        seq.num_sprite_warping_points = 1;
+        let mut pic = decode::Picture::new(&seq, 0, Some(0)).unwrap();
+        let reference = crate::Frame::new(&seq, 0, Some(0)).unwrap();
+        let err = pic.motion(
+            &reference,
+            0,
+            0,
+            &[[0, 0]; 4],
+            false,
+            false,
+            false,
+            None,
+            true,
+        );
+        assert!(err.is_err());
+    }
 }

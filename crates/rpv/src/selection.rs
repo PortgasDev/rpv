@@ -6,6 +6,10 @@ pub struct RefreshEstimate {
 }
 
 impl RefreshEstimate {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn set_monitor_refresh(&mut self, millihertz: Option<u32>) -> bool {
         let period = millihertz
             .filter(|&hz| hz > 0)
@@ -98,6 +102,11 @@ mod tests {
     #[test]
     fn monitor_loss_and_mode_change_clear_observations_from_the_previous_output() {
         let mut estimate = RefreshEstimate::default();
+        estimate.set_monitor_refresh(Some(166_280));
+        estimate.observe(6_017_115);
+        estimate.reset();
+        assert_eq!(estimate.nominal_ns(), None);
+        assert_eq!(estimate.observed_ns(), None);
         assert!(estimate.set_monitor_refresh(Some(166_280)));
         estimate.observe(6_017_115);
         assert!(!estimate.set_monitor_refresh(Some(166_280)));

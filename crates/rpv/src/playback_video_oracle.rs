@@ -293,11 +293,11 @@ fn corrupt_native_packet_waits_for_a_keyframe_without_permanent_fallback() {
 fn empty_packets_cannot_grow_the_replay_without_bound() {
     let (info, packets) = inputs(fixtures()[0]);
     let mut video = Video::new(&info, None).unwrap();
-    video.remember(&packets[0]);
+    video.remember(&packets[0], 16384);
     let mut empty = packets[1].clone();
     empty.data.clear();
     for _ in 0..16385 {
-        video.remember(&empty);
+        video.remember(&empty, 16384);
     }
     assert!(video.replay.is_empty());
     video.fallback("test").unwrap();
@@ -534,7 +534,7 @@ fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
         let mut key = packets[0].clone();
         key.pts = Some(i);
         key.keyframe = i == 0;
-        video.remember(&key);
+        video.remember(&key, 16384);
     }
     video.fallback("test").unwrap();
     assert!(video.buffered.is_empty());
@@ -1262,8 +1262,8 @@ fn h264_untimed_corrupt_packet_keeps_the_pending_pictures() {
 #[cfg(not(feature = "ffmpeg"))]
 #[test]
 fn without_ffmpeg_out_of_scope_pictures_end_in_an_error_naming_the_codec() {
-    // Interlaced field pictures: the own H.264 decoder refuses them while decoding.
-    let (info, packets) = inputs("../test-data/conformance/h264/fate/CAFI1_SVA_C.264");
+    // FMO slice groups remain outside rpv-h264sw (PAFF/MBAFF field pictures are now in scope).
+    let (info, packets) = inputs("../test-data/conformance/h264/fate/FM1_BT_B.h264");
     let mut video = Video::new(&info, None).unwrap();
     assert_eq!(video.backend(), "native");
     let mut error = None;
@@ -1282,7 +1282,7 @@ fn without_ffmpeg_out_of_scope_pictures_end_in_an_error_naming_the_codec() {
         Some(Error::Unsupported(message)) => assert!(
             message.starts_with(crate::ffmpeg::WITHOUT_FFMPEG)
                 && message.contains("h264")
-                && message.contains("field pictures"),
+                && message.contains("FMO"),
             "{message}"
         ),
         other => panic!("{other:?}"),

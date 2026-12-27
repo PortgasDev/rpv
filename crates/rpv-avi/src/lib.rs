@@ -989,6 +989,9 @@ impl AviDemuxer {
                 continue;
             }
             let Some(header) = self.input.read_exact_array::<8>(self.cursor.at).ok() else {
+                if self.truncated && self.input.is_file() && self.cursor.at < self.riff_end {
+                    return Ok(None);
+                }
                 self.cursor.at = bound;
                 continue;
             };
@@ -1584,6 +1587,73 @@ impl Demuxer for AviDemuxer {
 
     fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+
+    fn keyframe_times(&self) -> Option<Vec<Duration>> {
+        if !self.indexed {
+            return None;
+        }
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.supported && t.kind == StreamKind::Video)
+            .or_else(|| {
+                self.tracks
+                    .iter()
+                    .find(|t| t.supported && t.kind == StreamKind::Audio)
+            })?;
+        if track.index.is_empty()
+            || track.time_base.num <= 0
+            || track.time_base.den <= 0
+            || track.index.iter().all(|e| e.keyframe)
+        {
+            return None;
+        }
+        let num = track.time_base.num as u128;
+        let den = track.time_base.den as u128;
+        let mut times: Vec<Duration> = track
+            .index
+            .iter()
+            .filter(|e| e.keyframe && e.timestamp >= 0)
+            .map(|e| {
+                let ticks = if track.sample_size > 0 {
+                    e.timestamp / i64::from(track.sample_size)
+                } else {
+                    e.timestamp
+                } as u128;
+                let us = ticks
+                    .saturating_mul(num)
+                    .saturating_mul(1_000_000)
+                    .div_ceil(den);
+                Duration::from_micros(us.min(u64::MAX as u128) as u64)
+            })
+            .collect();
+        if times.is_empty() {
+            return None;
+        }
+        times.sort_unstable();
+        times.dedup();
+        Some(times)
+    }
+
+    fn refresh_growing(&mut self) -> Result<bool> {
+        if !self.input.refresh_len()? {
+            return Ok(false);
+        }
+        if self.truncated
+            && let Some(last) = self.segments.last_mut()
+        {
+            let old_end = last.end;
+            let new_end = self.input.len.min(self.riff_end);
+            if new_end > old_end {
+                last.end = new_end;
+                if self.cursor.segment == self.segments.len() && self.cursor.at < new_end {
+                    self.cursor.segment = self.segments.len() - 1;
+                }
+            }
+            self.truncated = self.input.len < self.riff_end;
+        }
+        Ok(true)
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {

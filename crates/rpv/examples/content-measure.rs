@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "file": a,
                 "content": format!("{:?}", r.content),
                 "seconds": r.elapsed.as_secs_f64(),
-                "frames": r.content_frames.iter().map(|f| [f.line, f.mid]).collect::<Vec<_>>(),
+                "frames": r.content_frames.iter().map(|f| [f.line, f.mid, f.mid_s, f.chroma_step, f.chroma_flat]).collect::<Vec<_>>(),
             }),
             Err(e) => serde_json::json!({"file": a, "error": e}),
         };

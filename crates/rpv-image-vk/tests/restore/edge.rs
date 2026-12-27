@@ -114,15 +114,16 @@ fn draw_grained(
     }
 }
 /// The stage's plane as the reference lays it out: 2w x 2h, in eight-bit code units.
-fn plane_codes(words: &[u32], [w, h]: [u32; 2]) -> Vec<f64> {
+fn plane_codes(words: &[u32], [w, h]: [u32; 2], depth: u8) -> Vec<f64> {
     let (w, h) = (w as usize, h as usize);
+    let out_max = f64::from((1_u32 << depth) - 1) / f64::from(1_u32 << (depth - 8));
     let mut out = vec![0.0; 4 * w * h];
     for y in 0..h {
         for x in 0..w {
             for o in 0..4 {
                 let word = words[(2 * y + o / 2) * w + x];
                 let v = (word >> (16 * (o % 2))) & 65535;
-                out[(2 * y + o / 2) * 2 * w + 2 * x + o % 2] = f64::from(v) / 65535.0 * 255.0;
+                out[(2 * y + o / 2) * 2 * w + 2 * x + o % 2] = f64::from(v) / 65535.0 * out_max;
             }
         }
     }
@@ -212,7 +213,7 @@ fn edge_plane_matches_the_cpu_reference_on_the_fixtures_and_a_real_picture() {
             pack(&[luma, vec![512.0; 96 * 48], vec![512.0; 96 * 48]], 10)
         };
         let drawn = draw(ctx.clone(), edge_settings(extent, depth, true), &bytes, 1);
-        let got = plane_codes(drawn.plane.as_ref().unwrap(), extent);
+        let got = plane_codes(drawn.plane.as_ref().unwrap(), extent, depth);
         let want = edi_2x_gated(&codes, extent[0], extent[1], &[0.0; 8]).unwrap();
         // UNORM16 storage steps 0.0039 codes and every value agrees to that step except where
         // the f32 gradient angle can land in the neighbouring bucket: within a hair of a bucket

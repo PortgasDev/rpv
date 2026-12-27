@@ -38,16 +38,23 @@ sys.path.insert(0, str(HERE))
 import target_meter as tm  # noqa: E402
 
 DATA = Path("/media/SSD/IA/rpv-nn/anime")
+FILM_DATA = Path("/media/SSD/IA/rpv-nn/film/val")
+V3_DATA = Path("/media/SSD/IA/rpv-nn/anime-v3/val")
 LEVELS = ("light", "medium", "current")
-TARGETS = ("tj", "tjsd", "t1b")   # teacher_janai.py's variants hd and sd, under full-janai; t1b: the 1x set
+TARGETS = ("tj", "tjsd", "t1b", "film1x", "v3")   # teacher_janai.py variants, t1b (1x anime), film1x (1x film), v3 (2x FOSS anime)
 ONE_X = "t1b"
-INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v1.rpvnn"
+FILM_1X = "film1x"
+V3_TARGET = "v3"
+INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v2.rpvnn"
 INSTALLED_1X = INSTALLED.with_name("rpv-restore1x-anime-v1.rpvnn")
 PINS = ROOT / "crates/rpv-nn/models.sha256"
 FRAMES = ROOT / "target/phase9/pilot/gates-frames"
 FRAMES_1X = ROOT / "target/phase9/pilot1x/gates-frames"
+FRAMES_FILM = ROOT / "target/phase9/film1x/gates-frames"
 TEXTURE = (0.90, 1.05)
+FILM_TEXTURE = (0.92, 1.05)
 LEVEL_CODES = 1.0
+CHROMA_CODES = 0.5
 FLICKER_RATIO = 1.5
 STILL_CODES = 1.0      # a still pixel: its 9x9 source-luma mean moves less than this over the whole shot
 MIN_STILL_SHARE = 0.02
@@ -66,6 +73,17 @@ SHOTS_1X = (
      "Mushoku Tensei - Isekai Ittara Honki Dasu - S01E02 [BD - 1080p - x265] [DUAL] [BRF].mkv", 534.5, 48, (1920, 1080)),
     ("frieren-s01e03", "/media/Backup HD/Animes/Frieren e a Jornada para o Além/"
      "Frieren.e.a.Jornada.para.o.Além.S01E03.1080p.BD.AAC.2.HEVC.Dual.Audio-RC.mkv", 918.5, 48, (1920, 1080)),
+)
+
+# Held-out 1080p films for film1x flicker checks (never used in training).
+SHOTS_FILM = (
+    ("double-indemnity", "/media/Backup HD/Filmes/Double Indemnity (1944)/"
+     "Double.Indemnity.1944.REMASTERED.70th.Anniversary.Limited.Edition.1080p.BluRay.REMUX.AVC.DTS-HD.MA.2.0-BJ.mkv",
+     600.0, 48, (1920, 1080)),
+    ("dragonslayer", "/media/SSD/Filmes/"
+     "Dragonslayer.1981.1080p.BluRay.Remux.AVC.TrueHD.7.1.Atmos-oldtime.Dual-CM.mkv", 600.0, 48, (1920, 1080)),
+    ("amantes-eternos", "/media/Backup HD/Filmes/Amantes Eternos (2013)/"
+     "Amantes.Eternos.2013.1080p.BluRay.DTS.x264-Ivandro.DUAL-N3G4N.mkv", 600.0, 48, (1920, 1080)),
 )
 
 
@@ -185,22 +203,39 @@ def flicker_shot(apply, shot, zoom, folder):
                 source=round(source.value, 4), output=round(output.value, 4))
 
 
-def target_folder(level, targets=TARGETS[0]):
+def target_folder(level, targets=TARGETS[0], data_root=None):
     if targets not in TARGETS:
         raise SystemExit(f"targets must be one of {' '.join(TARGETS)}, not {targets}")
-    return DATA / "full-janai" / (ONE_X if targets == ONE_X else f"{targets}-{level}")
+    if targets == FILM_1X:
+        return (Path(data_root) if data_root else FILM_DATA) / "hr"
+    if targets == V3_TARGET:
+        return (Path(data_root) if data_root else V3_DATA) / f"target-{level}"
+    base = Path(data_root) if data_root else DATA
+    return base / "full-janai" / (ONE_X if targets == ONE_X else f"{targets}-{level}")
 
 
-def tiles(apply, level, targets=TARGETS[0]):
-    lq = DATA / "lq1x" if targets == ONE_X else DATA / "full-r1lchar" / f"lq2x-{level}"
-    target = target_folder(level, targets)
+def tiles(apply, level, targets=TARGETS[0], data_root=None):
+    if targets == FILM_1X:
+        lq = (Path(data_root) if data_root else FILM_DATA) / "lq1x"
+    elif targets == V3_TARGET:
+        lq = (Path(data_root) if data_root else V3_DATA) / f"lq2x-{level}"
+    elif targets == ONE_X:
+        lq = (Path(data_root) if data_root else DATA) / "lq1x"
+    else:
+        lq = (Path(data_root) if data_root else DATA) / "full-r1lchar" / f"lq2x-{level}"
+    target = target_folder(level, targets, data_root=data_root)
     names = tm.tile_names(target)
     result = tm.measure(names, lambda n: (tm.load(target / n), apply(np.asarray(tm.load(lq / n), np.uint8))
                                           .astype(np.float32)))
     luma = {band: b["diff"][0] for band, b in result["bands"].items()}
+    chroma = {k: b["diff"][1:] for k, b in result["bands"].items()}
     worst = max((abs(v) for v in luma.values() if v is not None), default=None)
+    worst_chroma = max(
+        (abs(v) for pair in chroma.values() for v in pair if v is not None),
+        default=None,
+    )
     return dict(tiles=len(names), detail_tiles=result["detail"]["tiles"], ratio=result["detail"]["ratio"],
-                luma_by_band=luma, worst_band=worst, chroma_by_band={k: b["diff"][1:] for k, b in result["bands"].items()},
+                luma_by_band=luma, worst_band=worst, chroma_by_band=chroma, worst_chroma=worst_chroma,
                 period8=result["period"]["8"], period7=result["period"]["7"], period9=result["period"]["9"])
 
 
@@ -215,26 +250,42 @@ def structure(model):
 
 def installed_model(path=INSTALLED):
     import rpvnn
-    pin = next(line.split()[0] for line in PINS.read_text().splitlines() if line.endswith(path.name))
-    if hashlib.sha256(path.read_bytes()).hexdigest() != pin:
-        raise SystemExit(f"{path} is not the file pinned in {PINS}")
-    return rpvnn.read(path)
+    candidate = Path(path)
+    if not candidate.exists():
+        fallback = ROOT / "packaging/models" / candidate.name
+        if fallback.exists():
+            candidate = fallback
+    pin = next(line.split()[0] for line in PINS.read_text().splitlines() if line.endswith(candidate.name))
+    if hashlib.sha256(candidate.read_bytes()).hexdigest() != pin:
+        raise SystemExit(f"{candidate} is not the file pinned in {PINS}")
+    return rpvnn.read(candidate)
 
 
 def verdicts(result):
     t, f, c = result["tiles"], result["flicker"], result["cost"]
-    return dict(texture=all(within(v["ratio"], *TEXTURE) for v in t.values()),
-                level=all(within(v["worst_band"], 0, LEVEL_CODES) for v in t.values()),
-                flicker=flicker_verdict(f["shots"], f["baseline"]),
-                cost=c["same_structure"] and c["parameters"] == c["installed_parameters"])
+    targets = result.get("targets")
+    is_film = targets == FILM_1X
+    check_chroma = targets in (FILM_1X, V3_TARGET)
+    tex_bounds = FILM_TEXTURE if is_film else TEXTURE
+    out = dict(texture=all(within(v["ratio"], *tex_bounds) for v in t.values()),
+               level=all(within(v["worst_band"], 0, LEVEL_CODES) for v in t.values()),
+               flicker=flicker_verdict(f["shots"], f["baseline"]),
+               cost=c["same_structure"] and c["parameters"] == c["installed_parameters"])
+    if check_chroma:
+        out["chroma"] = all(within(v.get("worst_chroma"), 0, CHROMA_CODES) for v in t.values())
+    return out
 
 
 def show(result):
     word = {True: "PASS", False: "FAIL", None: "REFERENCE (no baseline)"}
     v, t, f, c = result["gates"], result["tiles"], result["flicker"], result["cost"]
-    print("texture", word[v["texture"]], " ".join(f"{k} {x['ratio']}" for k, x in t.items()), f"(pass {TEXTURE})")
+    tex_bounds = FILM_TEXTURE if result.get("targets") == FILM_1X else TEXTURE
+    print("texture", word[v["texture"]], " ".join(f"{k} {x['ratio']}" for k, x in t.items()), f"(pass {tex_bounds})")
     print("level", word[v["level"]], " ".join(f"{k} {x['luma_by_band']}" for k, x in t.items()),
           f"(pass <= {LEVEL_CODES})")
+    if "chroma" in v:
+        print("chroma", word[v["chroma"]], " ".join(f"{k} {x.get('worst_chroma')}" for k, x in t.items()),
+              f"(pass <= {CHROMA_CODES})")
     print("flicker", word[v["flicker"]],
           " ".join(f"{k} out {s['output']} src {s['source']}" + (f" v1 {f['baseline'][k]['output']}" if f["baseline"]
                                                                   else "") for k, s in f["shots"].items()),
@@ -247,7 +298,8 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model")
     ap.add_argument("--targets", choices=TARGETS, default=TARGETS[0],
-                    help="the texture and level gates' target set under full-janai (default tj)")
+                    help="the texture and level gates' target set (default tj)")
+    ap.add_argument("--data-root", type=Path, default=None, help="override dataset root for --targets")
     ap.add_argument("--baseline", help="gates JSON of the installed network (flicker reference)")
     ap.add_argument("--json")
     a = ap.parse_args(argv)
@@ -258,17 +310,23 @@ def main(argv):
     began = time.time()
     model = rpvnn.read(a.model)
     apply = lab_eval.net_method(model, "cpu", model.header["int8"])
-    one = a.targets == ONE_X
+    film = a.targets == FILM_1X
+    one = a.targets in (ONE_X, FILM_1X)
     if (model.header["scale"] == 1) != one:
         raise SystemExit(f"--targets {a.targets} does not fit a model of scale {model.header['scale']}")
     mine, v1 = structure(model), structure(installed_model(INSTALLED_1X if one else INSTALLED))
     sha = hashlib.sha256(Path(a.model).read_bytes()).hexdigest()
     resume = Resume(Path(f"{a.json}.{sha[:12]}.partial") if a.json else None)
-    shots = flicker(tiled(apply), SHOTS_1X, 1, FRAMES_1X, resume) if one else flicker(tiled(apply, 320, 48, scale=2), resume=resume)
+    if film:
+        shots = flicker(tiled(apply), SHOTS_FILM, 1, FRAMES_FILM, resume)
+    elif one:
+        shots = flicker(tiled(apply), SHOTS_1X, 1, FRAMES_1X, resume)
+    else:
+        shots = flicker(tiled(apply, 320, 48, scale=2), resume=resume)
     baseline = json.loads(Path(a.baseline).read_text())["flicker"]["shots"] if a.baseline else None
     result = dict(model=str(a.model), sha256=sha, targets=a.targets,
-                  tiles={level: resume.get(f"tiles {a.targets} {level}", lambda: tiles(apply, level, a.targets))
-                         for level in ((ONE_X,) if one else LEVELS)},
+                  tiles={level: resume.get(f"tiles {a.targets} {level}", lambda: tiles(apply, level, a.targets, data_root=a.data_root))
+                         for level in ((a.targets,) if one else LEVELS)},
                   flicker=dict(shots=shots, baseline=baseline),
                   cost=dict(parameters=mine["parameters"], installed_parameters=v1["parameters"],
                             same_structure=mine["ops"] == v1["ops"] and mine["shapes"] == v1["shapes"]))

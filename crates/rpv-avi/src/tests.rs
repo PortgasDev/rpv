@@ -30,6 +30,8 @@ struct Spec {
     absolute: bool,
     video_frames: usize,
     audio: bool,
+    /// Mark every Nth video frame as a keyframe (default 1 = all keyframes).
+    key_every: usize,
     /// One audio chunk with this many bytes is written instead of one per video frame.
     big_pcm: Option<usize>,
     /// This video frame is written as an empty chunk (the index skips it, its time slot stays).
@@ -43,6 +45,7 @@ impl Default for Spec {
             absolute: false,
             video_frames: 5,
             audio: true,
+            key_every: 1,
             big_pcm: None,
             empty_video: None,
         }
@@ -170,14 +173,22 @@ fn build(spec: &Spec) -> Vec<u8> {
 
     if spec.index {
         let mut idx = Vec::new();
+        let mut video_idx = 0usize;
         for (tag, header_at, len) in &index_entries {
             let pos = if spec.absolute {
                 *header_at
             } else {
                 header_at - (movi_list + 4)
             };
+            let flags = if tag == b"00dc" {
+                let is_key = video_idx.is_multiple_of(spec.key_every.max(1));
+                video_idx += 1;
+                if is_key { 0x10 } else { 0 }
+            } else {
+                0x10
+            };
             idx.extend_from_slice(tag);
-            idx.extend_from_slice(&u32le(0x10));
+            idx.extend_from_slice(&u32le(flags));
             idx.extend_from_slice(&u32le(pos as u32));
             idx.extend_from_slice(&u32le(*len));
         }
@@ -442,4 +453,60 @@ fn non_interleaved_read_ends_when_the_file_is_cut_inside_an_indexed_chunk() {
         assert!(packets <= 100, "the demuxer never reached end of file");
     }
     assert!(packets >= 9, "everything before the cut is still read");
+}
+
+#[test]
+fn keyframe_times_requires_index_and_skips_all_intra() {
+    let unindexed = AviDemuxer::from_bytes(build(&Spec {
+        index: false,
+        ..Spec::default()
+    }))
+    .unwrap();
+    assert_eq!(unindexed.keyframe_times(), None);
+
+    let indexed = AviDemuxer::from_bytes(build(&Spec::default())).unwrap();
+    // Default synthetic fixture marks every frame as a keyframe, so keyframe_times() is None.
+    assert_eq!(indexed.keyframe_times(), None);
+
+    let non_intra = AviDemuxer::from_bytes(build(&Spec {
+        video_frames: 6,
+        key_every: 3,
+        ..Spec::default()
+    }))
+    .unwrap();
+    let times = non_intra.keyframe_times();
+    assert!(times.as_ref().is_some_and(|t| t.len() == 2));
+}
+
+#[test]
+fn growing_file_extends_last_segment_after_refresh() {
+    use std::io::Write;
+    let full = build(&Spec {
+        video_frames: 4,
+        audio: false,
+        ..Spec::default()
+    });
+    let idx1 = 8 + 16 * 4;
+    let cut = full.len() - idx1 - 12;
+    let path = std::env::temp_dir().join(format!("rpv-avi-grow-{}.avi", std::process::id()));
+    std::fs::write(&path, &full[..cut]).unwrap();
+    let mut demux = AviDemuxer::open(&path).unwrap();
+    let mut first = 0;
+    while demux.read_packet().unwrap().is_some() {
+        first += 1;
+    }
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&full[cut..]).unwrap();
+    }
+    assert!(demux.refresh_growing().unwrap());
+    let mut rest = 0;
+    while demux.read_packet().unwrap().is_some() {
+        rest += 1;
+    }
+    assert_eq!(first + rest, 4);
+    let _ = std::fs::remove_file(&path);
 }

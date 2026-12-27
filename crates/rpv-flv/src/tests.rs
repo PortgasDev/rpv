@@ -155,7 +155,7 @@ fn seekable_file() -> (Vec<u8>, [f64; 3]) {
             (
                 "keyframes",
                 amf_object(&[
-                    ("times", amf_array(&[0.0, 1000.0, 2000.0])),
+                    ("times", amf_array(&[0.0, 1.0, 2.0])),
                     ("filepositions", amf_array(&positions)),
                 ]),
             ),
@@ -396,7 +396,7 @@ fn onmetadata_valid_keyframes_marks_scanned_and_seeks() {
     let script = tag(
         TAG_SCRIPT,
         0,
-        &onmetadata_script_body(2.0, &[0.0, 1000.0], &[pos0 as f64, pos1 as f64]),
+        &onmetadata_script_body(2.0, &[0.0, 1.0], &[pos0 as f64, pos1 as f64]),
     );
     assert_eq!(script.len(), dummy_script.len());
     let data = file(0x01, &[script, t0, tag(TAG_VIDEO, 1000, &k1_payload)]);
@@ -445,4 +445,45 @@ fn onmetadata_invalid_keyframes_falls_back_to_scan() {
     assert!(demux.scanned_keyframes);
     let pkt = demux.read_packet().unwrap().unwrap();
     assert_eq!(pkt.pts, Some(500));
+}
+
+#[test]
+fn keyframe_times_uses_onmetadata_seconds_and_none_without_index() {
+    let (data, _) = seekable_file();
+    let demux = open(data);
+    assert_eq!(
+        demux.keyframe_times(),
+        Some(vec![
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        ])
+    );
+    let unindexed = open(file(0x01, &[tag(TAG_VIDEO, 0, &h264_body(1, 0, &[1]))]));
+    assert_eq!(unindexed.keyframe_times(), None);
+}
+
+#[test]
+fn growing_file_resumes_partial_tail_after_refresh() {
+    use std::io::Write;
+    let first = tag(TAG_VIDEO, 0, &h264_body(1, 0, &[1, 2]));
+    let second = tag(TAG_VIDEO, 500, &h264_body(1, 0, &[3, 4]));
+    let full = file(0x01, &[first, second.clone()]);
+    let path = std::env::temp_dir().join(format!("rpv-flv-grow-{}.flv", std::process::id()));
+    std::fs::write(&path, &full[..full.len() - 6]).unwrap();
+    let mut demux = FlvDemuxer::open(&path).unwrap();
+    assert_eq!(demux.read_packet().unwrap().unwrap().data, vec![1, 2]);
+    assert!(demux.read_packet().unwrap().is_none());
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&full[full.len() - 6..]).unwrap();
+    }
+    assert!(demux.refresh_growing().unwrap());
+    let pkt = demux.read_packet().unwrap().unwrap();
+    assert_eq!(pkt.pts, Some(500));
+    assert_eq!(pkt.data, vec![3, 4]);
+    let _ = std::fs::remove_file(&path);
 }

@@ -16,10 +16,26 @@
 use crate::entropy::{Entropy, Front};
 use crate::mc::{RefPic, chroma_block, luma_block};
 use crate::picture::{Motion, Picture, store_mvd, store_refidx};
-use crate::refs::RefMeta;
+use crate::refs::Parity;
 use crate::simd;
 use rpv_core::{Error, Result};
 use rpv_h264::syntax::{Pps, PredWeights, Slice, Sps};
+
+/// Packs `(slot, parity)` into a `u16` identity for deblocking and colocated mapping.
+#[inline]
+pub fn pack_refid(slot: u8, parity: Parity) -> u16 {
+    (u16::from(slot) << 2) | (parity as u16)
+}
+
+/// One resolved entry of a slice's reference picture list.
+#[derive(Clone, Copy)]
+pub struct ResolvedRef<'a> {
+    pub poc: i32,
+    pub long: bool,
+    pub slot: u8,
+    pub parity: Parity,
+    pub pic: &'a RefPic<'a>,
+}
 
 fn invalid(s: &str) -> Error {
     Error::Invalid(format!("H.264 inter: {s}"))
@@ -62,24 +78,13 @@ impl Nb {
 /// Coordinates can span into the macroblock to the right (the C
 /// neighbour of a 16 wide partition sits at `x + w == 16`).
 fn nb(pic: &Picture, mb: usize, x: i32, y: i32, list: usize) -> Nb {
-    let width_mbs = pic.width_mbs as i32;
-    let mb_x = mb as i32 % width_mbs;
-    let mb_y = mb as i32 / width_mbs;
-    let (tx, ty) = (mb_x + (x >> 4), mb_y + (y >> 4));
-    if tx < 0 || tx >= width_mbs || ty < 0 || ty >= pic.height_mbs as i32 {
+    let Some((target, xm, ym)) = pic.neighbour_block(mb, x, y, 16, 16) else {
         return Nb::NotAvailable;
-    }
-    // The macroblock to the right of the current one has a higher address
-    // and is never decoded yet (clause 6.4.8); the oracle parks those C
-    // fetches in slots it marks unavailable once per slice.
-    if tx > mb_x && ty == mb_y {
-        return Nb::NotAvailable;
-    }
-    let target = (ty * width_mbs + tx) as usize;
+    };
     if pic.mb[target].slice != pic.mb[mb].slice {
         return Nb::NotAvailable;
     }
-    let idx = crate::intra::luma_block_idx((x & 15) as usize, (y & 15) as usize);
+    let idx = crate::intra::luma_block_idx(xm, ym);
     let motion = &pic.motion[target * 16 + idx];
     // The U marks of the current macroblock (clause 8.4.1.3.1's C fallback
     // to D): blocks (8,0) and (8,8) read as unavailable for `list` until
@@ -91,19 +96,29 @@ fn nb(pic: &Picture, mb: usize, x: i32, y: i32, list: usize) -> Nb {
     if !motion.written || motion.intra || !motion.pred[list] {
         return Nb::NotUsed;
     }
-    Nb::Used {
-        refidx: motion.refidx[list],
-        mv: [i32::from(motion.mv[list][0]), i32::from(motion.mv[list][1])],
+    let mut refidx = motion.refidx[list];
+    let mut mv = [i32::from(motion.mv[list][0]), i32::from(motion.mv[list][1])];
+    if pic.mbaff {
+        let cur_field = pic.mb[mb].field_mb;
+        let nb_field = pic.mb[target].field_mb;
+        if !cur_field && nb_field {
+            refidx >>= 1;
+            mv[1] *= 2;
+        } else if cur_field && !nb_field {
+            refidx <<= 1;
+            mv[1] /= 2;
+        }
     }
+    Nb::Used { refidx, mv }
 }
 
 /// The C neighbour of a partition at `(x, y)` with width `w` in samples
 /// (clauses 6.4.11.7 and 6.4.9): the partition to the top right, falling
 /// back to D when that is unavailable.
 fn nb_c(pic: &Picture, mb: usize, x: i32, y: i32, w: i32, list: usize) -> Nb {
-    let c = nb(pic, mb, x + w, y - 4, list);
+    let c = nb(pic, mb, x + w, y - 1, list);
     if c == Nb::NotAvailable {
-        nb(pic, mb, x - 4, y - 4, list)
+        nb(pic, mb, x - 1, y - 1, list)
     } else {
         c
     }
@@ -127,8 +142,8 @@ fn predict_mv(
     refidx: u8,
     list: usize,
 ) -> [i32; 2] {
-    let a = nb(pic, mb, x - 4, y, list);
-    let b = nb(pic, mb, x, y - 4, list);
+    let a = nb(pic, mb, x - 1, y, list);
+    let b = nb(pic, mb, x, y - 1, list);
     let c = nb_c(pic, mb, x, y, w, list);
     predict_from(a, b, c, refidx)
 }
@@ -168,9 +183,9 @@ fn predict_from(a: Nb, b: Nb, c: Nb, refidx: u8) -> [i32; 2] {
 fn predict_16x8(pic: &Picture, mb: usize, part: usize, refidx: u8, list: usize) -> [i32; 2] {
     let (x, y) = if part == 0 { (0, 0) } else { (0, 8) };
     let n = if part == 0 {
-        nb(pic, mb, x, y - 4, list)
+        nb(pic, mb, x, y - 1, list)
     } else {
-        nb(pic, mb, x - 4, y, list)
+        nb(pic, mb, x - 1, y, list)
     };
     if n.refidx() == i32::from(refidx) {
         return n.mv();
@@ -183,7 +198,7 @@ fn predict_16x8(pic: &Picture, mb: usize, part: usize, refidx: u8, list: usize) 
 fn predict_8x16(pic: &Picture, mb: usize, part: usize, refidx: u8, list: usize) -> [i32; 2] {
     let (x, y) = if part == 0 { (0, 0) } else { (8, 0) };
     if part == 0 {
-        let a = nb(pic, mb, x - 4, y, list);
+        let a = nb(pic, mb, x - 1, y, list);
         if a.refidx() == i32::from(refidx) {
             return a.mv();
         }
@@ -201,7 +216,7 @@ fn predict_8x16(pic: &Picture, mb: usize, part: usize, refidx: u8, list: usize) 
 /// an available left or top neighbour referencing index zero with a zero
 /// vector, or a missing left or top neighbour, gives the zero vector.
 fn predict_p_skip(pic: &Picture, mb: usize) -> [i32; 2] {
-    let a = nb(pic, mb, -4, 0, 0);
+    let a = nb(pic, mb, -1, 0, 0);
     if a == Nb::NotAvailable {
         return [0; 2];
     }
@@ -211,7 +226,7 @@ fn predict_p_skip(pic: &Picture, mb: usize) -> [i32; 2] {
     if zero(a) {
         return [0; 2];
     }
-    let b = nb(pic, mb, 0, -4, 0);
+    let b = nb(pic, mb, 0, -1, 0);
     if b == Nb::NotAvailable {
         return [0; 2];
     }
@@ -379,16 +394,20 @@ pub struct InterCtx<'a> {
     pub sps: &'a Sps,
     pub pps: &'a Pps,
     pub slice: &'a Slice,
-    /// Reference pictures, indexed like `meta`.
-    pub refs: &'a [RefPic<'a>],
-    pub meta: &'a [RefMeta],
-    /// Picture indices (into `meta`) of this slice's lists.
-    pub list0: &'a [u32],
-    pub list1: &'a [u32],
+    /// Resolved reference picture lists for this slice.
+    pub list0: &'a [ResolvedRef<'a>],
+    pub list1: &'a [ResolvedRef<'a>],
+    /// Expanded MBAFF field reference lists `[top, bottom]` (empty when not MBAFF).
+    pub field_list0: [&'a [ResolvedRef<'a>]; 2],
+    pub field_list1: [&'a [ResolvedRef<'a>]; 2],
     /// Colocated picture of B_Direct; `None` when list 1 is empty.
     pub col: Option<&'a Colocated<'a>>,
-    /// Picture order count of the current picture.
+    /// Picture order count of the current picture (field POC for field slices).
     pub poc: i32,
+    /// Top/bottom field POCs of the current frame (used for MBAFF field MBs).
+    pub field_poc: [i32; 2],
+    /// Parity of the current picture (`Frame`, `Top`, or `Bottom`).
+    pub curr_parity: Parity,
     /// The slice's explicit weight table has a non-default entry.
     pub use_weight: bool,
     pub weights: &'a PredWeights,
@@ -397,6 +416,8 @@ pub struct InterCtx<'a> {
     /// Implicit list 0 weight per reference pair, `list1.len()` per list 0 entry
     /// ([`WeightMode::Implicit`] only).
     pub implicit: Vec<i32>,
+    /// Implicit weights for MBAFF `[top, bottom]` field macroblocks.
+    pub implicit_field: [Vec<i32>; 2],
 }
 
 /// The weighted prediction of a slice (clauses 8.4.2.3 and 8.4.3).
@@ -411,7 +432,7 @@ pub enum WeightMode {
     Implicit,
 }
 
-impl InterCtx<'_> {
+impl<'a> InterCtx<'a> {
     /// Resolves the slice's weighted prediction once, instead of once per partition and
     /// component.
     pub fn resolve_weights(&mut self) {
@@ -426,14 +447,60 @@ impl InterCtx<'_> {
         } else {
             WeightMode::Default
         };
-        self.implicit = if self.weight_mode == WeightMode::Implicit {
-            (0..self.list0.len())
+        if self.weight_mode == WeightMode::Implicit {
+            self.implicit = (0..self.list0.len())
                 .flat_map(|r0| (0..self.list1.len()).map(move |r1| (r0, r1)))
-                .map(|(r0, r1)| implicit_weight(self, r0, r1))
-                .collect()
+                .map(|(r0, r1)| implicit_weight_pair(self.poc, self.list0, self.list1, r0, r1))
+                .collect();
+            self.implicit_field = std::array::from_fn(|b| {
+                let (l0, l1) = (self.field_list0[b], self.field_list1[b]);
+                if l0.is_empty() || l1.is_empty() {
+                    return Vec::new();
+                }
+                (0..l0.len())
+                    .flat_map(|r0| (0..l1.len()).map(move |r1| (r0, r1)))
+                    .map(|(r0, r1)| implicit_weight_pair(self.field_poc[b], l0, l1, r0, r1))
+                    .collect()
+            });
         } else {
-            Vec::new()
-        };
+            self.implicit = Vec::new();
+            self.implicit_field = [Vec::new(), Vec::new()];
+        }
+    }
+
+    #[inline]
+    fn list_for(&self, mbaff_field: bool, bottom: usize, list: usize) -> &'a [ResolvedRef<'a>] {
+        if mbaff_field {
+            if list == 0 {
+                self.field_list0[bottom]
+            } else {
+                self.field_list1[bottom]
+            }
+        } else if list == 0 {
+            self.list0
+        } else {
+            self.list1
+        }
+    }
+
+    #[inline]
+    fn active_refs(&self, pic: &Picture, mb: usize, list: usize) -> usize {
+        let base = self.slice.active_refs[list] as usize;
+        if pic.mbaff && pic.mb[mb].field_mb {
+            base * 2
+        } else {
+            base
+        }
+    }
+
+    #[inline]
+    fn mb_poc(&self, pic: &Picture, mb: usize) -> i32 {
+        if pic.mbaff && pic.mb[mb].field_mb {
+            let bottom = (mb / pic.width_mbs) & 1;
+            self.field_poc[bottom]
+        } else {
+            self.poc
+        }
     }
 }
 
@@ -451,42 +518,245 @@ pub enum ColSource<'a> {
     Banded(&'a crate::Decoded),
 }
 
-/// The colocated picture of B_Direct (clause 8.4.1.2).
-pub struct Colocated<'a> {
-    pub source: ColSource<'a>,
-    /// Per slice of the colocated picture: the identity (DPB slot, or
-    /// `u16::MAX` for none) of its list 0 entries; frames carry list 0's
-    /// identity for list 1 (the oracle copies list 0 over list 1).
-    pub lists: &'a [[u16; 32]],
-    /// Whether the colocated picture is a long-term reference.
-    pub long_term: bool,
-}
-
-/// The colocated picture of B_Direct for macroblock `mb`, once the
-/// colocated macroblock's row is final.
-fn colocated<'c>(ctx: &'c InterCtx, mb: usize) -> Result<&'c Colocated<'c>> {
-    let col = ctx.col.ok_or_else(|| invalid("B slice without list 1"))?;
-    if let ColSource::Banded(decoded) = col.source {
-        let width_mbs = ctx.sps.width_mbs as usize;
-        decoded.wait_rows(mb / width_mbs + 1)?;
-    }
-    Ok(col)
-}
-
-impl Colocated<'_> {
-    /// The 16 motion entries of macroblock `mb`.
+impl ColSource<'_> {
     fn blocks(&self, mb: usize) -> &[Motion] {
-        match self.source {
+        match self {
             ColSource::Flat { motion, .. } => &motion[mb * 16..mb * 16 + 16],
             ColSource::Banded(decoded) => decoded.mb_motion(mb),
         }
     }
 
     fn mb_slice(&self, mb: usize) -> Option<u16> {
-        match self.source {
+        match self {
             ColSource::Flat { mb_slice, .. } => mb_slice.get(mb).copied(),
             ColSource::Banded(decoded) => decoded.mb_slice(mb),
         }
+    }
+
+    fn mb_field(&self, mb: usize) -> bool {
+        match self {
+            ColSource::Flat { .. } => false,
+            ColSource::Banded(decoded) => decoded.mb_field(mb),
+        }
+    }
+}
+
+/// The colocated picture of B_Direct (clause 8.4.1.2).
+pub struct Colocated<'a> {
+    pub source: ColSource<'a>,
+    /// Both fields when `RefPicList1[0]` is a PAFF complementary field pair (Table 8-5).
+    pub field_source: Option<[ColSource<'a>; 2]>,
+    /// Per slice of the colocated picture: the packed `(slot << 2) | parity`
+    /// identity (or `u16::MAX` for none) of list 0 and list 1 entries.
+    pub lists: [&'a [[u16; 32]]; 2],
+    /// Per-field lists matching `field_source`.
+    pub field_lists: Option<[[&'a [[u16; 32]]; 2]; 2]>,
+    /// Whether the colocated picture is field-coded.
+    pub field_pic: bool,
+    /// Whether the colocated picture is an MBAFF frame.
+    pub mbaff: bool,
+    /// Whether the colocated picture is a long-term reference.
+    pub long_term: bool,
+    /// Per-field long-term flags (top, bottom).
+    pub field_long: [bool; 2],
+    /// POC of the colocated picture (Table 8-5 field POC when selected).
+    pub poc: i32,
+    /// Top/bottom field POCs of the colocated frame or field pair.
+    pub field_poc: [i32; 2],
+}
+
+/// Resolved colocated picture view for one macroblock.
+struct ColTarget<'a> {
+    source: &'a ColSource<'a>,
+    lists: [&'a [[u16; 32]]; 2],
+    poc: i32,
+    long_term: bool,
+    col_field_pic: bool,
+    col_mb_field: bool,
+    col_mb_bot: bool,
+    col_mbaff_field: bool,
+}
+
+/// The colocated picture of B_Direct for macroblock `mb`, once the
+/// colocated macroblock rows are final.
+fn colocated<'c>(ctx: &'c InterCtx<'c>, pic: &Picture, mb: usize) -> Result<ColTarget<'c>> {
+    let col = ctx.col.ok_or_else(|| invalid("B slice without list 1"))?;
+    let width_mbs = ctx.sps.width_mbs as usize;
+    let mb_x = mb % width_mbs;
+    let mb_y = mb / width_mbs;
+    let cur_field_mb = pic.is_field_mb(mb);
+    let cur_bottom = if pic.mbaff {
+        (mb_y & 1) != 0
+    } else {
+        ctx.curr_parity == Parity::Bottom
+    };
+    let wait_src = |src: &ColSource<'_>, row: usize| -> Result<()> {
+        if let ColSource::Banded(decoded) = src {
+            decoded.wait_rows(row.min(decoded.height_mbs()))?;
+        }
+        Ok(())
+    };
+    if pic.mbaff
+        && cur_field_mb
+        && let (Some(fsrc), Some(flists)) = (&col.field_source, &col.field_lists)
+    {
+        let b = usize::from(cur_bottom);
+        wait_src(&fsrc[b], mb_y / 2 + 1)?;
+        return Ok(ColTarget {
+            source: &fsrc[b],
+            lists: flists[b],
+            poc: col.field_poc[b],
+            long_term: col.field_long[b],
+            col_field_pic: true,
+            col_mb_field: true,
+            col_mb_bot: cur_bottom,
+            col_mbaff_field: false,
+        });
+    }
+    let wait_row = if pic.mbaff {
+        if col.field_pic {
+            mb_y / 2 + 1
+        } else {
+            (mb_y & !1) + 2
+        }
+    } else if cur_field_mb && !col.field_pic {
+        2 * mb_y + 2
+    } else if !cur_field_mb && col.field_pic {
+        mb_y / 2 + 1
+    } else if col.mbaff {
+        (mb_y & !1) + 2
+    } else {
+        mb_y + 1
+    };
+    wait_src(&col.source, wait_row)?;
+    let (target_poc, target_long_term) = if pic.mbaff && cur_field_mb {
+        let b = usize::from(cur_bottom);
+        (col.field_poc[b], col.field_long[b])
+    } else {
+        (col.poc, col.long_term)
+    };
+    if col.mbaff {
+        let pair_y = if cur_field_mb && !pic.mbaff {
+            mb_y
+        } else {
+            mb_y / 2
+        };
+        let col_top_mb = (2 * pair_y) * width_mbs + mb_x;
+        let col_pair_field = col.source.mb_field(col_top_mb);
+        if col_pair_field {
+            let col_mb_bot = if cur_field_mb {
+                cur_bottom
+            } else {
+                let cur_poc = ctx.mb_poc(pic, mb);
+                (i64::from(col.field_poc[0]) - i64::from(cur_poc)).abs()
+                    >= (i64::from(col.field_poc[1]) - i64::from(cur_poc)).abs()
+            };
+            return Ok(ColTarget {
+                source: &col.source,
+                lists: col.lists,
+                poc: target_poc,
+                long_term: target_long_term,
+                col_field_pic: false,
+                col_mb_field: true,
+                col_mb_bot,
+                col_mbaff_field: true,
+            });
+        }
+    }
+    Ok(ColTarget {
+        source: &col.source,
+        lists: col.lists,
+        poc: target_poc,
+        long_term: target_long_term,
+        col_field_pic: col.field_pic,
+        col_mb_field: col.field_pic,
+        col_mb_bot: cur_bottom,
+        col_mbaff_field: false,
+    })
+}
+
+/// Maps a current MB and 8x8/4x4 block position to `(col_mb, col_i8, col_blk)`
+/// per Table 8-8.
+fn col_coords_for(
+    ctx: &InterCtx,
+    pic: &Picture,
+    target: &ColTarget,
+    mb: usize,
+    i8: usize,
+    four_i4: Option<usize>,
+) -> (usize, usize, usize) {
+    let width_mbs = ctx.sps.width_mbs as usize;
+    let mb_x = mb % width_mbs;
+    let mb_y = mb / width_mbs;
+    let cur_field_mb = pic.is_field_mb(mb);
+    let cur_pair_y = if cur_field_mb && !pic.mbaff {
+        mb_y
+    } else {
+        mb_y / 2
+    };
+    let (x4, y4) = match four_i4 {
+        Some(i4) => (2 * (i8 & 1) + (i4 & 1), 2 * (i8 >> 1) + (i4 >> 1)),
+        None => (3 * (i8 & 1), 3 * (i8 >> 1)),
+    };
+    let y_col = y4 * 4;
+    let (col_mb_y, col_x4, col_y4) = if cur_field_mb && !target.col_mb_field {
+        let row_off = y_col / 8;
+        let y_m = (2 * y_col) % 16;
+        (2 * cur_pair_y + row_off, x4, y_m / 4)
+    } else if !cur_field_mb && target.col_mb_field {
+        let y_m = 8 * (mb_y & 1) + y_col / 2;
+        let col_mb_y = if target.col_mbaff_field {
+            2 * cur_pair_y + usize::from(target.col_mb_bot)
+        } else {
+            cur_pair_y
+        };
+        (col_mb_y, x4, y_m / 4)
+    } else {
+        let col_mb_y = if cur_field_mb && target.col_mbaff_field {
+            2 * cur_pair_y + usize::from(target.col_mb_bot)
+        } else if cur_field_mb && target.col_field_pic {
+            cur_pair_y
+        } else {
+            mb_y
+        };
+        (col_mb_y, x4, y4)
+    };
+    let col_mb = col_mb_y * width_mbs + mb_x;
+    let col_i8 = ((col_y4 >> 1) << 1) | (col_x4 >> 1);
+    let col_blk = crate::intra::luma_block_idx(col_x4 * 4, col_y4 * 4);
+    (col_mb, col_i8, col_blk)
+}
+
+#[cfg(test)]
+fn col_coords(
+    ctx: &InterCtx,
+    col: &Colocated,
+    mb: usize,
+    i8: usize,
+    four_i4: Option<usize>,
+) -> (usize, usize, usize) {
+    let mut pic = Picture::shaped_with_pool(ctx.sps, None, None);
+    pic.field_pic = ctx.curr_parity.is_field();
+    let target = ColTarget {
+        source: &col.source,
+        lists: col.lists,
+        poc: col.poc,
+        long_term: col.long_term,
+        col_field_pic: col.field_pic,
+        col_mb_field: col.field_pic,
+        col_mb_bot: ctx.curr_parity == Parity::Bottom,
+        col_mbaff_field: false,
+    };
+    col_coords_for(ctx, &pic, &target, mb, i8, four_i4)
+}
+
+impl ColTarget<'_> {
+    fn blocks(&self, mb: usize) -> &[Motion] {
+        self.source.blocks(mb)
+    }
+
+    fn mb_slice(&self, mb: usize) -> Option<u16> {
+        self.source.mb_slice(mb)
     }
 
     /// The reference index the colocated 8x8 `i8` used on `list`
@@ -497,48 +767,95 @@ impl Colocated<'_> {
         if m.written && !m.intra && m.pred[list] {
             i32::from(m.refidx[list])
         } else if !m.written {
-            // Concealed pictures keep the oracle's zeroed reference data:
-            // every block seems to reference index zero.
             0
         } else {
             -2
         }
     }
 
-    /// The motion vector of the representative 4x4 block of 8x8 `i8`:
-    /// the oracle uses the block at `(3*x8, 3*y8)`.
-    fn mv(&self, mb: usize, i8: usize, list: usize) -> [i32; 2] {
-        let m = &self.blocks(mb)[5 * i8];
+    /// The motion vector of Figure 6-10 block `blk`.
+    fn mv_blk(&self, mb: usize, blk: usize, list: usize) -> [i32; 2] {
+        let m = &self.blocks(mb)[blk];
         [i32::from(m.mv[list][0]), i32::from(m.mv[list][1])]
     }
 
-    /// The motion vector of the 4x4 block `i4` of 8x8 `i8`.
-    fn mv4(&self, mb: usize, i8: usize, i4: usize, list: usize) -> [i32; 2] {
-        let m = &self.blocks(mb)[8 * (i8 >> 1) + 4 * (i8 & 1) + 2 * (i4 >> 1) + (i4 & 1)];
-        [i32::from(m.mv[list][0]), i32::from(m.mv[list][1])]
-    }
-
-    /// Maps a reference index the colocated picture used to the index of
-    /// the same picture in the current list 0, defaulting to zero like
-    /// the oracle's map (identity by DPB slot; list 1 carries list 0's
-    /// identity for frame pictures).
-    fn map_to_list0(&self, ctx: &InterCtx, mb: usize, idx: i32) -> usize {
-        if idx < 0 || idx as usize >= 32 {
+    /// Maps a reference index the colocated picture used on `col_list`
+    /// to the matching entry in the current list 0, defaulting to zero.
+    fn map_to_list0(
+        &self,
+        ctx: &InterCtx,
+        pic: &Picture,
+        cur_mb: usize,
+        col_mb: usize,
+        col_list: usize,
+        idx: i32,
+    ) -> usize {
+        if idx < 0 {
             return 0;
         }
-        let Some(slice) = self.mb_slice(mb) else {
+        let Some(slice) = self.mb_slice(col_mb) else {
             return 0;
         };
-        let Some(slots) = self.lists.get(slice as usize) else {
+        let Some(ids) = self.lists[col_list].get(slice as usize) else {
             return 0;
         };
-        let slot = slots[idx as usize];
-        if slot == u16::MAX {
+        let mbaff_cur_field = pic.mbaff && pic.mb[cur_mb].field_mb;
+        let cur_bottom = (cur_mb / pic.width_mbs) & 1;
+        let list0 = ctx.list_for(mbaff_cur_field, cur_bottom, 0);
+        if self.col_mbaff_field {
+            let frame_idx = (idx >> 1) as usize;
+            if frame_idx >= 32 {
+                return 0;
+            }
+            let target = ids[frame_idx];
+            if target == u16::MAX {
+                return 0;
+            }
+            let target_slot = (target >> 2) as u8;
+            let target_parity = Parity::from_bottom(self.col_mb_bot ^ ((idx & 1) != 0));
+            if pic.is_field_mb(cur_mb)
+                && let Some(pos) = list0
+                    .iter()
+                    .position(|r| r.slot == target_slot && r.parity == target_parity)
+            {
+                return pos;
+            }
+            return list0
+                .iter()
+                .position(|r| r.slot == target_slot)
+                .unwrap_or(0);
+        }
+        if idx as usize >= 32 {
             return 0;
         }
-        ctx.list0
+        let target = ids[idx as usize];
+        if target == u16::MAX {
+            return 0;
+        }
+        if let Some(pos) = list0
             .iter()
-            .position(|&e| u16::from(ctx.meta[e as usize].slot) == slot)
+            .position(|r| pack_refid(r.slot, r.parity) == target)
+        {
+            return pos;
+        }
+        let target_slot = (target >> 2) as u8;
+        let target_parity = target & 3;
+        let cur_field_parity = if pic.mbaff && pic.mb[cur_mb].field_mb {
+            Parity::from_bottom(cur_bottom == 1)
+        } else {
+            ctx.curr_parity
+        };
+        if pic.is_field_mb(cur_mb)
+            && target_parity == 0
+            && let Some(pos) = list0
+                .iter()
+                .position(|r| r.slot == target_slot && r.parity == cur_field_parity)
+        {
+            return pos;
+        }
+        list0
+            .iter()
+            .position(|r| r.slot == target_slot)
             .unwrap_or(0)
     }
 
@@ -546,8 +863,6 @@ impl Colocated<'_> {
         self.blocks(mb)[0].intra
     }
 
-    /// Whether all 16 blocks of the colocated macroblock carry the same
-    /// motion: the oracle's 16x16 macroblock type check.
     fn uniform(&self, mb: usize) -> bool {
         let blocks = self.blocks(mb);
         let f = &blocks[0];
@@ -556,8 +871,6 @@ impl Colocated<'_> {
             .all(|m| m.intra == f.intra && m.pred == f.pred && m.refidx == f.refidx && m.mv == f.mv)
     }
 
-    /// Whether the top and bottom halves (or the left and right halves)
-    /// each carry uniform motion: the oracle's 16x8 / 8x16 check.
     fn halves(&self, mb: usize, rows: bool) -> bool {
         let same = |blocks: &[Motion]| {
             let f = &blocks[0];
@@ -565,15 +878,57 @@ impl Colocated<'_> {
                 m.intra == f.intra && m.pred == f.pred && m.refidx == f.refidx && m.mv == f.mv
             })
         };
+        let blocks = self.blocks(mb);
         if rows {
-            // The top half y < 8 holds the top-left and top-right 8x8s,
-            // Figure 6-10 blocks 0..7; the bottom half is 8..15.
-            let blocks = self.blocks(mb);
             same(&blocks[..8]) && same(&blocks[8..])
         } else {
             let left = [0usize, 1, 2, 3, 8, 9, 10, 11];
             let right = [4usize, 5, 6, 7, 12, 13, 14, 15];
-            let blocks = self.blocks(mb);
+            same(&left.map(|i| blocks[i])) && same(&right.map(|i| blocks[i]))
+        }
+    }
+}
+
+#[cfg(test)]
+impl Colocated<'_> {
+    fn blocks(&self, mb: usize) -> &[Motion] {
+        self.source.blocks(mb)
+    }
+
+    fn refidx(&self, mb: usize, i8: usize, list: usize) -> i32 {
+        let m = &self.blocks(mb)[8 * (i8 >> 1) + 4 * (i8 & 1)];
+        if m.written && !m.intra && m.pred[list] {
+            i32::from(m.refidx[list])
+        } else if !m.written {
+            0
+        } else {
+            -2
+        }
+    }
+
+    fn mv(&self, mb: usize, i8: usize, list: usize) -> [i32; 2] {
+        let m = &self.blocks(mb)[5 * i8];
+        [i32::from(m.mv[list][0]), i32::from(m.mv[list][1])]
+    }
+
+    fn mv4(&self, mb: usize, i8: usize, i4: usize, list: usize) -> [i32; 2] {
+        let m = &self.blocks(mb)[8 * (i8 >> 1) + 4 * (i8 & 1) + 2 * (i4 >> 1) + (i4 & 1)];
+        [i32::from(m.mv[list][0]), i32::from(m.mv[list][1])]
+    }
+
+    fn halves(&self, mb: usize, rows: bool) -> bool {
+        let same = |blocks: &[Motion]| {
+            let f = &blocks[0];
+            blocks.iter().all(|m| {
+                m.intra == f.intra && m.pred == f.pred && m.refidx == f.refidx && m.mv == f.mv
+            })
+        };
+        let blocks = self.blocks(mb);
+        if rows {
+            same(&blocks[..8]) && same(&blocks[8..])
+        } else {
+            let left = [0usize, 1, 2, 3, 8, 9, 10, 11];
+            let right = [4usize, 5, 6, 7, 12, 13, 14, 15];
             same(&left.map(|i| blocks[i])) && same(&right.map(|i| blocks[i]))
         }
     }
@@ -582,29 +937,40 @@ impl Colocated<'_> {
 /// The distScaleFactor of one current list 0 reference (equations 8-194
 /// to 8-197): 256 is identity, used when the temporal distance is zero or
 /// the reference is long-term.
-fn dist_scale_factor(ctx: &InterCtx, poc1: i32, i: usize) -> i32 {
-    let meta = &ctx.meta[ctx.list0[i] as usize];
-    let poc0 = meta.poc;
+fn dist_scale_factor_for(cur_poc: i32, list0: &[ResolvedRef<'_>], poc1: i32, i: usize) -> i32 {
+    let r = &list0[i];
+    let poc0 = r.poc;
     let td = (i64::from(poc1) - i64::from(poc0)).clamp(-128, 127) as i32;
-    if td == 0 || meta.long.is_some() {
+    if td == 0 || r.long {
         return 256;
     }
-    let tb = (i64::from(ctx.poc) - i64::from(poc0)).clamp(-128, 127) as i32;
+    let tb = (i64::from(cur_poc) - i64::from(poc0)).clamp(-128, 127) as i32;
     let tx = (16384 + (td.abs() >> 1)) / td;
     ((tb * tx + 32) >> 6).clamp(-1024, 1023)
+}
+
+#[cfg(test)]
+fn dist_scale_factor(ctx: &InterCtx, poc1: i32, i: usize) -> i32 {
+    dist_scale_factor_for(ctx.poc, ctx.list0, poc1, i)
 }
 
 /// The implicit biprediction weight of list 0 for the reference pair
 /// (clause 8.4.3, equations 8-277 to 8-283): 32 unless both pictures are
 /// short-term and the temporal distances differ.
-fn implicit_weight(ctx: &InterCtx, ref0: usize, ref1: usize) -> i32 {
-    let meta0 = &ctx.meta[ctx.list0[ref0] as usize];
-    let meta1 = &ctx.meta[ctx.list1[ref1] as usize];
+fn implicit_weight_pair(
+    cur_poc: i32,
+    list0: &[ResolvedRef<'_>],
+    list1: &[ResolvedRef<'_>],
+    ref0: usize,
+    ref1: usize,
+) -> i32 {
+    let r0 = &list0[ref0];
+    let r1 = &list1[ref1];
     let mut w = 32;
-    if meta0.long.is_none() && meta1.long.is_none() {
-        let td = (i64::from(meta1.poc) - i64::from(meta0.poc)).clamp(-128, 127) as i32;
+    if !r0.long && !r1.long {
+        let td = (i64::from(r1.poc) - i64::from(r0.poc)).clamp(-128, 127) as i32;
         if td != 0 {
-            let tb = (i64::from(ctx.poc) - i64::from(meta0.poc)).clamp(-128, 127) as i32;
+            let tb = (i64::from(cur_poc) - i64::from(r0.poc)).clamp(-128, 127) as i32;
             let tx = (16384 + (td.abs() >> 1)) / td;
             let dsf = (tb * tx + 32) >> 8;
             if (-64..=128).contains(&dsf) {
@@ -615,17 +981,31 @@ fn implicit_weight(ctx: &InterCtx, ref0: usize, ref1: usize) -> i32 {
     w
 }
 
+#[cfg(test)]
+fn implicit_weight(ctx: &InterCtx, ref0: usize, ref1: usize) -> i32 {
+    implicit_weight_pair(ctx.poc, ctx.list0, ctx.list1, ref0, ref1)
+}
+
 /// The weighting of the three components of one partition from the slice's resolved
 /// [`WeightMode`]: [`weighting`] per component.
-fn weightings(ctx: &InterCtx, pred: [bool; 2], refidx: [usize; 2]) -> [Weighting; 3] {
+fn weightings(
+    ctx: &InterCtx,
+    mbaff_field: bool,
+    bottom: usize,
+    pred: [bool; 2],
+    refidx: [usize; 2],
+) -> [Weighting; 3] {
     match ctx.weight_mode {
         WeightMode::Default => [Weighting::Default; 3],
         WeightMode::Implicit => {
+            let (imp, l1_len) = if mbaff_field {
+                (&ctx.implicit_field[bottom], ctx.field_list1[bottom].len())
+            } else {
+                (&ctx.implicit, ctx.list1.len())
+            };
             let w = if pred == [true, true] {
-                // An index outside the lists fails right after, when its picture is looked up.
-                ctx.implicit
-                    .get(refidx[0] * ctx.list1.len() + refidx[1])
-                    .filter(|_| refidx[1] < ctx.list1.len())
+                imp.get(refidx[0] * l1_len + refidx[1])
+                    .filter(|_| refidx[1] < l1_len)
                     .copied()
                     .unwrap_or(32)
             } else {
@@ -642,10 +1022,16 @@ fn weightings(ctx: &InterCtx, pred: [bool; 2], refidx: [usize; 2]) -> [Weighting
             let (depth_luma, depth_chroma) = (ctx.sps.depth_luma, ctx.sps.depth_chroma);
             std::array::from_fn(|c| {
                 let entry = |list: usize| -> (i32, i32) {
-                    let ((weight, offset), depth) = if c == 0 {
-                        (table.luma[list][refidx[list]], depth_luma)
+                    // Clause 8.4.3: MBAFF field MBs index explicit tables by refIdx >> 1.
+                    let idx = if mbaff_field {
+                        refidx[list] >> 1
                     } else {
-                        (table.chroma[list][refidx[list]][c - 1], depth_chroma)
+                        refidx[list]
+                    };
+                    let ((weight, offset), depth) = if c == 0 {
+                        (table.luma[list][idx], depth_luma)
+                    } else {
+                        (table.chroma[list][idx][c - 1], depth_chroma)
                     };
                     // Equations 8-286..8-292: coded offsets are in 8-bit units.
                     (weight, offset * (1 << (depth - 8)))
@@ -745,7 +1131,15 @@ impl Partition {
 
     /// Motion compensates the partition into the prediction buffers of
     /// the macroblock (clauses 8.4.2.2 and 8.4.2.3).
-    fn compensate(&self, ctx: &InterCtx, mb_x: i32, mb_y: i32, out: &mut InterMb) -> Result<()> {
+    fn compensate(
+        &self,
+        ctx: &InterCtx,
+        mbaff_field: bool,
+        bottom: usize,
+        mb_x: i32,
+        mb_y: i32,
+        out: &mut InterMb,
+    ) -> Result<()> {
         let full = [mb_x + self.x, mb_y + self.y];
         let idx = [self.refidx[0] as usize, self.refidx[1] as usize];
         let depth = ctx.sps.depth_luma as i32;
@@ -769,9 +1163,9 @@ impl Partition {
             lists,
             ..
         } = out;
-        let weightings = weightings(ctx, self.pred, idx);
+        let weightings = weightings(ctx, mbaff_field, bottom, self.pred, idx);
         // Luma is read right away; chroma loads while luma is filtered.
-        self.prefetch_chroma(ctx, mb_x, mb_y);
+        self.prefetch_chroma(ctx, mbaff_field, bottom, mb_x, mb_y);
         for comp in 0..3 {
             let (pw, ph) = if comp == 0 { (w, h) } else { (cw, ch) };
             let weighting = weightings[comp];
@@ -797,11 +1191,7 @@ impl Partition {
                 if !*used {
                     continue;
                 }
-                let entry = Self::entry(ctx, list, self.refidx[list])?;
-                let pic = ctx
-                    .refs
-                    .get(entry)
-                    .ok_or_else(|| invalid("reference picture missing"))?;
+                let pic = Self::pic_of(ctx, mbaff_field, bottom, list, self.refidx[list])?;
                 if comp == 0 || chroma444 {
                     pic.wait_luma(full[1], self.mv[list][1], ph)?;
                 } else {
@@ -835,17 +1225,21 @@ impl Partition {
 
     /// Starts loading the chroma reference samples the partition reads, so they arrive while its
     /// luma is filtered. Only published rows are touched; nothing waits.
-    fn prefetch_chroma(&self, ctx: &InterCtx, mb_x: i32, mb_y: i32) {
+    fn prefetch_chroma(
+        &self,
+        ctx: &InterCtx,
+        mbaff_field: bool,
+        bottom: usize,
+        mb_x: i32,
+        mb_y: i32,
+    ) {
         let full = [mb_x + self.x, mb_y + self.y];
         let (w, h) = (self.w as usize, self.h as usize);
         for list in 0..2 {
             if !self.pred[list] {
                 continue;
             }
-            let Ok(entry) = Self::entry(ctx, list, self.refidx[list]) else {
-                continue;
-            };
-            let Some(pic) = ctx.refs.get(entry) else {
+            let Ok(pic) = Self::pic_of(ctx, mbaff_field, bottom, list, self.refidx[list]) else {
                 continue;
             };
             let mv = self.mv[list];
@@ -867,12 +1261,18 @@ impl Partition {
         }
     }
 
-    fn entry(ctx: &InterCtx, list: usize, refidx: u8) -> Result<usize> {
-        let entries = if list == 0 { ctx.list0 } else { ctx.list1 };
+    fn pic_of<'a>(
+        ctx: &'a InterCtx<'a>,
+        mbaff_field: bool,
+        bottom: usize,
+        list: usize,
+        refidx: u8,
+    ) -> Result<&'a RefPic<'a>> {
+        let entries = ctx.list_for(mbaff_field, bottom, list);
         let entry = entries
             .get(refidx as usize)
             .ok_or_else(|| invalid("reference index out of range"))?;
-        Ok(*entry as usize)
+        Ok(entry.pic)
     }
 }
 
@@ -952,13 +1352,15 @@ fn read_mvd(
     ])
 }
 
-/// Identity (DPB slot) of `list`'s entry `refidx` of the current slice.
-fn slot_of(ctx: &InterCtx, list: usize, refidx: u8) -> Result<u16> {
-    let entries = if list == 0 { ctx.list0 } else { ctx.list1 };
+/// Packed `(slot << 2) | parity` identity of `list`'s entry `refidx`.
+fn slot_of(ctx: &InterCtx, pic: &Picture, mb: usize, list: usize, refidx: u8) -> Result<u16> {
+    let mbaff_field = pic.mbaff && pic.mb[mb].field_mb;
+    let bottom = (mb / pic.width_mbs) & 1;
+    let entries = ctx.list_for(mbaff_field, bottom, list);
     let entry = entries
         .get(refidx as usize)
         .ok_or_else(|| invalid("reference index out of range"))?;
-    Ok(u16::from(ctx.meta[*entry as usize].slot))
+    Ok(pack_refid(entry.slot, entry.parity))
 }
 
 /// The decoded prediction of one inter macroblock. Macroblocks coded in
@@ -994,10 +1396,17 @@ impl InterMb {
     /// Predicts every partition; together they cover the macroblock.
     fn compensate(&mut self, ctx: &InterCtx, pic: &Picture, mb: usize) -> Result<()> {
         let mb_x = (mb % pic.width_mbs) as i32 * 16;
-        let mb_y = (mb / pic.width_mbs) as i32 * 16;
+        let mb_row = mb / pic.width_mbs;
+        let mbaff_field = pic.mbaff && pic.mb[mb].field_mb;
+        let bottom = mb_row & 1;
+        let mb_y = if mbaff_field {
+            (mb_row / 2) as i32 * 16
+        } else {
+            mb_row as i32 * 16
+        };
         for i in 0..self.parts.len() {
             let p = self.parts[i];
-            p.compensate(ctx, mb_x, mb_y, self)?;
+            p.compensate(ctx, mbaff_field, bottom, mb_x, mb_y, self)?;
         }
         Ok(())
     }
@@ -1056,7 +1465,7 @@ pub fn parse_skip(ctx: &InterCtx, pic: &mut Picture, mb: usize, out: &mut InterM
         let mut p = Partition::new(0, 0, 16, 16);
         p.mv[0] = predict_p_skip(pic, mb);
         p.pred[0] = true;
-        p.refid[0] = slot_of(ctx, 0, 0)?;
+        p.refid[0] = slot_of(ctx, pic, mb, 0, 0)?;
         store_motion(pic, mb, &p);
         out.parts.push(p);
     }
@@ -1124,7 +1533,7 @@ fn store_direct(
         #[allow(clippy::needless_range_loop)]
         for list in 0..2 {
             if p.pred[list] {
-                p.refid[list] = slot_of(ctx, list, p.refidx[list])?;
+                p.refid[list] = slot_of(ctx, pic, mb, list, p.refidx[list])?;
             }
         }
         // Blocks derived by B_Direct never contribute to the CABAC context
@@ -1169,7 +1578,7 @@ fn direct(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Result<Dir
     if ctx.slice.direct_spatial {
         direct_spatial(ctx, pic, mb, is_b8x8)
     } else {
-        direct_temporal(ctx, mb, is_b8x8)
+        direct_temporal(ctx, pic, mb, is_b8x8)
     }
 }
 
@@ -1177,13 +1586,17 @@ fn direct(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Result<Dir
 /// block takes the representative of macroblock position (0,0) (16x16),
 /// and whether the 8x8 blocks split into 4x4 (direct_8x8_inference_flag
 /// of 0 without a colocated 16x8/8x16 structure).
-fn direct_structure(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<(bool, bool)> {
-    let col = colocated(ctx, mb)?;
-    let intra = col.intra(mb);
-    let sixteen = intra || (!is_b8x8 && col.uniform(mb));
-    let halves = || col.halves(mb, true) || col.halves(mb, false);
+fn direct_structure(
+    ctx: &InterCtx,
+    target: &ColTarget,
+    col_mb: usize,
+    is_b8x8: bool,
+) -> (bool, bool) {
+    let intra = target.intra(col_mb);
+    let sixteen = intra || (!is_b8x8 && target.uniform(col_mb));
+    let halves = || target.halves(col_mb, true) || target.halves(col_mb, false);
     let four = !ctx.sps.direct_8x8 && !intra && !sixteen && (is_b8x8 || !halves());
-    Ok((sixteen, four))
+    (sixteen, four)
 }
 
 /// Spatial B_Direct (clause 8.4.1.2.2): the reference indices are the
@@ -1191,12 +1604,12 @@ fn direct_structure(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<(bool, b
 /// prediction, and colocated zero vectors replace them when the colocated
 /// block references index zero with a near zero vector.
 fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Result<DirectBlocks> {
-    let col = colocated(ctx, mb)?;
+    let target = colocated(ctx, pic, mb)?;
     let mut refidx = [-1i32; 2];
     let mut mv = [[0i32; 2]; 2];
     for list in 0..2 {
-        let a = nb(pic, mb, -4, 0, list);
-        let b = nb(pic, mb, 0, -4, list);
+        let a = nb(pic, mb, -1, 0, list);
+        let b = nb(pic, mb, 0, -1, list);
         let c = nb_c(pic, mb, 0, 0, 16, list);
         let used = [a, b, c].into_iter().filter(Nb::used);
         if let Some(min) = used.map(|n| n.refidx()).min() {
@@ -1219,8 +1632,14 @@ fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Re
             four: false,
         });
     }
-    let (sixteen, four) = direct_structure(ctx, mb, is_b8x8)?;
-    let intra = col.intra(mb);
+    let cur_field_mb = pic.is_field_mb(mb);
+    let mixed = cur_field_mb != target.col_mb_field;
+    let (base_col_mb, _, _) = col_coords_for(ctx, pic, &target, mb, 0, None);
+    let (sixteen, four) = if mixed {
+        (false, !ctx.sps.direct_8x8)
+    } else {
+        direct_structure(ctx, &target, base_col_mb, is_b8x8)
+    };
     let mut out = DirectBlocks {
         four,
         ..Default::default()
@@ -1230,36 +1649,29 @@ fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Re
         for i4 in 0..count {
             let mut blk = neighbours;
             let near_zero = |v: [i32; 2]| v[0].abs() <= 1 && v[1].abs() <= 1;
-            // The colocated vector of the colZeroFlag check comes from
-            // the list of the colocated block that references index
-            // zero: list 0 when the block predicts from it, list 1 when
-            // the block does not use list 0 and references list 1 index
-            // zero (the second condition of clause 8.4.1.2.4). The
-            // oracle gates the list 1 case behind `x264_build > 33U`,
-            // but x264_build defaults to -1 and the unsigned comparison
-            // then holds for every stream without an x264 SEI -- all
-            // the vectors of this suite; a B colocated referencing only
-            // list 1 with a near zero vector then zeroes the direct
-            // prediction, which task 412 found diverging in HCMP1_HHI_A
-            // (display frame 4 and the whole B-pyramid above it).
-            let col_mv = |list: usize| {
-                if sixteen {
-                    col.mv(mb, 0, list)
+            let (col_mb, col_i8, col_blk) = if mixed {
+                col_coords_for(ctx, pic, &target, mb, i8, four.then_some(i4))
+            } else {
+                let ci8 = if sixteen { 0 } else { i8 };
+                let cblk = if sixteen {
+                    0
                 } else if four {
-                    col.mv4(mb, i8, i4, list)
+                    8 * (i8 >> 1) + 4 * (i8 & 1) + 2 * (i4 >> 1) + (i4 & 1)
                 } else {
-                    col.mv(mb, i8, list)
-                }
+                    5 * i8
+                };
+                (base_col_mb, ci8, cblk)
             };
-            let col_ref = col.refidx(mb, if sixteen { 0 } else { i8 }, 0);
+            let intra = target.intra(col_mb);
+            let col_ref = target.refidx(col_mb, col_i8, 0);
+            let col_ref1 = target.refidx(col_mb, col_i8, 1);
+            // colZeroFlag always tests the unscaled colocated MV (clause 8.4.1.2.2).
             let colzero = !intra
-                && !col.long_term
-                && if col_ref == 0 {
-                    near_zero(col_mv(0))
+                && !target.long_term
+                && if col_ref >= 0 {
+                    col_ref == 0 && near_zero(target.mv_blk(col_mb, col_blk, 0))
                 } else {
-                    col_ref < 0
-                        && col.refidx(mb, if sixteen { 0 } else { i8 }, 1) == 0
-                        && near_zero(col_mv(1))
+                    col_ref1 == 0 && near_zero(target.mv_blk(col_mb, col_blk, 1))
                 };
             if colzero {
                 #[allow(clippy::needless_range_loop)]
@@ -1278,11 +1690,26 @@ fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Re
 /// Temporal B_Direct (clause 8.4.1.2.1): the colocated vector is scaled by
 /// the ratio of the picture order count distances and the current list 0
 /// reference is the picture the colocated block referenced.
-fn direct_temporal(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<DirectBlocks> {
-    let col = colocated(ctx, mb)?;
-    let col_poc = ctx.meta[ctx.list1[0] as usize].poc;
-    let (sixteen, four) = direct_structure(ctx, mb, is_b8x8)?;
-    let intra = col.intra(mb);
+fn direct_temporal(
+    ctx: &InterCtx,
+    pic: &Picture,
+    mb: usize,
+    is_b8x8: bool,
+) -> Result<DirectBlocks> {
+    let target = colocated(ctx, pic, mb)?;
+    let col_poc = target.poc;
+    let cur_field_mb = pic.is_field_mb(mb);
+    let mbaff_cur_field = pic.mbaff && pic.mb[mb].field_mb;
+    let cur_bottom = (mb / pic.width_mbs) & 1;
+    let cur_poc = ctx.mb_poc(pic, mb);
+    let list0 = ctx.list_for(mbaff_cur_field, cur_bottom, 0);
+    let mixed = cur_field_mb != target.col_mb_field;
+    let (base_col_mb, _, _) = col_coords_for(ctx, pic, &target, mb, 0, None);
+    let (sixteen, four) = if mixed {
+        (false, !ctx.sps.direct_8x8)
+    } else {
+        direct_structure(ctx, &target, base_col_mb, is_b8x8)
+    };
     let mut out = DirectBlocks {
         four,
         ..Default::default()
@@ -1290,6 +1717,20 @@ fn direct_temporal(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<DirectBlo
     for i8 in 0..4 {
         let count = if four { 4 } else { 1 };
         for i4 in 0..count {
+            let (col_mb, col_i8, col_blk) = if mixed {
+                col_coords_for(ctx, pic, &target, mb, i8, four.then_some(i4))
+            } else {
+                let ci8 = if sixteen { 0 } else { i8 };
+                let cblk = if sixteen {
+                    0
+                } else if four {
+                    8 * (i8 >> 1) + 4 * (i8 & 1) + 2 * (i4 >> 1) + (i4 & 1)
+                } else {
+                    5 * i8
+                };
+                (base_col_mb, ci8, cblk)
+            };
+            let intra = target.intra(col_mb);
             let blk = if intra {
                 DirectBlock {
                     pred: [true; 2],
@@ -1297,29 +1738,25 @@ fn direct_temporal(ctx: &InterCtx, mb: usize, is_b8x8: bool) -> Result<DirectBlo
                     mv: [[0; 2]; 2],
                 }
             } else {
-                let raw0 = col.refidx(mb, i8, 0);
-                let (raw, mv_col) = if raw0 >= 0 {
-                    let m = if sixteen {
-                        col.mv(mb, 0, 0)
-                    } else if four {
-                        col.mv4(mb, i8, i4, 0)
-                    } else {
-                        col.mv(mb, i8, 0)
-                    };
-                    (raw0, m)
+                let raw0 = target.refidx(col_mb, col_i8, 0);
+                let (col_list, raw, mut mv_col) = if raw0 >= 0 {
+                    (0, raw0, target.mv_blk(col_mb, col_blk, 0))
                 } else {
-                    let raw1 = col.refidx(mb, i8, 1);
-                    let m = if sixteen {
-                        col.mv(mb, 0, 1)
-                    } else if four {
-                        col.mv4(mb, i8, i4, 1)
-                    } else {
-                        col.mv(mb, i8, 1)
-                    };
-                    (raw1, m)
+                    (
+                        1,
+                        target.refidx(col_mb, col_i8, 1),
+                        target.mv_blk(col_mb, col_blk, 1),
+                    )
                 };
-                let ref0 = col.map_to_list0(ctx, mb, raw) as u8;
-                let scale = dist_scale_factor(ctx, col_poc, ref0 as usize);
+                if cur_field_mb && !target.col_mb_field {
+                    // Frm_To_Fld: truncate toward zero.
+                    mv_col[1] /= 2;
+                } else if !cur_field_mb && target.col_mb_field {
+                    // Fld_To_Frm.
+                    mv_col[1] *= 2;
+                }
+                let ref0 = target.map_to_list0(ctx, pic, mb, col_mb, col_list, raw) as u8;
+                let scale = dist_scale_factor_for(cur_poc, list0, col_poc, ref0 as usize);
                 let mv0 = [
                     (scale * mv_col[0] + 128) >> 8,
                     (scale * mv_col[1] + 128) >> 8,
@@ -1357,12 +1794,12 @@ fn parse_p(
     mb_type: u32,
     parts: &mut Vec<Partition>,
 ) -> Result<()> {
-    let refs0 = ctx.slice.active_refs[0] as usize;
+    let refs0 = ctx.active_refs(pic, mb, 0);
     match mb_type {
         0 => {
             let mut p = Partition::new(0, 0, 16, 16);
             p.refidx[0] = read_refidx(pic, front, mb, &p, 0, refs0)?;
-            p.refid[0] = slot_of(ctx, 0, p.refidx[0])?;
+            p.refid[0] = slot_of(ctx, pic, mb, 0, p.refidx[0])?;
             p.mv[0] = read_mvd(pic, front, mb, &p, 0)?;
             p.pred[0] = true;
             store_motion(pic, mb, &p);
@@ -1373,7 +1810,7 @@ fn parse_p(
             let mut locals = halves(vertical);
             for p in &mut locals {
                 p.refidx[0] = read_refidx(pic, front, mb, p, 0, refs0)?;
-                p.refid[0] = slot_of(ctx, 0, p.refidx[0])?;
+                p.refid[0] = slot_of(ctx, pic, mb, 0, p.refidx[0])?;
             }
             for p in &mut locals {
                 p.mv[0] = read_mvd(pic, front, mb, p, 0)?;
@@ -1407,7 +1844,7 @@ fn parse_8x8(
     refs0: usize,
     parts: &mut Vec<Partition>,
 ) -> Result<()> {
-    let b_refs1 = ctx.slice.active_refs[1] as usize;
+    let b_refs1 = ctx.active_refs(pic, mb, 1);
     let mut subs = [0u32; 4];
     for sub in &mut subs {
         *sub = front.sub_mb_type()?;
@@ -1529,7 +1966,7 @@ fn parse_8x8(
                 if !p.pred[list] {
                     continue;
                 }
-                p.refid[list] = slot_of(ctx, list, p.refidx[list])?;
+                p.refid[list] = slot_of(ctx, pic, mb, list, p.refidx[list])?;
                 p.mv[list] = read_mvd(pic, front, mb, p, list)?;
                 store_motion(pic, mb, p);
             }
@@ -1576,10 +2013,7 @@ fn parse_b(
     mb_type: u32,
     parts: &mut Vec<Partition>,
 ) -> Result<()> {
-    let refs = [
-        ctx.slice.active_refs[0] as usize,
-        ctx.slice.active_refs[1] as usize,
-    ];
+    let refs = [ctx.active_refs(pic, mb, 0), ctx.active_refs(pic, mb, 1)];
     let per_part = b_two_partition_lists;
     match mb_type {
         0 => {
@@ -1593,7 +2027,7 @@ fn parse_b(
             for list in 0..2 {
                 if uses[list] {
                     p.refidx[list] = read_refidx(pic, front, mb, &p, list, refs[list])?;
-                    p.refid[list] = slot_of(ctx, list, p.refidx[list])?;
+                    p.refid[list] = slot_of(ctx, pic, mb, list, p.refidx[list])?;
                 }
             }
             #[allow(clippy::needless_range_loop)]
@@ -1617,7 +2051,7 @@ fn parse_b(
                         continue;
                     }
                     p.refidx[list] = read_refidx(pic, front, mb, p, list, refs[list])?;
-                    p.refid[list] = slot_of(ctx, list, p.refidx[list])?;
+                    p.refid[list] = slot_of(ctx, pic, mb, list, p.refidx[list])?;
                 }
             }
             for list in 0..2 {
@@ -1792,22 +2226,36 @@ mod tests {
         let sps = crate::tests::test_sps();
         let pps = crate::tests::test_pps();
         let pic = crate::tests::test_picture();
-        let meta = [
-            RefMeta {
-                slot: 0,
-                frame_num: 0,
-                long: None,
-                poc: -1_500_000_000,
-                missing: false,
+        let dummy = RefPic {
+            planes: crate::mc::Planes::Flat {
+                luma: &[],
+                cb: &[],
+                cr: &[],
             },
-            RefMeta {
-                slot: 1,
-                frame_num: 1,
-                long: None,
-                poc: 1_500_000_000,
-                missing: false,
-            },
-        ];
+            view: crate::mc::FieldView::Frame,
+            stride: 0,
+            chroma_stride: 0,
+            width: 0,
+            height: 0,
+            chroma_width: 0,
+            chroma_height: 0,
+            chroma_mv_y_offset: 0,
+            depth: 8,
+        };
+        let list0 = [ResolvedRef {
+            poc: -1_500_000_000,
+            long: false,
+            slot: 0,
+            parity: Parity::Frame,
+            pic: &dummy,
+        }];
+        let list1 = [ResolvedRef {
+            poc: 1_500_000_000,
+            long: false,
+            slot: 1,
+            parity: Parity::Frame,
+            pic: &dummy,
+        }];
         let weights = PredWeights {
             luma_log2: 0,
             chroma_log2: 0,
@@ -1818,16 +2266,19 @@ mod tests {
             sps: &sps,
             pps: &pps,
             slice: &pic.slices[0],
-            refs: &[],
-            meta: &meta,
-            list0: &[0],
-            list1: &[1],
+            list0: &list0,
+            list1: &list1,
+            field_list0: [&[], &[]],
+            field_list1: [&[], &[]],
             col: None,
             poc: -1_499_999_900,
+            field_poc: [-1_499_999_900; 2],
+            curr_parity: Parity::Frame,
             use_weight: false,
             weights: &weights,
             weight_mode: WeightMode::Default,
             implicit: Vec::new(),
+            implicit_field: [Vec::new(), Vec::new()],
         };
         // td=127, tb=100, tx=129: DSF=202; implicit L0 weight=14.
         assert_eq!(dist_scale_factor(&ctx, 1_500_000_000, 0), 202);
@@ -1842,15 +2293,32 @@ mod tests {
         sps.depth_luma = 10;
         sps.depth_chroma = 10;
         let mut pic = crate::tests::test_picture();
-        let meta: Vec<RefMeta> = (0u16..6)
-            .map(|i| RefMeta {
-                slot: i as u8,
-                frame_num: i,
-                long: (i == 4).then_some(u32::from(i)),
-                poc: [-8, 4, 12, -2, 20, 6][i as usize],
-                missing: false,
-            })
-            .collect();
+        let dummy = RefPic {
+            planes: crate::mc::Planes::Flat {
+                luma: &[],
+                cb: &[],
+                cr: &[],
+            },
+            view: crate::mc::FieldView::Frame,
+            stride: 0,
+            chroma_stride: 0,
+            width: 0,
+            height: 0,
+            chroma_width: 0,
+            chroma_height: 0,
+            chroma_mv_y_offset: 0,
+            depth: 10,
+        };
+        let pocs = [-8, 4, 12, -2, 20, 6];
+        let mk = |i: usize| ResolvedRef {
+            poc: pocs[i],
+            long: i == 4,
+            slot: i as u8,
+            parity: Parity::Frame,
+            pic: &dummy,
+        };
+        let list0 = [mk(0), mk(3), mk(1), mk(4)];
+        let list1 = [mk(2), mk(5), mk(4)];
         let mut weights = PredWeights {
             luma_log2: 5,
             chroma_log2: 3,
@@ -1864,7 +2332,6 @@ mod tests {
                 weights.chroma[list][i] = [(v * 3 % 255 - 128, -v), (v * 11 % 255 - 128, v)];
             }
         }
-        let (list0, list1) = ([0u32, 3, 1, 4], [2u32, 5, 4]);
         let mut cases = 0;
         for kind in [0, 1, 5, 6] {
             for weighted in [false, true] {
@@ -1878,22 +2345,25 @@ mod tests {
                             sps: &sps,
                             pps: &pps,
                             slice: &pic.slices[0],
-                            refs: &[],
-                            meta: &meta,
                             list0: &list0,
                             list1: &list1,
+                            field_list0: [&[], &[]],
+                            field_list1: [&[], &[]],
                             col: None,
                             poc: 3,
+                            field_poc: [3; 2],
+                            curr_parity: Parity::Frame,
                             use_weight,
                             weights: &weights,
                             weight_mode: WeightMode::Default,
                             implicit: Vec::new(),
+                            implicit_field: [Vec::new(), Vec::new()],
                         };
                         ctx.resolve_weights();
                         for pred in [[true, false], [false, true], [true, true]] {
                             for r0 in 0..list0.len() {
                                 for r1 in 0..list1.len() {
-                                    let got = weightings(&ctx, pred, [r0, r1]);
+                                    let got = weightings(&ctx, false, 0, pred, [r0, r1]);
                                     for (c, got) in got.iter().enumerate() {
                                         assert_eq!(
                                             *got,
@@ -1947,8 +2417,15 @@ mod tests {
                 motion: &motion,
                 mb_slice: &mb_slice,
             },
-            lists: &slices,
+            field_source: None,
+            lists: [&slices, &slices],
+            field_lists: None,
+            field_pic: false,
+            mbaff: false,
             long_term: false,
+            field_long: [false; 2],
+            poc: 0,
+            field_poc: [0; 2],
         };
         for i8 in 0..4usize {
             assert_eq!(
@@ -1983,8 +2460,15 @@ mod tests {
                 motion: &uniform,
                 mb_slice: &mb_slice,
             },
-            lists: &lists,
+            field_source: None,
+            lists: [&lists, &lists],
+            field_lists: None,
+            field_pic: false,
+            mbaff: false,
             long_term: false,
+            field_long: [false; 2],
+            poc: 0,
+            field_poc: [0; 2],
         };
         assert!(col.halves(0, false), "left/right halves");
         assert!(col.halves(0, true), "top/bottom halves");
@@ -2007,8 +2491,15 @@ mod tests {
                 motion: &split,
                 mb_slice: &mb_slice,
             },
-            lists: &lists,
+            field_source: None,
+            lists: [&lists, &lists],
+            field_lists: None,
+            field_pic: false,
+            mbaff: false,
             long_term: false,
+            field_long: [false; 2],
+            poc: 0,
+            field_poc: [0; 2],
         };
         assert!(col.halves(0, false), "left/right halves of a column split");
         assert!(!col.halves(0, true), "top/bottom halves of a column split");
@@ -2046,5 +2537,294 @@ mod tests {
         assert_eq!(b_two_partition_lists(9), [[true, false], [false, true]]);
         assert_eq!(b_two_partition_lists(12), [[true, false], [true, true]]);
         assert_eq!(b_two_partition_lists(20), [[true, true], [true, true]]);
+    }
+
+    #[test]
+    fn col_coords_table_8_8_field_current_frame_colocated() {
+        let mut sps = crate::tests::test_sps();
+        sps.width_mbs = 4;
+        let pps = crate::tests::test_pps();
+        let pic = crate::tests::test_picture();
+        let weights = PredWeights {
+            luma_log2: 0,
+            chroma_log2: 0,
+            luma: [[(1, 0); 32]; 2],
+            chroma: [[[(1, 0); 2]; 32]; 2],
+        };
+        let lists = vec![[u16::MAX; 32]; 1];
+        let col = Colocated {
+            source: ColSource::Flat {
+                motion: &[],
+                mb_slice: &[],
+            },
+            field_source: None,
+            lists: [&lists, &lists],
+            field_lists: None,
+            field_pic: false,
+            mbaff: false,
+            long_term: false,
+            field_long: [false; 2],
+            poc: 0,
+            field_poc: [0; 2],
+        };
+        let ctx = InterCtx {
+            sps: &sps,
+            pps: &pps,
+            slice: &pic.slices[0],
+            list0: &[],
+            list1: &[],
+            field_list0: [&[], &[]],
+            field_list1: [&[], &[]],
+            col: Some(&col),
+            poc: 0,
+            field_poc: [0; 2],
+            curr_parity: Parity::Top,
+            use_weight: false,
+            weights: &weights,
+            weight_mode: WeightMode::Default,
+            implicit: Vec::new(),
+            implicit_field: [Vec::new(), Vec::new()],
+        };
+        let width_mbs = sps.width_mbs as usize;
+        let (mb_x, mb_y) = (1, 2);
+        let mb = mb_y * width_mbs + mb_x;
+        let top_row = (2 * mb_y) * width_mbs + mb_x;
+        let bot_row = (2 * mb_y + 1) * width_mbs + mb_x;
+        assert_eq!(col_coords(&ctx, &col, mb, 0, None), (top_row, 0, 0));
+        assert_eq!(col_coords(&ctx, &col, mb, 1, None), (top_row, 1, 5));
+        assert_eq!(col_coords(&ctx, &col, mb, 2, None), (bot_row, 2, 8));
+        assert_eq!(col_coords(&ctx, &col, mb, 3, None), (bot_row, 3, 13));
+    }
+
+    #[test]
+    fn mbaff_colocated_tie_and_parity_rules() {
+        let mut sps = crate::tests::test_sps();
+        sps.width_mbs = 2;
+        sps.height_map_units = 2;
+        sps.frame_only = false;
+        sps.mbaff = true;
+        let pps = crate::tests::test_pps();
+        let mut pic = Picture::new(&sps);
+        pic.mbaff = true;
+        let mut slice = crate::tests::test_picture().slices.remove(0);
+        slice.kind = 1;
+        let weights = PredWeights {
+            luma_log2: 0,
+            chroma_log2: 0,
+            luma: [[(1, 0); 32]; 2],
+            chroma: [[[(1, 0); 2]; 32]; 2],
+        };
+        let lists = [[u16::MAX; 32]];
+        let motion = vec![Motion::default(); 8 * 16];
+        let mb_slice = vec![0u16; 8];
+
+        // (a) MBAFF field MB against frame-coded col uses field_poc[cur_bottom] / field_long[cur_bottom].
+        let col_frame = Colocated {
+            source: ColSource::Flat {
+                motion: &motion,
+                mb_slice: &mb_slice,
+            },
+            field_source: None,
+            lists: [&lists, &lists],
+            field_lists: None,
+            field_pic: false,
+            mbaff: false,
+            long_term: false,
+            field_long: [false, true],
+            poc: 100,
+            field_poc: [10, 20],
+        };
+        let ctx_frame = InterCtx {
+            sps: &sps,
+            pps: &pps,
+            slice: &slice,
+            list0: &[],
+            list1: &[],
+            field_list0: [&[], &[]],
+            field_list1: [&[], &[]],
+            col: Some(&col_frame),
+            poc: 0,
+            field_poc: [0, 1],
+            curr_parity: Parity::Frame,
+            use_weight: false,
+            weights: &weights,
+            weight_mode: WeightMode::Default,
+            implicit: Vec::new(),
+            implicit_field: [Vec::new(), Vec::new()],
+        };
+        pic.mb[0].field_mb = true; // top field MB (mb_y = 0)
+        pic.mb[2].field_mb = true; // bottom field MB (mb_y = 1)
+        let t_top = colocated(&ctx_frame, &pic, 0).unwrap();
+        assert_eq!(
+            (t_top.poc, t_top.long_term, t_top.col_mb_bot),
+            (10, false, false)
+        );
+        let t_bot = colocated(&ctx_frame, &pic, 2).unwrap();
+        assert_eq!(
+            (t_bot.poc, t_bot.long_term, t_bot.col_mb_bot),
+            (20, true, true)
+        );
+
+        // (b) Table 8-8 mbAddrCol6: equal POC distance picks bottom field (>=).
+        let col_dec = crate::Decoded::new(
+            &sps,
+            crate::metadata_of(&sps, Default::default()),
+            false,
+            false,
+            [Vec::new(), Vec::new()],
+        );
+        col_dec.publish_whole(crate::Whole {
+            planes: crate::WholePlanes::U8([
+                vec![0; col_dec.stride * 16 * col_dec.height_mbs],
+                vec![0; col_dec.chroma_stride * col_dec.chroma_mb_height * col_dec.height_mbs],
+                vec![0; col_dec.chroma_stride * col_dec.chroma_mb_height * col_dec.height_mbs],
+            ]),
+            motion: vec![Motion::default(); 8 * 16],
+            mb_slice: vec![0; 8],
+            mb_field: vec![true; 8],
+        });
+        let mut col_tie = Colocated {
+            source: ColSource::Banded(&col_dec),
+            field_source: None,
+            lists: [&lists, &lists],
+            field_lists: None,
+            field_pic: false,
+            mbaff: true,
+            long_term: false,
+            field_long: [false, false],
+            poc: 0,
+            field_poc: [8, 12],
+        };
+        let ctx_tie = InterCtx {
+            sps: &sps,
+            pps: &pps,
+            slice: &slice,
+            list0: &[],
+            list1: &[],
+            field_list0: [&[], &[]],
+            field_list1: [&[], &[]],
+            col: Some(&col_tie),
+            poc: 10, // |10 - 8| == |10 - 12| == 2
+            field_poc: [10, 10],
+            curr_parity: Parity::Frame,
+            use_weight: false,
+            weights: &weights,
+            weight_mode: WeightMode::Default,
+            implicit: Vec::new(),
+            implicit_field: [Vec::new(), Vec::new()],
+        };
+        pic.mb[0].field_mb = false;
+        let t_tie = colocated(&ctx_tie, &pic, 0).unwrap();
+        assert_eq!(t_tie.poc, 0);
+        assert!(t_tie.col_mbaff_field);
+        assert!(t_tie.col_mb_bot);
+
+        // (c) PAFF field MB against MBAFF col uses cur_bottom (mbAddrCol5).
+        col_tie.field_poc = [100, 200];
+        let mut paff_pic = Picture::new(&sps);
+        paff_pic.mbaff = false;
+        paff_pic.field_pic = true;
+        let ctx_paff = InterCtx {
+            sps: &sps,
+            pps: &pps,
+            slice: &slice,
+            list0: &[],
+            list1: &[],
+            field_list0: [&[], &[]],
+            field_list1: [&[], &[]],
+            col: Some(&col_tie),
+            poc: 10,
+            field_poc: [10, 10],
+            curr_parity: Parity::Bottom,
+            use_weight: false,
+            weights: &weights,
+            weight_mode: WeightMode::Default,
+            implicit: Vec::new(),
+            implicit_field: [Vec::new(), Vec::new()],
+        };
+        let t_paff = colocated(&ctx_paff, &paff_pic, 0).unwrap();
+        assert!(t_paff.col_mb_bot);
+    }
+
+    #[test]
+    fn direct_spatial_col_zero_requires_ref_zero() {
+        let mut sps = crate::tests::test_sps();
+        sps.width_mbs = 2;
+        sps.height_map_units = 1;
+        sps.frame_only = true;
+        sps.mbaff = false;
+        sps.direct_8x8 = true;
+        let pps = crate::tests::test_pps();
+        let mut pic = Picture::new(&sps);
+        let mut slice = crate::tests::test_picture().slices.remove(0);
+        slice.kind = 1;
+        slice.direct_spatial = true;
+        pic.mb[0].slice = 0;
+        pic.mb[1].slice = 0;
+        // Left neighbour provides refidx=0 and non-zero MV [4, 4] on list 0.
+        for blk in &mut pic.motion[0..16] {
+            blk.written = true;
+            blk.pred = [true, false];
+            blk.refidx = [0, 0];
+            blk.mv = [[4, 4], [0, 0]];
+        }
+        let weights = PredWeights {
+            luma_log2: 0,
+            chroma_log2: 0,
+            luma: [[(1, 0); 32]; 2],
+            chroma: [[[(1, 0); 2]; 32]; 2],
+        };
+        let lists = [[u16::MAX; 32]];
+        let mb_slice = vec![0u16; 2];
+
+        for (col_ref, expect_zero) in [(0u8, true), (1u8, false)] {
+            let mut col_motion = vec![Motion::default(); 2 * 16];
+            for blk in &mut col_motion[16..32] {
+                blk.written = true;
+                blk.pred = [true, false];
+                blk.refidx = [col_ref, 0];
+                blk.mv = [[1, -1], [0, 0]]; // near zero
+            }
+            let col = Colocated {
+                source: ColSource::Flat {
+                    motion: &col_motion,
+                    mb_slice: &mb_slice,
+                },
+                field_source: None,
+                lists: [&lists, &lists],
+                field_lists: None,
+                field_pic: false,
+                mbaff: false,
+                long_term: false,
+                field_long: [false; 2],
+                poc: 2,
+                field_poc: [2, 2],
+            };
+            let ctx = InterCtx {
+                sps: &sps,
+                pps: &pps,
+                slice: &slice,
+                list0: &[],
+                list1: &[],
+                field_list0: [&[], &[]],
+                field_list1: [&[], &[]],
+                col: Some(&col),
+                poc: 0,
+                field_poc: [0, 0],
+                curr_parity: Parity::Frame,
+                use_weight: false,
+                weights: &weights,
+                weight_mode: WeightMode::Default,
+                implicit: Vec::new(),
+                implicit_field: [Vec::new(), Vec::new()],
+            };
+            let res = direct_spatial(&ctx, &pic, 1, false).unwrap();
+            let got = res.blocks[0][0].mv[0];
+            if expect_zero {
+                assert_eq!(got, [0, 0], "col_ref=0 near-zero must zero MV");
+            } else {
+                assert_eq!(got, [4, 4], "col_ref=1 must not zero MV");
+            }
+        }
     }
 }

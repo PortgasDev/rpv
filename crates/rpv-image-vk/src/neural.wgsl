@@ -5,33 +5,58 @@
 // as coded. Chroma is enlarged exactly as lab/nn/degrade.py upsample_chroma does (left siting).
 @group(0) @binding(11) var<storage,read_write> nn_in:array<vec4<f32>>;
 @group(0) @binding(12) var<storage,read> nn_out:array<vec4<f32>>;
-var<workgroup> nn_uv_tile:array<vec2<f32>,90>;
+var<workgroup> nn_uv_tile:array<vec2<f32>,144>;
 var<workgroup> nn_wg_diff:atomic<u32>;
 fn nn_code(plane:u32,x:u32,y:u32)->f32 {return source_code(plane,x,y)/f32((1u<<params[8u])-1u);}
 fn neural_pre(gid:vec2<u32>,local:u32) {
  let size=vec2(params[0u],params[1u]);
- let chigh=vec2<i32>(i32((size.x+1u)/2u)-1,i32((size.y+1u)/2u)-1);
+ let sx=chroma_sub_x();
+ let sy=chroma_sub_y();
+ let chroma=chroma_size();
+ let chigh=vec2<i32>(chroma)-vec2(1);
  let cx0=i32((gid.x/16u)*8u);
- let cy0=i32((gid.y/16u)*8u)-1;
  let inv_max=1.0/f32((1u<<params[8u])-1u);
  if local==0u {atomicStore(&nn_wg_diff,0u);}
- for(var i=local;i<90u;i+=256u) {
-  let cpos=vec2<u32>(clamp(vec2(cx0+i32(i%9u),cy0+i32(i/9u)),vec2(0),chigh));
-  nn_uv_tile[i]=source_code_uv(cpos.x,cpos.y)*inv_max;
+ if sx!=0u {
+  if sy!=0u {
+   let cy0=i32((gid.y/16u)*8u)-1;
+   for(var i=local;i<90u;i+=256u) {
+    let cpos=vec2<u32>(clamp(vec2(cx0+i32(i%9u),cy0+i32(i/9u)),vec2(0),chigh));
+    nn_uv_tile[i]=source_code_uv(cpos.x,cpos.y)*inv_max;
+   }
+  } else {
+   let cy0=i32((gid.y/16u)*16u);
+   for(var i=local;i<144u;i+=256u) {
+    let cpos=vec2<u32>(clamp(vec2(cx0+i32(i%9u),cy0+i32(i/9u)),vec2(0),chigh));
+    nn_uv_tile[i]=source_code_uv(cpos.x,cpos.y)*inv_max;
+   }
+  }
  }
  workgroupBarrier();
  if gid.x<dispatch.width&&gid.y<dispatch.height {
-  let tx=(gid.x%16u)/2u;
-  let row_y=(gid.y%16u)/2u+1u;
-  let other_row=select(row_y+1u,row_y-1u,(gid.y&1u)==0u);
-  let odd_x=(gid.x&1u)!=0u;
-  let w0_a=nn_uv_tile[row_y*9u+tx];
-  let w0_b=nn_uv_tile[row_y*9u+tx+1u];
-  let wide0=select(w0_a,0.5*(w0_a+w0_b),odd_x);
-  let w1_a=nn_uv_tile[other_row*9u+tx];
-  let w1_b=nn_uv_tile[other_row*9u+tx+1u];
-  let wide1=select(w1_a,0.5*(w1_a+w1_b),odd_x);
-  let uv=0.75*wide0+0.25*wide1;
+  var uv=vec2<f32>(0.0);
+  if sx==0u {
+   uv=source_code_uv(gid.x,gid.y)*inv_max;
+  } else if sy==0u {
+   let tx=(gid.x%16u)/2u;
+   let ty=gid.y%16u;
+   let odd_x=(gid.x&1u)!=0u;
+   let a=nn_uv_tile[ty*9u+tx];
+   let b=nn_uv_tile[ty*9u+tx+1u];
+   uv=select(a,0.5*(a+b),odd_x);
+  } else {
+   let tx=(gid.x%16u)/2u;
+   let row_y=(gid.y%16u)/2u+1u;
+   let other_row=select(row_y+1u,row_y-1u,(gid.y&1u)==0u);
+   let odd_x=(gid.x&1u)!=0u;
+   let w0_a=nn_uv_tile[row_y*9u+tx];
+   let w0_b=nn_uv_tile[row_y*9u+tx+1u];
+   let wide0=select(w0_a,0.5*(w0_a+w0_b),odd_x);
+   let w1_a=nn_uv_tile[other_row*9u+tx];
+   let w1_b=nn_uv_tile[other_row*9u+tx+1u];
+   let wide1=select(w1_a,0.5*(w1_a+w1_b),odd_x);
+   uv=0.75*wide0+0.25*wide1;
+  }
   let next=vec4<f32>(nn_code(0u,gid.x,gid.y),uv.x,uv.y,0.0);
   let idx=gid.y*size.x+gid.x;
   if any(bitcast<vec4<u32>>(next)!=bitcast<vec4<u32>>(nn_in[idx])) {
@@ -196,13 +221,27 @@ fn neural_post(at:vec2<u32>) {
  } else {
   restored[luma]=pack2x16unorm(vec2(nn_pick(0u,x,at.y,size),nn_pick(0u,second,at.y,size)));
  }
- let chroma=(size+vec2(1u))/2u;
- if all(at<chroma)&&!preserve&&(params[838u]&8192u)==0u {
-  let uv=base+params[41u]+at.y*params[40u]+at.x;
-  // Chroma returns to the source grid: the co-sited column and the mean of two rows.
-  let y0=at.y*2u;let y1=min(y0+1u,size.y-1u);
-  let n0=nn_out[y0*size.x+x];
-  let n1=nn_out[y1*size.x+x];
-  restored[uv]=pack2x16unorm(0.5*(n0.yz+n1.yz));
+ let chroma=chroma_size();
+ let crow=chroma.x;
+ let sx=chroma_sub_x();
+ let sy=chroma_sub_y();
+ if !preserve&&(params[838u]&8192u)==0u {
+  if sx==0u {
+   restored[base+params[41u]+at.y*crow+x]=pack2x16unorm(nn_out[at.y*size.x+x].yz);
+   if x+1u<chroma.x {
+    restored[base+params[41u]+at.y*crow+x+1u]=pack2x16unorm(nn_out[at.y*size.x+x+1u].yz);
+   }
+  } else if all(at<chroma) {
+   let uv=base+params[41u]+at.y*crow+at.x;
+   if sy==0u {
+    restored[uv]=pack2x16unorm(nn_out[at.y*size.x+x].yz);
+   } else {
+    // Chroma returns to the source grid: the co-sited column and the mean of two rows.
+    let y0=at.y*2u;let y1=min(y0+1u,size.y-1u);
+    let n0=nn_out[y0*size.x+x];
+    let n1=nn_out[y1*size.x+x];
+    restored[uv]=pack2x16unorm(0.5*(n0.yz+n1.yz));
+   }
+  }
  }
 }

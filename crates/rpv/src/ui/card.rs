@@ -144,6 +144,7 @@ pub(super) fn render(width: u32, height: u32, fonts: &mut Fonts) -> Result<Vec<u
         color_b: white(0.0),
         gradient_dir: GradientDir::Horizontal,
         mask: [255, 255],
+        flags: 0,
     });
     c.shape(Shape {
         rect: g.rect(1800.0, 640.0, 320.0, 160.0),
@@ -152,6 +153,7 @@ pub(super) fn render(width: u32, height: u32, fonts: &mut Fonts) -> Result<Vec<u
         color_b: rgba(255, 255, 255, 0.0),
         gradient_dir: GradientDir::Vertical,
         mask: [255, 64],
+        flags: 0,
     });
 
     // Progress line as in `.prog.hover`: track, played part, chapter cuts, dot and the hover

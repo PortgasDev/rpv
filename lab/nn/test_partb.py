@@ -69,6 +69,41 @@ class Container(unittest.TestCase):
         with self.assertRaises(rpvnn.FormatError):
             rpvnn.parse(rpvnn.pack(ops, {}, ["input"], ["output"], 1, "0" * 64))
 
+    def test_f16_roundtrip_validation_and_run_parity(self):
+        w = np.array([[[[1.0, -0.5, 0.25], [0.0, 2.0, -1.25], [0.5, -0.125, 0.75]]]], dtype=np.float32)
+        w = np.repeat(np.repeat(w, 3, axis=0), 3, axis=1)
+        b = np.array([0.1, -0.2, 0.3], dtype=np.float32)
+        ops = [{"op": "Conv2d", "in": ["input"], "out": "output", "cin": 3, "cout": 3, "k": 3, "stride": 1, "pad": 1,
+                "dilation": 1, "groups": 1, "weight": "w", "bias": "b"}]
+        data = rpvnn.pack(ops, {"w": w, "b": b}, ["input"], ["output"], 1, "0" * 64, dtypes={"w": "f16"})
+        m = rpvnn.parse(data)
+        entries = {t["name"]: t for t in m.header["tensors"]}
+        self.assertEqual(entries["w"]["dtype"], "f16")
+        self.assertEqual(entries["w"]["len"], 2 * w.size)
+        self.assertEqual(entries["b"]["dtype"], "f32")
+        self.assertEqual(entries["b"]["len"], 4 * b.size)
+        np.testing.assert_array_equal(m.tensors["w"], w.astype(np.float16).astype(np.float32))
+        np.testing.assert_array_equal(m.tensors["b"], b)
+
+        # Runtime parity vs f32-packed model using the exact decoded weights.
+        data_f32 = rpvnn.pack(ops, {"w": m.tensors["w"], "b": b}, ["input"], ["output"], 1, "0" * 64)
+        m_f32 = rpvnn.parse(data_f32)
+        x = torch.rand(1, 3, 8, 10, generator=torch.Generator().manual_seed(11))
+        with torch.no_grad():
+            self.assertEqual(float((rpvnn.run(m, x) - rpvnn.run(m_f32, x)).abs().max()), 0.0)
+
+        # Reject wrong byte length for f16.
+        (hlen,) = struct.unpack_from("<I", data, 8)
+        h = json.loads(data[12:12 + hlen].decode("utf-8"))
+        h["tensors"][0]["len"] = 4 * w.size
+        text = json.dumps(h, separators=(",", ":")).encode().ljust(hlen, b" ")
+        with self.assertRaisesRegex(rpvnn.FormatError, "dtype or length"):
+            rpvnn.parse(data[:12] + text + data[12 + hlen:])
+
+        # Reject unknown dtype.
+        with self.assertRaisesRegex(rpvnn.FormatError, "unsupported dtype"):
+            rpvnn.pack(ops, {"w": w, "b": b}, ["input"], ["output"], 1, "0" * 64, dtypes={"w": "bf16"})
+
 
 class ParseChecks(unittest.TestCase):
     """One invalid file per parse-time check (the same files go to vectors/reject/)."""

@@ -96,6 +96,8 @@ pub(crate) struct Frame {
     pub bottom: bool,
     pub pts: Option<i64>,
     pub dummy: bool,
+    pub scan_mode: rpv_core::ScanMode,
+    pub mb_qscale: Vec<u8>,
     pub row_offset_mb: usize,
     pub band_mb_end: usize,
 }
@@ -124,6 +126,8 @@ impl Frame {
             bottom: false,
             pts: None,
             dummy: false,
+            scan_mode: rpv_core::ScanMode::Unknown,
+            mb_qscale: vec![0; seq.mb_width * seq.mb_height],
             row_offset_mb: 0,
             band_mb_end: seq.mb_height,
         })
@@ -153,6 +157,8 @@ impl Frame {
             bottom: false,
             pts: None,
             dummy: false,
+            scan_mode: rpv_core::ScanMode::Unknown,
+            mb_qscale: vec![0; seq.mb_width * rows],
             row_offset_mb,
             band_mb_end,
         })
@@ -204,6 +210,8 @@ impl Frame {
             bottom: self.bottom,
             pts: self.pts,
             dummy: self.dummy,
+            scan_mode: self.scan_mode,
+            mb_qscale: self.mb_qscale.clone(),
             row_offset_mb: self.row_offset_mb,
             band_mb_end: self.band_mb_end,
         }
@@ -562,24 +570,57 @@ impl Decoder {
         self.synthetic_pts = pts.saturating_add(step.round() as i64);
         self.fraction = step - step.round();
         self.output_bytes += bytes;
-        self.output
-            .push_back(VideoFrame::new(rpv_core::VideoFrameParts {
-                pts,
-                width: width as u32,
-                height: height as u32,
-                format: if chroma_format == 1 {
-                    PixelFormat::Yuv420p
-                } else {
-                    PixelFormat::Yuv422p
-                },
-                color: ColorInfo {
-                    matrix: if height > 576 { 1 } else { 5 },
-                    primaries: 5,
-                    transfer: 5,
-                    full_range: false,
-                },
-                planes,
-            }));
+        let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
+            pts,
+            width: width as u32,
+            height: height as u32,
+            format: if chroma_format == 1 {
+                PixelFormat::Yuv420p
+            } else {
+                PixelFormat::Yuv422p
+            },
+            color: ColorInfo {
+                matrix: if height > 576 { 1 } else { 5 },
+                primaries: 5,
+                transfer: 5,
+                full_range: false,
+            },
+            planes,
+        });
+        vf.set_scan_mode(frame.scan_mode);
+        let mb_width = frame.width / 16;
+        let mb_height = frame.height / 16;
+        let mut nonzero: Vec<u8> = frame
+            .mb_qscale
+            .iter()
+            .copied()
+            .filter(|&q| q != 0)
+            .collect();
+        if !nonzero.is_empty() && frame.mb_qscale.len() == mb_width * mb_height {
+            nonzero.sort_unstable();
+            let median_qs = nonzero[nonzero.len() / 2];
+            let steps: Vec<f64> = frame
+                .mb_qscale
+                .iter()
+                .map(|&q| 2.0 * f64::from(if q == 0 { median_qs } else { q }))
+                .collect();
+            let mut m = vf.metadata();
+            m.cleanup_codec = Some(rpv_core::video_metadata::CleanupCodec::Mpeg2);
+            m.quantizer = rpv_core::Quantizer::mpeg(
+                rpv_core::video_metadata::CleanupCodec::Mpeg2,
+                2.0 * f64::from(median_qs),
+            );
+            vf = vf.with_metadata(m);
+            let map = rpv_core::video_metadata::BlockQpMap::from_steps(
+                rpv_core::video_metadata::CleanupCodec::Mpeg2,
+                mb_width as u32,
+                mb_height as u32,
+                &steps,
+            )
+            .and_then(|map| map.crop_luma(0, 0, width, height));
+            vf.set_block_qp(map.map(std::sync::Arc::new));
+        }
+        self.output.push_back(vf);
     }
 
     /// Releases the delayed reference frames before a sequence change, so the last
@@ -1193,6 +1234,8 @@ impl Decoder {
             let c_off = band.row_offset_mb * c_rows_per_mb * frame.cwidth;
             frame.u[c_off..c_off + band.u.len()].copy_from_slice(&band.u);
             frame.v[c_off..c_off + band.v.len()].copy_from_slice(&band.v);
+            let mb_off = band.row_offset_mb * self.seq.mb_width;
+            frame.mb_qscale[mb_off..mb_off + band.mb_qscale.len()].copy_from_slice(&band.mb_qscale);
         }
         Ok(Some(pic_end))
     }
@@ -1212,6 +1255,23 @@ impl Decoder {
             frame.top = true;
         } else {
             frame.bottom = true;
+        }
+        if !second_field {
+            frame.scan_mode = if self.seq.progressive_sequence {
+                rpv_core::ScanMode::Progressive
+            } else if pic.structure == 1 {
+                rpv_core::ScanMode::InterlacedTff
+            } else if pic.structure == 2 {
+                rpv_core::ScanMode::InterlacedBff
+            } else if !pic.progressive_frame {
+                if pic.top_field_first {
+                    rpv_core::ScanMode::InterlacedTff
+                } else {
+                    rpv_core::ScanMode::InterlacedBff
+                }
+            } else {
+                rpv_core::ScanMode::Unknown
+            };
         }
         Decoded {
             frame,

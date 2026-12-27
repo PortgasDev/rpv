@@ -114,6 +114,7 @@ fn resuming_restores_media_time() {
                 seconds: 3.0,
                 audio_idx: media.audio_index.map_or(-1, |i| i as i32),
                 sub_idx: media.subtitle_index.map_or(-1, |i| i as i32),
+                up_next: false,
             })
             .unwrap();
         assert_eq!(media.audio.clock(), 3.0, "{name}");

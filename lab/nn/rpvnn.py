@@ -48,16 +48,27 @@ def _align(n):
 
 
 def pack(ops, tensors, inputs, outputs, scale, manifest_sha, crop_to_scale=True, input_channels=3, int8=None,
-         extra=None):
-    """Serialise to bytes. `tensors`: name -> float32 array. Offsets are absolute from the file start. `int8`: the
-    header's `int8` object (conv output name -> activation scale), or None for a file without an int8 form.
-    `extra`: more header keys (a bundle part's `domain`, `input_form`, `residual_skip`), or None."""
-    arrays = {k: np.ascontiguousarray(v, dtype="<f4") for k, v in tensors.items()}
+         extra=None, dtypes=None):
+    """Serialise to bytes. `tensors`: name -> float32 array. `dtypes`: optional name -> "f32" | "f16". Offsets are
+    absolute from the file start. `int8`: the header's `int8` object (conv output name -> activation scale), or None
+    for a file without an int8 form. `extra`: more header keys (a bundle part's `domain`, `input_form`,
+    `residual_skip`), or None."""
+    dtypes = dtypes or {}
+    arrays, array_dtypes = {}, {}
+    for k, v in tensors.items():
+        dt = dtypes.get(k, "f32")
+        if dt == "f32":
+            arrays[k] = np.ascontiguousarray(v, dtype="<f4")
+        elif dt == "f16":
+            arrays[k] = np.ascontiguousarray(v, dtype="<f2")
+        else:
+            raise FormatError(f"tensor {k}: unsupported dtype {dt}")
+        array_dtypes[k] = dt
     size = ALIGN  # 12 + header length is a multiple of ALIGN; grow until the JSON fits
     while True:
         offset, entries = size, []
         for name, a in arrays.items():
-            entries.append({"name": name, "dtype": "f32", "shape": list(a.shape), "offset": offset, "len": a.nbytes})
+            entries.append({"name": name, "dtype": array_dtypes[name], "shape": list(a.shape), "offset": offset, "len": a.nbytes})
             offset = _align(offset + a.nbytes)
         header = {"ops": ops, "tensors": entries, "inputs": inputs, "outputs": outputs,
                   "train_manifest_sha256": manifest_sha, "scale": scale, "domain": DOMAIN,
@@ -110,7 +121,14 @@ def parse(data):
         shape, count = t["shape"], 1
         for s in t["shape"]:
             count *= s
-        if t["dtype"] != "f32" or t["len"] != 4 * count:
+        dt = t["dtype"]
+        if dt == "f32":
+            elem_bytes, np_dt = 4, "<f4"
+        elif dt == "f16":
+            elem_bytes, np_dt = 2, "<f2"
+        else:
+            raise FormatError(f"tensor {t['name']}: dtype or length")
+        if t["len"] != elem_bytes * count:
             raise FormatError(f"tensor {t['name']}: dtype or length")
         if t["offset"] % ALIGN:
             raise FormatError(f"tensor {t['name']}: offset not a multiple of {ALIGN}")
@@ -120,7 +138,7 @@ def parse(data):
             raise FormatError(f"tensor {t['name']}: file is truncated")
         if t["name"] in tensors:
             raise FormatError(f"tensor {t['name']}: duplicate")
-        tensors[t["name"]] = np.frombuffer(data, "<f4", count, t["offset"]).reshape(shape).astype(np.float32)
+        tensors[t["name"]] = np.frombuffer(data, np_dt, count, t["offset"]).reshape(shape).astype(np.float32)
         end = t["offset"] + t["len"]
     if end != len(data):
         raise FormatError("trailing bytes after the last tensor")

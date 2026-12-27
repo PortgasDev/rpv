@@ -145,6 +145,9 @@ enum Command {
     SelectSubtitle(Option<u32>, f64),
     /// In-place subtitle change carrying `sub_gen` so stale updates from prior switches drop.
     SelectSubtitleLive(Option<u32>, f64, u64),
+    SelectSecondarySubtitle(Option<u32>, f64),
+    /// In-place secondary subtitle change carrying `sec_sub_gen` so stale updates drop.
+    SelectSecondarySubtitleLive(Option<u32>, f64, u64),
 }
 struct Snapshot {
     current: Option<Frame>,
@@ -155,6 +158,9 @@ struct Snapshot {
     subtitle_index: Option<u32>,
     cues: Vec<crate::subtitle::Cue>,
     cues_version: u64,
+    secondary_subtitle_index: Option<u32>,
+    secondary_cues: Vec<crate::subtitle::Cue>,
+    secondary_cues_version: u64,
 }
 impl Snapshot {
     fn take(media: &mut Decoder) -> Self {
@@ -167,6 +173,9 @@ impl Snapshot {
             subtitle_index: media.subtitle_index,
             cues: media.subtitle_cues.clone(),
             cues_version: media.cues_version,
+            secondary_subtitle_index: media.secondary_subtitle_index,
+            secondary_cues: media.secondary_subtitle_cues.clone(),
+            secondary_cues_version: media.secondary_cues_version,
         }
     }
 }
@@ -177,9 +186,11 @@ enum StartupPicture {
 }
 enum Output {
     Cues(CueSlot),
+    SecondaryCues(CueSlot),
+    Duration(u64, Option<Duration>),
     End(u64, Option<Duration>),
     LeadingAudio(u64, Option<StartupPicture>),
-    Tracks(u64, u64, Option<u32>, Option<u32>),
+    Tracks(u64, u64, u64, Option<u32>, Option<u32>, Option<u32>),
     Reply(u64, Result<Snapshot>),
     /// The first picture after a seek's reposition, sent once while it decodes to its target.
     Preview(u64, Frame),
@@ -250,15 +261,18 @@ pub struct Playback {
     leading_audio: bool,
     startup_picture: Option<StartupPicture>,
     pub current: Option<Frame>,
+    pub previous: Option<Frame>,
     pending: VecDeque<Frame>,
     pub time_base: Rational,
     pub eof: bool,
     /// The main video stream; `u32::MAX` for audio alone.
     pub video_index: u32,
+    cover_picture: Option<crate::ui::draw::Picture>,
     pub alternate_video: bool,
     pub audio_fallback: bool,
     pub audio_index: Option<u32>,
     pub subtitle_index: Option<u32>,
+    pub secondary_subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
     duration: Option<Duration>,
     cues: Vec<crate::subtitle::Cue>,
@@ -267,10 +281,16 @@ pub struct Playback {
     /// preventing revision collisions between empty-while-seeking and landed cues.
     cues_epoch: u64,
     cue_slot: Option<CueSlot>,
+    secondary_cues: Vec<crate::subtitle::Cue>,
+    secondary_cues_version: u64,
+    secondary_cues_epoch: u64,
+    secondary_cue_slot: Option<CueSlot>,
     generation: u64,
     subtitle_generation: u64,
     subtitle_epoch: u64,
     subtitle_switching: bool,
+    secondary_subtitle_generation: u64,
+    secondary_subtitle_epoch: u64,
     /// The target of the seek still decoding (`seek_async`).
     seeking: Option<f64>,
     /// The old picture clock while the calibration return is decoding on the same worker.
@@ -281,9 +301,15 @@ pub struct Playback {
     sidecar_paths: Vec<std::path::PathBuf>,
     sidecar_index: usize,
     sidecar_version: u64,
+    secondary_sidecar: Option<crate::subtitle::SidecarTrack>,
+    secondary_sidecar_index: Option<usize>,
+    secondary_sidecar_version: u64,
     /// The `.srt` beside the video shows instead of any embedded track; on from the start
     /// when there is one.
     pub sidecar_shown: bool,
+    /// True while playback is momentarily paused to let slow disk/network I/O refill.
+    stalled: bool,
+    stall_since: Option<Instant>,
 }
 impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
@@ -392,23 +418,32 @@ impl Playback {
             leading_audio: media.leading_audio,
             startup_picture: None,
             current: media.current.take(),
+            previous: None,
             pending: VecDeque::new(),
             time_base: media.time_base,
             eof: media.eof,
             video_index: media.video_index,
+            cover_picture: media.cover_picture(),
             alternate_video: media.alternate_video,
             audio_fallback: !media.refused_audio.is_empty(),
             audio_index: media.audio_index,
             subtitle_index: media.subtitle_index,
+            secondary_subtitle_index: media.secondary_subtitle_index,
             subtitles_visible: media.subtitles_visible,
             duration: media.duration(),
             cues: media.subtitle_cues.clone(),
             cues_version: media.cues_version,
             cues_epoch: 0,
+            secondary_cues: media.secondary_subtitle_cues.clone(),
+            secondary_cues_version: media.secondary_cues_version,
+            secondary_cues_epoch: 0,
+            secondary_cue_slot: None,
             generation: 0,
             subtitle_generation: 0,
             subtitle_epoch: 0,
             subtitle_switching: false,
+            secondary_subtitle_generation: 0,
+            secondary_subtitle_epoch: 0,
             seeking: None,
             fit_return_clock: None,
             jump: None,
@@ -418,6 +453,11 @@ impl Playback {
             sidecar: media.sidecar.take(),
             sidecar_paths: std::mem::take(&mut media.sidecar_paths),
             sidecar_index: 0,
+            secondary_sidecar: None,
+            secondary_sidecar_index: None,
+            secondary_sidecar_version: 0,
+            stalled: false,
+            stall_since: None,
             direct: Some(media),
             worker: None,
         }
@@ -491,6 +531,12 @@ impl Playback {
     /// Arrives with the grain model too; unknown until then.
     pub fn content(&self) -> crate::neural::Content {
         self.content
+    }
+    pub fn is_audio_only(&self) -> bool {
+        self.video_index == u32::MAX
+    }
+    pub fn cover_picture(&self) -> Option<crate::ui::draw::Picture> {
+        self.cover_picture.clone()
     }
     pub fn has_device(&self) -> bool {
         self.direct.as_ref().is_some_and(Decoder::has_device)
@@ -577,8 +623,11 @@ impl Playback {
     fn apply(&mut self, state: Snapshot) {
         let cues_changed =
             self.cues_version != state.cues_version || self.cues.len() != state.cues.len();
+        let sec_cues_changed = self.secondary_cues_version != state.secondary_cues_version
+            || self.secondary_cues.len() != state.secondary_cues.len();
         self.subtitle_switching = false;
         self.current = state.current;
+        self.previous = None;
         self.leading_audio = state.leading_audio;
         self.duration = state.duration;
         self.eof = state.eof;
@@ -589,10 +638,20 @@ impl Playback {
         if cues_changed {
             self.cues_epoch = self.cues_epoch.wrapping_add(1);
         }
+        self.secondary_subtitle_index = state.secondary_subtitle_index;
+        self.secondary_cues = state.secondary_cues;
+        self.secondary_cues_version = state.secondary_cues_version;
+        if sec_cues_changed {
+            self.secondary_cues_epoch = self.secondary_cues_epoch.wrapping_add(1);
+        }
     }
     fn notice(&mut self, output: Output) -> Result<()> {
         match output {
             Output::Cues(slot) => self.cue_slot = Some(slot),
+            Output::SecondaryCues(slot) => self.secondary_cue_slot = Some(slot),
+            Output::Duration(generation, duration) if generation == self.generation => {
+                self.duration = duration;
+            }
             Output::LeadingAudio(generation, startup_picture) if generation == self.generation => {
                 self.leading_audio = true;
                 self.startup_picture = startup_picture;
@@ -601,12 +660,15 @@ impl Playback {
                 self.eof = true;
                 self.duration = duration;
             }
-            Output::Tracks(generation, sub_gen, audio, subtitle)
+            Output::Tracks(generation, sub_gen, sec_sub_gen, audio, subtitle, secondary)
                 if generation == self.generation =>
             {
                 self.audio_index = audio;
                 if sub_gen == self.subtitle_generation {
                     self.subtitle_index = subtitle;
+                }
+                if sec_sub_gen == self.secondary_subtitle_generation {
+                    self.secondary_subtitle_index = secondary;
                 }
             }
             Output::Error(error) => return Err(error),
@@ -621,6 +683,7 @@ impl Playback {
                 if generation == self.generation && self.seeking.is_some() =>
             {
                 self.current = Some(frame);
+                self.previous = None;
                 self.jump.get_or_insert(Jump::Preview);
             }
             // Replies and previews of a generation a newer command replaced.
@@ -644,6 +707,19 @@ impl Playback {
                 self.cues_version = version;
                 self.cues_epoch = self.cues_epoch.wrapping_add(1);
             }
+        }
+        let sec_update = self
+            .secondary_cue_slot
+            .as_ref()
+            .and_then(|slot| slot.try_lock().ok().and_then(|mut slot| slot.take()));
+        if let Some((generation, sec_sub_gen, version, cues)) = sec_update
+            && generation == self.generation
+            && sec_sub_gen == self.secondary_subtitle_generation
+            && version != self.secondary_cues_version
+        {
+            self.secondary_cues = cues;
+            self.secondary_cues_version = version;
+            self.secondary_cues_epoch = self.secondary_cues_epoch.wrapping_add(1);
         }
     }
     fn drain_notices(&mut self) -> Result<()> {
@@ -676,7 +752,10 @@ impl Playback {
             (self.current.is_none() && !self.leading_audio)
                 || seconds(f.pts(), self.time_base) <= time
         }) {
-            self.current = self.pending.pop_front();
+            let next = self.pending.pop_front();
+            if let Some(prev) = self.current.replace(next.unwrap()) {
+                self.previous = Some(prev);
+            }
         }
     }
     /// The audio buffer is full before the first picture. Start sound against the same clock
@@ -739,6 +818,7 @@ impl Playback {
                     if !self.eof {
                         worker.starve();
                     }
+                    self.update_stall_state();
                     return Ok(());
                 }
                 Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
@@ -749,7 +829,68 @@ impl Playback {
         if !hold_seek {
             self.select_current(time);
         }
+        self.update_stall_state();
         Ok(())
+    }
+    pub fn stalled(&self) -> bool {
+        self.stalled
+    }
+    fn clear_stall(&mut self) {
+        self.stall_since = None;
+        if self.stalled {
+            self.stalled = false;
+            self.audio.set_stalled(false);
+        }
+    }
+    fn update_stall_state(&mut self) {
+        if self.eof
+            || self.audio.paused()
+            || self.seeking.is_some()
+            || self.jump == Some(Jump::Landed)
+            || self.leading_audio
+            || self.fit_return_clock.is_some()
+        {
+            self.clear_stall();
+            return;
+        }
+        let live_audio =
+            self.audio_index.is_some() && !self.audio.simulated() && self.audio.had_audio();
+        let video_only = self.audio_index.is_none() && self.video_index != u32::MAX;
+        if self.stalled {
+            let refilled = if live_audio {
+                self.audio.queued_duration() >= 0.35
+                    && (self.video_index == u32::MAX || self.pending.len() >= 2)
+            } else if video_only {
+                self.pending.len() >= 2
+            } else {
+                true
+            };
+            if refilled {
+                self.clear_stall();
+            }
+            return;
+        }
+        if live_audio {
+            if self.audio.queued_duration() < 0.04
+                && (self.video_index == u32::MAX
+                    || (self.pending.is_empty() && self.current.is_some()))
+            {
+                self.stall_since = None;
+                self.stalled = true;
+                self.audio.set_stalled(true);
+                eprintln!("rpv: io stall — buffering");
+            }
+        } else if video_only && self.pending.is_empty() && self.current.is_some() {
+            let since = *self.stall_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(150) {
+                self.stall_since = None;
+                self.stalled = true;
+                self.audio.set_stalled(true);
+                eprintln!("rpv: io stall — buffering");
+            }
+        } else {
+            self.stall_since = None;
+        }
     }
     pub fn duration(&self) -> Option<Duration> {
         self.duration
@@ -768,6 +909,7 @@ impl Playback {
             .chain(self.direct.iter().flat_map(|d| d.pending.iter()))
     }
     fn command(&mut self, command: Command) -> Result<()> {
+        self.clear_stall();
         self.fit_return_clock = None;
         let was_paused = self.audio.paused();
         self.audio.hold_for_seek();
@@ -775,6 +917,7 @@ impl Playback {
         self.startup_picture = None;
         self.pending.clear();
         self.current = None;
+        self.previous = None;
         // A seek this replaces never lands: the window still settles its clock and pacing.
         self.jump = self.seeking.take().map(|_| Jump::Landed);
         self.generation = self.generation.wrapping_add(1);
@@ -912,6 +1055,7 @@ impl Playback {
             return false;
         }
         self.pending.clear();
+        self.previous = None;
         self.restore_fit_mute(was_muted);
         true
     }
@@ -938,6 +1082,7 @@ impl Playback {
     }
     /// Sends `command` without waiting, as `seek_async`; `time` is where it lands.
     fn command_async(&mut self, command: Command, time: f64) -> Result<()> {
+        self.clear_stall();
         self.fit_return_clock = None;
         if self.worker.is_none() {
             return self.command(command);
@@ -959,7 +1104,9 @@ impl Playback {
         self.generation = self.generation.wrapping_add(1);
         self.subtitle_generation = 0;
         self.subtitle_switching = false;
+        self.secondary_subtitle_generation = 0;
         self.pending.clear();
+        self.previous = None;
         self.eof = false;
         self.seeking = Some(time);
         self.jump = None;
@@ -1130,7 +1277,34 @@ impl Playback {
             self.sidecar = Some(track);
             self.sidecar_index = i;
         }
+        if self.secondary_sidecar_index == Some(i) {
+            self.clear_secondary_sidecar();
+        }
         self.sidecar_shown = true;
+        true
+    }
+    fn clear_secondary_sidecar(&mut self) {
+        if self.secondary_sidecar.take().is_some() || self.secondary_sidecar_index.take().is_some()
+        {
+            self.secondary_sidecar_version = self.secondary_sidecar_version.wrapping_add(1);
+        }
+    }
+    fn activate_secondary_sidecar(&mut self, i: usize) -> bool {
+        if self.sidecar_shown && self.sidecar_index == i {
+            return false;
+        }
+        if self.secondary_sidecar_index != Some(i) {
+            let Ok(mut track) = crate::subtitle::load_sidecar(&self.sidecar_paths[i]) else {
+                return false;
+            };
+            if track.cues.is_empty() {
+                return false;
+            }
+            self.secondary_sidecar_version = self.secondary_sidecar_version.wrapping_add(1).max(1);
+            track.version = self.secondary_sidecar_version;
+            self.secondary_sidecar = Some(track);
+            self.secondary_sidecar_index = Some(i);
+        }
         true
     }
 
@@ -1188,10 +1362,40 @@ impl Playback {
     pub fn has_sidecar(&self) -> bool {
         self.sidecar.is_some()
     }
+    /// All discovered external subtitle paths in preferred display order.
+    pub fn sidecar_paths(&self) -> &[std::path::PathBuf] {
+        &self.sidecar_paths
+    }
+    /// Index into [`Self::sidecar_paths`] when an external subtitle is currently shown.
+    pub fn active_sidecar_index(&self) -> Option<usize> {
+        self.sidecar_shown
+            .then_some(self.sidecar_index)
+            .filter(|&i| i < self.sidecar_paths.len())
+    }
+    /// Loads and displays the external subtitle at `index` in [`Self::sidecar_paths`].
+    pub fn select_sidecar(&mut self, index: usize) -> Result<()> {
+        if index >= self.sidecar_paths.len() {
+            return Err(Error::Invalid(
+                "external subtitle index out of range".into(),
+            ));
+        }
+        if !self.activate_sidecar(index) {
+            return Err(Error::Invalid(
+                "external subtitle could not be loaded".into(),
+            ));
+        }
+        if self.subtitle_index.is_some() {
+            self.change_subtitle(None)?;
+        }
+        Ok(())
+    }
     /// Shows the external subtitle; the embedded track stops.
     pub fn show_sidecar(&mut self) -> Result<()> {
         if self.sidecar.is_none() {
             return Err(Error::Invalid("no subtitle file beside the video".into()));
+        }
+        if self.secondary_sidecar_index == Some(self.sidecar_index) {
+            self.clear_secondary_sidecar();
         }
         self.sidecar_shown = true;
         if self.subtitle_index.is_some() {
@@ -1205,9 +1409,19 @@ impl Playback {
         if track.cues.is_empty() {
             return Err(Error::Invalid("subtitle file has no cues".into()));
         }
+        let prev_secondary = self
+            .secondary_sidecar_index
+            .and_then(|i| self.sidecar_paths.get(i).cloned());
         self.sidecar_paths.retain(|p| p != path);
         self.sidecar_paths.insert(0, path.to_owned());
         self.sidecar_index = 0;
+        if let Some(prev) = prev_secondary {
+            if prev == path {
+                self.clear_secondary_sidecar();
+            } else {
+                self.secondary_sidecar_index = self.sidecar_paths.iter().position(|p| p == &prev);
+            }
+        }
         self.sidecar_version = self.sidecar_version.wrapping_add(1).max(1);
         track.version = self.sidecar_version;
         self.sidecar = Some(track);
@@ -1275,7 +1489,161 @@ impl Playback {
     pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
         self.check_subtitle(index)?;
         self.sidecar_shown = false;
+        if index.is_some() && self.secondary_subtitle_index == index {
+            self.secondary_subtitle_index = None;
+            self.secondary_subtitle_generation = self.secondary_subtitle_generation.wrapping_add(1);
+            self.secondary_subtitle_epoch = self.secondary_subtitle_epoch.wrapping_add(1);
+            if !self.secondary_cues.is_empty() {
+                self.secondary_cues.clear();
+                self.secondary_cues_epoch = self.secondary_cues_epoch.wrapping_add(1);
+            }
+        }
         self.change_subtitle(index)
+    }
+    /// True when any secondary subtitle (embedded or external sidecar) is active.
+    pub fn has_secondary_subtitle(&self) -> bool {
+        self.secondary_sidecar_index.is_some() && self.secondary_sidecar.is_some()
+            || self.secondary_subtitle_index.is_some()
+    }
+    /// Index into [`Self::sidecar_paths`] when an external subtitle is shown as secondary.
+    pub fn active_secondary_sidecar_index(&self) -> Option<usize> {
+        self.secondary_sidecar_index
+            .filter(|&i| i < self.sidecar_paths.len() && self.secondary_sidecar.is_some())
+    }
+    /// Selects embedded stream `index` as the secondary subtitle, or clears it with `None`.
+    pub fn select_secondary_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.check_subtitle(index)?;
+        self.clear_secondary_sidecar();
+        let target = index.filter(|&i| self.sidecar_shown || Some(i) != self.subtitle_index);
+        self.change_secondary_subtitle(target)
+    }
+    /// Loads and displays the external subtitle at `index` as the secondary subtitle.
+    pub fn select_secondary_sidecar(&mut self, index: usize) -> Result<()> {
+        if index >= self.sidecar_paths.len() {
+            return Err(Error::Invalid(
+                "external subtitle index out of range".into(),
+            ));
+        }
+        if self.sidecar_shown && self.sidecar_index == index {
+            return self.clear_secondary_subtitle();
+        }
+        if !self.activate_secondary_sidecar(index) {
+            return Err(Error::Invalid(
+                "external subtitle could not be loaded".into(),
+            ));
+        }
+        if self.secondary_subtitle_index.is_some() {
+            self.change_secondary_subtitle(None)?;
+        }
+        Ok(())
+    }
+    /// Clears any active secondary subtitle (embedded or external sidecar).
+    pub fn clear_secondary_subtitle(&mut self) -> Result<()> {
+        self.clear_secondary_sidecar();
+        if self.secondary_subtitle_index.is_some() {
+            self.change_secondary_subtitle(None)?;
+        }
+        Ok(())
+    }
+    /// Cycles the secondary subtitle across all subtitle tracks except the active primary,
+    /// wrapping back to `None`.
+    pub fn cycle_secondary_subtitle(&mut self) -> Result<()> {
+        self.fresh_tracks()?;
+        let primary_embedded = if self.sidecar_shown {
+            None
+        } else {
+            self.subtitle_index
+        };
+        let primary_sidecar = self.active_sidecar_index();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Choice {
+            None,
+            Embedded(u32),
+            Sidecar(usize),
+        }
+        let mut choices = vec![Choice::None];
+        for idx in self.stream_indices(StreamKind::Subtitle) {
+            if Some(idx) != primary_embedded {
+                choices.push(Choice::Embedded(idx));
+            }
+        }
+        for i in 0..self.sidecar_paths.len() {
+            if Some(i) != primary_sidecar {
+                choices.push(Choice::Sidecar(i));
+            }
+        }
+        if choices.len() <= 1 {
+            return Ok(());
+        }
+        let current = if let Some(i) = self.active_secondary_sidecar_index() {
+            Choice::Sidecar(i)
+        } else if let Some(idx) = self.secondary_subtitle_index {
+            Choice::Embedded(idx)
+        } else {
+            Choice::None
+        };
+        let start = choices
+            .iter()
+            .position(|&c| c == current)
+            .map_or(0, |p| (p + 1) % choices.len());
+        for offset in 0..choices.len() {
+            match choices[(start + offset) % choices.len()] {
+                Choice::None => return self.clear_secondary_subtitle(),
+                Choice::Embedded(idx) => return self.select_secondary_subtitle(Some(idx)),
+                Choice::Sidecar(i) => {
+                    if self.select_secondary_sidecar(i).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn change_secondary_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.check_subtitle(index)?;
+        let time = self.track_change_time();
+        if let Some(worker) = self.worker.as_ref()
+            && self.seeking.is_none()
+            && (index.is_none() || self.demux.supports_live_subtitle())
+        {
+            let sec_sub_gen = self.secondary_subtitle_generation.wrapping_add(1);
+            worker
+                .commands
+                .as_ref()
+                .unwrap()
+                .send((
+                    self.generation,
+                    Command::SelectSecondarySubtitleLive(index, time, sec_sub_gen),
+                ))
+                .map_err(|_| disconnected())?;
+            worker.wake();
+            self.secondary_subtitle_generation = sec_sub_gen;
+            self.secondary_subtitle_epoch = self.secondary_subtitle_epoch.wrapping_add(1);
+            self.secondary_subtitle_index = index;
+            if !self.secondary_cues.is_empty() {
+                self.secondary_cues.clear();
+                self.secondary_cues_epoch = self.secondary_cues_epoch.wrapping_add(1);
+            }
+            return Ok(());
+        }
+        if let Some(media) = &mut self.direct {
+            if !media.switch_secondary_subtitle_live(index, time)? {
+                media.choose_secondary_subtitle(index)?;
+                media.seek(time)?;
+            }
+            let state = Snapshot::take(media);
+            self.apply(state);
+            self.secondary_subtitle_epoch = self.secondary_subtitle_epoch.wrapping_add(1);
+            return Ok(());
+        }
+        self.command_async(Command::SelectSecondarySubtitle(index, time), time)?;
+        self.secondary_subtitle_index = index;
+        self.secondary_subtitle_epoch = self.secondary_subtitle_epoch.wrapping_add(1);
+        if self.seeking.is_some() && !self.secondary_cues.is_empty() {
+            self.secondary_cues.clear();
+            self.secondary_cues_epoch = self.secondary_cues_epoch.wrapping_add(1);
+        }
+        Ok(())
     }
     fn check_subtitle(&self, index: Option<u32>) -> Result<()> {
         match index {
@@ -1412,6 +1780,79 @@ impl Playback {
     pub fn subtitle(&self, time: f64) -> String {
         crate::subtitle::active(self.subtitle_cues(), time)
     }
+    pub fn secondary_subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, Option<usize>) {
+        let sec_sidecar = self.active_secondary_sidecar_index();
+        (
+            self.generation.wrapping_add(self.secondary_subtitle_epoch),
+            if sec_sidecar.is_some() {
+                self.secondary_sidecar_version
+            } else {
+                self.secondary_cues_epoch
+            },
+            self.subtitles_visible,
+            self.secondary_subtitle_index,
+            sec_sidecar,
+        )
+    }
+    pub fn secondary_subtitle_codec(&self) -> Option<&Codec> {
+        if self.active_secondary_sidecar_index().is_some() {
+            return self.secondary_sidecar.as_ref().map(|s| &s.codec);
+        }
+        self.demux
+            .streams
+            .iter()
+            .find(|s| Some(s.index) == self.secondary_subtitle_index)
+            .map(|s| &s.codec)
+    }
+    pub fn secondary_subtitle_header(&self) -> String {
+        if self.active_secondary_sidecar_index().is_some() {
+            return self
+                .secondary_sidecar
+                .as_ref()
+                .map(|s| s.header.clone())
+                .unwrap_or_default();
+        }
+        self.demux
+            .streams()
+            .iter()
+            .find(|s| Some(s.index) == self.secondary_subtitle_index)
+            .map_or(String::new(), |s| {
+                if s.codec == Codec::Ass {
+                    String::from_utf8_lossy(&s.extradata).into_owned()
+                } else if s.codec == Codec::WebVtt {
+                    crate::subtitle_vtt::HEADER.to_owned()
+                } else {
+                    String::new()
+                }
+            })
+    }
+    pub fn secondary_subtitle_cues(&self) -> &[crate::subtitle::Cue] {
+        if !self.subtitles_visible {
+            &[]
+        } else if self.active_secondary_sidecar_index().is_some() {
+            self.secondary_sidecar
+                .as_ref()
+                .map_or(&[], |s| s.cues.as_slice())
+        } else {
+            &self.secondary_cues
+        }
+    }
+    pub fn secondary_rich_subtitles(&self) -> bool {
+        if !self.subtitles_visible {
+            return false;
+        }
+        matches!(
+            self.secondary_subtitle_codec(),
+            Some(Codec::Ass | Codec::Pgs | Codec::VobSub | Codec::DvbSub | Codec::WebVtt)
+        )
+    }
+    pub fn secondary_plain_subtitles(&self) -> bool {
+        self.subtitles_visible
+            && matches!(
+                self.secondary_subtitle_codec(),
+                Some(Codec::Srt | Codec::MovText)
+            )
+    }
 }
 /// A picture the window can show while the decoder keeps the original.
 fn preview_of(frame: &Frame) -> Frame {
@@ -1467,6 +1908,17 @@ fn execute(media: &mut Decoder, command: Command) -> Result<()> {
             }
             Ok(())
         }
+        Command::SelectSecondarySubtitle(index, time) => {
+            media.choose_secondary_subtitle(index)?;
+            media.seek(time)
+        }
+        Command::SelectSecondarySubtitleLive(index, time, _) => {
+            if !media.switch_secondary_subtitle_live(index, time)? {
+                media.choose_secondary_subtitle(index)?;
+                media.seek(time)?;
+            }
+            Ok(())
+        }
     }
 }
 /// Every command repositions: its tracks are chosen, then the seek to its target begins.
@@ -1487,6 +1939,11 @@ fn begin(media: &mut Decoder, command: Command) -> Result<(f64, bool)> {
             media.choose_subtitle(index)?;
             (time, false)
         }
+        Command::SelectSecondarySubtitle(index, time)
+        | Command::SelectSecondarySubtitleLive(index, time, _) => {
+            media.choose_secondary_subtitle(index)?;
+            (time, false)
+        }
     };
     Ok((media.seek_begin(time)?, preview))
 }
@@ -1504,13 +1961,21 @@ fn decode(
     let mut backpressure = false;
     let mut leading_audio_generation = None;
     let mut cues_version = None;
+    let mut sec_cues_version = None;
+    let mut reported_duration = media.duration();
     let mut sub_gen = 0u64;
-    let mut tracks = (media.audio_index, media.subtitle_index);
+    let mut sec_sub_gen = 0u64;
+    let mut tracks = (
+        media.audio_index,
+        media.subtitle_index,
+        media.secondary_subtitle_index,
+    );
     let cue_slot: CueSlot = Arc::default();
+    let sec_cue_slot: CueSlot = Arc::default();
     // The seek decoding toward its target, a slice per turn: (target, received, preview sent).
     let mut seeking: Option<(f64, std::time::Instant, bool)> = None;
     loop {
-        if seeking.is_none() && (ended || backpressure) {
+        if seeking.is_none() && !media.waiting_for_growth && (ended || backpressure) {
             // A wake since the last look at the queues is kept: this returns at once.
             rest.sleep(if media.audio.paused() {
                 PAUSED_REST
@@ -1518,10 +1983,18 @@ fn decode(
                 REST
             });
         }
-        let command = match commands.try_recv() {
-            Ok(c) => Some(c),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => return,
+        let command = if media.waiting_for_growth && seeking.is_none() {
+            match commands.recv_timeout(Duration::from_millis(100)) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match commands.try_recv() {
+                Ok(c) => Some(c),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
         };
         if let Some((next, command)) = command {
             if let Command::SelectSubtitleLive(index, time, next_sub_gen) = command {
@@ -1533,14 +2006,20 @@ fn decode(
                     let _ = output.send(Output::Error(error));
                     return;
                 }
-                let current_tracks = (media.audio_index, media.subtitle_index);
+                let current_tracks = (
+                    media.audio_index,
+                    media.subtitle_index,
+                    media.secondary_subtitle_index,
+                );
                 if current_tracks != tracks {
                     if output
                         .send(Output::Tracks(
                             generation,
                             sub_gen,
+                            sec_sub_gen,
                             current_tracks.0,
                             current_tracks.1,
+                            current_tracks.2,
                         ))
                         .is_err()
                     {
@@ -1566,6 +2045,82 @@ fn decode(
                     }
                     cues_version = Some(media.cues_version);
                 }
+                if sec_cues_version != Some(media.secondary_cues_version) {
+                    let update = (
+                        generation,
+                        sec_sub_gen,
+                        media.secondary_cues_version,
+                        media.secondary_subtitle_cues.clone(),
+                    );
+                    let notify = {
+                        let mut slot = sec_cue_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        let notify = slot.is_none();
+                        *slot = Some(update);
+                        notify
+                    };
+                    if notify
+                        && output
+                            .send(Output::SecondaryCues(sec_cue_slot.clone()))
+                            .is_err()
+                    {
+                        return;
+                    }
+                    sec_cues_version = Some(media.secondary_cues_version);
+                }
+                continue;
+            }
+            if let Command::SelectSecondarySubtitleLive(index, time, next_sec_sub_gen) = command {
+                generation = next;
+                sec_sub_gen = next_sec_sub_gen;
+                media.cancel_epoch = cancel.load(std::sync::atomic::Ordering::Acquire);
+                let live_time = media.audio.clock().max(time);
+                if let Err(error) = media.switch_secondary_subtitle_live(index, live_time) {
+                    let _ = output.send(Output::Error(error));
+                    return;
+                }
+                let current_tracks = (
+                    media.audio_index,
+                    media.subtitle_index,
+                    media.secondary_subtitle_index,
+                );
+                if current_tracks != tracks {
+                    if output
+                        .send(Output::Tracks(
+                            generation,
+                            sub_gen,
+                            sec_sub_gen,
+                            current_tracks.0,
+                            current_tracks.1,
+                            current_tracks.2,
+                        ))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tracks = current_tracks;
+                }
+                if sec_cues_version != Some(media.secondary_cues_version) {
+                    let update = (
+                        generation,
+                        sec_sub_gen,
+                        media.secondary_cues_version,
+                        media.secondary_subtitle_cues.clone(),
+                    );
+                    let notify = {
+                        let mut slot = sec_cue_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        let notify = slot.is_none();
+                        *slot = Some(update);
+                        notify
+                    };
+                    if notify
+                        && output
+                            .send(Output::SecondaryCues(sec_cue_slot.clone()))
+                            .is_err()
+                    {
+                        return;
+                    }
+                    sec_cues_version = Some(media.secondary_cues_version);
+                }
                 continue;
             }
             // A newer command seeks too: it takes over the held clock.
@@ -1579,6 +2134,7 @@ fn decode(
             }
             generation = next;
             sub_gen = 0;
+            sec_sub_gen = 0;
             media.cancel_epoch = cancel.load(std::sync::atomic::Ordering::Acquire);
             let received = std::time::Instant::now();
             ended = false;
@@ -1619,7 +2175,13 @@ fn decode(
                 eprintln!("{}", stats.line(received, std::time::Instant::now()));
             }
             cues_version = Some(media.cues_version);
-            tracks = (media.audio_index, media.subtitle_index);
+            sec_cues_version = Some(media.secondary_cues_version);
+            reported_duration = media.duration();
+            tracks = (
+                media.audio_index,
+                media.subtitle_index,
+                media.secondary_subtitle_index,
+            );
             if output.send(Output::Reply(generation, state)).is_err() {
                 return;
             }
@@ -1629,6 +2191,18 @@ fn decode(
         if let Err(error) = media.fill_one(ended || backpressure) {
             let _ = output.send(Output::Error(error));
             return;
+        }
+        if media.file_grew {
+            let current_duration = media.duration();
+            if current_duration != reported_duration {
+                reported_duration = current_duration;
+                if output
+                    .send(Output::Duration(generation, current_duration))
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }
         if media.leading_audio && leading_audio_generation != Some(generation) {
             let startup_picture = media.startup_video_probe.take().and_then(|path| {
@@ -1655,14 +2229,20 @@ fn decode(
             }
             leading_audio_generation = Some(generation);
         }
-        let current_tracks = (media.audio_index, media.subtitle_index);
+        let current_tracks = (
+            media.audio_index,
+            media.subtitle_index,
+            media.secondary_subtitle_index,
+        );
         if current_tracks != tracks {
             if output
                 .send(Output::Tracks(
                     generation,
                     sub_gen,
+                    sec_sub_gen,
                     current_tracks.0,
                     current_tracks.1,
+                    current_tracks.2,
                 ))
                 .is_err()
             {
@@ -1687,6 +2267,28 @@ fn decode(
                 return;
             }
             cues_version = Some(media.cues_version);
+        }
+        if sec_cues_version != Some(media.secondary_cues_version) {
+            let update = (
+                generation,
+                sec_sub_gen,
+                media.secondary_cues_version,
+                media.secondary_subtitle_cues.clone(),
+            );
+            let notify = {
+                let mut slot = sec_cue_slot.lock().unwrap_or_else(|e| e.into_inner());
+                let notify = slot.is_none();
+                *slot = Some(update);
+                notify
+            };
+            if notify
+                && output
+                    .send(Output::SecondaryCues(sec_cue_slot.clone()))
+                    .is_err()
+            {
+                return;
+            }
+            sec_cues_version = Some(media.secondary_cues_version);
         }
         if let Some(frame) = media.pending.pop_front() {
             match frames.try_send(ReadyFrame { generation, frame }) {
@@ -1817,6 +2419,7 @@ mod scan_over_tests {
             seconds: 1.5,
             audio_idx: playback.audio_index.map_or(-1, |i| i as i32),
             sub_idx: -1,
+            up_next: false,
         };
         playback.restore_async(&saved, true).unwrap();
         assert!(playback.seeking().is_some());
@@ -1906,6 +2509,9 @@ mod scan_over_tests {
                 bitmap: None,
             }],
             cues_version: playback.cues_version,
+            secondary_subtitle_index: playback.secondary_subtitle_index,
+            secondary_cues: playback.secondary_cues.clone(),
+            secondary_cues_version: playback.secondary_cues_version,
         };
         playback.apply(snapshot);
         let rev3 = playback.subtitle_revision();
@@ -1959,5 +2565,172 @@ mod scan_over_tests {
         );
         assert_eq!(playback.pending.len(), queued_before_off);
         assert!((playback.audio.clock() - clock_before).abs() < 1e-6);
+    }
+
+    #[test]
+    fn io_stall_guard_pauses_on_starvation_and_resumes_after_refill_or_eof() {
+        let mut playback = open();
+        let mut audio = crate::audio::Audio::new(true);
+        audio.enable_test_buffer();
+        // Enqueue 20 ms of audio (below the 40 ms stall threshold) so `had_audio` is true.
+        audio.enqueue(
+            &rpv_core::AudioFrame {
+                pts: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0.25f32; 960 * 2],
+            },
+            0.0,
+        );
+        playback.audio = audio.control();
+        playback.audio_index = Some(1);
+        playback.eof = false;
+        playback.seeking = None;
+        playback.jump = None;
+        playback.leading_audio = false;
+        playback.pending.clear();
+        playback.current = Some(crate::playback::Frame::Cpu(rpv_core::VideoFrame::new(
+            rpv_core::VideoFrameParts {
+                pts: 0,
+                width: 16,
+                height: 16,
+                format: rpv_core::PixelFormat::Yuv420p,
+                color: rpv_core::ColorInfo {
+                    matrix: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    full_range: false,
+                },
+                planes: vec![],
+            },
+        )));
+
+        playback.update_stall_state();
+        assert!(playback.stalled());
+        assert!(playback.audio.stalled());
+
+        // Partial refill (150 ms audio + 1 video frame) must keep stalled (hysteresis).
+        audio.enqueue(
+            &rpv_core::AudioFrame {
+                pts: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0.25f32; 7_200 * 2],
+            },
+            0.02,
+        );
+        let mk_frame = |pts| {
+            crate::playback::Frame::Cpu(rpv_core::VideoFrame::new(rpv_core::VideoFrameParts {
+                pts,
+                width: 16,
+                height: 16,
+                format: rpv_core::PixelFormat::Yuv420p,
+                color: rpv_core::ColorInfo {
+                    matrix: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    full_range: false,
+                },
+                planes: vec![],
+            }))
+        };
+        playback.pending.push_back(mk_frame(1));
+        playback.update_stall_state();
+        assert!(playback.stalled());
+
+        // Full refill (>= 350 ms audio + >= 2 video frames) clears stall.
+        audio.enqueue(
+            &rpv_core::AudioFrame {
+                pts: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0.25f32; 12_000 * 2],
+            },
+            0.17,
+        );
+        playback.pending.push_back(mk_frame(2));
+        playback.update_stall_state();
+        assert!(!playback.stalled());
+        assert!(!playback.audio.stalled());
+
+        // Reaching EOF immediately clears a stall.
+        playback.stalled = true;
+        playback.audio.set_stalled(true);
+        playback.eof = true;
+        playback.update_stall_state();
+        assert!(!playback.stalled());
+        assert!(!playback.audio.stalled());
+    }
+
+    #[test]
+    fn dual_subtitle_cycle_skips_primary_clears_on_collision_and_hides_with_toggle() {
+        let mut playback = open();
+        let sub_ids: Vec<u32> = playback
+            .stream_indices(rpv_core::StreamKind::Subtitle)
+            .collect();
+        if sub_ids.len() < 2 {
+            // Fixture lacks 2 embedded subtitles: attach two synthetic streams to test invariants.
+            for idx in [90u32, 91u32] {
+                playback.demux.streams.push(rpv_core::StreamInfo {
+                    index: idx,
+                    kind: rpv_core::StreamKind::Subtitle,
+                    codec: rpv_core::Codec::Srt,
+                    language: Some(if idx == 90 {
+                        "por".into()
+                    } else {
+                        "eng".into()
+                    }),
+                    title: None,
+                    default: false,
+                    forced: false,
+                    extradata: vec![],
+                    width: 0,
+                    height: 0,
+                    sample_rate: 0,
+                    channels: 0,
+                    time_base: rpv_core::Rational { num: 1, den: 1000 },
+                });
+            }
+        }
+        let ids: Vec<u32> = playback
+            .stream_indices(rpv_core::StreamKind::Subtitle)
+            .collect();
+        assert!(ids.len() >= 2);
+        let (a, b) = (ids[0], ids[1]);
+        playback.worker = None;
+        playback.subtitle_index = Some(a);
+        playback.sidecar_shown = false;
+        playback.secondary_subtitle_index = None;
+        playback.subtitles_visible = true;
+
+        playback.cycle_secondary_subtitle().unwrap();
+        assert_eq!(playback.secondary_subtitle_index, Some(b));
+        assert_ne!(playback.secondary_subtitle_index, playback.subtitle_index);
+
+        // Selecting primary onto the active secondary clears secondary (same-track invariant).
+        playback.select_subtitle(Some(b)).unwrap();
+        assert_eq!(playback.subtitle_index, Some(b));
+        assert_eq!(playback.secondary_subtitle_index, None);
+
+        // Cycling when secondary is set wraps back to None.
+        playback.secondary_subtitle_index = ids.last().copied().filter(|&x| x != b).or(Some(a));
+        playback.cycle_secondary_subtitle().unwrap();
+        assert_eq!(playback.secondary_subtitle_index, None);
+
+        // `subtitles_visible = false` hides secondary cues and flags too.
+        playback.secondary_subtitle_index = Some(a);
+        playback.secondary_cues = vec![crate::subtitle::Cue {
+            start: 0.0,
+            end: 5.0,
+            text: "hi".into(),
+            styled_text: None,
+            ass: None,
+            webvtt: None,
+            bitmap: None,
+        }];
+        playback.subtitles_visible = false;
+        assert!(playback.secondary_subtitle_cues().is_empty());
+        assert!(!playback.secondary_rich_subtitles());
+        assert!(!playback.secondary_plain_subtitles());
     }
 }

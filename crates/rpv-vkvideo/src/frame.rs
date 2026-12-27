@@ -61,6 +61,12 @@ impl GpuFrame {
     pub fn set_rotation(&mut self, degrees: u16) {
         self.metadata.rotation = degrees;
     }
+    pub fn set_scan_mode(&mut self, mode: rpv_core::ScanMode) {
+        self.metadata.scan_mode = mode;
+    }
+    pub fn scan_mode(&self) -> rpv_core::ScanMode {
+        self.metadata.scan_mode
+    }
     /// Test-only readback; a device error fails the comparison rather than substituting pixels.
     pub fn download(&self) -> VideoFrame {
         self.try_download().expect("Vulkan frame download failed")

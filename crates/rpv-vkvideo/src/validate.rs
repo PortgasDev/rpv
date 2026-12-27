@@ -227,11 +227,14 @@ mod tests {
             offsets: vec![0],
             slot: 1,
             references: Vec::new(),
+            field_refs: Vec::new(),
             pts: 0,
             missing: false,
             keyframe: false,
             recovery: None,
             x264_build: None,
+            pic_struct: None,
+            scan_mode: rpv_core::ScanMode::Unknown,
         }
     }
     #[test]
@@ -407,6 +410,25 @@ mod tests {
             h264_picture(&p, &limits, &[false; 17], &params()),
             Err(Error::Invalid(_))
         ));
+    }
+    #[test]
+    fn resize_cleared_slots_reject_pre_resize_reference_and_accept_idr() {
+        let limits = Limits {
+            bytes: 256,
+            slots: 17,
+            refs: 16,
+        };
+        let cleared = [false; 17];
+        let mut inter = picture();
+        inter.header.flags.set_is_intra(0);
+        inter.references.push((0, reference()));
+        assert!(matches!(
+            h264_picture(&inter, &limits, &cleared, &params()),
+            Err(Error::Invalid(_))
+        ));
+        let mut idr = picture();
+        idr.header.flags.set_IdrPicFlag(1);
+        assert!(h264_picture(&idr, &limits, &cleared, &params()).is_ok());
     }
     #[test]
     fn frame_destination_cannot_overwrite_an_active_reference() {

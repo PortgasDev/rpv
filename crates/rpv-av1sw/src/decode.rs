@@ -91,6 +91,7 @@ pub struct Fd {
 
     pub cur: [Plane; 3],
     pub mi: Vec<Mi>,
+    pub mi_qindex: Vec<u8>,
     pub inter_tx_sizes: Vec<u8>,
     pub tx_types: Vec<u8>,
     pub lf_tx_sizes: [Vec<u8>; 3],
@@ -226,6 +227,7 @@ impl Fd {
             delta_lf_multi: false,
             cur: [Plane::default(), Plane::default(), Plane::default()],
             mi: Vec::new(),
+            mi_qindex: Vec::new(),
             inter_tx_sizes: Vec::new(),
             tx_types: Vec::new(),
             lf_tx_sizes: [Vec::new(), Vec::new(), Vec::new()],
@@ -359,6 +361,8 @@ impl Fd {
 
         self.mi.resize(n, Mi::default());
         self.mi.fill(Mi::default());
+        self.mi_qindex.resize(n, 0);
+        self.mi_qindex.fill(0);
         self.inter_tx_sizes.resize(n, 0);
         self.inter_tx_sizes.fill(0);
         self.tx_types.resize(n, 0);
@@ -464,6 +468,7 @@ impl Fd {
         for r in r0..r1 {
             let off = r * s + c0;
             self.mi[off..off + len].copy_from_slice(&tile.mi[off..off + len]);
+            self.mi_qindex[off..off + len].copy_from_slice(&tile.mi_qindex[off..off + len]);
             self.cdef_idx[off..off + len].copy_from_slice(&tile.cdef_idx[off..off + len]);
             for p in 0..self.num_planes {
                 self.lf_tx_sizes[p][off..off + len]
@@ -1049,6 +1054,13 @@ impl Fd {
             for x in 0..cols {
                 let idx = (r + y) * self.mi_stride + c + x;
                 let b = &self.b;
+                let seg = b.segment_id;
+                let q = if self.lossless_array[seg] {
+                    0u8
+                } else {
+                    self.get_qindex(false, seg) as u8
+                };
+                self.mi_qindex[idx] = q;
                 let m = &mut self.mi[idx];
                 m.is_inter = b.is_inter;
                 m.skip_mode = b.skip_mode;

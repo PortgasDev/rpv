@@ -96,7 +96,8 @@ fn invalid_plane_parameters_and_depth_are_rejected() {
     assert!(deband(&[0.0], 2, 1, 8, 0, filter()).is_err());
     assert!(deband(&[f64::NAN], 1, 1, 8, 0, filter()).is_err());
     assert!(deband(&[256.0], 1, 1, 8, 0, filter()).is_err());
-    assert!(deband(&[0.0], 1, 1, 12, 0, filter()).is_err());
+    assert!(deband(&[0.0], 1, 1, 12, 0, filter()).is_ok());
+    assert!(deband(&[0.0], 1, 1, 16, 0, filter()).is_err());
     assert!(
         deband(
             &[0.0],

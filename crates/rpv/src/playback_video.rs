@@ -658,6 +658,16 @@ impl Video {
             Codec::Hevc => Some(CleanupCodec::Hevc),
             Codec::Vp9 => Some(CleanupCodec::Vp9),
             Codec::Av1 => Some(CleanupCodec::Av1),
+            Codec::Mpeg2 | Codec::Mpeg1 => Some(CleanupCodec::Mpeg2),
+            Codec::Mpeg4Asp => Some(CleanupCodec::Mpeg4),
+            Codec::Other(ref name)
+                if matches!(
+                    name.as_str(),
+                    "h263" | "flv1" | "msmpeg4v1" | "msmpeg4v2" | "msmpeg4v3" | "mpeg4"
+                ) =>
+            {
+                Some(CleanupCodec::Mpeg4)
+            }
             _ => None,
         }
     }
@@ -764,10 +774,10 @@ mod tests {
         let mut video = Video::new(&info, None).unwrap();
         let mut oversized = packets[0].clone();
         oversized.data = vec![0; REPLAY_LIMIT + 1];
-        video.remember(&oversized);
+        video.remember(&oversized, 16384);
         let mut empty = packets[1].clone();
         empty.data.clear();
-        video.remember(&empty);
+        video.remember(&empty, 16384);
         video.fallback("test").unwrap();
         video.send(&packets[1]).unwrap();
         assert!(video.receive().unwrap().is_none());

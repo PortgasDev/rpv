@@ -7,6 +7,7 @@ pub mod exif;
 pub mod inflate;
 pub mod jpeg;
 pub mod png;
+pub use png::encode_rgba as encode_png_rgba;
 
 use rpv_core::{
     ColorInfo, Error, PixelFormat, Plane, Result, VideoFrame, VideoFrameParts, VideoMetadata,
@@ -316,5 +317,29 @@ mod tests {
         assert!(limits.check(16385, 1).is_err());
         assert!(limits.check(16384, 16384).is_err());
         assert!(limits.check(0, 1).is_err());
+    }
+
+    #[test]
+    fn png_encode_round_trips_and_rejects_invalid_inputs() {
+        let (w, h) = (7u32, 5u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend_from_slice(&[
+                    (x * 36) as u8,
+                    (y * 51) as u8,
+                    ((x + y) * 20) as u8,
+                    if (x + y) % 2 == 0 { 255 } else { 180 },
+                ]);
+            }
+        }
+        let encoded = encode_png_rgba(w, h, &rgba).unwrap();
+        assert_eq!(&encoded[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = png::decode(&encoded, &Limits::default()).unwrap();
+        assert_eq!((decoded.width, decoded.height), (w, h));
+        assert_eq!(decoded.rgba(), rgba);
+        assert!(encode_png_rgba(0, 4, &[]).is_err());
+        assert!(encode_png_rgba(4, 0, &[]).is_err());
+        assert!(encode_png_rgba(2, 2, &[0; 12]).is_err());
     }
 }

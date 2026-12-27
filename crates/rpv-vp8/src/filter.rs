@@ -94,6 +94,20 @@ fn filter_mb_edge(buf: &mut [u8], at: usize, step: usize) {
 }
 
 fn simple_v_edge(buf: &mut [u8], at: usize, stride: usize, rows: usize, limit: i32) {
+    if crate::simd::simple_v_edge(buf, at, stride, rows, limit) {
+        return;
+    }
+    simple_v_edge_scalar(buf, at, stride, rows, limit);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn simple_v_edge_scalar(
+    buf: &mut [u8],
+    at: usize,
+    stride: usize,
+    rows: usize,
+    limit: i32,
+) {
     for i in 0..rows {
         let q = at + i * stride;
         let p0 = i32::from(buf[q - 1]);
@@ -107,6 +121,20 @@ fn simple_v_edge(buf: &mut [u8], at: usize, stride: usize, rows: usize, limit: i
 }
 
 fn simple_h_edge(buf: &mut [u8], at: usize, stride: usize, cols: usize, limit: i32) {
+    if crate::simd::simple_h_edge(buf, at, stride, cols, limit) {
+        return;
+    }
+    simple_h_edge_scalar(buf, at, stride, cols, limit);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn simple_h_edge_scalar(
+    buf: &mut [u8],
+    at: usize,
+    stride: usize,
+    cols: usize,
+    limit: i32,
+) {
     for i in 0..cols {
         let q = at + i;
         let p0 = i32::from(buf[q - stride]);
@@ -120,6 +148,22 @@ fn simple_h_edge(buf: &mut [u8], at: usize, stride: usize, cols: usize, limit: i
 }
 
 fn normal_v_edge(
+    buf: &mut [u8],
+    at: usize,
+    stride: usize,
+    rows: usize,
+    edge_limit: i32,
+    interior_limit: i32,
+    hev: i32,
+) {
+    if crate::simd::normal_v_edge(buf, at, stride, rows, edge_limit, interior_limit, hev) {
+        return;
+    }
+    normal_v_edge_scalar(buf, at, stride, rows, edge_limit, interior_limit, hev);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn normal_v_edge_scalar(
     buf: &mut [u8],
     at: usize,
     stride: usize,
@@ -149,6 +193,22 @@ fn normal_h_edge(
     interior_limit: i32,
     hev: i32,
 ) {
+    if crate::simd::normal_h_edge(buf, at, stride, cols, edge_limit, interior_limit, hev) {
+        return;
+    }
+    normal_h_edge_scalar(buf, at, stride, cols, edge_limit, interior_limit, hev);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn normal_h_edge_scalar(
+    buf: &mut [u8],
+    at: usize,
+    stride: usize,
+    cols: usize,
+    edge_limit: i32,
+    interior_limit: i32,
+    hev: i32,
+) {
     for i in 0..cols {
         let q = at + i;
         if normal_threshold(buf, q, stride, edge_limit, interior_limit) {
@@ -170,6 +230,22 @@ fn sub_v_edge(
     interior_limit: i32,
     hev: i32,
 ) {
+    if crate::simd::sub_v_edge(buf, at, stride, rows, edge_limit, interior_limit, hev) {
+        return;
+    }
+    sub_v_edge_scalar(buf, at, stride, rows, edge_limit, interior_limit, hev);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sub_v_edge_scalar(
+    buf: &mut [u8],
+    at: usize,
+    stride: usize,
+    rows: usize,
+    edge_limit: i32,
+    interior_limit: i32,
+    hev: i32,
+) {
     for i in 0..rows {
         let q = at + i * stride;
         if normal_threshold(buf, q, 1, edge_limit, interior_limit) {
@@ -179,6 +255,22 @@ fn sub_v_edge(
 }
 
 fn sub_h_edge(
+    buf: &mut [u8],
+    at: usize,
+    stride: usize,
+    cols: usize,
+    edge_limit: i32,
+    interior_limit: i32,
+    hev: i32,
+) {
+    if crate::simd::sub_h_edge(buf, at, stride, cols, edge_limit, interior_limit, hev) {
+        return;
+    }
+    sub_h_edge_scalar(buf, at, stride, cols, edge_limit, interior_limit, hev);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sub_h_edge_scalar(
     buf: &mut [u8],
     at: usize,
     stride: usize,

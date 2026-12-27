@@ -66,16 +66,39 @@ impl Requirements {
     }
 }
 
-fn choose_output(
+pub(crate) fn output_mode_override() -> Result<Option<OutputMode>> {
+    parse_output_mode_override(std::env::var("RPV_VKVIDEO_OUTPUT").ok().as_deref())
+}
+
+fn parse_output_mode_override(val: Option<&str>) -> Result<Option<OutputMode>> {
+    match val {
+        None | Some("") | Some("auto") => Ok(None),
+        Some("coincide") => Ok(Some(OutputMode::Coincide)),
+        Some("distinct") => Ok(Some(OutputMode::Distinct)),
+        Some(other) => Err(Error::Unsupported(format!(
+            "unknown RPV_VKVIDEO_OUTPUT mode: {other}"
+        ))),
+    }
+}
+
+fn choose_output_with(
     flags: vk::VideoDecodeCapabilityFlagsKHR,
     coincide_format: bool,
-    _distinct_format: bool,
+    distinct_format: bool,
+    unified_layouts: bool,
+    force_mode: Option<OutputMode>,
 ) -> Option<OutputMode> {
-    if coincide_format && flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE)
-    {
-        Some(OutputMode::Coincide)
-    } else {
-        None
+    let can_coincide = unified_layouts
+        && coincide_format
+        && flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
+    let can_distinct = distinct_format
+        && flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT);
+    match force_mode {
+        Some(OutputMode::Coincide) => can_coincide.then_some(OutputMode::Coincide),
+        Some(OutputMode::Distinct) => can_distinct.then_some(OutputMode::Distinct),
+        None if can_coincide => Some(OutputMode::Coincide),
+        None if can_distinct => Some(OutputMode::Distinct),
+        None => None,
     }
 }
 
@@ -112,8 +135,10 @@ pub fn probe(
         let mut features = vk::PhysicalDeviceFeatures2::default().push(&mut unified);
         unsafe { instance.get_physical_device_features2(pdev, &mut features) };
     }
-    let unified_layouts =
-        unified.unified_image_layouts != 0 && unified.unified_image_layouts_video != 0;
+    let unified_layouts = std::env::var_os("RPV_VKVIDEO_NO_UNIFIED").is_none()
+        && unified.unified_image_layouts != 0
+        && unified.unified_image_layouts_video != 0;
+    let force_mode = output_mode_override().ok().flatten();
     let api = khr::video_queue::Instance::load(entry, instance);
     let mut best = None;
     for (family, flags) in flags.iter().enumerate() {
@@ -193,7 +218,16 @@ pub fn probe(
                     Codec::Av1 => p.push(&mut av1),
                     _ => p.push(&mut vp9),
                 };
-                let mut found = query_profile(&api, pdev, &p, codec.clone(), profile, depth);
+                let mut found = query_profile(
+                    &api,
+                    pdev,
+                    &p,
+                    codec.clone(),
+                    profile,
+                    depth,
+                    unified_layouts,
+                    force_mode,
+                );
                 if codec == Codec::H264 && found.is_none() {
                     h264.picture_layout = vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE;
                     let p = vk::VideoProfileInfoKHR::default()
@@ -202,7 +236,16 @@ pub fn probe(
                         .luma_bit_depth(bits)
                         .chroma_bit_depth(bits)
                         .push(&mut h264);
-                    found = query_profile(&api, pdev, &p, codec.clone(), profile, depth);
+                    found = query_profile(
+                        &api,
+                        pdev,
+                        &p,
+                        codec.clone(),
+                        profile,
+                        depth,
+                        unified_layouts,
+                        force_mode,
+                    );
                 }
                 if let Some(mut caps) = found {
                     caps.h264_layout = h264.picture_layout;
@@ -215,9 +258,17 @@ pub fn probe(
                             .luma_bit_depth(bits)
                             .chroma_bit_depth(bits)
                             .push(&mut av1);
-                        caps.film_grain =
-                            query_profile(&api, pdev, &grain, codec.clone(), profile, depth)
-                                .is_some_and(|c| c.distinct);
+                        caps.film_grain = query_profile(
+                            &api,
+                            pdev,
+                            &grain,
+                            codec.clone(),
+                            profile,
+                            depth,
+                            unified_layouts,
+                            force_mode,
+                        )
+                        .is_some_and(|c| c.distinct);
                     }
                     codecs.push(caps);
                 }
@@ -259,6 +310,7 @@ pub fn probe(
     Some(best)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_profile(
     api: &khr::video_queue::Instance,
     pdev: vk::PhysicalDevice,
@@ -266,6 +318,8 @@ fn query_profile(
     codec: Codec,
     id: u32,
     depth: u8,
+    unified_layouts: bool,
+    force_mode: Option<OutputMode>,
 ) -> Option<CodecCaps> {
     let mut decode = vk::VideoDecodeCapabilitiesKHR::default();
     let mut h264 = vk::VideoDecodeH264CapabilitiesKHR::default();
@@ -325,7 +379,13 @@ fn query_profile(
         Codec::Av1 => Some(av1.max_level),
         _ => None,
     };
-    result.output = choose_output(decode.flags, coincide, distinct)?;
+    result.output = choose_output_with(
+        decode.flags,
+        coincide,
+        distinct,
+        unified_layouts,
+        force_mode,
+    )?;
     result.coincide = coincide
         && decode
             .flags
@@ -388,6 +448,7 @@ pub struct DeviceContext {
     int8_enabled: bool,
     coop_k_tile: u32,
     coop_subgroup: bool,
+    coop_fp16: bool,
     storage16_enabled: bool,
     pub pipeline_creation_cache_control: bool,
     pub(crate) limits: vk::PhysicalDeviceLimits,
@@ -398,6 +459,7 @@ struct NnCaps {
     int8_enabled: bool,
     coop_k_tile: u32,
     coop_subgroup: bool,
+    coop_fp16: bool,
     storage16_enabled: bool,
     pipeline_creation_cache_control: bool,
 }
@@ -428,6 +490,7 @@ fn probe_nn_caps(entry: &ash::Entry, instance: &ash::Instance, pdev: vk::Physica
         int8_enabled,
         coop_k_tile: coop.k_tile,
         coop_subgroup: coop.need_subgroup_size_control,
+        coop_fp16: coop.fp16,
         storage16_enabled: base.shader_storage_image_extended_formats != 0,
         pipeline_creation_cache_control: props.api_version >= vk::API_VERSION_1_3
             && f13.pipeline_creation_cache_control != 0,
@@ -518,6 +581,7 @@ impl DeviceContext {
             int8_enabled: nn_caps.int8_enabled,
             coop_k_tile: nn_caps.coop_k_tile,
             coop_subgroup: nn_caps.coop_subgroup,
+            coop_fp16: nn_caps.coop_fp16,
             storage16_enabled: nn_caps.storage16_enabled,
             pipeline_creation_cache_control: nn_caps.pipeline_creation_cache_control,
             limits,
@@ -556,14 +620,6 @@ impl DeviceContext {
         self.pipeline_cache = Some(cache);
         self.pipeline_cache_seeded = seeded;
         self
-    }
-
-    pub(crate) fn pipeline_cache_write(
-        &self,
-    ) -> Option<std::sync::RwLockWriteGuard<'_, vk::PipelineCache>> {
-        self.pipeline_cache
-            .as_ref()
-            .map(|c| c.write().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn device_name(&self) -> String {
@@ -607,7 +663,7 @@ impl DeviceContext {
     }
 
     /// Creates a windowless compute context without requiring Vulkan Video decode queues,
-    /// prioritizing discrete GPUs (used by `--bench-interp` on cards like RTX 2070 or iGPU+dGPU laptops).
+    /// prioritizing discrete GPUs.
     pub fn headless_compute() -> Result<Self> {
         Self::headless_compute_with_flow(true)
     }
@@ -737,6 +793,7 @@ impl DeviceContext {
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .timeline_semaphore(true)
                 .shader_int8(nn_caps.int8_enabled)
+                .shader_float16(nn_caps.coop_fp16)
                 .vulkan_memory_model(use_coop)
                 .vulkan_memory_model_device_scope(use_coop);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -799,6 +856,7 @@ impl DeviceContext {
                 int8_enabled: nn_caps.int8_enabled,
                 coop_k_tile: nn_caps.coop_k_tile,
                 coop_subgroup: nn_caps.coop_subgroup,
+                coop_fp16: nn_caps.coop_fp16,
                 storage16_enabled: nn_caps.storage16_enabled,
                 pipeline_creation_cache_control: nn_caps.pipeline_creation_cache_control,
                 limits,
@@ -875,6 +933,7 @@ impl DeviceContext {
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .timeline_semaphore(true)
                 .shader_int8(nn_caps.int8_enabled)
+                .shader_float16(nn_caps.coop_fp16)
                 .vulkan_memory_model(use_coop)
                 .vulkan_memory_model_device_scope(use_coop);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -951,6 +1010,7 @@ impl DeviceContext {
                 int8_enabled: nn_caps.int8_enabled,
                 coop_k_tile: nn_caps.coop_k_tile,
                 coop_subgroup: nn_caps.coop_subgroup,
+                coop_fp16: nn_caps.coop_fp16,
                 storage16_enabled: nn_caps.storage16_enabled,
                 pipeline_creation_cache_control: nn_caps.pipeline_creation_cache_control,
                 limits,
@@ -1015,6 +1075,9 @@ unsafe impl rpv_image_vk::production::DeviceOwner for DeviceContext {
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         self.coop_subgroup
     }
+    fn coop_matrix_fp16(&self) -> bool {
+        self.coop_fp16
+    }
     fn check(&self) -> rpv_image_vk::Result<()> {
         Ok(())
     }
@@ -1066,20 +1129,72 @@ mod tests {
     fn output_requires_both_capability_and_matching_format() {
         let coincide = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE;
         let distinct = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT;
+        // Auto mode prefers Coincide when unified_layouts is enabled.
         assert_eq!(
-            choose_output(coincide | distinct, true, true),
+            choose_output_with(coincide | distinct, true, true, true, None),
             Some(OutputMode::Coincide)
         );
         assert_eq!(
-            choose_output(coincide | distinct, true, false),
+            choose_output_with(coincide | distinct, true, false, true, None),
             Some(OutputMode::Coincide)
         );
-        assert_eq!(choose_output(coincide, false, true), None);
-        assert_eq!(choose_output(distinct, true, false), None);
         assert_eq!(
-            choose_output(coincide, true, true),
+            choose_output_with(coincide, true, true, true, None),
             Some(OutputMode::Coincide)
         );
+        // Without unified_layouts, auto falls back to Distinct when supported.
+        assert_eq!(
+            choose_output_with(coincide | distinct, true, true, false, None),
+            Some(OutputMode::Distinct)
+        );
+        assert_eq!(choose_output_with(coincide, true, false, false, None), None);
+        // Distinct-only hardware works even with unified_layouts enabled.
+        assert_eq!(
+            choose_output_with(distinct, false, true, true, None),
+            Some(OutputMode::Distinct)
+        );
+        assert_eq!(choose_output_with(coincide, false, true, true, None), None);
+        assert_eq!(choose_output_with(distinct, true, false, true, None), None);
+        // Forced overrides strictly enforce the requested mode.
+        assert_eq!(
+            choose_output_with(
+                coincide | distinct,
+                true,
+                true,
+                true,
+                Some(OutputMode::Distinct)
+            ),
+            Some(OutputMode::Distinct)
+        );
+        assert_eq!(
+            choose_output_with(
+                coincide | distinct,
+                true,
+                true,
+                false,
+                Some(OutputMode::Coincide)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_output_mode_override_handles_all_cases() {
+        assert_eq!(parse_output_mode_override(None).unwrap(), None);
+        assert_eq!(parse_output_mode_override(Some("")).unwrap(), None);
+        assert_eq!(parse_output_mode_override(Some("auto")).unwrap(), None);
+        assert_eq!(
+            parse_output_mode_override(Some("coincide")).unwrap(),
+            Some(OutputMode::Coincide)
+        );
+        assert_eq!(
+            parse_output_mode_override(Some("distinct")).unwrap(),
+            Some(OutputMode::Distinct)
+        );
+        assert!(matches!(
+            parse_output_mode_override(Some("bogus")),
+            Err(Error::Unsupported(_))
+        ));
     }
 }
 
@@ -1109,13 +1224,8 @@ mod hevc_validate;
 mod video_session;
 
 mod av1_decoder;
-pub mod bench;
 mod grain;
-mod motion;
 pub mod pan_detect;
-pub use motion::{
-    AnalysisDetail, BenchTimings, CanvasHold, CanvasTarget, Motion, Pair, PairStats, PairVerdict,
-};
 
 mod vp9_validate;
 

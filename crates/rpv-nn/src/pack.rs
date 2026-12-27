@@ -67,11 +67,23 @@ fn bits(data: &[f32]) -> Vec<u32> {
 /// the simulation quantises are the quantised weights times their scale (what the simulation convolves with);
 /// a convolution in `variant` has its int8 weights packed for the variant instead (see
 /// [`quant::pack_int8_conv`]), followed by the per-channel multiplier `s_act * s_weight` the bias is added to.
+#[cfg(test)]
 pub(crate) fn weight_blob(
     model: &Model,
     int8: bool,
     variant: &[bool],
     coop_k_tile: &[u32],
+) -> Result<(Vec<u32>, Vec<[u32; 3]>)> {
+    weight_blob_ext(model, int8, false, variant, coop_k_tile, None)
+}
+
+pub(crate) fn weight_blob_ext(
+    model: &Model,
+    int8: bool,
+    fp16: bool,
+    variant: &[bool],
+    coop_k_tile: &[u32],
+    conv0_in_unscale: Option<&[f32]>,
 ) -> Result<(Vec<u32>, Vec<[u32; 3]>)> {
     let mut blob: Vec<u32> = Vec::new();
     let mut offsets = Vec::new();
@@ -100,7 +112,12 @@ pub(crate) fn weight_blob(
                 if let Some(b) = n.bias {
                     bias[..cout].copy_from_slice(&model.consts[b].data);
                 }
-                if variant[i] {
+                if variant[i] && fp16 {
+                    let unscale = if i == 0 { conv0_in_unscale } else { None };
+                    let packed = quant::pack_fp16_conv_coop(w, cout, *cin as usize, k, unscale);
+                    let wo = put(&mut blob, &packed)?;
+                    [wo, put(&mut blob, &bits(&bias))?, 0]
+                } else if variant[i] {
                     let (q, scales) = quant::quantise_weights(w, cout);
                     let packed = if coop_k_tile[i] > 0 {
                         quant::pack_int8_conv_coop(

@@ -38,7 +38,8 @@ fn strength_and_step_scale_the_filter_and_ten_bit_codes_scale_by_four() {
             .zip(ten)
             .all(|(a, b)| (a * 4.0 - b).abs() < 1e-12)
     );
-    assert!(clean(&input, 3, 3, 12, 64.0, 1.0).is_err());
+    assert!(clean(&input, 3, 3, 12, 64.0, 1.0).is_ok());
+    assert!(clean(&input, 3, 3, 16, 64.0, 1.0).is_err());
     for (step, strength) in [(f64::NAN, 1.0), (1.0, f64::NAN), (-1.0, 1.0), (1.0, 1.01)] {
         assert!(clean(&input, 3, 3, 8, step, strength).is_err());
     }

@@ -302,7 +302,7 @@ mod chroma {
         let (cw, ch) = (pic.chroma_width, pic.chroma_height);
         let (x0, y0, weights) = pic.chroma_source(x, y, mv);
         let p = 1 + comp;
-        if x0 >= 0 && x0 as usize + w < cw {
+        if pic.is_direct() && x0 >= 0 && x0 as usize + w < cw {
             if pic.is_u8() {
                 let mut rows: [&[u8]; TILE] = [&[]; TILE];
                 pic.rows_u8(p, ch, (x0 as usize, w + 1), y0, h + 1, &mut rows);
@@ -697,7 +697,7 @@ mod luma {
             h + if fy == 0 { 0 } else { 5 },
         );
         let (xs, ys) = (x0 - left, y0 - top);
-        if xs >= 0 && xs as usize + tw <= pic.width {
+        if pic.is_direct() && xs >= 0 && xs as usize + tw <= pic.width {
             if pic.is_u8() {
                 let mut rows: [&[u8]; TILE] = [&[]; TILE];
                 pic.rows_u8(plane, pic.height, (xs as usize, tw), ys, th, &mut rows);
@@ -1381,12 +1381,14 @@ mod tests {
                     cb: &cb_u16,
                     cr: &cr_u16,
                 },
+                view: crate::mc::FieldView::Frame,
                 stride,
                 chroma_stride: c_stride,
                 width: w_pic,
                 height: h_pic,
                 chroma_width: w_pic / 2,
                 chroma_height: h_pic / 2,
+                chroma_mv_y_offset: 0,
                 depth,
             };
             let mut sps = crate::tests::test_sps();
@@ -1400,12 +1402,14 @@ mod tests {
                 .then(|| crate::Decoded::from_planes(&sps, &luma_u16, &cb_u16, &cr_u16));
             let pic_u8 = decoded_u8.as_ref().map(|d| crate::mc::RefPic {
                 planes: crate::mc::Planes::Banded(d),
+                view: crate::mc::FieldView::Frame,
                 stride,
                 chroma_stride: c_stride,
                 width: w_pic,
                 height: h_pic,
                 chroma_width: w_pic / 2,
                 chroma_height: h_pic / 2,
+                chroma_mv_y_offset: 0,
                 depth,
             });
             for pic in std::iter::once(&pic_u16).chain(pic_u8.as_ref()) {

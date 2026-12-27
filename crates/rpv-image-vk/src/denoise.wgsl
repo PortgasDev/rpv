@@ -61,7 +61,7 @@ fn guard_prev(plane:u32,x:u32,y:u32)->f32 {
 var<workgroup> denoise_tile:array<f32,308>;
 var<workgroup> guard_diff:array<f32,308>;
 var<workgroup> guard_h:array<f32,224>;
-var<workgroup> guard_sum_h:array<vec2<u32>,192>;
+var<workgroup> guard_sum_h:array<vec2<f32>,192>;
 const GUARD_W0:f32=1.0;
 const GUARD_W1:f32=0.8007374029168081;
 const GUARD_W2:f32=0.4111122905071873;
@@ -86,11 +86,14 @@ fn guard_preload(gid:vec2<u32>,local:u32) {
          +GUARD_W0*guard_diff[b+3u];
   guard_h[i]=acc/GUARD_WSUM;
  }
+ let pivot=denoise_tile[154u];
+ let inv_scale=1.0/f32(1u<<(params[8u]-8u));
  for(var i=local;i<192u;i+=64u) {
   let hx=i%16u;let hy=i/16u;let b=(hy+1u)*22u+(hx+1u);
-  let v0=u32(denoise_tile[b]);let v1=u32(denoise_tile[b+1u]);
-  let v2=u32(denoise_tile[b+2u]);let v3=u32(denoise_tile[b+3u]);let v4=u32(denoise_tile[b+4u]);
-  guard_sum_h[i]=vec2<u32>(v0+v1+v2+v3+v4,v0*v0+v1*v1+v2*v2+v3*v3+v4*v4);
+  let v0=(denoise_tile[b]-pivot)*inv_scale;let v1=(denoise_tile[b+1u]-pivot)*inv_scale;
+  let v2=(denoise_tile[b+2u]-pivot)*inv_scale;let v3=(denoise_tile[b+3u]-pivot)*inv_scale;
+  let v4=(denoise_tile[b+4u]-pivot)*inv_scale;
+  guard_sum_h[i]=vec2<f32>(v0+v1+v2+v3+v4,v0*v0+v1*v1+v2*v2+v3*v3+v4*v4);
  }
  workgroupBarrier();
 }
@@ -111,8 +114,9 @@ fn restore_guard(lx:u32,ly:u32)->f32 {
          +GUARD_W1*(guard_h[col+32u]+guard_h[col+64u])
          +GUARD_W0*guard_h[col+48u])/GUARD_WSUM;
  let tot=guard_sum_h[col]+guard_sum_h[col+16u]+guard_sum_h[col+32u]+guard_sum_h[col+48u]+guard_sum_h[col+64u];
- let mean_code=f32(tot.x)/(25.0*scale);
- let energy=f32(25u*tot.y-tot.x*tot.x)/(625.0*scale*scale);
+ let mean_d=tot.x/25.0;
+ let mean_code=denoise_tile[154u]/scale+mean_d;
+ let energy=max(tot.y/25.0-mean_d*mean_d,0.0);
  let level=guard_level(mean_code);
  var weight=1.0;
  if level!=0.0 {
@@ -123,13 +127,14 @@ fn restore_guard(lx:u32,ly:u32)->f32 {
 }
 fn guard_prev_uv(x:u32,y:u32)->vec2<f32> {
  let maximum=f32((1u<<params[8u])-1u);
- if (params[838u]&128u)!=0u {return unpack2x16unorm(restored[region_base(64u)+params[41u]+y*params[40u]+x])*maximum;}
- if (params[838u]&32u)!=0u {return unpack2x16unorm(restored[region_base(16u)+params[41u]+y*params[40u]+x])*maximum;}
+ let crow=chroma_row();
+ if (params[838u]&128u)!=0u {return unpack2x16unorm(restored[region_base(64u)+params[41u]+y*crow+x])*maximum;}
+ if (params[838u]&32u)!=0u {return unpack2x16unorm(restored[region_base(16u)+params[41u]+y*crow+x])*maximum;}
  if clean_active() {
-  if deblock_active() {return unpack2x16unorm(restored[region_base(8u)+params[41u]+y*params[40u]+x])*maximum;}
+  if deblock_active() {return unpack2x16unorm(restored[region_base(8u)+params[41u]+y*crow+x])*maximum;}
   return vec2(clean_code(1u,x,y,region_base(8u)),clean_code(2u,x,y,region_base(8u)));
  }
- if deblock_active() {return unpack2x16unorm(restored[region_base(4096u)+params[41u]+y*params[40u]+x])*maximum;}
+ if deblock_active() {return unpack2x16unorm(restored[region_base(4096u)+params[41u]+y*crow+x])*maximum;}
  return source_code_uv(x,y);
 }
 fn restore_extra_planes(at:vec2<u32>) {
@@ -137,36 +142,46 @@ fn restore_extra_planes(at:vec2<u32>) {
  let second=vec2(min(x+1u,size.x-1u),at.y);
  let maximum=f32((1u<<params[8u])-1u);
  var base=0u;var a=0.0;var b=0.0;
+ let lx_a=(at.x%8u)*2u;
+ let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
+ let ly=at.y%8u;
  if dispatch.mode==17u {
   base=region_base(4u);
-  let lx_a=(at.x%8u)*2u;
-  let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
-  let ly=at.y%8u;
   a=restore_guard(lx_a,ly);
   b=restore_guard(lx_b,ly);
  } else if dispatch.mode==12u {
   base=region_base(16u);
-  let lx_a=(at.x%8u)*2u;
-  let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
-  let ly=at.y%8u;
   a=restore_dering(lx_a,ly);
   b=restore_dering(lx_b,ly);
  } else if dispatch.mode==11u {
   base=region_base(64u);
-  let lx_a=(at.x%8u)*2u;
-  let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
-  let ly=at.y%8u;
   a=restore_denoise(lx_a,ly);
   b=restore_denoise(lx_b,ly);
  }
  restored[base+at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
- let chroma=(size+vec2(1u))/2u;
+ let chroma=chroma_size();
+ let crow=chroma.x;
  let skip_uv=(dispatch.mode==11u||dispatch.mode==17u)&&(params[838u]&16384u)!=0u;
- if all(at<chroma)&&!skip_uv&&!(dispatch.mode==17u&&anime_source_detail()) {
-  var cb=0.0;var cr=0.0;
-  if dispatch.mode==17u {let uv=guard_prev_uv(at.x,at.y)/maximum;cb=uv.x;cr=uv.y;}
-  else if dispatch.mode==12u {let uv=restore_dering_chroma_pair(at,chroma);cb=uv.x;cr=uv.y;}
-  else if dispatch.mode==11u {cb=denoise_source(1u,at.x,at.y)/maximum;cr=denoise_source(2u,at.x,at.y)/maximum;}
-  restored[base+params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
+ if !skip_uv&&!(dispatch.mode==17u&&anime_source_detail()) {
+  if chroma_sub_x()==0u {
+   var cb=0.0;var cr=0.0;
+   if dispatch.mode==17u {let uv=guard_prev_uv(x,at.y)/maximum;cb=uv.x;cr=uv.y;}
+   else if dispatch.mode==12u {let uv=restore_dering_chroma_pair_444(vec2(x,at.y),lx_a,ly,chroma);cb=uv.x;cr=uv.y;}
+   else if dispatch.mode==11u {cb=denoise_source(1u,x,at.y)/maximum;cr=denoise_source(2u,x,at.y)/maximum;}
+   restored[base+params[41u]+at.y*crow+x]=pack2x16unorm(vec2(cb,cr));
+   if x+1u<chroma.x {
+    var cb2=0.0;var cr2=0.0;
+    if dispatch.mode==17u {let uv=guard_prev_uv(x+1u,at.y)/maximum;cb2=uv.x;cr2=uv.y;}
+    else if dispatch.mode==12u {let uv=restore_dering_chroma_pair_444(second,lx_b,ly,chroma);cb2=uv.x;cr2=uv.y;}
+    else if dispatch.mode==11u {cb2=denoise_source(1u,x+1u,at.y)/maximum;cr2=denoise_source(2u,x+1u,at.y)/maximum;}
+    restored[base+params[41u]+at.y*crow+x+1u]=pack2x16unorm(vec2(cb2,cr2));
+   }
+  } else if all(at<chroma) {
+   var cb=0.0;var cr=0.0;
+   if dispatch.mode==17u {let uv=guard_prev_uv(at.x,at.y)/maximum;cb=uv.x;cr=uv.y;}
+   else if dispatch.mode==12u {let uv=restore_dering_chroma_pair(at,chroma);cb=uv.x;cr=uv.y;}
+   else if dispatch.mode==11u {cb=denoise_source(1u,at.x,at.y)/maximum;cr=denoise_source(2u,at.x,at.y)/maximum;}
+   restored[base+params[41u]+at.y*crow+at.x]=pack2x16unorm(vec2(cb,cr));
+  }
  }
 }

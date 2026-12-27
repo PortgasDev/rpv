@@ -365,12 +365,13 @@ fn run_impl(
                     })
                     .collect::<Vec<_>>()
             };
+            let fp16_linear = pipeline.linear_format() == vk::Format::R16G16B16A16_SFLOAT;
             d.cmd_copy_image_to_buffer(
                 cb,
                 pipeline.linear().0,
                 vk::ImageLayout::GENERAL,
                 linear.info().buffer,
-                &copies(16),
+                &copies(if fp16_linear { 8 } else { 16 }),
             );
             d.cmd_copy_image_to_buffer(
                 cb,
@@ -419,13 +420,52 @@ fn run_impl(
             let stage_ns = std::array::from_fn(|i| {
                 (ticks[i + 1].wrapping_sub(ticks[i]) & mask) as f64 * f64::from(period)
             });
-            let linear = linear
-                .read()?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|p| std::array::from_fn(|i| f32::from_bits(p[i])))
-                .collect();
+            let linear_words = linear.read()?;
+            let linear = if fp16_linear {
+                let f16_to_f32 = |h: u16| -> f32 {
+                    let sign = u32::from(h >> 15) << 31;
+                    let exp = (h >> 10) & 0x1f;
+                    let mant = u32::from(h & 0x3ff);
+                    let bits = if exp == 0 {
+                        if mant == 0 {
+                            sign
+                        } else {
+                            let mut e = -14i32;
+                            let mut m = mant;
+                            while (m & 0x400) == 0 {
+                                m <<= 1;
+                                e -= 1;
+                            }
+                            sign | (((e + 127) as u32) << 23) | ((m & 0x3ff) << 13)
+                        }
+                    } else if exp == 31 {
+                        sign | 0x7f80_0000 | (mant << 13)
+                    } else {
+                        sign | ((u32::from(exp) + 112) << 23) | (mant << 13)
+                    };
+                    f32::from_bits(bits)
+                };
+                linear_words
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| {
+                        [
+                            f16_to_f32(p[0] as u16),
+                            f16_to_f32((p[0] >> 16) as u16),
+                            f16_to_f32(p[1] as u16),
+                            f16_to_f32((p[1] >> 16) as u16),
+                        ]
+                    })
+                    .collect()
+            } else {
+                linear_words
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| std::array::from_fn(|i| f32::from_bits(p[i])))
+                    .collect()
+            };
             let raw = encoded.read()?;
             let encoded = if wide {
                 raw.as_chunks::<2>()

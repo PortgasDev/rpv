@@ -574,33 +574,51 @@ fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
     assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
 }
 
-/// The close pass (FORMAT, "Close pass", R = 4) against a plain CPU closing, on a hold map uploaded between the
-/// hold pass and it: sparse specks, bands with holes, the picture's edges, and padded texels at 1 that must not be
-/// read nor written.
+/// The close pass (FORMAT, "Close pass", resolution-scaled R) against a plain CPU closing, on a hold map
+/// uploaded between the hold pass and it: sparse specks, bands with holes, the picture's edges, and padded texels
+/// at 1 that must not be read nor written. Covers 480p (R = 2), 1080p (R = 4), and minimal 8x8.
 #[test]
 #[ignore = "needs a Vulkan device and installed rife426.json; run via phase7-offscreen-guard.py"]
 fn rife_close_pass_fills_holes_like_the_cpu() {
-    use rpv_nn::{NN_BUDGET, Rife, sha256, upload};
-    const R: isize = 4;
+    use rpv_nn::{NN_BUDGET, Rife, RifeOptions, sha256, upload};
     FINDINGS.store(0, Ordering::Relaxed);
-    let home = std::env::var_os("HOME").expect("HOME");
-    let manifest = std::path::PathBuf::from(home).join(".local/share/rpv/models/rife426.json");
-    let msha = sha256(&std::fs::read(&manifest).expect("installed rife426.json"));
+    let models_dir = std::env::var_os("RPV_MODELS_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+                .join(".local/share/rpv/models")
+        });
+    let manifest = models_dir.join("rife426.json");
+    let msha = sha256(&std::fs::read(&manifest).expect("rife426.json"));
     let g = open_gpu().unwrap();
-    for size in [[1930u32, 1090], [8, 8]] {
+    for size in [[854u32, 480], [1930u32, 1090], [8, 8]] {
         let [w, h] = size;
         let bytes = u64::from(w * h) * 16;
         let src = super::source_buffer(&g, bytes).unwrap();
-        let mut r = Rife::new_with_hold(
+        let mut r = Rife::new_with_options(
             g.clone(),
             &manifest,
             &msha,
             size,
-            (src.1, bytes),
+            Some((src.1, bytes)),
             NN_BUDGET,
-            true,
+            RifeOptions {
+                hold: true,
+                // Keep internal_scale=1 because this test feeds the unfused source buffer.
+                internal_scale: 1,
+                ..Default::default()
+            },
         )
         .unwrap();
+        let radius = r.close_radius() as isize;
+        let expected_r = match h {
+            ..=540 => 2,
+            541..=864 => 3,
+            865..=1260 => 4,
+            1261..=1728 => 6,
+            _ => 8,
+        };
+        assert_eq!(radius, expected_r, "{size:?}");
         let close = r.step_names().iter().position(|n| n == "close").unwrap();
         let (g0, s0) = r.push(true);
         r.run(g.queue, g.family, g0, s0).unwrap();
@@ -651,8 +669,8 @@ fn rife_close_pass_fills_holes_like_the_cpu() {
                 return 1.0;
             }
             let mut m = 0f32;
-            for dy in -R..=R {
-                for dx in -R..=R {
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
                     if inside(x + dx, y + dy) {
                         m = m.max(raw(x + dx, y + dy, c));
                     }
@@ -667,8 +685,8 @@ fn rife_close_pass_fills_holes_like_the_cpu() {
                 for c in 0..2 {
                     let want = if inside(x, y) {
                         let mut m = 1f32;
-                        for dy in -R..=R {
-                            for dx in -R..=R {
+                        for dy in -radius..=radius {
+                            for dx in -radius..=radius {
                                 m = m.min(dil(x + dx, y + dy, c));
                             }
                         }
