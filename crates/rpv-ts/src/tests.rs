@@ -987,10 +987,26 @@ fn pes_timestamp_goes_to_the_first_frame_starting_in_it() {
 #[test]
 fn growing_file_resumes_and_flushes_on_finalize_eof() {
     use std::io::Write;
-    let full = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/ts-h264-aac.ts"),
-    )
-    .unwrap();
+    let mut b = base_builder(false);
+    for i in 0..30i64 {
+        b.pes_packet(
+            VIDEO_PID,
+            0xe0,
+            &h264_frame(i % 10 == 0),
+            Some(90_000 + i * 3_600),
+            None,
+            false,
+        );
+        b.pes_packet(
+            AUDIO_PID,
+            0xc0,
+            &adts_frame(100),
+            Some(90_000 + i * 1_920),
+            None,
+            true,
+        );
+    }
+    let full = b.out;
     assert!(full.len() >= 188 * 40);
     let cut = (full.len() / 2 / 188) * 188 + 50;
     let path = std::env::temp_dir().join(format!("rpv-ts-grow-{}.ts", std::process::id()));
