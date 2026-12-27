@@ -1062,6 +1062,8 @@ pub(super) struct CameraRife {
     pub(super) pair_a_ns: Option<i64>,
     /// PTS (ns) of `pair_b` when submitted for `Detect`.
     pub(super) pair_b_ns: Option<i64>,
+    /// The file's nominal time between pictures (0 = unknown).
+    pub(super) step_ns: i64,
     /// Consecutive late pairs observed under `RifeRunMode::All` beside restoration.
     pub(super) co_late_streak: u32,
     pub(super) generation: u64,
@@ -1118,6 +1120,7 @@ impl Default for CameraRife {
             pair_b: None,
             pair_a_ns: None,
             pair_b_ns: None,
+            step_ns: 0,
             co_late_streak: 0,
             generation: 0,
             stage: PairStage::Idle,
@@ -1355,11 +1358,12 @@ impl CameraRife {
                     && cells_len > 0
                 {
                     let cells = coarse.read_cells(cells_len);
-                    self.detector
-                        .set_pair_ns(match (self.pair_a_ns, self.pair_b_ns) {
-                            (Some(a), Some(b)) => b - a,
-                            _ => 0,
-                        });
+                    self.detector.set_step_ns(self.step_ns);
+                    if self.pair_b.as_ref().is_some_and(|b| b.is_cpu) {
+                        for _ in 0..skipped_repeats(self.pair_a_ns, self.pair_b_ns, self.step_ns) {
+                            self.detector.note_repeat();
+                        }
+                    }
                     let est = self.detector.detect_pair_scaled(
                         &cells,
                         gw,
@@ -1617,6 +1621,15 @@ pub(super) fn camera_rife_supported(quality_int8: bool) -> bool {
     quality_int8
 }
 
+/// Repeated pictures that `resolve_distinct_pair` left out between the two of a CPU-decoded pair (the
+/// detector never sees them; four fill its history).
+fn skipped_repeats(a_ns: Option<i64>, b_ns: Option<i64>, step_ns: i64) -> i64 {
+    match (a_ns, b_ns) {
+        (Some(a), Some(b)) if step_ns > 0 => ((b - a + step_ns / 2) / step_ns - 1).clamp(0, 4),
+        _ => 0,
+    }
+}
+
 /// Returns `true` if `pair` should be handed over to `(B, C)` on the post-present slice.
 pub(super) fn should_handover(
     is_pan: bool,
@@ -1658,6 +1671,15 @@ pub(super) fn can_use_final_yuv(source_size: [u32; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_repeats_come_from_the_span_of_the_pair() {
+        let step = 41_708_333;
+        let span = |n: i64| skipped_repeats(Some(7), Some(7 + n * step + 900_000), step);
+        assert_eq!([span(1), span(2), span(3), span(40)], [0, 1, 2, 4]);
+        assert_eq!(skipped_repeats(Some(0), Some(3 * step), 0), 0);
+        assert_eq!(skipped_repeats(None, Some(3 * step), step), 0);
+    }
 
     #[test]
     fn should_handover_when_not_pan_or_last_refresh() {

@@ -1040,7 +1040,8 @@ if (id.x == 0u && id.y == 0u) { dst[2u * hw * hh] = vec4<f32>(far_eff, 0.0, 0.0)
 }
 
 /// How badly a cell's two warps disagree, 0..1, over the source's own noise.
-const MISFIT: &str = "fn misfit(far: f32, noise: f32) -> f32 { return clamp((far - noise - 6.0) / 12.0, 0.0, 1.0); }
+const MISFIT: &str =
+    "fn misfit(far: f32, noise: f32) -> f32 { return clamp((far - noise - 6.0) / 12.0, 0.0, 1.0); }
 ";
 
 /// Radius, in hold texels, of [`close_wgsl`]: a held region's holes up to twice this wide fill in.

@@ -5243,6 +5243,7 @@ impl App {
             // pacing mode, the reported refresh (the monitor mode's until the swapchain reports).
             let pace = exact.map(|min_refresh| (min_refresh, caps.vrr));
             let refresh = gpu.reported_refresh_ns().or(mode_refresh_ns);
+            gpu.set_file_step(self.frame_step_ns);
             gpu.set_frame_draws(
                 rpv::neural_slices::frame_draws(self.frame_step_ns, pace, refresh),
                 rpv::neural_slices::present_interval_ns(self.frame_step_ns, pace, refresh),

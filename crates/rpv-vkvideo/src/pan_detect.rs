@@ -199,8 +199,8 @@ pub struct PanDetector {
     miss_streak: u8,
     /// Last four pairs, newest in bit 0: 1 = the picture was repeated.
     dup_history: u8,
-    /// Time between the pictures of the next pair (0 = unknown).
-    pair_ns: i64,
+    /// Time from one picture of the file to the next (0 = unknown).
+    step_ns: i64,
     tex_buf: Vec<TexSample>,
     hi_tex_buf: Vec<TexSample>,
     rx: Vec<f32>,
@@ -225,7 +225,7 @@ impl PanDetector {
             in_pan: false,
             miss_streak: 0,
             dup_history: 0,
-            pair_ns: 0,
+            step_ns: 0,
             tex_buf: Vec::with_capacity(4096),
             hi_tex_buf: Vec::with_capacity(2048),
             rx: Vec::with_capacity(r_cap),
@@ -252,11 +252,24 @@ impl PanDetector {
         self.dup_history = 0;
     }
 
-    /// Time between the two pictures of the next pair. At film and TV rates a camera move brings a new picture
+    /// The file's own time from one picture to the next, never the span of a pair, which grows over repeats.
+    pub fn set_step_ns(&mut self, ns: i64) {
+        self.step_ns = ns;
+    }
+
+    /// A picture of the file repeated the one before. At film and TV rates a camera move brings a new picture
     /// every time; whole-picture repeats mean a drawing on twos or threes, whose motion is the character's.
     /// Faster files repeat pictures by themselves (24 fps carried in 60), so the rule stays off there.
-    pub fn set_pair_ns(&mut self, ns: i64) {
-        self.pair_ns = ns;
+    /// `detect_pair` calls it for the repeats it finds; the caller does for those it skipped.
+    pub fn note_repeat(&mut self) {
+        self.dup_history = (self.dup_history << 1 | 1) & 0xf;
+        // One repeat in five is 3:2 pulldown inside a real pan; two in four is a drawing on twos.
+        if self.step_ns >= 30_000_000 && (!self.in_pan || self.dup_history.count_ones() >= 2) {
+            self.run = 0;
+            self.prev_w = None;
+            self.in_pan = false;
+            self.miss_streak = 0;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -466,14 +479,7 @@ impl PanDetector {
         // Invariant 1: duplicate frames skip hysteresis; cuts/static frames reset immediately.
         if mad < self.cfg.dup_mad {
             out.is_dup = true;
-            self.dup_history = (self.dup_history << 1 | 1) & 0xf;
-            // One repeat in five is 3:2 pulldown inside a real pan; two in four is a drawing on twos.
-            if self.pair_ns >= 30_000_000 && (!self.in_pan || self.dup_history.count_ones() >= 2) {
-                self.run = 0;
-                self.prev_w = None;
-                self.in_pan = false;
-                self.miss_streak = 0;
-            }
+            self.note_repeat();
             out.is_pan = self.in_pan;
             out.run = self.run;
             out.sigma_bg = estimate_sigma_bg(&self.sigma_buf, &mut self.wdiff_scratch, None);
@@ -1429,7 +1435,7 @@ mod tests {
         });
         let play = |ns: i64, pattern: &str| {
             let mut det = PanDetector::new(PanConfig::default());
-            det.set_pair_ns(ns);
+            det.set_step_ns(ns);
             let states = pattern.chars().map(|c| {
                 let cells = if c == 'm' { &pan } else { &dup };
                 if det.detect_pair(cells, gw, gh, iw, ih).is_pan {
@@ -1457,6 +1463,13 @@ mod tests {
             "..PPPPPP",
             "24 fps carried in 60"
         );
+        // Repeats the caller skipped (pictures decoded on the CPU) count the same.
+        let mut det = PanDetector::new(PanConfig::default());
+        det.set_step_ns(41_708_333);
+        for _ in 0..4 {
+            det.note_repeat();
+            assert!(!det.detect_pair(&pan, gw, gh, iw, ih).is_pan);
+        }
     }
 
     #[test]

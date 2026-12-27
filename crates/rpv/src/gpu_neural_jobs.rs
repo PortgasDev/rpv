@@ -3112,11 +3112,15 @@ impl Gpu {
                             }
                         }
                         cr.generation = run_gen;
+                        if cr.pair_a.as_ref().is_none_or(|a| a.id != ep_a.id) {
+                            cr.pair_a_ns = None;
+                        }
                         cr.pair_a = Some(ep_a);
                         cr.pair_b = Some(ep_b);
                         cr.pair_b_ns = Some(b_ns);
                         if target_pair != cur_pair {
                             cr.pair_a_ns = Some(b_ns);
+                            cr.pair_b_ns = next_b_ns;
                         }
                         cr.stage = camera_rife::PairStage::Detecting;
                         cr.half1_done = None;
@@ -3381,6 +3385,11 @@ impl Gpu {
             Err(e) => neural::say_once(format!("a picture could not be restored ahead: {e}")),
         }
     }
+    /// The file's nominal time between pictures, for the pan detector.
+    pub fn set_file_step(&mut self, step_ns: Option<u64>) {
+        self.quality_neural.camera_rife.step_ns = step_ns.unwrap_or(0) as i64;
+    }
+
     /// Draws each source frame gets at the current refresh, frame rate and pacing
     /// ([`neural_slices::frame_draws`]) and the time between presents
     /// ([`neural_slices::present_interval_ns`]). A change cuts the plan in use anew, with no
