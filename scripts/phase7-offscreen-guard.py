@@ -167,7 +167,8 @@ def acknowledged():
 def journal_records(cursor=None):
     command=['journalctl','-k','-b','--no-pager','-o','json']
     if cursor:command+=['--after-cursor='+cursor]
-    r=subprocess.run(command,text=True,capture_output=True,check=True,timeout=2)
+    # The first read covers the whole boot: driver messages can fill it (67 MB took 3.5 s on 27/12). Later reads are deltas.
+    r=subprocess.run(command,text=True,capture_output=True,check=True,timeout=2 if cursor else 20)
     return [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
 
 

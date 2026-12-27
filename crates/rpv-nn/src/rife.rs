@@ -24,8 +24,9 @@ use std::{ops::Range, path::Path, sync::Arc};
 /// 0..17 legacy (`colour`, `input0..4`, `final`, `fit`, `hold`, `close`, `colour_yuv`, `final_420`,
 /// `input1..4_p32`, `colour_yuv_head0`), 17..36 Wave 1 TMU/general/canvas/yuv passes,
 /// 36..46 Wave 3 FP16 input passes (`input0..4_fp16`, `input0..4_tmu_fp16`),
-/// 46..50 resolution-scaled close passes (`close_r2`, `close_r3`, `close_r6`, `close_r8`).
-static PASSES: [&[u8]; 50] = [
+/// 46..50 resolution-scaled close passes (`close_r2`, `close_r3`, `close_r6`, `close_r8`),
+/// 50 `mend`.
+static PASSES: [&[u8]; 51] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
@@ -82,6 +83,7 @@ static PASSES: [&[u8]; 50] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close_r3.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close_r6.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close_r8.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-mend.spv.z")),
 ];
 const PASS_COLOUR_TMU: usize = 17;
 const PASS_COLOUR_YUV_TMU: usize = 18;
@@ -101,6 +103,7 @@ const PASS_CLOSE_R2: usize = 46;
 const PASS_CLOSE_R3: usize = 47;
 const PASS_CLOSE_R6: usize = 48;
 const PASS_CLOSE_R8: usize = 49;
+const PASS_MEND: usize = 50;
 
 const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, `ten` and `uv` for
@@ -171,6 +174,13 @@ pub struct RifePanParams {
     pub hold_enabled: bool,
     /// Enable cell-lock (`fit`) blend-back for anime/2D pairs (`false` disables lock for film/live-action).
     pub lock_enabled: bool,
+}
+
+impl RifePanParams {
+    /// The pair has a camera move: only then does the final pass read the `mend` cells.
+    fn is_pan(&self) -> bool {
+        self.h_cam != [0.0; 6]
+    }
 }
 
 impl Default for RifePanParams {
@@ -617,7 +627,7 @@ impl Cache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A pass: 0 colour / colour_yuv, 1 + i block i's input, 6 final / final_420, 7 fit, 8 hold, 9 close.
+    /// A pass: 0 colour / colour_yuv, 1 + i block i's input, 6 final / final_420, 7 fit, 8 hold, 9 close, 10 mend.
     Pass(usize),
     Head(usize),
     Block(usize, usize),
@@ -648,6 +658,7 @@ pub(crate) fn step_list_full(
     if hold {
         v.push(Step::Pass(8));
         v.push(Step::Pass(9));
+        v.push(Step::Pass(10));
     }
     if include_final {
         v.push(Step::Pass(6));
@@ -1375,8 +1386,8 @@ impl Rife {
         .into_iter()
         .chain(parts[1..].iter().map(|p| p.params.len() as u64 * 4))
         .chain([
-            quads(pw / 8, ph / 8) * 4,
-            quads(pw / 32, ph / 32),
+            quads(pw / 8, ph / 8) * 5,
+            quads(pw / 32, ph / 32) * 2 + 16 + quads(pw / 8, ph / 8),
             coarse_bytes,
         ])
         .collect();
@@ -1642,11 +1653,11 @@ impl Rife {
             head,
             blocks,
             buffers: std::mem::take(&mut rife_bufs.bufs),
-            pipelines: Vec::with_capacity(10),
+            pipelines: Vec::with_capacity(11),
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pool: vk::DescriptorPool::null(),
-            sets: Vec::with_capacity(10),
+            sets: Vec::with_capacity(11),
             yuv_in: None,
             tmu: None,
             ext: None,
@@ -1668,6 +1679,7 @@ impl Rife {
                     [pw / 8, ph / 8, 1],
                     g(pw / 32, ph / 32),
                     g(pw / 32, ph / 32),
+                    g(pw / 8, ph / 8),
                 ])
                 .collect(),
             steps,
@@ -1715,9 +1727,9 @@ impl Rife {
                 ExtFinalYuv,
             }
             let mut aux_jobs: Vec<(AuxSlot, vk::PipelineLayout, Vec<u32>)> = Vec::new();
-            let mut selected_std = [false; 10];
+            let mut selected_std = [false; 11];
             let close_r = rife_wgsl::close_radius(internal_size[1]);
-            for (pass, &code) in PASSES.iter().enumerate().take(10usize) {
+            for (pass, &code) in PASSES.iter().enumerate().take(11usize) {
                 let selected = match pass {
                     0 if options.fused_frame_in || options.tmu_input => None,
                     1..=5 if options.tmu_input => None,
@@ -1725,7 +1737,8 @@ impl Rife {
                     p @ 2..=5 if block_pad32[p - 1] => Some(PASSES[10 + p]),
                     6 if options.canvas_only => None,
                     6 if fused_frame_out => Some(PASSES[11]),
-                    8 | 9 if !options.hold => None,
+                    8..=10 if !options.hold => None,
+                    10 => Some(PASSES[PASS_MEND]),
                     9 => Some(match close_r {
                         2 => PASSES[PASS_CLOSE_R2],
                         3 => PASSES[PASS_CLOSE_R3],
@@ -1740,7 +1753,7 @@ impl Rife {
                     aux_jobs.push((AuxSlot::StdPass(pass), r.layout, crate::decode_spv(spv)?));
                 }
             }
-            r.pipelines.resize(10, vk::Pipeline::null());
+            r.pipelines.resize(11, vk::Pipeline::null());
 
             let active_std_passes = selected_std.iter().filter(|&&b| b).count() as u32;
             let sets_count = 2 * active_std_passes;
@@ -1775,6 +1788,7 @@ impl Rife {
                         7 => of.extend(outputs(5).chain([(10, b(FIT))])),
                         8 => of = vec![(2, b(FIT)), (10, b(HOLD))],
                         9 => of = vec![(10, b(HOLD))],
+                        10 => of = vec![(2, b(FIT)), (10, b(HOLD))],
                         _ => {
                             let i = pass - 1;
                             of.extend([(2, b(FEAT + 1 - k)), (3, b(FEAT + k))]);
@@ -3059,7 +3073,7 @@ impl Rife {
         self.steps.contains(&Step::Pass(8))
     }
 
-    /// A name per step: colour, head.N, inputI, blockI.N, fit, hold, close, final.
+    /// A name per step: colour, head.N, inputI, blockI.N, fit, hold, close, mend, final.
     pub fn step_names(&self) -> Vec<String> {
         self.steps
             .iter()
@@ -3069,6 +3083,7 @@ impl Rife {
                 Step::Pass(7) => "fit".into(),
                 Step::Pass(8) => "hold".into(),
                 Step::Pass(9) => "close".into(),
+                Step::Pass(10) => "mend".into(),
                 Step::Pass(p) => format!("input{}", p - 1),
                 Step::Head(k) => format!("head.{k}"),
                 Step::Block(i, k) => format!("block{i}.{k}"),
@@ -3316,7 +3331,8 @@ impl Rife {
             | u32::from(eff_hold)
             | (u32::from(do_grain) << 2)
             | (u32::from(target.has_b) << 3)
-            | (u32::from(no_lock) << 9);
+            | (u32::from(no_lock) << 9)
+            | (u32::from(self.pan.is_pan()) << 10);
         let t_bits = if target.has_b {
             u32::from_le_bytes(self.push[40..44].try_into().unwrap())
         } else {
@@ -3534,7 +3550,8 @@ impl Rife {
             | (u32::from(full_cx) << 6)
             | (u32::from(full_cy) << 7)
             | (u32::from(is_gbr) << 8)
-            | (u32::from(no_lock) << 9);
+            | (u32::from(no_lock) << 9)
+            | (u32::from(self.pan.is_pan()) << 10);
         let t_bits = if target.has_b {
             u32::from_le_bytes(self.push[40..44].try_into().unwrap())
         } else {
@@ -3619,7 +3636,8 @@ impl Rife {
                 let mut end = at + 1;
                 match self.steps[at] {
                     Step::Pass(7) if replay || !need_fit => {}
-                    Step::Pass(8..=9) if replay || !eff_hold => {}
+                    // `mend` runs even when no pan is known: a bundled anchor is recorded before its pair's verdict.
+                    Step::Pass(8..=10) if replay || !eff_hold => {}
                     Step::Pass(0)
                         if self
                             .ext

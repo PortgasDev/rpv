@@ -234,6 +234,18 @@ then the texel = the smallest `D` within `R` texels (outside ones count 1). A ho
 held region fills (a face that fits inside a body that does not would show both pictures); nothing held is
 released. Exact (largest and smallest only). The padded texels are not read.
 
+Mend pass, for the canvas and YUV final passes of a pair with a camera move (`final` and `final_420` ignore it):
+where the drawing itself changed, both warps bend. After its sixteen values the fit pass writes, per cell, `far` =
+the mean over the 16 pixels of the largest channel of `|d|`, and `(X, Y)` = the mean of `(F[2] - F[0], F[3] - F[1])`.
+The hold pass writes `noise` = the median of `far` over the cells `mu` reads (64 bins of one level),
+`bad = clamp((far - noise - 6) / 12, 0, 1)`, `G` = the mean of `bad` over them, and per texel the sums over its 16
+cells of `(X, Y, 1) (1 - bad)^2`. Per cell, the mend pass keeps `S` = the Gaussian sum (sigma 1.5 texels, 9x9) of
+those, and `W = max(s(0.22, 0.45, share), s(0.30, 0.38, G), h)`, with `s` = smoothstep, `share` = the tent mean of
+`bad` (15x15 cells, inside the picture) and `h` as above at the cell's centre. The final passes read `S` and `W`
+bilinearly: `V = (S.xy + 20 C) / (S.z + 20)`, `C` = the camera's displacement at the pixel (`V = C` as `G` passes
+0.38), `F` goes to `(-t V, (1 - t) V)` and `m` to 1 by `W`, each picture fading out over the last 4 px before its own
+edge. The camera's part waits for the final pass because the anchor may be recorded before the pan is known.
+
 Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
 `(16 + 219 y, 128 + 224 (b - y) / 1.8556, 128 + 224 (r - y) / 1.5748) / 255`, unclamped.
 

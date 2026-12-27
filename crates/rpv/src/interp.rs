@@ -712,6 +712,22 @@ impl Interp {
             self.last_instant_ns = Some(t_ns);
             return (Some(cs), Kind::Interp);
         }
+        // The pair's features are gone (a refresh landed just short of the predicted switch): keep
+        // its last picture, since A itself would jump the pan back.
+        if !input.is_cut
+            && !input.is_dup
+            && !input.pair_ready
+            && let Some((cs, _, step)) = self.last_camera_rife.as_ref()
+            && cs.shift.is_none()
+            && cs.pair.1 == pair_ids.1
+            && built_ago.is_some_and(|n| n <= cur_stride + 1)
+        {
+            let (cs, step) = (cs.clone(), *step);
+            self.built_ago = built_ago;
+            self.last_step = step;
+            self.last_instant_ns = Some(t_ns);
+            return (Some(cs), Kind::Interp);
+        }
         if input.is_cut {
             return (None, Kind::HoldCut);
         }
@@ -1348,6 +1364,27 @@ mod tests {
         late.pair_ready = false;
         let (o, k) = interp.poll_and_pick_camera_rife_pair(
             0, frame_ns, p, 1920, 1080, tb, 0.01, refresh_ns, false, late,
+        );
+        assert!(o.is_none() && k == Kind::LatePair);
+
+        // A pair already on screen whose features were taken keeps its picture; another pair's
+        // picture never stands in for it.
+        let q = (501, 502);
+        let mut pick = |pair_ready| {
+            let mut input = base_input(q);
+            input.pair_ready = pair_ready;
+            interp.poll_and_pick_camera_rife_pair(
+                0, frame_ns, q, 1920, 1080, tb, 0.03, refresh_ns, false, input,
+            )
+        };
+        let shown = pick(true).0.expect("synth").id;
+        let (o, k) = pick(false);
+        assert!(k == Kind::Interp && o.is_some_and(|cs| cs.id == shown));
+        let next = (502, 503);
+        let mut late = base_input(next);
+        late.pair_ready = false;
+        let (o, k) = interp.poll_and_pick_camera_rife_pair(
+            0, frame_ns, next, 1920, 1080, tb, 0.036, refresh_ns, false, late,
         );
         assert!(o.is_none() && k == Kind::LatePair);
 

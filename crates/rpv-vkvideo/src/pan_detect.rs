@@ -197,6 +197,10 @@ pub struct PanDetector {
     prev_w: Option<[f32; 4]>,
     in_pan: bool,
     miss_streak: u8,
+    /// Last four pairs, newest in bit 0: 1 = the picture was repeated.
+    dup_history: u8,
+    /// Time between the pictures of the next pair (0 = unknown).
+    pair_ns: i64,
     tex_buf: Vec<TexSample>,
     hi_tex_buf: Vec<TexSample>,
     rx: Vec<f32>,
@@ -220,6 +224,8 @@ impl PanDetector {
             prev_w: None,
             in_pan: false,
             miss_streak: 0,
+            dup_history: 0,
+            pair_ns: 0,
             tex_buf: Vec::with_capacity(4096),
             hi_tex_buf: Vec::with_capacity(2048),
             rx: Vec::with_capacity(r_cap),
@@ -243,6 +249,14 @@ impl PanDetector {
         self.prev_w = None;
         self.in_pan = false;
         self.miss_streak = 0;
+        self.dup_history = 0;
+    }
+
+    /// Time between the two pictures of the next pair. At film and TV rates a camera move brings a new picture
+    /// every time; whole-picture repeats mean a drawing on twos or threes, whose motion is the character's.
+    /// Faster files repeat pictures by themselves (24 fps carried in 60), so the rule stays off there.
+    pub fn set_pair_ns(&mut self, ns: i64) {
+        self.pair_ns = ns;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -452,11 +466,20 @@ impl PanDetector {
         // Invariant 1: duplicate frames skip hysteresis; cuts/static frames reset immediately.
         if mad < self.cfg.dup_mad {
             out.is_dup = true;
+            self.dup_history = (self.dup_history << 1 | 1) & 0xf;
+            // One repeat in five is 3:2 pulldown inside a real pan; two in four is a drawing on twos.
+            if self.pair_ns >= 30_000_000 && (!self.in_pan || self.dup_history.count_ones() >= 2) {
+                self.run = 0;
+                self.prev_w = None;
+                self.in_pan = false;
+                self.miss_streak = 0;
+            }
             out.is_pan = self.in_pan;
             out.run = self.run;
             out.sigma_bg = estimate_sigma_bg(&self.sigma_buf, &mut self.wdiff_scratch, None);
             return out;
         }
+        self.dup_history = (self.dup_history << 1) & 0xf;
         // Warped-residual cut guard: high-contrast ink tilts can have mad > cut_mad while
         // still matching cleanly after flow warp (low wdiff_med).
         if mad > self.cfg.cut_mad && (wdiff_med > 0.55 * mad || wdiff_med > 18.0) {
@@ -1392,6 +1415,48 @@ mod tests {
                 "roll beside still must fail: {e:?}"
             );
         }
+    }
+
+    #[test]
+    fn drawings_on_twos_are_not_a_pan_but_pulldown_repeats_are() {
+        let (iw, ih) = (1920u32, 1080u32);
+        let (gw, gh) = (iw / 8, ih / 8);
+        let pan = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(20.0, 2.0, 0.0, 0.0, xn, yn, 8.0, 1.5)
+        });
+        let dup = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
+            sim_cell(0.0, 0.0, 0.0, 0.0, xn, yn, 0.0, 0.0)
+        });
+        let play = |ns: i64, pattern: &str| {
+            let mut det = PanDetector::new(PanConfig::default());
+            det.set_pair_ns(ns);
+            let states = pattern.chars().map(|c| {
+                let cells = if c == 'm' { &pan } else { &dup };
+                if det.detect_pair(cells, gw, gh, iw, ih).is_pan {
+                    'P'
+                } else {
+                    '.'
+                }
+            });
+            states.collect::<String>()
+        };
+        assert_eq!(play(41_708_333, "mdmdmdmd"), "........", "on twos");
+        assert_eq!(play(41_708_333, "mddmddm"), ".......", "on threes");
+        assert_eq!(
+            play(33_366_667, "mmmmdmmmmdmm"),
+            ".PPPPPPPPPPP",
+            "3:2 pulldown"
+        );
+        assert_eq!(
+            play(41_708_333, "mmmdmdm"),
+            ".PPPP..",
+            "pan that turns into twos"
+        );
+        assert_eq!(
+            play(16_683_333, "mdmddmdm"),
+            "..PPPPPP",
+            "24 fps carried in 60"
+        );
     }
 
     #[test]

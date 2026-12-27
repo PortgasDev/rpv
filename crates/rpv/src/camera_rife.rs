@@ -1355,6 +1355,11 @@ impl CameraRife {
                     && cells_len > 0
                 {
                     let cells = coarse.read_cells(cells_len);
+                    self.detector
+                        .set_pair_ns(match (self.pair_a_ns, self.pair_b_ns) {
+                            (Some(a), Some(b)) => b - a,
+                            _ => 0,
+                        });
                     let est = self.detector.detect_pair_scaled(
                         &cells,
                         gw,
@@ -1630,13 +1635,13 @@ pub(super) fn should_handover(
     } else {
         b_ns
     };
-    let steps_to_next_synth = if stride <= 1 {
-        2i64
-    } else {
+    // Never while a refresh of (A, B) is still to come: without the pair's features it would show
+    // A itself and jump the pan back.
+    let steps_to_next_synth = i64::from(
         stride
             .saturating_sub(built_ago.unwrap_or(0).min(255) as u8)
-            .max(1) as i64
-    };
+            .max(1),
+    );
     t_ns.saturating_add(steps_to_next_synth.saturating_mul(interval_ns as i64)) >= switch_ns
 }
 
@@ -1659,35 +1664,18 @@ mod tests {
         assert!(should_handover(
             false, 0, 6_000_000, 41_700_000, 1, None, true
         ));
-        // Exact pacing switches at b_ns (Stride-1 hands over 2 refreshes ahead).
+        // Stride 1 hands over only once no refresh of (A, B) is left: exact pacing switches at b_ns...
         assert!(!should_handover(
-            true, 10_000_000, 6_000_000, 41_700_000, 1, None, false
-        ));
-        assert!(!should_handover(
-            true, 29_000_000, 6_000_000, 41_700_000, 1, None, false
+            true, 35_000_000, 6_000_000, 41_700_000, 1, None, false
         ));
         assert!(should_handover(
-            true, 30_000_000, 6_000_000, 41_700_000, 1, None, false
+            true, 36_000_000, 6_000_000, 41_700_000, 1, None, false
         ));
-        // Nearest pacing switches at b_ns - interval/2 (38.7 ms), 2 refreshes ahead at Stride-1.
-        assert!(!should_handover(
-            true,
-            26_000_000,
-            6_000_000,
-            41_700_000,
-            1,
-            Some(0),
-            true
-        ));
-        assert!(should_handover(
-            true,
-            27_000_000,
-            6_000_000,
-            41_700_000,
-            1,
-            Some(0),
-            true
-        ));
+        // ...and nearest pacing at b_ns - interval/2 (38.7 ms).
+        for (t_ns, done) in [(27_000_000, false), (32_000_000, false), (33_000_000, true)] {
+            let got = should_handover(true, t_ns, 6_000_000, 41_700_000, 1, Some(0), true);
+            assert_eq!(got, done, "{t_ns}");
+        }
         // Stride 2 with built_ago=0 hands over early since next synth is 2 refreshes away (12 ms).
         assert!(!should_handover(
             true,
