@@ -203,6 +203,8 @@ fn main() -> ExitCode {
     };
 
     let mut det = PanDetector::new(cfg);
+    // The scenes are film and TV files: 24 pictures a second.
+    det.set_step_ns(41_708_333);
     let mut raw_buf: Vec<u8> = Vec::with_capacity(16 + 240 * 136 * 32);
     let mut cells_buf: Vec<CoarseCell> = Vec::with_capacity(240 * 136);
     let mut times_us_all: Vec<f64> = Vec::new();
