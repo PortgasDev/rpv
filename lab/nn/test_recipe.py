@@ -3,6 +3,7 @@
     python3 scripts/cpu-proof-guard.py --heavy -- env CUDA_VISIBLE_DEVICES= lab/nn/.venv/bin/python -m unittest lab/nn/test_recipe.py
 """
 import copy
+import math
 import sys
 import tempfile
 import unittest
@@ -188,6 +189,32 @@ class RecipeModules(unittest.TestCase):
         self.assertGreater(gp.item(), 0.0)
         self.assertTrue(torch.isfinite(gp))
 
+    def test_r3gan_zero_centered_gp_is_spatially_scale_invariant(self) -> None:
+        r3 = LOSS_REGISTRY.get("ganloss")(
+            loss_weight=0.05, gan_type="r3gan", r1_weight=0.05, r2_weight=0.05, r_every=16
+        )
+        torch.manual_seed(0)
+        inp = torch.randn(2, 3, 16, 16, requires_grad=True)
+        pred_scalar = inp.mean(dim=(1, 2, 3))
+        pred_col = pred_scalar[:, None]
+        pred_map = pred_scalar[:, None, None, None].expand(2, 1, 16, 16)
+
+        gp_scalar = r3.zero_centered_gp(pred_scalar, inp)
+        gp_col = r3.zero_centered_gp(pred_col, inp)
+        gp_map = r3.zero_centered_gp(pred_map, inp)
+        self.assertTrue(torch.allclose(gp_col, gp_scalar, rtol=1e-5, atol=1e-6))
+        self.assertTrue(torch.allclose(gp_map, gp_scalar, rtol=1e-5, atol=1e-6))
+
+        torch.manual_seed(0)
+        disc = ARCH_REGISTRY.get("ycc_unet_sn")(num_feat=16)
+        x = torch.rand(2, 3, 64, 64, requires_grad=True)
+        out = disc(x)
+        self.assertEqual(tuple(out.shape), (2, 1, 64, 64))
+        gp = r3.zero_centered_gp(out, x)
+        self.assertTrue(torch.isfinite(gp))
+        self.assertGreater(gp.item(), 0.0)
+        self.assertLess(gp.item(), 1.0)
+
     def test_temporal_paired_dataset_pairs_adjacent_frames_and_matches_augmentation(self) -> None:
         rng = np.random.default_rng(7)
         with tempfile.TemporaryDirectory() as tmp:
@@ -342,6 +369,82 @@ class SmokeTraining(unittest.TestCase):
 
     def test_rpv_sr_model_cpu_smoke_r3gan(self) -> None:
         self._run_two_steps("r3gan")
+
+    def test_rpv_sr_model_r3gan_discriminator_does_not_collapse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for sub in ("models", "training_states", "log", "vis", "resume"):
+                (root / sub).mkdir()
+            opt = self._make_opt(
+                root,
+                "smoke-r3gan-no-collapse",
+                {"type": "ycc_unet_sn", "num_feat": 16},
+                [
+                    {"type": "flatweightedcharbonnierloss", "loss_weight": 1.0, "flat_gain": 1.0},
+                    {
+                        "type": "ganloss",
+                        "gan_type": "r3gan",
+                        "loss_weight": 0.05,
+                        "r1_weight": 0.05,
+                        "r2_weight": 0.05,
+                        "r_every": 4,
+                    },
+                ],
+            )
+            opt.train.total_iter = 24
+            opt.train.optim_g["lr"] = 5e-5
+            opt.train.optim_d["lr"] = 2e-4
+            opt.train.scheduler["milestones"] = [100]
+
+            torch.manual_seed(123)
+            model = build_model(opt)
+            for step in range(1, 25):
+                gt = torch.rand(4, 3, 32, 32)
+                lq = torch.nn.functional.interpolate(
+                    torch.nn.functional.avg_pool2d(gt, 4, 4),
+                    size=(32, 32),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                model.reset_current_log()
+                model.feed_data({
+                    "lq": lq,
+                    "gt": gt,
+                    "lq_next": lq,
+                    "gt_next": gt,
+                    "has_temporal_pair": torch.zeros(4, dtype=torch.bool),
+                    "lq_path": ["a"] * 4,
+                    "gt_path": ["a"] * 4,
+                })
+                model.optimize_parameters(step, 1, True)
+                step_log = model.get_current_log()
+                for key, val in step_log.items():
+                    v = float(val)
+                    self.assertTrue(np.isfinite(v), f"step {step} {key}={v}")
+                self.assertLess(
+                    float(step_log["grad_norm_d"]),
+                    10.0,
+                    f"step {step} grad_norm_d={float(step_log['grad_norm_d'])}",
+                )
+                if step % 4 == 0:
+                    self.assertIn("l_d_r1", step_log)
+                    self.assertIn("l_d_r2", step_log)
+                    self.assertLess(
+                        float(step_log["l_d_r1"]),
+                        1.0,
+                        f"step {step} l_d_r1={float(step_log['l_d_r1'])}",
+                    )
+                    self.assertLess(
+                        float(step_log["l_d_r2"]),
+                        1.0,
+                        f"step {step} l_d_r2={float(step_log['l_d_r2'])}",
+                    )
+
+            self.assertGreater(
+                float(step_log["out_d_real"]),
+                float(step_log["out_d_fake"]) + 1e-3,
+            )
+            self.assertLess(float(step_log["l_d_rel"]), math.log(2.0) - 1e-3)
 
     def test_r3gan_rejects_dysample_discriminator(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
