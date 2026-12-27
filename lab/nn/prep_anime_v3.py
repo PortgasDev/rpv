@@ -218,7 +218,7 @@ def stream_info(path: str) -> dict:
     data = json.loads(out)
     s = data["streams"][0]
     w, h = int(s["width"]), int(s["height"])
-    w, h = (w // 2) * 2, (h // 2) * 2
+    w, h = (w // 4) * 4, (h // 4) * 4
     return {
         "width": w,
         "height": h,
@@ -378,6 +378,8 @@ def _cut_clip_job(job: dict) -> dict:
         raise ValueError(f"held-out series refused in train clip job: {job['src']}")
     out_root = Path(job["out_root"])
     w, h, fps = job["w"], job["h"], job["fps"]
+    if w % 4 != 0 or h % 4 != 0:
+        raise ValueError(f"2x cut requires mod-4 dimensions, got {w}x{h}")
     clip_id = job["clip_id"]
     rng = random.Random(job["seed"])
     target = degrade.read_clip(job["src"], job["start"], job["frames"], w, h, fps, job["bit_depth"])

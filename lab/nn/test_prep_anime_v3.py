@@ -58,6 +58,21 @@ class PrepAnimeV3Tests(unittest.TestCase):
         single = prep_anime_v3.run_bsd3_teacher_2x(tiny, t1, device="cpu", retarget_k=0.85, ref_hr=hr1)
         np.testing.assert_array_equal(single, outs[0])
 
+    def test_stream_info_rounds_to_mod4_for_2x_yuv420p(self):
+        from unittest import mock
+
+        payload = json.dumps({
+            "streams": [{"width": 1920, "height": 1078, "r_frame_rate": "30/1", "pix_fmt": "yuv420p10le"}],
+            "format": {"duration": "600.0"},
+        })
+        fake_proc = mock.Mock(stdout=payload)
+        with mock.patch.object(prep_anime_v3.subprocess, "run", return_value=fake_proc):
+            info = prep_anime_v3.stream_info("fake.mkv")
+        self.assertEqual(info["width"], 1920)
+        self.assertEqual(info["height"], 1076)
+        self.assertEqual(info["height"] % 4, 0)
+        self.assertEqual((info["height"] // 2) % 2, 0)
+
     def test_filter_held_out_series_and_real_sd_bsd3_provenance(self):
         raw = {
             "Texhnolyze": ["/a/ep1.mkv"],
