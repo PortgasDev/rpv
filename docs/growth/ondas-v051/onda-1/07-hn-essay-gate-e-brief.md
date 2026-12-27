@@ -15,7 +15,7 @@ Piso mínimo: `>= 12 a 14/01/2027` (por condição, não por data cega) · Prior
 - **Não** usar `Show HN:` (é ensaio técnico sobre medição real, não anúncio de produto).
 - **Não** usar a palavra `"vibecoded"`.
 - **Não** compartilhar a URL `news.ycombinator.com/item?id=...` em redes sociais, Discord ou WhatsApp durante a subida (detector de *voting ring*).
-- Reservar `4 a 6 h` livres para responder dúvidas técnicas com transparência (`1,191 / 1,940` commits `61.4%` com Claude Code, se perguntado).
+- Reservar `4 a 6 h` livres para responder dúvidas técnicas com transparência (`1,193 / 2,009` commits `59.4%` com Claude Code, se perguntado).
 
 ## Metadados da submissão
 
@@ -35,4 +35,4 @@ Measuring real playback inside an isolated Wayland compositor caught timing bugs
 - [x] `site/blog/psnr-and-gpu-clocks.html` sem título/lead anime-only.
 - [x] L133 atualizada de `CamFlow v1` no presente para `RIFE-Canvas`.
 - [x] Seção 3 explicita `7.25 ms` (build de 12/12 pré-INT8) vs `4.30 ms` atual (INT8) + `RIFE-Canvas` (`1.63–2.13 ms` quente / `5.28 ms` frio / `330.5 ms` em 66 quadros / `0 > 9 ms`).
-- [x] Box final atualizado com `1,191/1,940 (61.4%)` e créditos `CC BY-NC-SA 4.0` / `BSD-3`.
+- [x] Box final atualizado com `1,193/2,009 (59.4%)` e créditos `CC BY-NC-SA 4.0` / `BSD-3`.

@@ -72,9 +72,12 @@ class ReleaseLinksTest(unittest.TestCase):
                         self.assertIn("v0.3.0", text)
             guides = [
                 page for page in (root / "site").rglob("*.html")
-                if page.parent.name in {"guide", "guia"}
+                if page.parent.name in {"guide", "guia"} and page.name != "kodi-external-player.html"
             ]
             self.assertEqual(len(guides), 4)
+            kodi = (root / "site/guide/kodi-external-player.html").read_text()
+            self.assertIn(f"{RELEASES}/tag/v0.4.1", kodi)
+            self.assertNotIn(f"{RELEASES}/latest", kodi)
             for page in guides:
                 with self.subTest(guide=page.name):
                     before = (source / page.relative_to(root)).read_text()

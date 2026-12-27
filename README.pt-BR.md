@@ -19,7 +19,7 @@
 
 O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes, rip de DVD antigo) e usa a placa de vídeo para limpar o estrago da compressão. Os blocos, as faixas e os halos diminuem, e o grão continua lá. Em anime ele vai além e pode redesenhar a imagem em 2x com uma rede que a gente mesmo treinou. O modo Câmera (`RIFE-Canvas` sobre RIFE 4.26, 1,63 ms aquecido por instante interpolado em 1080p) faz a interpolação de quadros só nas panorâmicas, e no anime o desenho continua trocando no tempo dele.
 
-É um instalador de 39,7 MiB para Windows 10/11 ou um AppImage de 35,9 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [versão v1.0.0](https://github.com/pedronalis/rpv/releases/tag/v1.0.0) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/pt-BR/).
+É um instalador de 27,0 MiB para Windows 10/11 ou um AppImage de 26,0 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [versão v1.0.0](https://github.com/pedronalis/rpv/releases/tag/v1.0.0) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/pt-BR/).
 
 ## Baixar e ver funcionando
 
@@ -99,7 +99,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 | `Redesenhada 2x` (rede neural de 317 KB) | 0,63 ms | 1,26 ms | 4,30 ms | RTX 3080 Ti, Vulkan `rgba16f`, grão mantido |
 | `Câmera` (`RIFE-Canvas` 4.26) | - | - | 1,63 ms | GPU aquecida, pula quadros de personagem em 12 fps |
 | Abertura a quente | - | - | 0,6 a 1,0 s | Cache de shaders aquecido, zero dependência de FFmpeg |
-| Binários (`v1.0.0`) | - | - | 35,9 / 39,7 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
+| Binários (`v1.0.0`) | - | - | 26,0 / 27,0 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
 
 - **Demuxers e decodificadores próprios em Rust:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (incluindo Hi10p 10 bits), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA e outros.
 - **Decodificação em hardware via Vulkan Video:** H.264, HEVC, AV1 e VP9 passam pelo Vulkan Video (`ash`), com queda automática para os decodificadores próprios em Rust quando a placa não suporta.
@@ -113,7 +113,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` (39,7 MiB) e abra. Na página da versão também tem um zip portátil de 34,6 MiB, ou instale via Scoop:
+**Windows:** baixe o `rpv-setup.exe` (27,0 MiB) e abra. Na página da versão também tem um zip portátil de 24,6 MiB, ou instale via Scoop:
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
@@ -124,7 +124,7 @@ Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa n
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
-**Linux:** baixe o `rpv-x86_64.AppImage` (35,9 MiB):
+**Linux:** baixe o `rpv-x86_64.AppImage` (26,0 MiB):
 
 ```sh
 chmod +x rpv-x86_64.AppImage

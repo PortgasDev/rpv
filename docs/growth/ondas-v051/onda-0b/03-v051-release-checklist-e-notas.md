@@ -21,7 +21,7 @@ Janela: `27/12/2026` a `03/01/2027` · Prioridade: `P0` · Portão único que li
 ## Rascunho de notas de release (`v1.0.0`, EN, pronto para colar)
 
 ```markdown
-rpv v1.0.0 is a free, GPL-3.0-or-later local video player for movies, series, anime, and music across 43 file extensions (17 video, 24 audio), built in Rust and Vulkan 1.3 with zero FFmpeg.
+rpv v1.0.0 is a free, GPL-3.0-or-later local video player for movies, series, anime, and music across 43 file extensions (19 video, 24 audio), built in Rust and Vulkan 1.3 with zero FFmpeg.
 
 ## What changed in v1.0.0
 - Fixed object wobble in Camera mode (RIFE-Canvas on RIFE 4.26 FP16 cooperative matrices).
@@ -40,7 +40,7 @@ rpv v1.0.0 is a free, GPL-3.0-or-later local video player for movies, series, an
 - No macOS build and no network streaming yet (local files only).
 - The standalone Windows installer is unsigned, so SmartScreen warns on first launch. Verify checksums with Ed25519 (`SHA256SUMS.txt` and `SHA256SUMS.txt.sig`) or install via Scoop.
 - Code and WGSL shaders are GPL-3.0-or-later. Bundled RIFE 4.26 weights are MIT. The shipped 2x anime restoration weights were tuned offline against AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3) targets.
-- Claude Code co-authored 1,191 of 1,940 commits (61.4%) on origin/main under human direction, Khronos Vulkan validation, isolated Wayland 165 Hz pacing captures, and side-by-side visual review.
+- Claude Code co-authored 1,193 of 2,009 commits (59.4%) on origin/main under human direction, Khronos Vulkan validation, isolated Wayland 165 Hz pacing captures, and side-by-side visual review.
 
 ## Verify downloads
 ```bash

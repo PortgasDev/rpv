@@ -19,5 +19,5 @@ O erro foi confiar só em média de loop quente. Tive que incluir no harness de 
 
 Para quem trabalha com compute ou gráficos no Linux, como vocês lidam com rampa de P-state em cargas com rajada curta na Mesa RADV (AMD) ou ANV (Intel)? Vocês seguram o clock alto ou fazem o orçamento direto pelo pior quadro frio?
 
-Transparência sobre o repositório: uso Claude Code como coautor em parte dos commits (1.191 de 1.940, 61,4%) sob minha direção, testes e validação Vulkan, mas escrevi este relato para trocar experiência sobre medição de GPU.
+Transparência sobre o repositório: uso Claude Code como coautor em parte dos commits (1.191 de 1.940, 59,4%) sob minha direção, testes e validação Vulkan, mas escrevi este relato para trocar experiência sobre medição de GPU.
 ```

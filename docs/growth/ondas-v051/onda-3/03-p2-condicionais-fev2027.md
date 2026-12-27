@@ -13,7 +13,7 @@ Janela: `04/02/2027` a `20/02/2027` · Prioridade: **`P2`** · **Executar soment
 ## (b) Bilibili UP主 (`CN`, 5 a 8 DMs manuais)
 
 - **Gatilho:** `v1.0.0` estável + vídeo-fonte livre *Tears of Steel* (`1920x800` SDR `CC BY 3.0`) para edição autoral **`自制`** (sem reupload de anime protegido).
-- **Compliance China (`01/09/2025`):** incluir frase explícita de **`创作者声明`** sobre uso assistido de IA no repositório (`1,191 / 1,940`, `61.4%`) e crédito *Blender Foundation | mango.blender.org*.
+- **Compliance China (`01/09/2025`):** incluir frase explícita de **`创作者声明`** sobre uso assistido de IA no repositório (`1,193 / 2,009`, `59.4%`) e crédito *Blender Foundation | mango.blender.org*.
 - **Template de DM manual (ZH):**
 
 ```text
@@ -22,7 +22,7 @@ Janela: `04/02/2027` a `20/02/2027` · Prioridade: **`P2`** · **Executar soment
 Camera 模式只在镜头平移时运行 RIFE 4.26 补帧（RIFE-Canvas），不会弄糊 12fps 手绘和 ASS 字幕，同时尽量保留原本的胶片/画面颗粒。目前实测基于 RTX 3080 Ti（Linux Wayland），非常欢迎实测反馈（Windows / AMD / Intel）。
 
 项目支持自制评测素材（可直接使用 Tears of Steel 1920x800 SDR，CC BY 3.0，来源：Blender Foundation | mango.blender.org）。
-创作者声明：仓库 origin/main 中 1,191 / 1,940 个提交（61.4%）含 Claude Code 协同开发记录，代码、Vulkan 校验和画面对比均由我人工审核。
+创作者声明：仓库 origin/main 中 1,193 / 2,009 个提交（59.4%）含 Claude Code 协同开发记录，代码、Vulkan 校验和画面对比均由我人工审核。
 
 中文说明：https://github.com/pedronalis/rpv/blob/main/README.zh-CN.md
 最新版下载：https://github.com/pedronalis/rpv/releases/latest

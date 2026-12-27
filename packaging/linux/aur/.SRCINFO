@@ -17,6 +17,6 @@ pkgbase = rpv-bin
 	noextract = rpv-1.0.0-x86_64.AppImage
 	options = !strip
 	source = rpv-1.0.0-x86_64.AppImage::https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage
-	sha256sums = 45f478bb943b6a903f6972a0b2e68283dd974a3523420c1ced6f525cb846cfbc
+	sha256sums = 0da4b891b979676a45cedf7bce7cb67413d34747ce448a9eae460726450b3f50
 
 pkgname = rpv-bin

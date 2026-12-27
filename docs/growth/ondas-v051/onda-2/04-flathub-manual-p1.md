@@ -14,10 +14,10 @@ Referência do repositório: [packaging/linux/flatpak/SUBMISSION-NOTES.md](../..
 4. Rodar `flatpak-builder-lint` localmente sobre o manifesto e o build até `0` erros.
 5. Abrir o PR manualmente no `flathub/flathub` e responder revisores 100% manualmente, sem ajuda de agente de IA.
 6. Incluir **disclosure granular** no PR sobre o histórico upstream do `rpv`:
-   - `1,191 / 1,940` commits (`61.4%`) em `origin/main` coautorados com Claude Code sob direção humana, validação Khronos Vulkan e revisão visual.
+   - `1,193 / 2,009` commits (`59.4%`) em `origin/main` coautorados com Claude Code sob direção humana, validação Khronos Vulkan e revisão visual.
    - Manifesto Flatpak, `cargo-sources.json` e respostas da revisão: escritos 100% à mão pelo autor humano.
    - Pesos 2x de anime ajustados offline sobre *AnimeJaNai SD Compact* (`CC BY-NC-SA 4.0`) e *Real-ESRGAN animevideov3* (`BSD-3`); código/shaders `GPL-3.0-or-later`; `RIFE 4.26` `MIT`.
 
 ## Risco aceito
 
-- Revisores do Flathub podem rejeitar discricionariamente por conta dos `61.4%` upstream; se rejeitarem, manter distribuição Linux via AppImage + `.zsync` assinado em Ed25519 (e avaliar AUR `-bin` com `GPL-3.0-or-later`).
+- Revisores do Flathub podem rejeitar discricionariamente por conta dos `59.4%` upstream; se rejeitarem, manter distribuição Linux via AppImage + `.zsync` assinado em Ed25519 (e avaliar AUR `-bin` com `GPL-3.0-or-later`).

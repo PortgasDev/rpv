@@ -7,7 +7,7 @@ Este diretório reúne todos os textos, checklists, playbooks e arquivos de medi
 ## Invariantes usados em todos os textos
 
 - Produto: player de vídeo local geral (filmes, séries, anime e música) com **43 extensões** (`17` vídeo + `24` áudio em `crates/rpv/src/controls.rs:251-256`), Rust + Vulkan 1.3, zero FFmpeg, `GPL-3.0-or-later`.
-- Proveniência de IA: **`1,191 / 1,940` commits (`61.4%`)** em `origin/main` com coautoria do Claude Code, sob direção arquitetural humana, validação Khronos Vulkan, capturas Wayland 165 Hz e revisão visual lado a lado.
+- Proveniência de IA: **`1,193 / 2,009` commits (`59.4%`)** em `origin/main` com coautoria do Claude Code, sob direção arquitetural humana, validação Khronos Vulkan, capturas Wayland 165 Hz e revisão visual lado a lado.
 - Pesos e licenças: restauração 2x treinada offline sobre alvos de *AnimeJaNai SD Compact* (`CC BY-NC-SA 4.0`) e *Real-ESRGAN animevideov3* (`BSD-3`); código e shaders em `GPL-3.0-or-later`; `RIFE 4.26` em `MIT`.
 - Números de GPU: sempre rotulados como **`RTX 3080 Ti (Linux Wayland, 1440p 165 Hz)`** (`RIFE-Canvas` `1.63–2.13 ms` quente / `5.28 ms` após 2 s ociosa / `330.5 ms` em 66 quadros; `Redrawn 2x` `0.63 ms` 480p / `1.26 ms` 720p / `4.30 ms` 1080p INT8; `Restored` não-neural `1.77 → 9.23 ms` após 2 s ociosa).
 - Vídeo livre para demos: *Tears of Steel* (`1920x800` SDR H.264, `CC BY 3.0`, `Blender Foundation | mango.blender.org`). Proibido usar versão 4K, HDR fora do Hyprland, VOB convertido ou simulação de defeito de concorrente.

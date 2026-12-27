@@ -60,7 +60,7 @@ Compare vs Lossless Scaling, SVP, madVR, and Anime4K: https://pedronalis.github.
 
 Measured on RTX 3080 Ti (Linux Wayland) at 0.63 ms (480p), 1.26 ms (720p), and 4.30 ms (1080p) for Redrawn 2x, plus 1.6 to 2.1 ms warm (5.3 ms cold after 2 s idle) for RIFE-Canvas Camera mode. AMD and Intel GPU testers are welcome in Discussions #42.
 
-Current limits on Windows and Linux. The Windows standalone installer is currently unsigned (SmartScreen warns unless installed via Microsoft Store MSIX once live), there is no macOS build, and neural 2x redraw targets anime while shader cleanup runs on all video. The 2x anime model was tuned offline against AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3) targets, bundled RIFE 4.26 weights are MIT, and 1,191 of 1,940 commits on origin/main include Claude co-authorship under human architectural direction and visual/Vulkan validation gates.
+Current limits on Windows and Linux. The Windows standalone installer is currently unsigned (SmartScreen warns unless installed via Microsoft Store MSIX once live), there is no macOS build, and neural 2x redraw targets anime while shader cleanup runs on all video. The 2x anime model was tuned offline against AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3) targets, bundled RIFE 4.26 weights are MIT, and 1,193 of 2,009 commits on origin/main include Claude co-authorship under human architectural direction and visual/Vulkan validation gates.
 
 Footage comes from Tears of Steel (1920x800 SDR H.264) by Blender Foundation (CC BY 3.0, mango.blender.org).
 ```

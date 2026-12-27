@@ -24,7 +24,7 @@ On my RTX 3080 Ti under Linux Wayland (1440p at 165 Hz), RIFE-Canvas runs at 1.6
 
 Hardware coverage note before posting: replace this line with the latest real AMD/Mesa or Intel test from Discussion #42 (or note NVIDIA-only). The main limitations are Vulkan 1.3 requirement, no macOS build, no network streaming (local files only), and unsigned Windows GitHub binaries (Ed25519 checksums and Scoop are available). Our comparison clips pair live-action footage from Tears of Steel (Blender Foundation | mango.blender.org, CC BY 3.0, 1920x800 SDR) with 12 fps anime pans.
 
-For AI disclosure (flair AI), I used Claude Code to co-author 1,191 of 1,940 commits (61.4%) across Rust code, WGSL shaders, and unit tests under my direction, Khronos Vulkan validation, isolated Wayland 165 Hz pacing proofs, and blind visual checks. The shipped 2x anime restoration weights were fine-tuned offline on synthetic targets from AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3), while runtime code and shaders are GPL-3.0-or-later and RIFE 4.26 is MIT.
+For AI disclosure (flair AI), I used Claude Code to co-author 1,193 of 2,009 commits (59.4%) across Rust code, WGSL shaders, and unit tests under my direction, Khronos Vulkan validation, isolated Wayland 165 Hz pacing proofs, and blind visual checks. The shipped 2x anime restoration weights were fine-tuned offline on synthetic targets from AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3), while runtime code and shaders are GPL-3.0-or-later and RIFE 4.26 is MIT.
 
 AppImage and source (with Ed25519 checksums): https://github.com/pedronalis/rpv/releases/latest
 ```

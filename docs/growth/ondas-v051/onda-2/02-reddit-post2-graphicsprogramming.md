@@ -2,7 +2,7 @@
 
 Janela: `24/01/2027` (`>= 7 dias` após o Post #1; ou `17/01/2027` se for o fallback) · Prioridade: `P0`.
 
-- **Portão:** Post #1 vivo sem remoção; disclosure obrigatório de IA pela Regra 5 do subreddit (`1,191 / 1,940`, `61.4%`); self-post técnico em texto (sem formato showcase).
+- **Portão:** Post #1 vivo sem remoção; disclosure obrigatório de IA pela Regra 5 do subreddit (`1,193 / 2,009`, `59.4%`); self-post técnico em texto (sem formato showcase).
 - **Acompanhamento:** aba anônima aos `5` e `30 min`, `<= 2` trocas em comentários hostis, começar tréplicas por `I/We` (nunca `you/your`) e registrar linha em `calibracao-rpv.csv`.
 
 ## Post (`format=self`, `ai_policy=disclosure_required`, `r/GraphicsProgramming`)
@@ -20,7 +20,7 @@ What worked in the end was adding a time-bounded cold-GPU recovery test (2 s idl
 
 The main limitation is that every measurement above comes from one NVIDIA RTX 3080 Ti on Linux Wayland. I have not measured how RADV on AMD or ANV on Intel ramp clocks after a 2 s compute pause, and I am curious whether Mesa drivers show a sharper or shorter P-state tail on bursty compute queues.
 
-For Rule 5 AI disclosure, I wrote this post myself, and I used Claude Code for 1,191 of 1,940 commits (61.4%) in the player repository across Rust code, WGSL shaders, and tests under my direction, Khronos validation checks, and isolated Wayland pacing captures. The shipped 2x restoration weights also used offline synthetic targets from AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3), while runtime code and shaders are GPL-3.0-or-later and RIFE 4.26 is MIT.
+For Rule 5 AI disclosure, I wrote this post myself, and I used Claude Code for 1,193 of 2,009 commits (59.4%) in the player repository across Rust code, WGSL shaders, and tests under my direction, Khronos validation checks, and isolated Wayland pacing captures. The shipped 2x restoration weights also used offline synthetic targets from AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3), while runtime code and shaders are GPL-3.0-or-later and RIFE 4.26 is MIT.
 
 Write-up and harness code (GPL-3.0-or-later): https://github.com/pedronalis/rpv/releases/latest
 ```
@@ -34,7 +34,7 @@ Write-up and harness code (GPL-3.0-or-later): https://github.com/pedronalis/rpv/
 Parent exemplo: `Looks like vibe-coded AI slop to me. Who actually wrote the Vulkan code here?`
 
 ```text
-It is actually 61.4% (1,191 of 1,940 commits) with Claude Code co-authorship across Rust modules, WGSL shaders, and tests, and I keep the whole history public on purpose.
+It is actually 59.4% (1,193 of 2,009 commits) with Claude Code co-authorship across Rust modules, WGSL shaders, and tests, and I keep the whole history public on purpose.
 
 I do not ship unverified agent output. Every build goes through Khronos Vulkan validation with zero errors, 777 unit tests, an isolated Wayland 165 Hz timing harness, and two-gate visual comparisons at 1440p where I reject regressions myself. Known limitation: I have only measured NVIDIA RTX 3080 Ti on Linux so far, so AMD and Intel hardware tests are still missing.
 ```
