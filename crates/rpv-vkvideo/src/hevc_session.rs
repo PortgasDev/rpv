@@ -45,6 +45,21 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
     }
     Ok(c)
 }
+type Reference = (u8, vk::native::StdVideoDecodeH265ReferenceInfo);
+/// AMD VCN 2 forgets every picture a decode does not list, so pictures only later ones use are
+/// listed too. They are optional: one with no image (after a seek or damage) is left out.
+fn with_kept(p: &Picture, limit: usize, has_image: impl Fn(usize) -> bool) -> Vec<Reference> {
+    let mut listed = p.references.clone();
+    for kept in &p.kept {
+        if listed.len() < limit
+            && has_image(kept.0 as usize)
+            && !listed.iter().any(|r| r.0 == kept.0)
+        {
+            listed.push(*kept);
+        }
+    }
+    listed
+}
 pub(crate) struct Session {
     gpu: VideoSession,
     pub params: Params,
@@ -107,11 +122,7 @@ impl Session {
                 }
             })
             .map_err(vk_error)?;
-        unsafe {
-            self.api
-                .destroy_video_session_parameters(self.parameters, None);
-        }
-        self.parameters = handle;
+        self.gpu.replace_parameters(handle);
         self.params = params;
         Ok(false)
     }
@@ -134,13 +145,19 @@ impl Session {
                 &self.params,
             )?;
         }
-        let n = p.references.len();
-        if n > MAX_REFS {
+        if p.references.len() > MAX_REFS {
             return Err(Error::Invalid(
                 "HEVC reference count exceeds session limit".into(),
             ));
         }
         let distinct = self.gpu.is_distinct();
+        let listed = if distinct {
+            let limit = MAX_REFS.min(self.caps.max_active_refs as usize);
+            with_kept(p, limit, |slot| self.gpu.reference_image(slot).is_some())
+        } else {
+            p.references.clone()
+        };
+        let n = listed.len();
         let out_image = self.gpu.acquire()?;
         let dpb_image = if distinct {
             self.gpu.acquire_dpb()?
@@ -152,7 +169,7 @@ impl Session {
         let (buffer, size) = self.gpu.prepare_bitstream(&p.bitstream)?;
         let mut resources = [vk::VideoPictureResourceInfoKHR::default(); MAX_REFS];
         let mut infos = [vk::VideoDecodeH265DpbSlotInfoKHR::default(); MAX_REFS];
-        for (idx, (i, r)) in p.references.iter().enumerate() {
+        for (idx, (i, r)) in listed.iter().enumerate() {
             let img = self
                 .gpu
                 .reference_image(*i as usize)
@@ -162,8 +179,7 @@ impl Session {
         }
         let mut references = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS];
         let mut bound = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS + 1];
-        for (idx, (((i, _), res), info)) in p
-            .references
+        for (idx, (((i, _), res), info)) in listed
             .iter()
             .zip(&resources[..n])
             .zip(&mut infos[..n])
@@ -204,9 +220,9 @@ impl Session {
             .setup_reference_slot(&setup)
             .reference_slots(&references[..n])
             .push(&mut codec);
-        let success = self
-            .gpu
-            .submit(&info, &bound[..=n], &out_image, &dpb_image, false, buffer)?;
+        let success =
+            self.gpu
+                .submit(&info, &bound[..=n], &out_image, &dpb_image, false, buffer)?;
         let a = &self.params.sps;
         let color = a.vui.as_ref().map_or(
             ColorInfo {
@@ -279,5 +295,50 @@ impl Session {
     }
     pub fn reset(&mut self) {
         self.gpu.reset();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpv_core::{Demuxer, StreamKind};
+    #[test]
+    fn kept_pictures_are_listed_once_and_only_with_an_image() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data/conformance/hevc/fate/RPS_B_qualcomm_5.bit");
+        let mut demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut parser = rpv_hevc::Parser::new(&info).unwrap();
+        let mut seen = 0;
+        while let Some(packet) = demux.read_packet().unwrap() {
+            if packet.stream != info.index {
+                continue;
+            }
+            for event in parser.push(&packet).unwrap() {
+                let rpv_hevc::Event::Decode(p) = event else {
+                    continue;
+                };
+                let slots = |list: &[Reference]| list.iter().map(|r| r.0).collect::<Vec<_>>();
+                let used = slots(&p.references);
+                assert!(p.kept.iter().all(|r| r.0 != p.slot));
+                assert_eq!(slots(&with_kept(&p, 16, |_| false)), used);
+                assert_eq!(slots(&with_kept(&p, used.len(), |_| true)), used);
+                let mut all = slots(&with_kept(&p, 16, |_| true));
+                assert_eq!(all[..used.len()], used);
+                seen += all.len() - used.len();
+                all.sort_unstable();
+                all.dedup();
+                assert_eq!(
+                    all.len(),
+                    slots(&with_kept(&p, 16, |_| true)).len(),
+                    "a slot was listed twice"
+                );
+            }
+        }
+        assert!(seen > 0, "the sample must exercise kept pictures");
     }
 }

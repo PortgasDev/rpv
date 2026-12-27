@@ -268,6 +268,13 @@ impl VideoSession {
         }
         Ok(ok)
     }
+    /// Vulkan allows destroying null parameters, but RADV (Mesa 25.3 to 26.3) dereferences them.
+    pub fn replace_parameters(&mut self, new: vk::VideoSessionParametersKHR) {
+        let old = std::mem::replace(&mut self.parameters, new);
+        if old != vk::VideoSessionParametersKHR::null() {
+            unsafe { self.api.destroy_video_session_parameters(old, None) };
+        }
+    }
     pub fn is_distinct(&self) -> bool {
         self.caps.output == crate::OutputMode::Distinct
     }
@@ -749,10 +756,9 @@ impl Drop for VideoSession {
             std::mem::forget(std::mem::take(&mut self.ring));
             return;
         }
+        self.replace_parameters(vk::VideoSessionParametersKHR::null());
         unsafe {
             self.ctx.device.destroy_query_pool(self.query, None);
-            self.api
-                .destroy_video_session_parameters(self.parameters, None);
             self.api.destroy_video_session(self.handle, None);
             for m in self.memory.drain(..) {
                 self.ctx.device.free_memory(m, None);

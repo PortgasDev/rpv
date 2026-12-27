@@ -336,6 +336,7 @@ impl Parser {
             e.long = false;
         }
         let mut references = Vec::new();
+        let mut kept = Vec::new();
         let mut before = Vec::new();
         let mut after = Vec::new();
         let mut lt = Vec::new();
@@ -348,22 +349,23 @@ impl Parser {
             if let Some(e) = matched {
                 e.reference = true;
                 e.long = long;
+                let listed = if used { &mut references } else { &mut kept };
+                if !listed.iter().any(|&(slot, _)| slot == e.slot) {
+                    let mut flags = n::StdVideoDecodeH265ReferenceInfoFlags {
+                        _bitfield_align_1: [],
+                        _bitfield_1: n::__BindgenBitfieldUnit::new([0; 1]),
+                        __bindgen_padding_0: [0; 3],
+                    };
+                    flags.set_used_for_long_term_reference(long as u32);
+                    listed.push((
+                        e.slot,
+                        n::StdVideoDecodeH265ReferenceInfo {
+                            flags,
+                            PicOrderCntVal: e.poc,
+                        },
+                    ));
+                }
                 if used {
-                    if !references.iter().any(|&(slot, _)| slot == e.slot) {
-                        let mut flags = n::StdVideoDecodeH265ReferenceInfoFlags {
-                            _bitfield_align_1: [],
-                            _bitfield_1: n::__BindgenBitfieldUnit::new([0; 1]),
-                            __bindgen_padding_0: [0; 3],
-                        };
-                        flags.set_used_for_long_term_reference(long as u32);
-                        references.push((
-                            e.slot,
-                            n::StdVideoDecodeH265ReferenceInfo {
-                                flags,
-                                PicOrderCntVal: e.poc,
-                            },
-                        ));
-                    }
                     let list = if long {
                         &mut lt
                     } else if e.poc < poc {
@@ -432,6 +434,7 @@ impl Parser {
             offsets: p.offsets,
             slot,
             references,
+            kept,
             pts: p.pts,
             missing: false,
             incomplete_refs: incomplete,

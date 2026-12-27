@@ -1676,6 +1676,14 @@ fn parse_description(
         b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Codec::ProRes,
         b"AVdn" | b"AVdh" => Codec::Other("dnxhd".into()),
         b"mp4a" => Codec::Aac,
+        // QuickTime names, plus its `ms` prefix over a WAVE format tag.
+        b".mp3" | b"ms\0\x55" => Codec::Mp3,
+        b".mp2" | b"ms\0\x50" => Codec::Mp2,
+        // `dtsl` has no core substream, which the decoder needs: it would play as silence.
+        b"dtsc" | b"dtsh" => Codec::Dts,
+        b"mlpa" => Codec::TrueHd,
+        b"ulaw" => Codec::Other("pcm_mulaw".into()),
+        b"alaw" => Codec::Other("pcm_alaw".into()),
         b"mp4v" => Codec::Mpeg4Asp,
         b"jpeg" if info.kind == StreamKind::Video => Codec::Other("mjpeg".into()),
         b"ac-3" => Codec::Ac3,
@@ -1716,7 +1724,11 @@ fn parse_description(
                 info.channels = u32at(a.data, 40)? as u16;
             } else {
                 info.channels = be(a.data, 16, 2)? as u16;
-                info.sample_rate = u32at(a.data, 24)? >> 16;
+                info.sample_rate = u32at(a.data, 24)?;
+                // Only TrueHD stores a plain integer here; every other entry is 16.16.
+                if &a.kind != b"mlpa" {
+                    info.sample_rate >>= 16;
+                }
             }
             match audio_version {
                 0 => 28,
@@ -1793,23 +1805,7 @@ fn parse_description(
                     has_srat = true;
                 }
             }
-            b"alac" => {
-                // FFmpeg's ALAC decoder takes the whole atom, header included.
-                info.extradata = [
-                    &(c.data.len() as u32 + 8).to_be_bytes()[..],
-                    b"alac",
-                    c.data,
-                ]
-                .concat();
-                if let (Ok(channels), Ok(rate)) = (be(c.data, 13, 1), u32at(c.data, 24)) {
-                    if channels > 0 {
-                        info.channels = channels as u16;
-                    }
-                    if rate > 0 && !has_srat {
-                        info.sample_rate = rate;
-                    }
-                }
-            }
+            b"alac" => alac_config(c.data, has_srat, info),
             b"esds" => {
                 let (codec, extra) = esds(c.data.get(4..).ok_or_else(|| invalid("esds version"))?)?;
                 info.codec = codec;
@@ -1817,6 +1813,10 @@ fn parse_description(
             }
             b"wave" => {
                 for nested in atoms(c.data, 0)? {
+                    // QuickTime keeps the ALAC configuration one level down.
+                    if &nested.kind == b"alac" {
+                        alac_config(nested.data, has_srat, info);
+                    }
                     if &nested.kind == b"esds" {
                         let (codec, extra) = esds(
                             nested
@@ -1923,6 +1923,19 @@ fn parse_description(
         info.sample_rate = mdhd_scale;
     }
     Ok(())
+}
+
+fn alac_config(data: &[u8], has_srat: bool, info: &mut StreamInfo) {
+    // FFmpeg's ALAC decoder takes the whole atom, header included.
+    info.extradata = [&(data.len() as u32 + 8).to_be_bytes()[..], b"alac", data].concat();
+    if let (Ok(channels), Ok(rate)) = (be(data, 13, 1), u32at(data, 24)) {
+        if channels > 0 {
+            info.channels = channels as u16;
+        }
+        if rate > 0 && !has_srat {
+            info.sample_rate = rate;
+        }
+    }
 }
 
 /// Probes trailing `mfro`/`mfra` boxes at EOF without touching media fragments.
@@ -2257,6 +2270,51 @@ fn decoder_config(
     Ok(None)
 }
 
+/// How sound counted one tick per sample is cut: samples per packet, then the smallest group of
+/// samples stored together and its bytes. `None` keeps one packet per table entry.
+fn sound_packets(stbl: &[u8], info: &StreamInfo, fixed: u32) -> Result<Option<(usize, u32, u32)>> {
+    let width = match &info.codec {
+        Codec::Pcm => Some(2),
+        Codec::Other(name) => name.strip_prefix("pcm_").map(|format| match format {
+            _ if format.contains("16") => 2,
+            _ if format.contains("24") => 3,
+            _ if format.contains("32") => 4,
+            _ if format.contains("64") => 8,
+            _ => 1,
+        }),
+        _ => None,
+    };
+    if let Some(width) = width {
+        // QuickTime may write a size of 1 whatever the sample's width.
+        let bytes = if fixed == 1 {
+            width * u32::from(info.channels)
+        } else {
+            fixed
+        };
+        return Ok(Some((1024, 1, bytes)));
+    }
+    let entries = atoms(
+        child(stbl, b"stsd")?
+            .get(8..)
+            .ok_or_else(|| invalid("sample description"))?,
+        0,
+    )?;
+    let entry = entries
+        .first()
+        .ok_or_else(|| invalid("no sample description"))?
+        .data;
+    if be(entry, 8, 2)? == 1 {
+        let (samples, bytes) = (u32at(entry, 28)?, u32at(entry, 36)?);
+        if samples > 1 && bytes > 0 {
+            return Ok(Some((samples as usize, samples, bytes)));
+        }
+    }
+    if fixed == 1 {
+        return Err(Error::Unsupported("sound packet size".into()));
+    }
+    Ok(None)
+}
+
 fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> Result<()> {
     let stsz = child(stbl, b"stsz")?;
     let fixed = u32at(stsz, 4)?;
@@ -2375,22 +2433,27 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
     // Uncompressed sound (fixed size, one tick per sample) is read as FFmpeg reads it: each chunk
     // cut into packets of up to 1024 samples. One entry per sample put a 5-minute 48 kHz PCM track
     // (14 M samples) over the sample budget, and the whole sound track was dropped.
+    // Old QuickTime files count compressed sound the same way, with the size of a real packet
+    // only in the sample description.
     if track.info.kind == StreamKind::Audio
         && fixed != 0
         && stts_bytes.len() == 8
         && u32at(stts_bytes, 4)? == 1
         && ctts_rows.is_none()
         && track.all_keys
+        && let Some((packet, unit, unit_bytes)) = sound_packets(stbl, &track.info, fixed)?
     {
-        const PACKET: usize = 1024;
-        budget.try_reserve(per_chunk.iter().map(|c| c.div_ceil(PACKET)).sum())?;
+        budget.try_reserve(per_chunk.iter().map(|c| c.div_ceil(packet)).sum())?;
         let mut dts = 0i64;
         for (&chunk_offset, &count) in chunks.iter().zip(&per_chunk) {
             let mut offset = chunk_offset;
-            for start in (0..count).step_by(PACKET) {
-                let samples = (count - start).min(PACKET) as u32;
-                let size = samples
-                    .checked_mul(fixed)
+            for start in (0..count).step_by(packet) {
+                let samples = (count - start).min(packet) as u32;
+                if !samples.is_multiple_of(unit) {
+                    return Err(invalid("partial sound packet"));
+                }
+                let size = (samples / unit)
+                    .checked_mul(unit_bytes)
                     .ok_or_else(|| invalid("sample size overflow"))?;
                 let shifted = sum(dts, apply_shift)?;
                 track.samples.push(Sample {
@@ -3022,6 +3085,61 @@ mod tests {
             codec(&audio_entry_v0(b"in24", 2, 48000, &[])),
             Codec::Other("pcm_s24be".into())
         );
+        for (name, expected) in [
+            (b".mp3", Codec::Mp3),
+            (b"ms\0\x55", Codec::Mp3),
+            (b".mp2", Codec::Mp2),
+            (b"ms\0\x50", Codec::Mp2),
+            (b"dtsc", Codec::Dts),
+            (b"dtsh", Codec::Dts),
+            (b"ulaw", Codec::Other("pcm_mulaw".into())),
+            (b"alaw", Codec::Other("pcm_alaw".into())),
+        ] {
+            assert_eq!(codec(&audio_entry_v0(name, 2, 48000, &[])), expected);
+        }
+    }
+
+    #[test]
+    fn truehd_stores_its_rate_as_a_plain_integer() {
+        for rate in [48_000u32, 96_000, 192_000] {
+            let mut entry = audio_entry_v0(b"mlpa", 2, 0, &[]);
+            entry[32..36].copy_from_slice(&rate.to_be_bytes());
+            let demux = sound_track_of(&entry, 4, 4, 40, 4);
+            assert_eq!(demux.streams()[0].codec, Codec::TrueHd);
+            assert_eq!(demux.streams()[0].sample_rate, rate);
+        }
+    }
+
+    #[test]
+    fn quicktime_alac_configuration_is_read_from_inside_wave() {
+        let mut config = vec![0; 28];
+        config[13] = 6;
+        config[24..].copy_from_slice(&96_000u32.to_be_bytes());
+        let cookie = atom(b"alac", &config);
+        let wave = atom(b"wave", &[atom(b"frma", b"alac"), cookie.clone()].concat());
+        let stsd = stsd_one(&audio_entry_v0(b"alac", 2, 48000, &wave));
+        let mut info = StreamInfo {
+            index: 0,
+            kind: StreamKind::Audio,
+            codec: Codec::Other(String::new()),
+            time_base: Rational { num: 1, den: 48000 },
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            extradata: vec![],
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+        };
+        let (mut meta, mut dv, mut shape) = (None, None, None);
+        parse_description(&stsd[8..], 48000, &mut info, &mut meta, &mut dv, &mut shape).unwrap();
+        assert_eq!(
+            (info.codec, info.channels, info.sample_rate),
+            (Codec::Alac, 6, 96_000)
+        );
+        assert_eq!(info.extradata, cookie);
     }
 
     #[test]
@@ -3161,13 +3279,24 @@ mod tests {
     /// One sound track: `count` samples of 4 bytes and `delta` ticks, all in a chunk that
     /// claims `per_chunk` of them.
     fn sound_track(count: u32, delta: u32, per_chunk: u32) -> Mp4Demuxer {
+        let entry = audio_entry_v0(b"sowt", 2, 48_000, &[]);
+        sound_track_of(&entry, 4, count, delta, per_chunk)
+    }
+
+    fn sound_track_of(
+        entry: &[u8],
+        size: u32,
+        count: u32,
+        delta: u32,
+        per_chunk: u32,
+    ) -> Mp4Demuxer {
         let stbl = atom(
             b"stbl",
             &[
-                stsd_one(&audio_entry_v0(b"sowt", 2, 48_000, &[])),
+                stsd_one(entry),
                 stts_uniform(count, delta),
                 stsc_one_chunk(per_chunk),
-                stsz_fixed(4, count),
+                stsz_fixed(size, count),
                 stco_one(8),
             ]
             .concat(),
@@ -3211,6 +3340,31 @@ mod tests {
             ]
         );
         assert_eq!(sound_track(14_029_504, 1, 14_029_504).streams().len(), 1);
+    }
+
+    #[test]
+    fn old_quicktime_sound_takes_its_packet_size_from_the_description() {
+        // `stsz` says 1 and `stts` one tick per sample; only the version 1 description knows
+        // that 1152 samples take 384 bytes.
+        let mut fields = Vec::new();
+        for value in [1152u32, 192, 384, 2] {
+            fields.extend(value.to_be_bytes());
+        }
+        let mut mp3 = audio_entry_v0(b".mp3", 2, 48_000, &fields);
+        mp3[17] = 1; // version
+        assert_eq!(
+            packets(&mut sound_track_of(&mp3, 1, 2304, 1, 2304)),
+            [
+                (Some(0), Some(1152), 384, 0),
+                (Some(1152), Some(1152), 384, 96)
+            ]
+        );
+        for (name, bytes) in [(b"ulaw", 2), (b"alaw", 2), (b"sowt", 4)] {
+            let entry = audio_entry_v0(name, 2, 48_000, &[]);
+            let got = packets(&mut sound_track_of(&entry, 1, 1000, 1, 1000));
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].2, 1000 * bytes, "{name:?}");
+        }
     }
 
     #[test]
