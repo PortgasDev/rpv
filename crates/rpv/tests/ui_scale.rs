@@ -510,6 +510,27 @@ fn every_field_and_action_of_the_looks_page_answers_a_click() {
     }
 }
 
+/// On the windows the page is drawn for, each field of a look is one line in every language.
+#[test]
+fn a_field_of_the_looks_page_is_one_line_in_every_language() {
+    let mut fonts = Fonts::new(None);
+    for (lang, size) in LANGS.iter().flat_map(|l| SIZES.map(|s| (*l, s))) {
+        fonts.set_lang(lang);
+        let (state, data, _) = Screen::Leg.fixture_in(size, lang).unwrap();
+        let (_, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+            fonts.advance(style, text, tracking).unwrap()
+        });
+        let mut fields = std::collections::BTreeMap::new();
+        for hit in &hits {
+            if let rpv::ui::Action::Field(field, i) = hit.action {
+                let top = *fields.entry(format!("{field:?}")).or_insert(hit.rect.y);
+                assert_eq!(hit.rect.y, top, "{lang:?} {size:?}: {field:?} {i} breaks");
+            }
+        }
+        assert_eq!(fields.len(), 8, "{lang:?} {size:?}");
+    }
+}
+
 /// The stats overlay in its three states of the mock, with the longest reason the engine
 /// writes, under the controls and without them: inside, apart and above the floors in every
 /// language at every shape.

@@ -12,7 +12,7 @@ use super::layout::{
     SOFT, choice_names, fit,
 };
 use super::panels::{Cfg, Names, Offer, Rows, dot, hovered, moved, op, op_offer, rule};
-use super::text::{Msg, look_name};
+use super::text::{Msg, UiLang, look_name};
 use crate::settings::Key;
 use crate::sub_style::{Backdrop, Field, Outline, Rgb, SWATCHES, Shadow, SubStyle};
 
@@ -503,6 +503,7 @@ fn swatch_row(
     if first + steps * pitch + 22.0 * s > right + 0.5 {
         band += cfg.row;
         (first, pitch) = from(x + cfg.lead);
+        rows.end(p, top, name_base, band);
     }
     let bottom = band + cfg.row;
     let middle = band + cfg.row / 2.0 + 0.5 * s;
@@ -522,7 +523,7 @@ fn swatch_row(
             action: Action::Field(field, i as u8),
         });
     }
-    rows.end(p, top, name_base.max(middle), bottom);
+    rows.end(p, band, name_base.max(middle), bottom);
     bottom
 }
 
@@ -571,6 +572,42 @@ fn copied(field: Field, look: &SubStyle) -> Option<Rgb> {
     (crate::sub_style::swatch(rgb) == SWATCHES.len()).then_some(rgb)
 }
 
+/// The rows of a look's fields under its font, each with its choices. A colour has no words: its
+/// row holds the swatches.
+fn field_rows(lang: UiLang) -> [(Field, Msg, Vec<&'static str>); 8] {
+    let words = |all: &[Msg]| all.iter().map(|m| m.text(lang)).collect::<Vec<_>>();
+    [
+        (
+            Field::Weight,
+            Msg::Weight,
+            words(&[Msg::Regular, Msg::Bold]),
+        ),
+        (
+            Field::Italic,
+            Msg::Italic,
+            choice_names(Key::SubStyleAss, lang),
+        ),
+        (Field::Size, Msg::Size, choice_names(Key::SubSize, lang)),
+        (Field::Color, Msg::Color, Vec::new()),
+        (
+            Field::Outline,
+            Msg::OutlineRow,
+            words(&[Msg::NoneMasc, Msg::Thin, Msg::Thick]),
+        ),
+        (Field::OutlineColor, Msg::OutlineColor, Vec::new()),
+        (
+            Field::Shadow,
+            Msg::ShadowRow,
+            words(&[Msg::NoneFem, Msg::Soft, Msg::Strong]),
+        ),
+        (
+            Field::Backdrop,
+            Msg::Background,
+            words(&[Msg::NoneMasc, Msg::BoxBackground]),
+        ),
+    ]
+}
+
 /// The active look's fields under the heading "Estilo", the first at `top`; with the font list
 /// open beside them, all but the font row step back. Returns the bottom.
 fn fields(
@@ -611,39 +648,7 @@ fn fields(
         measure,
     );
     let start = p.items.len();
-    let words = |all: &[Msg]| all.iter().map(|m| m.text(p.lang)).collect::<Vec<_>>();
-    // A colour has no words: its row holds the swatches.
-    let all = [
-        (
-            Field::Weight,
-            Msg::Weight,
-            words(&[Msg::Regular, Msg::Bold]),
-        ),
-        (
-            Field::Italic,
-            Msg::Italic,
-            choice_names(Key::SubStyleAss, p.lang),
-        ),
-        (Field::Size, Msg::Size, choice_names(Key::SubSize, p.lang)),
-        (Field::Color, Msg::Color, Vec::new()),
-        (
-            Field::Outline,
-            Msg::OutlineRow,
-            words(&[Msg::NoneMasc, Msg::Thin, Msg::Thick]),
-        ),
-        (Field::OutlineColor, Msg::OutlineColor, Vec::new()),
-        (
-            Field::Shadow,
-            Msg::ShadowRow,
-            words(&[Msg::NoneFem, Msg::Soft, Msg::Strong]),
-        ),
-        (
-            Field::Backdrop,
-            Msg::Background,
-            words(&[Msg::NoneMasc, Msg::BoxBackground]),
-        ),
-    ];
-    for (field, name, words) in &all {
+    for (field, name, words) in &field_rows(p.lang) {
         let place = (x, width, y);
         y = if words.is_empty() {
             swatch_row(p, rows, state, cfg, (*field, *name), look, place, measure)
@@ -751,8 +756,9 @@ pub(super) fn column(
     fields(p, rows, state, view, cfg, place, measure)
 }
 
-/// The page on a Wide window (looks, fields, fonts) or a Medium one (the fonts take the
-/// fields' place), on the settings' own columns, their first rows at `first`, down to `bottom`.
+/// The page on a Wide window (looks, fields, fonts), or on a Medium or a low one (the fonts take
+/// the fields' place), on the settings' own columns, their first rows at `first`, down to
+/// `bottom`.
 pub(super) fn page(
     p: &mut Page,
     state: &UiState,
@@ -762,27 +768,10 @@ pub(super) fn page(
     measure: &mut Measure,
 ) {
     let (s, u) = (cfg.s(), p.v(1.0));
-    // Every choice follows the one before it, past the longest name of the column.
-    let named = [
-        Msg::Font,
-        Msg::Weight,
-        Msg::Italic,
-        Msg::Size,
-        Msg::Color,
-        Msg::OutlineRow,
-        Msg::OutlineColor,
-        Msg::ShadowRow,
-        Msg::Background,
-        Msg::Position,
-        Msg::ApplyStyled,
-    ]
-    .iter()
-    .map(|name| measure(&cfg.name, name.text(p.lang), 0.0))
-    .fold(0.0, f32::max);
-    cfg.opts = (384.0 * u).max(named + 27.0 * s);
     (cfg.gap, cfg.lead) = (42.0 * s, 14.0 * s);
     let sizes = Sizes::new(p, &cfg);
-    let wide = p.class == Class::Wide;
+    // On a low window the text, at its floor, would break the rows of the narrow second column.
+    let wide = p.class == Class::Wide && p.height / p.density() > 760.0;
     let (one, two, three) = if wide {
         let extra = (p.width - 2560.0 * u).max(0.0);
         (
@@ -796,6 +785,20 @@ pub(super) fn page(
         let two = (edge + column + gap, column);
         ((edge, column), two, two)
     };
+    // Every choice follows the one before it, from past the longest name of the column and early
+    // enough for its longest line of choices.
+    let (mut named, mut longest) = (measure(&cfg.name, Msg::Font.text(p.lang), 0.0), 0.0f32);
+    let placed = [
+        (Msg::Position, choice_names(Key::SubPosition, p.lang)),
+        (Msg::ApplyStyled, choice_names(Key::SubStyleAss, p.lang)),
+    ];
+    let own = field_rows(p.lang).map(|(_, name, words)| (name, words));
+    for (name, words) in own.iter().chain(&placed) {
+        named = named.max(measure(&cfg.name, name.text(p.lang), 0.0));
+        let ink: f32 = words.iter().map(|w| measure(&cfg.choice, w, 0.0)).sum();
+        longest = longest.max(ink + cfg.gap * words.len().saturating_sub(1) as f32);
+    }
+    cfg.opts = (384.0 * u).min(two.1 - longest).max(named + 27.0 * s);
     let fonts = state.looks == LooksPage::Fonts;
     let top = first - cfg.rise() - cfg.head.size;
     let page_right = if wide || fonts {
@@ -880,6 +883,10 @@ pub(super) fn font_list(
     head(p, &mut heading, state, cfg, title, (x, first), measure);
     // The heading never scrolls: its row is left as drawn.
     drop(heading);
+    if first + cfg.row > bottom + 0.5 {
+        // Under the smallest window: no room for the search, only the way back.
+        return;
+    }
     // The live filter is the first row: its text between two hairlines, no box.
     rule(p, x, x + width, first);
     let search_style = cfg.choice;

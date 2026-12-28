@@ -1229,8 +1229,17 @@ pub(super) fn op_offer(
     let (name_base, _) = cfg.baselines(top);
     let shown = fit(name, &cfg.name, width, measure);
     p.text(cfg.name, &shown, x, name_base, 0.0);
-    let pad = offer.gap.unwrap_or(44.0 * s) / 2.0;
-    let mut last = name_base;
+    if let Some(name_action) = name_action {
+        let end = x + named.max(FLOOR_TARGET * p.density());
+        p.hits.push(HitRect {
+            rect: p.rect(x, top, end, top + cfg.row),
+            action: name_action,
+        });
+    }
+    // Half of the least room `flow` leaves between two choices: their areas meet, never overlap.
+    let pad = offer.gap.unwrap_or(40.0 * s) / 2.0;
+    // Each line scrolls on its own: together they may be taller than a small window.
+    let (mut open, mut last) = (top, name_base);
     for (i, ((choice, mark, alpha), (&(cx, line), w))) in offer
         .choices
         .iter()
@@ -1239,6 +1248,10 @@ pub(super) fn op_offer(
     {
         let band = top + (first + line) as f32 * cfg.row;
         let (_, base) = cfg.baselines(band);
+        if band > open {
+            rows.end(p, open, last, band);
+            (open, last) = (band, base);
+        }
         let rect = p.rect(cx - pad, band, cx + w + pad, band + cfg.row);
         let alpha = alpha.unwrap_or(if rows.hovered(state, rect) {
             DIM
@@ -1260,16 +1273,9 @@ pub(super) fn op_offer(
             rect,
             action: action(i),
         });
-        last = base;
+        last = last.max(base);
     }
-    if let Some(name_action) = name_action {
-        let end = x + named.max(FLOOR_TARGET * p.density());
-        p.hits.push(HitRect {
-            rect: p.rect(x, top, end, top + cfg.row),
-            action: name_action,
-        });
-    }
-    rows.end(p, top, last.max(name_base), bottom);
+    rows.end(p, open, last, bottom);
     bottom
 }
 

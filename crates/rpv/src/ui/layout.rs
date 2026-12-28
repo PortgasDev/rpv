@@ -689,6 +689,12 @@ pub fn layout(
     let bar_from = p.items.len();
     let chips = place_chips(&p, data, measure);
     let chips = Some(chips).filter(|c| shown && !panel && !c.boxes.is_empty());
+    // Where the top line's words end: at the pills on their row, else at the window's buttons.
+    let row_end = chips
+        .as_ref()
+        .filter(|c| c.on_row)
+        .and_then(Chips::left)
+        .unwrap_or(p.width - window_controls_right_extent(&p));
     if shown {
         p.set_layer(super::draw::LAYER_HUD);
         if !panel && !data.audio_only {
@@ -699,9 +705,7 @@ pub fn layout(
         }
         // The stats overlay takes the top left corner and names the file itself.
         if state.panel != Panel::Info && !data.audio_only {
-            let controls_left = p.width - window_controls_right_extent(&p);
-            let clear = chips.as_ref().filter(|c| c.on_row).and_then(Chips::left);
-            episode(&mut p, data, clear.unwrap_or(controls_left), measure);
+            episode(&mut p, data, row_end, measure);
         }
         window_controls(&mut p, state, data);
         if let Some(chips) = &chips {
@@ -743,7 +747,7 @@ pub fn layout(
                     })
                     .fold(p.bar_top(), f32::min);
                 let bottom = ink - p.v(24.0);
-                stats_overlay(&mut p, info, bottom, shown, measure);
+                stats_overlay(&mut p, info, bottom, shown.then_some(row_end), measure);
             }
         }
         Panel::Settings => {
@@ -1528,7 +1532,8 @@ struct Cell {
 /// Where the bar puts its parts. A Wide window sets them in one row with the time at the
 /// right and the line along the bottom edge; Medium and Tall in two, the time and the line
 /// over the buttons. A compact window sheds the clock, the volume number and the tracks
-/// label, in that order, until the row fits; a Wide one still too narrow takes two rows.
+/// label, in that order, until the row fits; a Wide one still too narrow takes two rows, which
+/// in any window shed the label they have no room for.
 struct Bar {
     rows: u8,
     /// How many of the clock, the volume number and the tracks label are shed.
@@ -1583,9 +1588,9 @@ impl Bar {
         } else {
             &[2]
         };
-        let most = if p.compact { 3 } else { 0 };
         'search: for &r in rows {
             bar.rows = r;
+            let most = if p.compact || r == 2 { 3 } else { 0 };
             for shed in 0..=most {
                 bar.shed = shed;
                 if bar.fits(p, data, measure) {
@@ -2074,7 +2079,12 @@ fn progress(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, measure: &m
         .map_or(0.0, |c| measure(&chapter_style, c, 0.0));
     let width = time_width + gap + chapter_width;
     let left = (x - width / 2.0).min(to - width).max(from);
-    let baseline = top - p.f(13.0, 5.0);
+    let mut baseline = top - p.f(13.0, 5.0);
+    // In a small window the buttons, held at their floor, reach down to the label: over the row.
+    let buttons = bar.center + bar.play / 2.0;
+    if bar.rows == 1 && buttons > baseline - ASCENT * time_style.size {
+        baseline = p.bar_top() - p.f(13.0, 5.0) - DESCENT * time_style.size;
+    }
     p.text(time_style, &time, left, baseline, 0.0);
     if let Some(chapter) = chapter {
         let at = left + time_width + gap;
@@ -2262,12 +2272,13 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
 /// picture goes through, down a rail. A lit node works on the picture and a hollow one is off;
 /// amber, a ring with the reason in words, is only for what the player gave up by itself. The
 /// dotted connectors carry the picture rate: their dots are as dense as the rate. It keeps to
-/// the top left corner, over `bottom`, on shades of its own.
+/// the top left corner, over `bottom`, on shades of its own; the file's name ends before
+/// `row_end`, where the header's own parts start.
 fn stats_overlay(
     p: &mut Page,
     info: &Pipeline,
     bottom: f32,
-    close_shown: bool,
+    row_end: Option<f32>,
     measure: &mut Measure,
 ) {
     // The rail's measures: the rings' 38 px box never under the 20 px icon floor.
@@ -2368,13 +2379,8 @@ fn stats_overlay(
         &[(0.0, 1.0), (0.5, 0.85), (1.0, 0.0)],
     );
     if file {
-        let right = if close_shown {
-            window_controls_right_extent(p) + p.f(24.0, 12.0)
-        } else {
-            p.v(48.0)
-        };
-        let room = (p.width - left - right).max(0.0);
-        let name = fit(&info.file, &file_style, room, measure);
+        let right = row_end.map_or(p.width - p.v(48.0), |end| end - p.f(24.0, 12.0));
+        let name = fit(&info.file, &file_style, (right - left).max(0.0), measure);
         // The name's shade gives out only past its last letter.
         let end = left + measure(&file_style, &name, 0.0);
         let width = (end / 0.8).min(p.width);
@@ -3271,6 +3277,113 @@ mod tests {
         }
     }
 
+    /// The box of what an item draws, for the texts and the icons.
+    fn ink(item: &DrawItem) -> Option<(f32, f32, f32, f32)> {
+        match item {
+            DrawItem::Text {
+                text,
+                x,
+                baseline,
+                style,
+                ..
+            } => Some((
+                *x,
+                *baseline as f32 - 0.7 * style.size,
+                x + fixed(style, text, 0.0),
+                *baseline as f32,
+            )),
+            DrawItem::Icon { x, y, size, .. } => Some((
+                *x as f32,
+                *y as f32,
+                (*x + *size as i32) as f32,
+                (*y + *size as i32) as f32,
+            )),
+            _ => None,
+        }
+    }
+
+    fn apart(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+        a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1
+    }
+
+    #[test]
+    fn the_hover_label_covers_no_part_of_the_bar_in_any_window() {
+        for size in [(640, 360), (960, 540), (1280, 720), (2560, 1440)] {
+            let drawn = |hover: Option<(f32, f32)>| {
+                let mut state = shown();
+                state.hover = hover;
+                let (items, _) = layout(&state, &data(), size, &mut fixed);
+                items.iter().filter_map(ink).collect::<Vec<_>>()
+            };
+            let plain = drawn(None);
+            for x in (0..size.0).step_by(size.0 as usize / 32) {
+                let hovered = drawn(Some((x as f32, size.1 as f32 - 2.0)));
+                let label: Vec<_> = hovered.iter().filter(|b| !plain.contains(b)).collect();
+                assert!(!label.is_empty(), "{size:?} {x}");
+                for l in label {
+                    let hit = plain.iter().find(|b| !apart(*l, **b));
+                    assert!(hit.is_none(), "{size:?} {x}: {l:?} over {hit:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_tracks_label_never_pushes_the_buttons_over_each_other() {
+        let mut long = data();
+        long.tracks = "Áudio em português · Legenda em português + inglês".into();
+        for size in [(1440, 2560), (1080, 1920), (1920, 1440), (2560, 1440)] {
+            let (items, hits) = layout(&shown(), &long, size, &mut fixed);
+            let boxes: Vec<_> = items.iter().filter_map(ink).collect();
+            for (i, a) in boxes.iter().enumerate() {
+                for b in &boxes[i + 1..] {
+                    assert!(apart(*a, *b), "{size:?}: {a:?} over {b:?}");
+                }
+            }
+            for action in [Action::Mute, Action::Tracks, Action::Fullscreen] {
+                let (x, y) = center(&hits, action);
+                assert_eq!(hit(&hits, x, y).map(|h| h.action), Some(action), "{size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_file_name_in_the_info_ends_before_the_pills() {
+        let (mut state, mut d, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
+        state.visible_until = Some(std::time::Instant::now());
+        d.info.as_mut().unwrap().file = "Bokurano - 18 [BD 1080p] ".repeat(8);
+        d.status_chips = crate::ui::Screen::Audio
+            .fixture((2560, 1440))
+            .unwrap()
+            .1
+            .status_chips;
+        for size in [(2560, 1440), (1280, 720), (1264, 1418), (1080, 1920)] {
+            let (items, hits) = layout(&state, &d, size, &mut fixed);
+            let pills: Vec<_> = hits
+                .iter()
+                .filter(|h| matches!(h.action, Action::Chip(_)))
+                .map(|h| {
+                    let r = h.rect;
+                    let (x, y) = (r.x as f32, r.y as f32);
+                    (x, y, x + r.w as f32, y + r.h as f32)
+                })
+                .collect();
+            assert_eq!(pills.len(), 2, "{size:?}");
+            for item in &items {
+                let DrawItem::Text { text, .. } = item else {
+                    continue;
+                };
+                if d.status_chips.iter().any(|c| c.label == *text) {
+                    continue;
+                }
+                let words = ink(item).unwrap();
+                for pill in &pills {
+                    assert!(apart(words, *pill), "{size:?}: {text} {words:?} {pill:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_setting_that_did_not_take_says_so_on_the_line_of_the_failed_save() {
         let (mut state, data, _) = crate::ui::Screen::Config.fixture((2560, 1440)).unwrap();
@@ -3508,7 +3621,7 @@ mod tests {
         assert_eq!(place("Álamo AC3 2.0"), (156.0, 422));
         assert_eq!(place("Japonês"), (156.0, 536));
         assert_eq!(place("AC3 2.0"), (156.0, 586));
-        assert_eq!(place("Modo noite"), (96.0, 721));
+        assert_eq!(place("Modo noite"), (96.0, 722));
         // Outside the lists a click closes the panel; the controls still answer.
         assert_eq!(
             hit(&hits, 100.0, 1000.0).map(|h| h.action),
