@@ -1,5 +1,6 @@
 """CPU unit tests for the 2-gate blind vote harness (lab/nn/vote_film.py)."""
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -32,6 +33,27 @@ class VoteFilmTests(unittest.TestCase):
             low = html_text.lower()
             for forbidden in ("film_v1", "film-v1", "restore1x", "rpvnn", "border-left", "border-right", "key.json"):
                 self.assertNotIn(forbidden, low)
+
+            # Interactive in-Visor voting + fullscreen comparator contract.
+            self.assertIn("<meta name='viewport'", html_text)
+            for token in (
+                "data-vote='A'",
+                "data-vote='igual'",
+                "data-vote='B'",
+                "data-submit",
+                "data-open-fs",
+                "data-lightbox",
+                "ostler.responder",
+                "ostler.estado",
+                "ostler-resposta",
+                "requestFullscreen",
+                "voto-filme-1x",
+            ):
+                self.assertIn(token, html_text)
+            for match in re.finditer(r"<script[^>]*>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE):
+                self.assertNotIn("images/", match.group(1))
+            for img_path in (Path(tmp1) / "images").glob("*.png"):
+                self.assertIn(f"src='images/{img_path.name}'", html_text)
 
             key1 = json.loads((Path(tmp1) / "key.json").read_text())
             key2 = json.loads((Path(tmp2) / "key.json").read_text())

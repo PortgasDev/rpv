@@ -134,7 +134,7 @@ def decode(path, t, size):
     pix = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt",
                           "-of", "csv=p=0", path], capture_output=True, text=True, check=True).stdout.strip()
     deep = "10" in pix
-    vf = (f"select=gte(t\\,{t - 0.004:.6f}),scale=flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,"
+    vf = (f"select=gte(t\\,{t - 0.004:.6f}),scale={w}:{h}:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,"
           f"format={'yuv444p10le' if deep else 'yuv444p'}")
     raw = subprocess.run(["ffmpeg", "-v", "error", "-threads", "4", "-ss", f"{max(t - 3, 0):.3f}", "-copyts", "-i", path,
                           "-map", "0:v:0", "-vf", vf, "-frames:v", "1", "-f", "rawvideo", "-"],
