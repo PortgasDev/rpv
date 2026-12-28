@@ -357,7 +357,7 @@ class Harness(unittest.TestCase):
         self.assertEqual(len(quick), 16)
         full = cr.load_scenes('full')
         self.assertEqual(len(full), 26)
-        self.assertEqual(len(cr.load_scenes('timing')), 8)
+        self.assertEqual(len(cr.load_scenes('timing')), 9)
         self.assertTrue(all(s['video'].startswith('/') for s in quick))
         self.assertTrue(all(s['step'] >= 1 for s in quick))
         self.assertEqual(len(cr.load_scenes('general')), 9)

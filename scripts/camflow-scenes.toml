@@ -60,6 +60,7 @@ hyouge = "/media/SSD/Animes/Hyouge Mono (2011)/Season 01/Hyouge Mono S01E01.mkv"
 hack1 = "/media/Backup HD/Animes/hack Sign/Hack_Sign 01 - DVD DUAL.mkv"
 texh1 = "/media/Backup HD/Animes/Texhnolyze/Texhnolyze_-_01_[Zettai][86A66215].mkv"
 regios1 = "/media/SSD/Animes/[Aya]_Chrome_Shelled_Regios_/[Aya]_Chrome_Shelled_Regios_01_[DVD][296D375B].mkv"
+sonny1 = "/run/media/pedro/LaCIE NTFS/Animes/Sonny Boy S01 - Completo + OSTs/Sonny Boy S01E01 1080p Dual Audio BDRip 10 bits x265.mkv"
 
 # ---- quick ----
 
@@ -628,6 +629,17 @@ metric = "timing"
 complaint = "Drawing on twos over a still background taken for a pan (875.7-876.3 s, 27/12)"
 
 # ---- general2: source-selected windows, qualified only on the baseline ----
+
+[[scene]]
+name = "uncovered_sonny1"
+video = "sonny1"
+start = 60.8
+duration = 4.2
+tracks = [4, 3]
+tier = "timing"
+profile = "pedro"
+metric = "timing"
+complaint = "Pillar edge bulges where it uncovers the floor (62.35 s, 28/12)"
 
 [[scene]]
 name = "trigun_diner"
