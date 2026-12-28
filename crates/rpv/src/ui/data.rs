@@ -112,9 +112,10 @@ pub struct Stage {
     /// What the stage does, or would do when off.
     pub value: Option<String>,
     pub detail: Option<String>,
-    /// The restoration's cost per frame: its text and recent values, and one refresh, in ms.
+    /// The restoration's cost per frame.
     pub cost: Option<Cost>,
-    /// Why the stage is off or stepped down, in one phrase: the engine's own words when it has some.
+    /// Why the player turned the stage off or down, in one phrase: the engine's own words when
+    /// it has some. None for what the user turned off.
     pub why: Option<String>,
     /// The connector down to the next stage; none on the last.
     pub out: Option<Connector>,
@@ -133,8 +134,8 @@ pub enum Node {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cost {
     pub text: String,
-    pub recent_ms: Vec<f32>,
-    pub budget_ms: Option<f32>,
+    /// The part of one refresh it takes.
+    pub share: Option<f32>,
 }
 
 /// The picture rate between two stages: the dots' spacing, and dim after a stage that is off.
@@ -1271,7 +1272,7 @@ pub fn pipeline(
             }
         });
         Stage {
-            label: Msg::Interpolation.text(lang).into(),
+            label: Msg::Motion.text(lang).into(),
             node: if why.is_some() {
                 Node::Stepped
             } else {
@@ -1302,13 +1303,13 @@ pub fn pipeline(
         }
     } else {
         Stage {
-            label: Msg::Interpolation.text(lang).into(),
+            label: Msg::Motion.text(lang).into(),
             node: Node::Off,
             // A card without optical flow has no mode to name.
             value: if stats.interp_off == Some(no_flow) {
                 Some(Msg::Unavailable.text(lang).into())
             } else {
-                mode_name(stats.interp_setting)
+                mode_name(stats.interp_setting).or(Some(Msg::OffMasc.text(lang).into()))
             },
             detail: None,
             cost: None,
@@ -1318,7 +1319,7 @@ pub fn pipeline(
                 stats
                     .interp_off
                     .as_ref()
-                    .map(|off| interp_off_text(off, lang))
+                    .and_then(|off| interp_off_text(off, lang))
             },
             out: Some(source(true)),
         }
@@ -1381,7 +1382,7 @@ fn picture_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang) -> 
                 Some(Msg::Original.text(lang).into()),
                 None,
                 None,
-                Some(Msg::OffInSettings.text(lang).into()),
+                None,
             ),
             _ => (
                 Node::Off,
@@ -1406,7 +1407,7 @@ fn picture_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang) -> 
                 Some(Msg::Original.text(lang).into()),
                 None,
                 None,
-                Some(Msg::OffInSettings.text(lang).into()),
+                None,
             ),
             ImageMode::Basic => {
                 if stats.image_active {
@@ -1471,8 +1472,9 @@ fn picture_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang) -> 
                     (Some(n), None) => {
                         let cost = stats.net_ms.map(|ms| Cost {
                             text: format!("{} ms", lang.decimal(ms, 1)),
-                            recent_ms: stats.net_ms_recent.iter().copied().collect(),
-                            budget_ms: hz.filter(|hz| *hz > 0.0).map(|hz| (1000.0 / hz) as f32),
+                            share: hz
+                                .filter(|hz| *hz > 0.0)
+                                .map(|hz| (ms * hz / 1000.0) as f32),
                         });
                         match &stats.net_skipped {
                             Some((skipped, why)) => (
@@ -1480,25 +1482,28 @@ fn picture_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang) -> 
                                 Some(net_value(n)),
                                 None,
                                 cost,
-                                Some(net_off_text(why, Some(*skipped), lang)),
+                                net_off_text(why, Some(*skipped), lang),
                             ),
                             None => (Node::On, Some(net_value(n)), None, cost, None),
                         }
                     }
-                    (_, Some(off)) => (
-                        if stats.image_active {
-                            Node::Stepped
-                        } else {
-                            Node::Off
-                        },
-                        Some(
-                            net.map(net_value)
-                                .unwrap_or_else(|| Msg::Redrawn.text(lang).into()),
-                        ),
-                        fallback_detail(),
-                        None,
-                        Some(net_off_text(off, net, lang)),
-                    ),
+                    (_, Some(off)) => {
+                        let why = net_off_text(off, net, lang);
+                        (
+                            match (stats.image_active, &why) {
+                                (false, _) => Node::Off,
+                                (true, Some(_)) => Node::Stepped,
+                                (true, None) => Node::On,
+                            },
+                            Some(
+                                net.map(net_value)
+                                    .unwrap_or_else(|| Msg::Redrawn.text(lang).into()),
+                            ),
+                            fallback_detail(),
+                            None,
+                            why,
+                        )
+                    }
                     (None, None) => (
                         if stats.image_active {
                             Node::Stepped
@@ -1554,15 +1559,15 @@ fn quality_off_text(off: &crate::stats::QualityOff, lang: UiLang) -> String {
     }
 }
 
-/// Why `net` (the network wanted, when known) does not run.
+/// Why `net` (the network wanted, when known) does not run; none when the user turned it off.
 fn net_off_text(
     off: &crate::neural::NetOff,
     net: Option<crate::neural::Net>,
     lang: UiLang,
-) -> String {
+) -> Option<String> {
     use crate::neural::{Net, NetOff};
     let msg = match off {
-        NetOff::Setting => Msg::OffInSettings,
+        NetOff::Setting => return None,
         NetOff::Loading | NetOff::Preparing => Msg::Preparing,
         NetOff::NoModels => Msg::ModelMissing,
         NetOff::Hdr => Msg::HdrVideo,
@@ -1571,7 +1576,7 @@ fn net_off_text(
         NetOff::NoInt8 => Msg::NoInt8,
         NetOff::NoRoom => Msg::NoVideoMemory,
         NetOff::Slow | NetOff::StepAboveSlice(..) | NetOff::TooFewDraws => {
-            return match net {
+            return Some(match net {
                 Some(Net::Restore2xAnime | Net::Restore2xAnimeSd) => {
                     Msg::CouldNotKeepUp.fill(lang, "2x")
                 }
@@ -1579,23 +1584,23 @@ fn net_off_text(
                     Msg::CouldNotKeepUp.fill(lang, "1x")
                 }
                 None => Msg::CouldNotKeepUpPlain.text(lang).to_owned(),
-            };
+            });
         }
-        NetOff::Failed(reason) => return engine_reason_text(*reason, lang),
+        NetOff::Failed(reason) => return Some(engine_reason_text(*reason, lang)),
     };
-    msg.text(lang).into()
+    Some(msg.text(lang).into())
 }
 
-/// Why the interpolation that runs is not the one set.
-fn interp_off_text(off: &crate::stats::InterpOff, lang: UiLang) -> String {
+/// Why the interpolation that runs is not the one set; none when the user turned it off.
+fn interp_off_text(off: &crate::stats::InterpOff, lang: UiLang) -> Option<String> {
     use crate::stats::InterpOff;
-    match off {
-        InterpOff::Setting => Msg::OffInSettings.text(lang).into(),
+    Some(match off {
+        InterpOff::Setting => return None,
         InterpOff::Quality(q) => quality_off_text(q, lang),
         InterpOff::Engine(reason) => engine_reason_text(*reason, lang),
         InterpOff::BesideNetwork => Msg::YieldsToNetwork.text(lang).into(),
         InterpOff::Full(why) => full_off_text(why, lang),
-    }
+    })
 }
 
 /// Why "Completa" runs as the camera mode.
@@ -1989,7 +1994,7 @@ mod tests {
         for lang in UiLang::ALL {
             let p = pipeline(&facts, &stats, false, lang);
             let stage = &p.stages[2];
-            assert_eq!(stage.label, Msg::Interpolation.text(lang));
+            assert_eq!(stage.label, Msg::Motion.text(lang));
             assert_eq!(stage.node, Node::Off);
             assert_eq!(stage.value.as_deref(), Some(Msg::Unavailable.text(lang)));
             assert_eq!(stage.why.as_deref(), Some(Msg::NoOpticalFlow.text(lang)));
@@ -2059,7 +2064,6 @@ mod tests {
                 s.net_skipped = Some((Net::Restore2xAnime, NetOff::Slow));
             }
         }
-        s.net_ms_recent = [s.net_ms.unwrap() as f32; 3].into();
         (facts, s)
     }
 
@@ -2089,7 +2093,7 @@ mod tests {
         let (facts, stats) = overlay_case(1);
         let p = pipeline(&facts, &stats, false, UiLang::Pt);
         let labels: Vec<&str> = p.stages.iter().map(|s| s.label.as_str()).collect();
-        assert_eq!(labels, ["Decodificação", "Imagem", "Interpolação", "Tela"]);
+        assert_eq!(labels, ["Decodificação", "Imagem", "Movimento", "Tela"]);
         let nodes: Vec<Node> = p.stages.iter().map(|s| s.node).collect();
         assert_eq!(nodes, [Node::On; 4]);
         assert_eq!(p.stages[0].value.as_deref(), Some("H.264 · 8 bits"));
@@ -2111,8 +2115,8 @@ mod tests {
         assert_eq!(p.stages[1].value.as_deref(), Some("Redesenhada · Anime 1x"));
         let cost = p.stages[1].cost.as_ref().unwrap();
         assert_eq!(cost.text, "3,7 ms");
-        assert_eq!(cost.recent_ms, [3.7; 3]);
-        assert!((cost.budget_ms.unwrap() - 6.06).abs() < 0.01);
+        // 3.7 of the 6.06 ms a refresh lasts at 165 Hz.
+        assert!((cost.share.unwrap() - 0.6105).abs() < 0.001);
         assert_eq!(p.stages[2].value.as_deref(), Some("Câmera"));
         assert_eq!(
             p.stages[2].detail.as_deref(),
@@ -2177,10 +2181,7 @@ mod tests {
         let p = pipeline(&facts, &stats, false, UiLang::Pt);
         assert_eq!(p.stages[1].node, Node::Off);
         assert_eq!(p.stages[1].value.as_deref(), Some("Original"));
-        assert_eq!(
-            p.stages[1].why.as_deref(),
-            Some("desligada nas configurações")
-        );
+        assert_eq!(p.stages[1].why, None);
         assert_eq!(p.stages[2].node, Node::On);
         assert_eq!(p.stages[2].value.as_deref(), Some("Câmera"));
         assert!(p.stages[1].cost.is_none());
@@ -2194,6 +2195,13 @@ mod tests {
             p.stages[2].why.as_deref(),
             Some("qualidade de imagem desligada")
         );
+        // Turned off by the user: "off", and nothing to explain.
+        stats.interp_setting = crate::interp::Mode::Off;
+        stats.interp_off = Some(InterpOff::Setting);
+        let p = pipeline(&facts, &stats, false, UiLang::Pt);
+        assert_eq!(p.stages[2].node, Node::Off);
+        assert_eq!(p.stages[2].value.as_deref(), Some("Desligado"));
+        assert_eq!(p.stages[2].why, None);
         // Typed engine reasons are localized in every interface language.
         stats.interp_off = Some(InterpOff::Engine(crate::stats::EngineReason::NoOpticalFlow));
         let p = pipeline(&facts, &stats, false, UiLang::Zh);
@@ -2201,8 +2209,8 @@ mod tests {
 
         // NetOff::Slow without a known network uses CouldNotKeepUpPlain (never "は追いつけず").
         assert_eq!(
-            net_off_text(&crate::neural::NetOff::Slow, None, UiLang::Ja),
-            "追いつけず"
+            net_off_text(&crate::neural::NetOff::Slow, None, UiLang::Ja).as_deref(),
+            Some("追いつけず")
         );
         // No raw English engine reason leaks into Pt/Zh/Ja.
         for reason in crate::stats::EngineReason::ALL {
@@ -2366,17 +2374,12 @@ mod tests {
             s
         };
 
-        // Original in all 4 languages.
-        for (lang, label, value, why) in [
-            (
-                UiLang::Pt,
-                "Imagem",
-                "Original",
-                "desligada nas configurações",
-            ),
-            (UiLang::En, "Picture", "Original", "off in the settings"),
-            (UiLang::Zh, "画面", "原始", "已在设置中关闭"),
-            (UiLang::Ja, "映像", "オリジナル", "設定でオフ"),
+        // Original in all 4 languages: the user's choice, with nothing to explain.
+        for (lang, label, value) in [
+            (UiLang::Pt, "Imagem", "Original"),
+            (UiLang::En, "Picture", "Original"),
+            (UiLang::Zh, "画面", "原始"),
+            (UiLang::Ja, "映像", "オリジナル"),
         ] {
             let mut s = empty_stats();
             s.image_mode = ImageMode::Original;
@@ -2385,7 +2388,7 @@ mod tests {
             assert_eq!(st.label, label, "{lang:?}");
             assert_eq!(st.node, Node::Off, "{lang:?}");
             assert_eq!(st.value.as_deref(), Some(value), "{lang:?}");
-            assert_eq!(st.why.as_deref(), Some(why), "{lang:?}");
+            assert_eq!(st.why, None, "{lang:?}");
         }
 
         // Basic active vs preparing.

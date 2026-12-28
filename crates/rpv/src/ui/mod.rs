@@ -299,7 +299,6 @@ impl Screen {
                 stats.image_restore_active = true;
                 stats.net = Some((crate::neural::Net::Restore1xAnime, [1920, 1080]));
                 stats.net_ms = Some(3.7);
-                stats.net_ms_recent = [3.7, 3.7, 3.8, 3.6, 3.7].into();
                 data::pipeline(&facts, &stats, false, lang)
             }),
             settings: self.settings_shown().then(|| {

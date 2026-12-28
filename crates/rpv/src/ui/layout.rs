@@ -696,7 +696,7 @@ pub fn layout(
             p.hud_shadow = 115;
         }
         if !data.audio_only {
-            corners(&mut p);
+            corners(&mut p, state.panel != Panel::Info);
         }
         // The stats overlay takes the top left corner and names the file itself.
         if state.panel != Panel::Info && !data.audio_only {
@@ -744,7 +744,7 @@ pub fn layout(
                     })
                     .fold(p.bar_top(), f32::min);
                 let bottom = ink - p.v(24.0);
-                stats_overlay(&mut p, info, (0.0, bottom), shown, measure);
+                stats_overlay(&mut p, info, bottom, shown, measure);
             }
         }
         Panel::Settings => {
@@ -1060,16 +1060,18 @@ pub(super) fn update_toast(
     }
 }
 
-/// `.vig.floor`, `.vig.tl`, `.vig.bl`, `.vig.br`, plus a compact top-right corner shade
-/// behind the window close button.
-fn corners(p: &mut Page) {
+/// `.vig.floor`, `.vig.tl` when `top_left`, `.vig.bl`, `.vig.br`, plus a compact top-right
+/// corner shade behind the window close button.
+fn corners(p: &mut Page, top_left: bool) {
     floor(p);
-    let tl = p.rect(0.0, 0.0, p.v(1640.0), p.v(420.0));
-    p.vignette(
-        tl,
-        &[(0.0, 0.72), (0.45, 0.38), (1.0, 0.0)],
-        &[(0.0, 1.0), (0.62, 0.86), (1.0, 0.0)],
-    );
+    if top_left {
+        let tl = p.rect(0.0, 0.0, p.v(1640.0), p.v(420.0));
+        p.vignette(
+            tl,
+            &[(0.0, 0.72), (0.45, 0.38), (1.0, 0.0)],
+            &[(0.0, 1.0), (0.62, 0.86), (1.0, 0.0)],
+        );
+    }
     top_right_corner(p);
     lower_corners(p);
 }
@@ -2731,46 +2733,34 @@ fn tracks_compact(
     }
 }
 
-/// The stats overlay (`i`), variant B of `painel-stats/v2`: the file, then the picture's
-/// stages down a rail. A lit node works on the picture, a hollow amber ring is off with its
-/// reason, a lit node inside a ring is stepped down. The dotted connectors carry the picture
-/// rate: their dots are as dense as the rate. It keeps to the top left corner over a vignette,
-/// between `top_min` and `bottom_max`, the picture playing beside it.
+/// The stats overlay (`i`), over the playing picture: the file's name, then the stages the
+/// picture goes through, down a rail. A lit node works on the picture and a hollow one is off;
+/// amber, a ring with the reason in words, is only for what the player gave up by itself. The
+/// dotted connectors carry the picture rate: their dots are as dense as the rate. It keeps to
+/// the top left corner, over `bottom`, on shades of its own.
 fn stats_overlay(
     p: &mut Page,
     info: &Pipeline,
-    (top_min, bottom_max): (f32, f32),
+    bottom: f32,
     close_shown: bool,
     measure: &mut Measure,
 ) {
-    const AMBER: u32 = rgba(236, 184, 110, 0.95);
-    const GHOST: f32 = 0.38;
-    const QUIET: f32 = 0.56;
     // The rail's measures: the rings' 38 px box never under the 20 px icon floor.
     let rs = p.v(1.0).max(20.0 * p.density() / 38.0);
     let r = |design: f32| design * rs;
-    let even = |px: f32| ((px / 2.0).round() * 2.0).max(2.0);
+    let even = |px: f32| ((px / 2.0).round() * 2.0).max(2.0) as u32;
     let file_style = p.style_min(40.0, FLOOR_PRIMARY, 400.0, white(1.0));
     let label_style = p.style(36.0, 430.0, white(1.0));
-    let value_style = p.style(30.0, 420.0, white(DIM));
-    let detail_style = p.style(24.0, 400.0, white(QUIET));
-    let why_style = p.style(26.0, 400.0, AMBER).italic();
-    let rate_style = p.style(24.0, 400.0, white(QUIET)).italic();
-    let dim = |style: TextStyle| TextStyle {
-        color: white(GHOST),
-        ..style
-    };
-    // Line boxes as the mock's CSS sets them, growing with text held at its floor.
-    let line = |style: &TextStyle, line: f32, size: f32| p.v(line).max(style.size * line / size);
-    let file_line = line(&file_style, 40.0, 40.0);
-    let label_line = line(&label_style, 42.0, 36.0);
-    let value_line = line(&value_style, 42.0, 30.0);
-    let detail_line = line(&detail_style, 32.0, 24.0);
-    let why_line = line(&why_style, 34.0, 26.0);
-    let between = p.v(2.0);
+    let value_style = p.style(30.0, 420.0, white(0.92));
+    let detail_style = p.style(25.0, 400.0, white(SOFT));
+    let why_style = p.style(25.0, 400.0, AMBER).italic();
+    let rate_style = detail_style.italic();
+    // The distances between the lines, growing with text held at its floor.
+    let k = detail_style.size / 25.0;
 
-    let left = p.v(96.0);
-    let label_x = left + r(52.0);
+    let left = p.v(EDGE);
+    let cx = (left + r(11.0)).round() as i32;
+    let label_x = left + r(60.0);
     let label_width = info
         .stages
         .iter()
@@ -2782,50 +2772,56 @@ fn stats_overlay(
             ]
         })
         .fold(0.0, f32::max);
-    let fig_x = label_x + label_width + p.v(48.0);
+    let fig_x = (label_x + label_width + p.v(48.0)).max(p.v(406.0));
     let room = (p.width - fig_x - p.v(48.0)).max(0.0);
 
-    let figure = |s: &Stage, details: bool| {
-        let mut h = if s.value.is_some() { value_line } else { 0.0 };
-        if details && (s.detail.is_some() || s.cost.is_some()) {
-            h += between + detail_line;
-        }
-        if s.why.is_some() {
-            h += between + why_line;
-        }
-        h.max(label_line)
+    // Each stage's own line, down from the first one's, and where its words end.
+    let plan = |details: bool, full: bool| -> Vec<(f32, f32)> {
+        let steps = if full {
+            [107.0, 140.0, 173.0]
+        } else {
+            [82.0, 98.0, 133.0]
+        };
+        let mut next = 0.0;
+        let lines = info.stages.iter().map(|s| {
+            let detail = details && (s.detail.is_some() || s.cost.is_some());
+            let under = usize::from(detail) + usize::from(s.why.is_some());
+            let line = next;
+            next += k * steps[under];
+            (line, line + k * [21.0, 53.0, 88.0][under])
+        });
+        lines.collect()
     };
-    // Below a stage, room for its rate under the label and for the dots; the mock's 64 when
-    // `full`.
-    let plan = |details: bool, full: bool| {
-        let heights: Vec<f32> = info.stages.iter().map(|s| figure(s, details)).collect();
-        let gaps: Vec<f32> = heights
-            .iter()
-            .take(info.stages.len().saturating_sub(1))
-            .map(|h| {
-                let least = (label_line + 1.6 * rate_style.size - h).max(r(24.0));
-                if full { p.v(64.0).max(least) } else { least }
-            })
-            .collect();
-        let chain = heights.iter().sum::<f32>() + gaps.iter().sum::<f32>();
-        (heights, gaps, chain)
+    let file_line = p.v(116.0);
+    let first = |file: bool| {
+        if file {
+            file_line + 67.0 * k
+        } else {
+            p.v(72.0) + 21.0 * k
+        }
     };
-    let top = p.v(72.0).max(top_min);
-    let header = file_line + p.v(34.0);
-    // Too tall for the window: the gaps close up first, then the file name goes, then the
+    // Too tall for the window: the stages close up first, then the file name goes, then the
     // second lines; what still does not fit is left out from the bottom.
-    let room_down = bottom_max - top;
-    let (details, with_file, (heights, gaps, chain)) = [
-        (true, true, plan(true, true)),
-        (true, true, plan(true, false)),
-        (true, false, plan(true, false)),
+    let (details, file, lines) = [
+        (true, true, true),
+        (true, true, false),
+        (true, false, false),
     ]
     .into_iter()
-    .find(|(_, file, (.., chain))| chain + if *file { header } else { 0.0 } <= room_down)
+    .map(|(details, file, full)| (details, file, plan(details, full)))
+    .find(|(_, file, lines)| {
+        let end = lines.last().map_or(0.0, |&(_, end)| end);
+        first(*file) + end <= bottom
+    })
     .unwrap_or_else(|| (false, false, plan(false, false)));
-    let total = chain.min(room_down) + if with_file { header } else { 0.0 };
+    let first = first(file);
+    let lines: Vec<(f32, f32)> = lines
+        .into_iter()
+        .map(|(line, end)| (first + line, first + end))
+        .take_while(|&(_, end)| end <= bottom)
+        .collect();
 
-    // `.vig`: the corner shade, a vertical gradient under a horizontal mask.
+    // The corner's shade, a vertical gradient under a horizontal mask.
     let widest = info
         .stages
         .iter()
@@ -2834,206 +2830,119 @@ fn stats_overlay(
         .map(|t| measure(&value_style, t, 0.0))
         .fold(0.0, f32::max)
         .min(room);
+    let end = lines.last().map_or(first, |&(_, end)| end);
     let shade = p.rect(
         0.0,
-        (top - p.v(72.0)).max(0.0),
+        0.0,
         (fig_x + widest + p.v(600.0)).max(p.v(1500.0)).min(p.width),
-        (top + total + p.v(280.0)).min(p.height),
+        (end + p.v(244.0)).min(p.height),
     );
     p.vignette(
         shade,
         &[(0.0, 0.80), (0.72, 0.70), (1.0, 0.0)],
         &[(0.0, 1.0), (0.5, 0.85), (1.0, 0.0)],
     );
-
-    let mut y = top;
-    if with_file {
-        let file_right = if close_shown {
+    if file {
+        let right = if close_shown {
             window_controls_right_extent(p) + p.f(24.0, 12.0)
         } else {
             p.v(48.0)
         };
-        let name = fit(
-            &info.file,
-            &file_style,
-            (p.width - label_x - file_right).max(0.0),
-            measure,
+        let room = (p.width - left - right).max(0.0);
+        let name = fit(&info.file, &file_style, room, measure);
+        // The name's shade gives out only past its last letter.
+        let end = left + measure(&file_style, &name, 0.0);
+        let width = (end / 0.8).min(p.width);
+        let shade = p.rect(0.0, 0.0, width, p.v(230.0));
+        p.vignette(
+            shade,
+            &[(0.0, 0.78), (0.5, 0.62), (1.0, 0.0)],
+            &[(0.0, 1.0), (end / width, 0.92), (1.0, 0.0)],
         );
-        let baseline = baseline_in(y, file_line, file_style.size);
-        p.text(file_style, &name, label_x, baseline, 0.0);
-        y += header;
+        p.text(file_style, &name, left, file_line, 0.0);
     }
-    let cx = left + r(21.0);
-    let ring_side = r(38.0);
-    let mut tops = vec![y];
-    for (h, gap) in heights.iter().zip(&gaps) {
-        let last = *tops.last().unwrap();
-        tops.push(last + h + gap);
-    }
-    let shown = tops
-        .iter()
-        .zip(&heights)
-        .take_while(|(y, h)| *y + *h <= bottom_max)
-        .count();
-    for (i, stage) in info.stages.iter().enumerate().take(shown) {
-        let y = tops[i];
-        let cy = y + label_line / 2.0;
-        let off = stage.node == Node::Off;
-        match stage.node {
-            Node::On => {
-                p.shape(Shape::circle(
-                    cx.round() as i32,
-                    cy.round() as i32,
-                    even(r(32.0)) as u32,
-                    white(0.16),
-                ));
-                p.shape(Shape::circle(
-                    cx.round() as i32,
-                    cy.round() as i32,
-                    even(r(16.0)) as u32,
-                    white(1.0),
-                ));
-            }
-            Node::Stepped => {
-                p.shape(Shape::circle(
-                    cx.round() as i32,
-                    cy.round() as i32,
-                    even(r(16.0)) as u32,
-                    white(1.0),
-                ));
-                let x = cx - ring_side / 2.0;
-                p.icon_px(icons::RING_STEPPED, x, cy, ring_side, 2.53, AMBER);
-            }
-            Node::Off => {
-                let x = cx - ring_side / 2.0;
-                p.icon_px(icons::RING_OFF, x, cy, ring_side, 3.16, AMBER);
-            }
-        }
-        let label = if off { dim(label_style) } else { label_style };
-        let baseline = baseline_in(y, label_line, label.size);
-        p.text(label, &stage.label, label_x, baseline, 0.0);
 
-        let mut line_top = y;
-        if let Some(value) = &stage.value {
-            let style = if off { dim(value_style) } else { value_style };
-            let baseline = baseline_in(line_top, value_line, style.size);
-            parts(p, style, value, (fig_x, baseline), room, measure);
-            line_top += value_line;
-        }
-        if let Some(detail) = stage.detail.as_ref().filter(|_| details) {
-            line_top += between;
-            let baseline = baseline_in(line_top, detail_line, detail_style.size);
-            parts(p, detail_style, detail, (fig_x, baseline), room, measure);
-            line_top += detail_line;
-        }
-        if let Some(cost) = stage.cost.as_ref().filter(|_| details) {
-            line_top += between;
-            let baseline = baseline_in(line_top, detail_line, detail_style.size);
-            let text = fit(&cost.text, &detail_style, room, measure);
-            p.text(detail_style, &text, fig_x, baseline, 0.0);
-            let x = fig_x + measure(&detail_style, &text, 0.0) + p.v(18.0);
-            if x + r(141.0) <= fig_x + room {
-                cost_bars(p, cost, (x, baseline + r(3.0)), rs);
+    // A figure's text at its place; returns its width.
+    let mut figure = |p: &mut Page, style: TextStyle, text: &str, baseline: f32| {
+        let text = fit(text, &style, room, measure);
+        p.text(style, &text, fig_x, baseline, 0.0);
+        measure(&style, &text, 0.0)
+    };
+    for (i, (stage, &(line, _))) in info.stages.iter().zip(&lines).enumerate() {
+        let cy = line.round() as i32;
+        let ring = |side: f32, color: u32| {
+            let disc = Shape::circle(cx, cy, even(r(side)), color);
+            Shape::ring(disc.rect, disc.radius, r(2.5), color)
+        };
+        match stage.node {
+            Node::On => p.shape(Shape::circle(cx, cy, even(r(32.0)), white(0.16))),
+            Node::Stepped => p.shape(ring(34.5, AMBER)),
+            Node::Off => {
+                let by_itself = stage.why.is_some();
+                let color = if by_itself { AMBER } else { white(FAINT) };
+                p.shape(Shape::circle(cx, cy, even(r(14.0)), rgba(0, 0, 0, 0.40)));
+                p.shape(ring(16.5, color));
             }
-            line_top += detail_line;
+        }
+        let lit = |style: TextStyle| match stage.node {
+            Node::Off => TextStyle {
+                color: white(FAINT),
+                ..style
+            },
+            _ => style,
+        };
+        if stage.node != Node::Off {
+            p.shape(Shape::circle(cx, cy, even(r(16.0)), white(1.0)));
+        }
+        p.text(lit(label_style), &stage.label, label_x, line + 9.0 * k, 0.0);
+        if let Some(value) = &stage.value {
+            figure(p, lit(value_style), value, line + 8.0 * k);
+        }
+        let mut under = line + 46.0 * k;
+        if let Some(detail) = stage.detail.as_ref().filter(|_| details) {
+            figure(p, detail_style, detail, under);
+            under += 35.0 * k;
+        } else if let Some(cost) = stage.cost.as_ref().filter(|_| details) {
+            let text = figure(p, detail_style, &cost.text, under);
+            // The time of one refresh as a line, the part of it this takes filled in.
+            let from = fig_x + (text + r(16.0)).max(r(84.0));
+            if let Some(share) = cost.share
+                && from + r(140.0) <= fig_x + room
+            {
+                let mid = cy as f32 + 32.0 * k;
+                let filled = from + r(140.0) * share.clamp(0.0, 1.0);
+                p.fill(
+                    from,
+                    mid - r(1.0),
+                    from + r(140.0),
+                    mid + r(1.0),
+                    white(0.34),
+                );
+                p.fill(from, mid - r(2.0), filled, mid + r(2.0), white(1.0));
+            }
+            under += 35.0 * k;
         }
         if let Some(why) = &stage.why {
-            line_top += between;
-            let text = fit(why, &why_style, room, measure);
-            let baseline = baseline_in(line_top, why_line, why_style.size);
-            p.text(why_style, &text, fig_x, baseline, 0.0);
+            figure(p, why_style, why, under);
         }
 
-        let (Some(out), Some(next)) = (&stage.out, tops[..shown].get(i + 1)) else {
+        let (Some(out), Some(&(next, _))) = (&stage.out, lines.get(i + 1)) else {
             continue;
         };
-        let next_cy = next + label_line / 2.0;
         // Dots as dense as the rate: 12 px apart at 23.976, 5.5 at 165.
         let dot = even(r(4.0));
-        let pitch =
-            r(12.0 * (23.976 / out.per_second.unwrap_or(23.976)).powf(0.4) as f32).max(dot + 1.5);
-        let color = if out.dim { white(0.30) } else { white(1.0) };
-        let (from, to) = (cy + r(23.0), next_cy - r(27.0));
-        let mut d = from + dot / 2.0;
-        while d <= to - dot / 2.0 {
-            p.shape(Shape::circle(
-                cx.round() as i32,
-                d.round() as i32,
-                dot as u32,
-                color,
-            ));
-            d += pitch;
+        let pitch = r(12.0 * (23.976 / out.per_second.unwrap_or(23.976)).powf(0.4) as f32)
+            .max(dot as f32 + 1.5);
+        let color = white(if out.dim { 0.30 } else { 0.90 });
+        let mut at = line + r(24.0);
+        while at <= next - r(24.0) {
+            p.shape(Shape::circle(cx, at.round() as i32, dot, color));
+            at += pitch;
         }
         if let Some(text) = &out.text {
-            let style = if out.dim { dim(rate_style) } else { rate_style };
-            let mid = (y + label_line + next) / 2.0;
-            let baseline = baseline_in(mid - style.size / 2.0, style.size, style.size);
-            p.text(style, text, label_x, baseline, 0.0);
+            let baseline = (line + next) / 2.0 + 0.25 * rate_style.size;
+            p.text(rate_style, text, label_x, baseline, 0.0);
         }
-    }
-}
-
-/// `text` from `x` on `baseline`, its " · " separators fainter, as the mock's `.sep`; cut with an
-/// ellipsis, separators and all, when wider than `room`.
-fn parts(
-    p: &mut Page,
-    style: TextStyle,
-    text: &str,
-    (x, baseline): (f32, f32),
-    room: f32,
-    measure: &mut Measure,
-) {
-    let sep = TextStyle {
-        color: white(0.38),
-        ..style
-    };
-    let pad = 0.3 * style.size;
-    let pieces: Vec<&str> = text.split(" · ").collect();
-    let sep_width = measure(&sep, "·", 0.0) + 2.0 * pad;
-    let width = pieces.iter().map(|t| measure(&style, t, 0.0)).sum::<f32>()
-        + sep_width * (pieces.len() - 1) as f32;
-    if width > room {
-        let text = fit(text, &style, room, measure);
-        p.text(style, &text, x, baseline, 0.0);
-        return;
-    }
-    let mut pen = x;
-    for (i, piece) in pieces.iter().enumerate() {
-        if i > 0 {
-            p.text(sep, "·", pen + pad, baseline, 0.0);
-            pen += sep_width;
-        }
-        p.text(style, piece, pen, baseline, 0.0);
-        pen += measure(&style, piece, 0.0);
-    }
-}
-
-/// The restoration's cost over the last seconds, newest at the right, in a 141 x 24 box whose
-/// bottom is `bottom`, under a hairline at one refresh; the bars and the line keep to the box.
-fn cost_bars(p: &mut Page, cost: &Cost, (x, bottom): (f32, f32), rs: f32) {
-    const BARS: usize = 24;
-    let (h, pitch, bar) = (24.0 * rs, 6.0 * rs, (3.0 * rs).max(1.0));
-    let peak = cost.recent_ms.iter().copied().fold(0.0, f32::max);
-    let full = cost.budget_ms.unwrap_or(0.0).max(peak) / 0.76;
-    if full <= 0.0 {
-        return;
-    }
-    let shown = &cost.recent_ms[cost.recent_ms.len().saturating_sub(BARS)..];
-    for (k, ms) in shown.iter().enumerate() {
-        let left = x + (BARS - shown.len() + k) as f32 * pitch;
-        let top = bottom - (ms / full * h).max(1.0);
-        p.fill(left, top, left + bar, bottom, white(0.62));
-    }
-    if let Some(budget) = cost.budget_ms {
-        let y = bottom - budget / full * h;
-        let thick = (1.5 * rs).max(1.0);
-        p.fill(
-            x,
-            y,
-            x + (BARS - 1) as f32 * pitch + bar,
-            y + thick,
-            white(0.28),
-        );
     }
 }
 
@@ -3368,7 +3277,7 @@ fn fit_screen(p: &mut Page, fit: &super::data::FitView, data: &UiData, measure: 
         &[(0.0, 0.0), (0.3, k), (0.7, k), (1.0, 0.0)],
         &[(0.0, 1.0), (1.0, 1.0)],
     );
-    corners(p);
+    corners(p, true);
     let clear = p.width - window_controls_right_extent(p);
     episode(p, data, clear, measure);
 
@@ -4632,7 +4541,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stats_overlay_lays_out_variant_b_and_leaves_the_picture_playing() {
+    fn the_stats_overlay_keeps_the_margin_and_warns_only_of_what_the_player_gave_up() {
         let (state, mut data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
         let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
         // No shade over the picture, no click area, no controls: only the corner.
@@ -4643,25 +4552,24 @@ mod tests {
                 .any(|i| matches!(i, DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440))
         );
         let t = texts(&items);
-        let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
-        // The file at the labels' left, 52 px right of the panel's 96; the first stage 34 px under it.
+        let at = |name: &str| t.iter().find(|r| r.0.starts_with(name)).unwrap().clone();
+        // The file on the margin of the other screens, the stages 60 px into it.
         let info = data.info.clone().unwrap();
-        assert_eq!((at(&info.file).1, at(&info.file).2), (148.0, 101));
-        assert_eq!((at("Decodificação").1, at("Decodificação").2), (148.0, 175));
+        assert_eq!((at(&info.file).1, at(&info.file).2), (96.0, 116));
+        assert_eq!((at("Decodificação").1, at("Decodificação").2), (156.0, 192));
         // Values 48 px right of the widest label, on the label's line.
-        let figure = 148.0 + 13.0 * 18.0 + 48.0;
-        assert_eq!((at("H.264").1, at("H.264").2), (figure, 174));
-        assert_eq!(at("·").3, white(0.38));
-        // A lit node with its halo on the rail, 21 px into it.
+        let figure = 156.0 + 13.0 * 18.0 + 48.0;
+        assert_eq!((at("H.264").1, at("H.264").2), (figure, 191));
+        // A lit node with its halo on the rail, 11 px into it.
         let node = |d: u32| {
             items.iter().any(|i| {
-                matches!(i, DrawItem::Shape(s) if s.rect.w == d && s.rect.x + d as i32 / 2 == 117)
+                matches!(i, DrawItem::Shape(s) if s.rect.w == d && s.rect.x + d as i32 / 2 == 107)
             })
         };
         assert!(node(16) && node(32));
         assert!(!items.iter().any(|i| matches!(i, DrawItem::Icon { .. })));
 
-        // The interpolation off: a hollow amber ring and its reason, in amber italics.
+        // The motion given up by the player: a hollow amber ring and its reason, in amber.
         let (facts, mut stats) = (
             crate::ui::data::MediaFacts {
                 file_name: info.file.clone(),
@@ -4673,18 +4581,33 @@ mod tests {
         stats.interp_off = Some(crate::stats::InterpOff::BesideNetwork);
         data.info = Some(crate::ui::data::pipeline(&facts, &stats, false, UiLang::Pt));
         let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
-        let amber = rgba(236, 184, 110, 0.95);
-        assert!(items.iter().any(|i| matches!(i,
-            DrawItem::Icon { path, color, .. } if *path == icons::RING_OFF && *color == amber)));
+        let ring = |items: &[DrawItem], color: u32| {
+            items.iter().any(
+                |i| matches!(i, DrawItem::Shape(s) if s.flags >> 22 != 0 && s.color_a == color),
+            )
+        };
+        assert!(ring(&items, AMBER));
         let t = texts(&items);
         let why = t
             .iter()
             .find(|r| r.0 == "a placa não aguentou as duas")
             .unwrap();
-        assert_eq!(why.3, amber);
+        assert_eq!(why.3, AMBER);
         assert_eq!(
-            t.iter().find(|r| r.0 == "Interpolação").unwrap().3,
-            white(0.38)
+            t.iter().find(|r| r.0 == "Movimento").unwrap().3,
+            white(FAINT)
+        );
+        // Turned off by the user: the same ring in white, "off", nothing to explain.
+        stats.interp_setting = crate::interp::Mode::Off;
+        stats.interp_off = Some(crate::stats::InterpOff::Setting);
+        data.info = Some(crate::ui::data::pipeline(&facts, &stats, false, UiLang::Pt));
+        let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+        assert!(ring(&items, white(FAINT)) && !ring(&items, AMBER));
+        let t = texts(&items);
+        assert!(t.iter().all(|r| r.3 != AMBER), "{t:?}");
+        assert_eq!(
+            t.iter().find(|r| r.0 == "Desligado").unwrap().3,
+            white(FAINT)
         );
     }
 

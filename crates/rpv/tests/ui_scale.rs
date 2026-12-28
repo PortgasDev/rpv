@@ -505,7 +505,6 @@ fn the_stats_overlay_fits_every_state_language_and_shape() {
                 s.interp_off = Some(InterpOff::Engine(rpv::stats::EngineReason::Failed));
             }
         }
-        s.net_ms_recent = [3.7, 4.1, 2.0, 9.9].into();
         s
     };
     let mut fonts = Fonts::new(None);
