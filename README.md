@@ -185,14 +185,14 @@ Full list in [ROADMAP.md](ROADMAP.md).
 ## Credits
 
 - The Full motion mode runs the weights of [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) on rpv's own GPU code.
-- The `rpv-restore2x-anime-v2` weights are trained in-house; offline distillation used [AnimeJaNai](https://github.com/the-database/mpv-upscale-2x_animejanai) (CC BY-NC-SA 4.0) and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause) as teacher models. Neither teacher's code nor weights are shipped with rpv.
+- The `rpv-restore2x-anime-v3` weights are trained in-house using synthetic degradations and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (`realesr-animevideov3.pth`, BSD-3-Clause) as the sole offline teacher. Neither the teacher's code nor weights are shipped with rpv.
 - The interface uses the [Newsreader](https://github.com/productiontype/Newsreader) typeface (SIL Open Font License 1.1).
 - The Windows installer is compiled with [Inno Setup](https://jrsoftware.org/isinfo.php) (Inno Setup License).
 - mpv, Anime4K, SVP, madVR, MPC-HC, VLC and IINA are trademarks or projects of their respective owners and are named here only for comparison.
 
 ## License and contributing
 
-`rpv`'s Rust engine, WGSL shaders, and documentation are free and open-source software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Model weights and third-party components have distinct provenance documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): `RIFE 4.26` is MIT, `Newsreader` is SIL OFL 1.1, and `rpv-restore2x-anime-v2` was trained offline with CC BY-NC-SA 4.0 / BSD-3-Clause teacher outputs. Bug reports and Pull Requests are governed by [CONTRIBUTING.md](CONTRIBUTING.md).
+`rpv`'s Rust engine, WGSL shaders, and documentation are free and open-source software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Model weights and third-party components have distinct provenance documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): `RIFE 4.26` is MIT, `Newsreader` is SIL OFL 1.1, and `rpv-restore2x-anime-v3` was trained offline with BSD-3-Clause teacher outputs and synthetic degradations. Bug reports and Pull Requests are governed by [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## AI-assisted development
 

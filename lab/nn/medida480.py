@@ -24,7 +24,7 @@ import eval as lab_eval  # noqa: E402
 import target_meter as tm  # noqa: E402
 
 V1 = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v1.rpvnn"
-INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v2.rpvnn"
+INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v3.rpvnn"
 JANAI = Path("/media/SSD/IA/rpv-nn/yardstick/2x_AnimeJaNai_SD_V1beta34_Compact_1x3xHxW_dyn-HW_strong_fp16_op21_dynamo.onnx")
 W, H = 2560, 1440
 # Vote 1's 480-line scenes (target/votes/piloto-r2s-0612, frames/*.json): the frame the engine dumped, by pts.

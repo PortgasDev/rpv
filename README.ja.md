@@ -184,13 +184,13 @@ cargo build --release -p rpv
 ## クレジット
 
 - 「完全」モーションモードは、[RIFE 4.26](https://github.com/hzwer/Practical-RIFE) の重み（MIT）を rpv 独自の GPU コードで動かしています。
-- `rpv-restore2x-anime-v2` の重みは独自に学習したもので、オフライン蒸留では [AnimeJaNai](https://github.com/the-database/mpv-upscale-2x_animejanai)（CC BY-NC-SA 4.0）と [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)（BSD-3-Clause）を教師モデルとして使用しました。これらの教師モデルのコードや重みは rpv に同梱していません。
+- `rpv-restore2x-anime-v3` の重みは独自に学習したもので、合成劣化と [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)（`realesr-animevideov3.pth`、BSD-3-Clause）のみをオフライン教師モデルとして使用しました。教師モデルのコードや重みは rpv に同梱していません。
 - UI には [Newsreader](https://github.com/productiontype/Newsreader) フォント（SIL Open Font License 1.1）を使っています。
 - Windows インストーラーは [Inno Setup](https://jrsoftware.org/isinfo.php) でビルドしています（Inno Setup License）。
 
 ## ライセンスと貢献
 
-`rpv` の Rust エンジン、WGSL シェーダー、ドキュメントは **GNU General Public License v3.0 以降**（[LICENSE](LICENSE)、`GPL-3.0-or-later`）の自由なオープンソースソフトウェアです（Copyright (c) 2026 Pedro Guina Saltareli）。モデルの重みとサードパーティ部品の来歴は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に記載しています（`RIFE 4.26` は MIT、`Newsreader` フォントは SIL OFL 1.1、`rpv-restore2x-anime-v2` は CC BY-NC-SA 4.0 / BSD-3-Clause の教師出力を用いたオフライン学習）。バグ報告や貢献手順については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
+`rpv` の Rust エンジン、WGSL シェーダー、ドキュメントは **GNU General Public License v3.0 以降**（[LICENSE](LICENSE)、`GPL-3.0-or-later`）の自由なオープンソースソフトウェアです（Copyright (c) 2026 Pedro Guina Saltareli）。モデルの重みとサードパーティ部品の来歴は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に記載しています（`RIFE 4.26` は MIT、`Newsreader` フォントは SIL OFL 1.1、`rpv-restore2x-anime-v3` は BSD-3-Clause の教師出力と合成劣化を用いたオフライン学習）。バグ報告や貢献手順については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
 
 Windows 版のコード署名ポリシー（各リリースの承認者、ファイルのビルド方法、rpv のネットワーク接続）は [Code signing policy](README.md#code-signing-policy) をご覧ください。
 

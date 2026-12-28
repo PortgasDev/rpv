@@ -186,13 +186,13 @@ cargo build --release -p rpv
 ## 致谢
 
 - “完整”运动模式在 rpv 自己的显卡代码上运行 [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) 的权重（MIT）。
-- `rpv-restore2x-anime-v2` 权重由内部训练；离线蒸馏使用了 [AnimeJaNai](https://github.com/the-database/mpv-upscale-2x_animejanai)（CC BY-NC-SA 4.0）和 [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)（BSD-3-Clause）作为教师模型。这两个教师模型的代码与权重均未随 rpv 分发。
+- `rpv-restore2x-anime-v3` 权重由内部使用合成退化与 [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)（`realesr-animevideov3.pth`，BSD-3-Clause）作为唯一离线教师模型训练而成。教师模型的代码与权重均未随 rpv 分发。
 - 界面使用 [Newsreader](https://github.com/productiontype/Newsreader) 字体（SIL Open Font License 1.1）。
 - Windows 安装程序使用 [Inno Setup](https://jrsoftware.org/isinfo.php) 编译（Inno Setup License）。
 
 ## 许可与贡献
 
-`rpv` 的 Rust 引擎、WGSL 着色器和文档是基于 **GNU General Public License v3.0 或更高版本**（[LICENSE](LICENSE)，`GPL-3.0-or-later`）发布的自由开源软件，Copyright (c) 2026 Pedro Guina Saltareli。模型权重与第三方组件的来源说明记录在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 中：`RIFE 4.26` 为 MIT，`Newsreader` 字体为 SIL OFL 1.1，`rpv-restore2x-anime-v2` 使用了 CC BY-NC-SA 4.0 / BSD-3-Clause 教师模型的输出进行离线训练。问题报告与贡献规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+`rpv` 的 Rust 引擎、WGSL 着色器和文档是基于 **GNU General Public License v3.0 或更高版本**（[LICENSE](LICENSE)，`GPL-3.0-or-later`）发布的自由开源软件，Copyright (c) 2026 Pedro Guina Saltareli。模型权重与第三方组件的来源说明记录在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 中：`RIFE 4.26` 为 MIT，`Newsreader` 字体为 SIL OFL 1.1，`rpv-restore2x-anime-v3` 使用了 BSD-3-Clause 教师模型的输出与合成退化进行离线训练。问题报告与贡献规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 Windows 版的代码签名政策（谁批准每个版本、文件如何构建、rpv 会连接哪些网络地址）见 [Code signing policy](README.md#code-signing-policy)。
 

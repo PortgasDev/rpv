@@ -13,16 +13,15 @@ model weights, and offline training teachers associated with `rpv`.
 - **RIFE 4.26 (`rife426`):** Derived from
   [hzwer/Practical-RIFE](https://github.com/hzwer/Practical-RIFE), licensed
   under the **MIT License**. Executed on `rpv`'s own Vulkan/WGSL compute code.
-- **Anime restoration (`rpv-restore2x-anime-v2`):** In-house architecture and
-  weights trained offline by `rpv`. Offline distillation used outputs from:
-  - [AnimeJaNai](https://github.com/the-database/mpv-upscale-2x_animejanai)
-    (**CC BY-NC-SA 4.0** — non-commercial attribution/share-alike notice).
-  - [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)
-    (**BSD-3-Clause**).
-  Neither teacher's runtime code, shaders, nor weight files are bundled with
-  `rpv`. Because distillation involved a CC BY-NC-SA 4.0 teacher, users and
-  redistributors should treat `rpv-restore2x-anime-v2` weights separately from
-  the GPL-3.0-or-later source code when evaluating commercial redistribution.
+- **Anime restoration (`rpv-restore2x-anime-v3`):** In-house architecture and
+  weights trained offline by `rpv` using synthetic degradations and
+  [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)
+  (`realesr-animevideov3.pth`, **BSD-3-Clause**) as the sole offline teacher.
+  Neither the teacher's runtime code, shaders, nor weight files are bundled with
+  `rpv`. `rpv-restore2x-anime-v3` contains no `CC BY-NC-SA 4.0` or
+  non-commercial dependencies, making the shipped weights fully FOSS-compatible
+  alongside the GPL-3.0-or-later source code. See
+  [packaging/models/rpv-restore2x-anime-v3.provenance.json](packaging/models/rpv-restore2x-anime-v3.provenance.json).
 
 ## Bundled Fonts and Build Tooling
 

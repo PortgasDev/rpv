@@ -209,6 +209,8 @@ def check_all(root: Path) -> list[str]:
         errors.append("rpv.iss desktop icon missing `Check: not IsRpvUpdate`")
     if "[InstallDelete]" not in rpv_iss or "rpv-restore2x-anime-v1.rpvnn" not in rpv_iss:
         errors.append("rpv.iss missing [InstallDelete] cleanup for retired rpv-restore2x-anime-v1.rpvnn")
+    if "[InstallDelete]" not in rpv_iss or "rpv-restore2x-anime-v2.rpvnn" not in rpv_iss:
+        errors.append("rpv.iss missing [InstallDelete] cleanup for retired rpv-restore2x-anime-v2.rpvnn")
     for retired_block in (f"block{i}.rpvnn" for i in range(5)):
         if "[InstallDelete]" not in rpv_iss or f"\\models\\{retired_block}" not in rpv_iss:
             errors.append(f"rpv.iss missing [InstallDelete] cleanup for retired {retired_block}")
