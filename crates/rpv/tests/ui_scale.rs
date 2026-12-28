@@ -232,6 +232,43 @@ fn every_screen_draws_at_every_shape_of_window() {
     }
 }
 
+/// A build its package manager updates (Flatpak, Microsoft Store, AUR) shows the update row
+/// locked. The player reads that once per process, so the screens are drawn again in another.
+#[test]
+fn every_screen_draws_in_a_build_its_package_manager_updates() {
+    const ID: &str = "FLATPAK_ID";
+    if std::env::var_os(ID).is_none() {
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["every_screen_draws_", "--test-threads=1"])
+            .env(ID, "io.github.pedronalis.rpv")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(again.status.success(), "{said}");
+        return;
+    }
+    let mut fonts = Fonts::new(None);
+    let size = (2560, 1440);
+    let (state, data, _) = Screen::Config.fixture(size).unwrap();
+    let (items, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+        fonts.advance(style, text, tracking).unwrap()
+    });
+    let name = rpv::ui::Msg::AutoUpdate.text(UiLang::Pt);
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, DrawItem::Text { text, .. } if text == name)),
+        "no update row"
+    );
+    assert!(
+        !hits.iter().any(|h| matches!(
+            h.action,
+            rpv::ui::Action::Setting(rpv::settings::Key::AutoUpdate, _)
+        )),
+        "the locked update row takes a click"
+    );
+}
+
 #[test]
 fn a_doubled_desktop_scale_draws_the_same_picture_twice_as_large() {
     let mut fonts = Fonts::new(None);

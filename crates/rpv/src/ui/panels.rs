@@ -1061,7 +1061,7 @@ pub(super) fn op(
     measure: &mut Measure,
 ) -> f32 {
     let start = p.items.len();
-    let hits_start = p.hits.len();
+    // The package manager updates this build: the row shows it and takes no click.
     let locked_update = key == Key::AutoUpdate && crate::update::managed_package().is_some();
     // The choices: their words, each with the room before it (its rank) and its color.
     let languages: Option<&[LanguageChoice]> = match key {
@@ -1108,7 +1108,7 @@ pub(super) fn op(
             Offer::dotted(cfg, &choice_names(key, p.lang), Some(active))
         }
     };
-    let name_action = languages.is_none().then_some(Action::Setting(key, None));
+    let name_action = (languages.is_none() && !locked_update).then_some(Action::Setting(key, None));
     let bottom = op_offer(
         p,
         rows,
@@ -1116,7 +1116,13 @@ pub(super) fn op(
         cfg,
         (name, name_action),
         &offer,
-        &|i| Action::Setting(key, Some(i as u8)),
+        &|i| {
+            if locked_update {
+                Action::Inside
+            } else {
+                Action::Setting(key, Some(i as u8))
+            }
+        },
         (x, width, top),
         measure,
     );
@@ -1127,7 +1133,6 @@ pub(super) fn op(
         }
     }
     if locked_update {
-        p.hits.truncate(hits_start);
         for item in &mut p.items[start..] {
             *item = moved(item.clone(), 0, 0.45);
         }
