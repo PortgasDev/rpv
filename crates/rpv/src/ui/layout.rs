@@ -1412,14 +1412,14 @@ pub(super) fn draw_secondary_pill(
             .contains(hx, hy + scroll_dy)
     });
     let border = if item.secondary {
-        rgba(245, 194, 96, 0.95)
+        white(1.0)
     } else if hovered {
         white(0.75)
     } else {
         white(0.28)
     };
     let fill = if item.secondary {
-        rgba(42, 34, 20, 0.96)
+        white(1.0)
     } else if hovered {
         rgba(38, 40, 48, 0.94)
     } else {
@@ -1435,7 +1435,7 @@ pub(super) fn draw_secondary_pill(
     );
     p.shape(Shape::solid(inner, (radius - 1.0).max(0.0), fill));
     let text_color = if item.secondary {
-        rgba(245, 194, 96, 1.0)
+        rgba(16, 17, 23, 1.0)
     } else if hovered {
         white(1.0)
     } else {
@@ -2613,7 +2613,7 @@ fn audio_mode(p: &mut Page, data: &UiData, measure: &mut Measure) {
             d_outer.saturating_sub(2),
             rgba(22, 23, 30, 1.0),
         ));
-        p.shape(Shape::circle(cx, cy, d_mid, rgba(245, 165, 36, 0.26)));
+        p.shape(Shape::circle(cx, cy, d_mid, white(0.20)));
         p.shape(Shape::circle(cx, cy, d_hole, rgba(16, 17, 23, 1.0)));
     }
     let room = (w - 2.0 * p.v(EDGE)).max(120.0 * p.density());
@@ -2918,7 +2918,7 @@ fn fit_screen(p: &mut Page, fit: &super::data::FitView, data: &UiData, measure: 
         );
     }
 
-    // The pair that fits, warm, on the settled line before the pen.
+    // The pair that fits, on the settled line before the pen.
     if let Some((motion, image)) = fit.settled {
         let (Some(&motion), Some(&image)) = (
             names(Key::Interp).get(motion),
@@ -2927,9 +2927,9 @@ fn fit_screen(p: &mut Page, fit: &super::data::FitView, data: &UiData, measure: 
             return;
         };
         let a = ease(span(fit.hold, 0.0, 0.12)) * stay;
-        let style = p.style(64.0, 380.0, rgba(236, 184, 110, a)).opsz(72.0);
+        let style = p.style(64.0, 380.0, white(a)).opsz(72.0);
         let dot = TextStyle {
-            color: rgba(236, 184, 110, 0.55 * a),
+            color: white(0.55 * a),
             ..style
         };
         let gap = 0.32 * style.size;
