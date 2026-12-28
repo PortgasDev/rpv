@@ -1550,7 +1550,7 @@ impl Gpu {
                         }
                     }
                 }
-                q.pipeline.sliced_show(shown == Shown::Network)?;
+                q.pipeline.sliced_show(shown == Shown::Network || whole)?;
                 if shown == Shown::Network && !whole && !q.pipeline.sliced_holds(key.picture) {
                     adopt = Some(key.picture);
                 }

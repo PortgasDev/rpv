@@ -981,6 +981,30 @@ fn fresh_2x_pipeline_can_run_slices_before_its_first_redraw() {
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
 
+/// The first picture after an open or a seek. The 1x network used to hold nothing here, ever: the
+/// player restored the same picture again at every refresh and the Camera never got a turn.
+#[test]
+#[ignore = "GPU proof; run only through the offscreen guard"]
+fn the_first_1x_picture_is_made_whole_and_held() {
+    let Some(ctx) = guarded_device("neural::the_first_1x_picture_is_made_whole_and_held") else {
+        return;
+    };
+    let m = model("net_C_64x48");
+    let extent = [64_u32, 48];
+    let (_, bytes) = fixture(extent, 8);
+    let s = neural_settings(extent, 8);
+    let canvas = s.canvas;
+    let mut whole = stage(&ctx, &m, s.clone(), &bytes, rpv_nn::Precision::Fp32);
+    let want = picture(&ctx, &mut whole.pipeline, canvas);
+    let mut st = stage(&ctx, &m, s, &bytes, rpv_nn::Precision::Fp32);
+    st.pipeline.enable_slicing().unwrap();
+    assert!(st.pipeline.sliced_makes_whole());
+    st.pipeline.sliced_show(true).unwrap();
+    assert!(picture_after(&ctx, &mut st.pipeline, canvas, None) == want);
+    assert!(st.pipeline.sliced_holds(1) && !st.pipeline.sliced_makes_whole());
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
 fn a_late_1x_frame_is_the_classic_picture() {
