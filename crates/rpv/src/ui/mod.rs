@@ -252,10 +252,7 @@ impl Screen {
             // Bokurano 18's streams, as `track_items` names them.
             audio: vec![
                 track(1, &named("por"), "Álamo AC3 2.0", true),
-                TrackItem {
-                    detail: None,
-                    ..track(2, &named("jpn"), "", false)
-                },
+                track(2, &named("jpn"), "AC3 2.0", false),
             ],
             audio_fallback_detail: None,
             subtitles: vec![

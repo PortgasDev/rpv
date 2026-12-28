@@ -83,6 +83,16 @@ impl Rows {
         });
     }
 
+    /// How far rows that end at `end` scroll in a window that closes at `bottom`.
+    fn reach(p: &Page, end: f32, bottom: f32) -> f32 {
+        if end > bottom + 0.5 {
+            // The last row can always leave the fade.
+            (end - bottom + p.f(48.0, 28.0)).ceil()
+        } else {
+            0.0
+        }
+    }
+
     /// Scrolls the rows by `scroll`, kept in range, between `left` and `right`. The window
     /// takes the clicks between the rows: [`Action::Scroll`] when the rows pass it, else
     /// [`Action::Inside`].
@@ -90,12 +100,7 @@ impl Rows {
         let end = self.rows.iter().map(|r| r.bottom).fold(self.top, f32::max);
         let room = self.bottom - self.top;
         let fade = p.f(48.0, 28.0);
-        // The last row can always leave the fade.
-        let max = if end - self.top > room + 0.5 {
-            (end - self.top - room + fade).ceil()
-        } else {
-            0.0
-        };
+        let max = Self::reach(p, end, self.bottom);
         let scroll = scroll.clamp(0.0, max).round();
         let window = p.rect(left, self.top, right, self.bottom);
         let action = if max > 0.0 {
@@ -534,6 +539,11 @@ impl Cfg {
         self.choice.size / 27.0
     }
 
+    /// From a column's left edge to the words beside a ladder's track.
+    fn text(&self) -> f32 {
+        60.0 * self.word.size / 58.0
+    }
+
     /// From a heading's baseline down to its first row.
     pub(super) fn rise(&self) -> f32 {
         33.0 * self.head.size / 36.0
@@ -590,6 +600,53 @@ fn fit_column(
     (cells, width.max(cfg.opts + last).min(room.max(width)))
 }
 
+/// The names of a one-column panel's sections from `start` on, the open one with its dot.
+/// Returns where the section starts.
+fn tabs(
+    p: &mut Page,
+    state: &UiState,
+    cfg: &Cfg,
+    titles: &[&str],
+    open: usize,
+    start: f32,
+    measure: &mut Measure,
+) -> f32 {
+    let secs = p.style_min(32.0, FLOOR_PRIMARY, 400.0, white(FAINT));
+    let (k, lead) = (secs.size / 32.0, cfg.text());
+    let names = Names {
+        gap: 42.0 * k,
+        row_gap: 8.0 * k,
+        line: (1.2 * secs.size).max(FLOOR_TARGET * p.density()),
+        dot: 12.0 * k,
+        lift: 0.11 * secs.size,
+        hang: Some(lead - cfg.rail),
+        style: secs,
+    };
+    // The names stand on the line of the steps' words, the dot on their track.
+    let (left, right) = (p.v(EDGE), p.width - p.v(EDGE));
+    let lines = names
+        .flow(titles, Some(open), (left + lead, right), measure)
+        .last()
+        .map_or(1, |&(_, _, line)| line + 1);
+    let below = start + names.height(lines);
+    // A click between two names stays in the panel.
+    let line = p.rect(left, start, right, below);
+    p.hits.push(HitRect {
+        rect: line,
+        action: Action::Inside,
+    });
+    names.draw(
+        p,
+        state,
+        titles,
+        Some(open),
+        (left + lead, right, start),
+        &|i| Action::Section(i as u8),
+        measure,
+    );
+    below + p.f(42.0, 14.0)
+}
+
 /// The settings: three columns on a Wide window, two on a Medium one, and on a Tall or compact
 /// window the open section alone under the line of section names. Rows of every column stand on
 /// one grid and their choices start on one line. A ladder sets a mode in one click on its step; a
@@ -616,41 +673,8 @@ pub(super) fn settings(
     let (columns, first, top): (Vec<Column>, f32, f32) = if one {
         let width = w - 2.0 * edge;
         let open = usize::from(state.section).min(SECTIONS.len() - 1);
-        let secs = p.style_min(32.0, FLOOR_PRIMARY, 400.0, white(FAINT));
-        let (k, lead) = (secs.size / 32.0, 60.0 * cfg.word.size / 58.0);
-        let names = Names {
-            gap: 42.0 * k,
-            row_gap: 8.0 * k,
-            line: (1.2 * secs.size).max(FLOOR_TARGET * p.density()),
-            dot: 12.0 * k,
-            lift: 0.11 * secs.size,
-            hang: Some(lead - cfg.rail),
-            style: secs,
-        };
         let titles = SECTIONS.map(|(name, _)| name.text(p.lang));
-        // The names stand on the line of the steps' words, the dot on their track.
-        let left = edge + lead;
-        let lines = names
-            .flow(&titles, Some(open), (left, edge + width), measure)
-            .last()
-            .map_or(1, |&(_, _, line)| line + 1);
-        let below = start + names.height(lines);
-        // A click between two names stays in the panel.
-        let line = p.rect(edge, start, edge + width, below);
-        p.hits.push(HitRect {
-            rect: line,
-            action: Action::Inside,
-        });
-        names.draw(
-            p,
-            state,
-            &titles,
-            Some(open),
-            (left, edge + width, start),
-            &|i| Action::Section(i as u8),
-            measure,
-        );
-        let top = below + p.f(42.0, 14.0);
+        let top = tabs(p, state, &cfg, &titles, open, start, measure);
         if open == SUBTITLES && state.looks == LooksPage::Fonts {
             let first = top + cfg.head.size + cfg.rise();
             let place = (edge, width, first, bottom);
@@ -1246,234 +1270,222 @@ pub(super) fn op_offer(
 
 // ------------------------------------------------------------------------------ tracks
 
-/// The track sheet on a Tall or compact window: "Áudio" and "Legenda" as tabs, the open one
-/// white with a dot, its entries under them, the whole centred between the header and the bar.
-pub(super) fn tracks_one(
+/// The audio and the subtitles on the settings' grid: each track's name large, a dot before the
+/// active one and what tells it apart under it, and the night mode in a row under the audio.
+/// When a list is taller than the room the names stand one to a line and scroll, the heading
+/// counting them. A one-column panel opens one list at a time, under its tabs.
+pub(super) fn tracks(
     p: &mut Page,
     state: &UiState,
     columns: &[(&str, &[TrackItem], bool)],
-    night_mode: bool,
+    night: bool,
     measure: &mut Measure,
 ) {
-    let edge = p.v(EDGE);
-    let density = p.density();
-    let dot_x = p.f(50.0, 14.0);
-    let left = edge + dot_x;
-    let right = p.width - edge;
-    let head = p.style(38.0, 400.0, white(FAINT)).italic();
-    let tab_gap = p.v(64.0).max(head.size * 1.6);
-    let tab_dot = (head.size * 18.0 / 84.0 * 1.4).max(6.0 * density);
-    let tab_dot_x = (head.size * 0.62).max(tab_dot + 6.0 * density);
-    let below_tabs = p.f(46.0, 10.0);
-    let gap = p.f(44.0, 10.0);
-    let detail_gap = p.f(6.0, 1.0);
-    let mark = p.f(18.0, 6.0);
-    let name_style = p
+    let one = one_column(p);
+    let mut cfg = Cfg::new(p, one);
+    let (w, u, edge) = (p.width, p.v(1.0), p.v(EDGE));
+    let start = p.header + p.f(66.0, 16.0);
+    let bottom = p.bar_top() - p.f(24.0, 16.0);
+    let first = (291.0 * u).max(start + cfg.head.size + cfg.rise());
+    let large = p
         .style_min(84.0, FLOOR_PRIMARY, 350.0, white(FAINT))
         .opsz(72.0);
-    let detail_style = p.style(34.0, 400.0, white(FAINT));
-    let open = usize::from(state.section).min(columns.len() - 1);
-    let (_, items, audio) = columns[open];
-    let entry = |item: &TrackItem| {
-        1.02 * name_style.size
-            + if item.detail.is_some() {
-                detail_gap + 1.3 * detail_style.size
+    let note = p.style(32.0, 400.0, white(FAINT));
+    // A large name's scale and its detail's.
+    let (n, d) = (large.size / 84.0, note.size / 32.0);
+    let lead = cfg.text();
+    // The lists on show, each with its left edge, its width and that of the row under it.
+    let (shown, top, cell): (Vec<_>, f32, f32) = if one {
+        let titles: Vec<&str> = columns.iter().map(|&(title, ..)| title).collect();
+        let open = usize::from(state.section).min(columns.len() - 1);
+        let top = tabs(p, state, &cfg, &titles, open, start, measure);
+        let width = w - 2.0 * edge;
+        cfg.opts = width / 2.0;
+        (vec![(columns[open], (edge, width, width))], top, 159.0)
+    } else {
+        cfg.opts = 340.0 * u;
+        let places = if p.class == Class::Wide {
+            let second = 1536.0 * u + (w - 2560.0 * u).max(0.0);
+            let width = w - edge - second;
+            [(edge, width, 600.0 * u), (second, width, width)]
+        } else {
+            let gap = p.f(100.0, 32.0);
+            let width = (w - 2.0 * edge - gap) / 2.0;
+            [(edge, width, width), (edge + width + gap, width, width)]
+        };
+        let shown = columns.iter().copied().zip(places).collect();
+        (shown, first - 7.0 * n, 130.0)
+    };
+    // The night row's two choices, on the column's line unless the words need the room.
+    let words = [Msg::OnMasc, Msg::OffMasc].map(|m| m.text(p.lang));
+    let s = cfg.s();
+    cfg.cell = (cell * s).max(measure(&cfg.choice, words[0], 0.0) + 40.0 * s);
+    let pair = cfg.cell + measure(&cfg.choice, words[1], 0.0);
+    let night_name = Msg::NightMode.text(p.lang);
+    let night_room = measure(&cfg.name, night_name, 0.0) + 27.0 * s + pair;
+
+    // The room a list keeps for the "2" of its second subtitle.
+    let count = |items: &[TrackItem]| {
+        let picks = items.iter().filter(|t| t.id.is_some() || t.external);
+        picks.count()
+    };
+    let seconds = |items: &[TrackItem], audio: bool| !audio && count(items) >= 2;
+    let mark = 34.0 * n;
+    let mark_room = super::layout::secondary_pill_metrics(p.density(), mark).3 + 16.0 * u;
+    // Each entry's detail, on at most two lines, and its height.
+    let mut lists = Vec::new();
+    let mut long = false;
+    for &((_, items, audio), (_, width, _)) in &shown {
+        let room = width
+            - lead
+            - if seconds(items, audio) {
+                mark_room
             } else {
                 0.0
-            }
-    };
-    let night_h = if audio { p.f(68.0, 36.0) } else { 0.0 };
-    let list: f32 = items.iter().map(entry).sum::<f32>()
-        + gap * items.len().saturating_sub(1) as f32
-        + if audio { gap + night_h } else { 0.0 };
-    let height = head.size + below_tabs + list;
-    let (header, bar) = (p.header, p.bar_top());
-    let top = (header + (bar - header - height) / 2.0).max(header + p.f(40.0, 16.0));
-    // The tabs, on a line box of one em.
-    let tabs = p.rect(left - dot_x, top, right, top + head.size + below_tabs);
-    p.hits.push(HitRect {
-        rect: tabs,
-        action: Action::Inside,
-    });
-    let baseline = baseline_in(top, head.size, head.size);
-    let mut x = left;
-    for (i, (name, _, _)) in columns.iter().enumerate() {
-        let width = measure(&head, name, 0.0);
-        let pad = ((FLOOR_TARGET * density - head.size) / 2.0).max(0.0);
-        let rect = p.rect(
-            x - tab_gap / 2.0,
-            top - pad,
-            x + width + tab_gap / 2.0,
-            top + head.size + pad,
-        );
-        let alpha = if i == open {
-            dot(
-                p,
-                x - tab_dot_x + tab_dot / 2.0,
-                top + head.size * 0.56,
-                tab_dot,
-                white(1.0),
-            );
-            1.0
-        } else if hovered(state, rect) {
-            SOFT
-        } else {
-            FAINT
-        };
-        p.text(
-            TextStyle {
-                color: white(alpha),
-                ..head
-            },
-            name,
-            x,
-            baseline,
-            0.0,
-        );
-        p.hits.push(HitRect {
-            rect,
-            action: Action::Section(i as u8),
-        });
-        x += width + tab_gap;
-    }
-    let list_top = top + head.size + below_tabs;
-    let list_bottom = bar - p.f(24.0, 16.0);
-    let list_room = list_bottom - list_top;
-    let fade = p.f(48.0, 28.0);
-    let max_scroll = if list > list_room + 0.5 {
-        (list - list_room + fade).ceil()
-    } else {
-        0.0
-    };
-    let selectable_subs = if audio {
-        0
-    } else {
-        items
+            };
+        let entries: Vec<(Vec<String>, f32)> = items
             .iter()
-            .filter(|t| t.id.is_some() || t.external)
-            .count()
-    };
-    let show_secondary = !audio && selectable_subs >= 2;
-    let pill_size = p.f(34.0, 22.0);
-    let pill_gap = p.f(16.0, 10.0);
-    let pill_hit_w = super::layout::secondary_pill_metrics(density, pill_size).3;
-    let pill_reserve = if show_secondary {
-        pill_hit_w + pill_gap
+            .map(|item| {
+                let lines = item.detail.as_deref().map_or(Vec::new(), |detail| {
+                    super::layout::wrap_lines(detail, &note, room, 2, measure)
+                });
+                let more = lines.len().saturating_sub(1) as f32;
+                let height = 130.0 * n + if lines.is_empty() { 0.0 } else { 34.0 * d };
+                (lines, height + 41.6 * d * more)
+            })
+            .collect();
+        let height: f32 = entries.iter().map(|(_, height)| height).sum();
+        let under = if audio { 69.4 * n + cfg.row } else { 0.0 };
+        long |= !one && top + height + under > bottom + 0.5;
+        lists.push(entries);
+    }
+    let name = if long {
+        p.style_min(52.0, FLOOR_PRIMARY, 350.0, white(FAINT))
+            .opsz(52.0)
     } else {
-        0.0
+        large
     };
-    let scroll_dy = state.scroll.clamp(0.0, max_scroll);
-    let mut rows = Rows::new_scrolled(p, list_top, list_bottom, scroll_dy);
-    let mut y = list_top;
-    for item in items {
-        let height = entry(item);
-        let action = super::layout::pick(item, audio);
-        let has_pill = show_secondary && !item.active && (item.id.is_some() || item.external);
-        let rect_right = if has_pill { right - pill_hit_w } else { right };
-        let rect = p.rect(
-            left - dot_x,
-            y - gap / 2.0,
-            rect_right,
-            y + height + gap / 2.0,
-        );
-        let (name_alpha, detail_alpha) = if item.active || item.secondary {
-            (1.0, DIM)
-        } else if rows.hovered(state, rect) {
-            (DIM, SOFT)
+    let k = name.size / 84.0;
+
+    for (((title, items, audio), (x, width, under)), mut entries) in shown.into_iter().zip(lists) {
+        let right = x + width;
+        if long {
+            let line = (76.0 * u).max(FLOOR_TARGET * p.density());
+            entries.iter_mut().for_each(|(_, height)| *height = line);
+        }
+        let night_top = top + entries.iter().map(|(_, height)| height).sum::<f32>() + 69.4 * k;
+        cfg.opts = cfg.opts.min((width - pair).max(0.0));
+        let under = under.max(cfg.opts + pair).min(width);
+        let end = if !audio {
+            night_top - 69.4 * k
+        } else if night_room > under {
+            // A name too long for the choices beside it takes a line of its own.
+            night_top + 2.0 * cfg.row
         } else {
-            (FAINT, FAINT)
+            night_top + cfg.row
         };
-        if item.active || item.secondary {
-            let at = y + name_style.size * 0.452 + 0.01 * name_style.size + mark / 2.0;
-            let dot_color = if item.active {
-                white(1.0)
+        let scroll = state.scroll.clamp(0.0, Rows::reach(p, end, bottom)).round();
+        if !one {
+            let baseline = first - cfg.rise();
+            p.text(cfg.head, title, x, baseline, 0.0);
+            if end > bottom + 0.5 {
+                // Tracks, not "Sem legenda".
+                let after = x + measure(&cfg.head, title, 0.0);
+                let plain = p.style_min(36.0, FLOOR_PRIMARY, 400.0, white(DIM));
+                p.text(plain, &format!(" · {}", count(items)), after, baseline, 0.0);
+            }
+        }
+        let window = (top, bottom.min(end));
+        let mut rows = Rows::new_scrolled(p, window.0, window.1, scroll);
+        let mut y = top;
+        for (item, (lines, height)) in items.iter().zip(&entries) {
+            let base = if long {
+                y + height / 2.0 + 0.306 * name.size
             } else {
-                rgba(245, 194, 96, 1.0)
+                y + 88.0 * n
             };
-            dot(p, left - dot_x + mark / 2.0, at, mark, dot_color);
-        }
-        let row_room = if show_secondary && !item.active && (item.id.is_some() || item.external) {
-            (right - left - pill_reserve).max(0.0)
-        } else {
-            right - left
-        };
-        let style = TextStyle {
-            color: white(name_alpha),
-            ..name_style
-        };
-        let name = fit(&item.name, &style, row_room, measure);
-        let mut baseline = baseline_in(y, 1.02 * style.size, style.size);
-        p.text(style, &name, left, baseline, 0.0);
-        if let Some(detail) = &item.detail {
+            let second = seconds(items, audio)
+                && !item.active
+                && super::layout::pick_secondary(item).is_some();
+            let limit = right - if second { mark_room } else { 0.0 };
+            let area = HitRect {
+                rect: p.rect(x, y, limit, y + height),
+                action: super::layout::pick(item, audio).unwrap_or(Action::Inside),
+            };
+            // The two subtitles on screen are marked, the second one also by its "2".
+            let on = item.active || item.secondary;
+            let (alpha, quiet) = if on {
+                (1.0, DIM)
+            } else if rows.hovered(state, area.rect) {
+                (DIM, SOFT)
+            } else {
+                (FAINT, FAINT)
+            };
+            let middle = base - 23.0 * k;
+            if on {
+                dot(p, x + cfg.rail, middle, 18.0 * k, white(1.0));
+            }
+            let words = fit(&item.name, &name, limit - x - lead, measure);
             let style = TextStyle {
-                color: white(detail_alpha),
-                ..detail_style
+                color: white(alpha),
+                ..name
             };
-            let detail = fit(detail, &style, row_room, measure);
-            let line_top = y + 1.02 * name_style.size + detail_gap;
-            baseline = baseline_in(line_top, 1.3 * style.size, style.size);
-            p.text(style, &detail, left, baseline, 0.0);
+            p.text(style, &words, x + lead, base, 0.0);
+            let mut last = base;
+            if long {
+                // Beside the name, when there is room to read it.
+                let aside = p.style(30.0, 400.0, white(quiet));
+                let after = x + lead + measure(&name, &words, 0.0) + 18.0 * u;
+                if let Some(detail) = item.detail.as_deref()
+                    && limit - after > 60.0 * u
+                {
+                    let detail = fit(detail, &aside, limit - after, measure);
+                    p.text(aside, &detail, after, base, 0.0);
+                }
+            } else {
+                let style = TextStyle {
+                    color: white(quiet),
+                    ..note
+                };
+                for (i, line) in lines.iter().enumerate() {
+                    last = base + 16.0 * n + (34.0 + 41.6 * i as f32) * d;
+                    p.text(style, line, x + lead, last, 0.0);
+                }
+            }
+            p.hits.push(area);
+            if second
+                && let Some((hit, _)) = super::layout::draw_secondary_pill(
+                    p,
+                    item,
+                    (right, middle, if long { 28.0 * u } else { mark }, scroll),
+                    state.hover,
+                    Some(window),
+                    measure,
+                )
+            {
+                p.hits.push(hit);
+            }
+            rows.end(p, y, last, y + height);
+            y += height;
         }
-        if let Some(action) = action {
-            p.hits.push(HitRect { rect, action });
-        }
-        if show_secondary
-            && !item.active
-            && (item.id.is_some() || item.external)
-            && let Some((pill_hit, _)) = super::layout::draw_secondary_pill(
+        if audio {
+            let on = usize::from(!night);
+            let toggle = Action::ToggleNightMode;
+            op_offer(
                 p,
-                item,
-                (
-                    right,
-                    y + name_style.size * 0.452 + 0.01 * name_style.size + mark / 2.0,
-                    pill_size,
-                    scroll_dy,
-                ),
-                state.hover,
-                Some((list_top, list_bottom)),
+                &mut rows,
+                state,
+                &cfg,
+                (night_name, Some(toggle)),
+                &Offer::dotted(&cfg, &words, Some(on)),
+                &|i| if i == on { Action::Inside } else { toggle },
+                (x, under, night_top),
                 measure,
-            )
-        {
-            p.hits.push(pill_hit);
+            );
         }
-        rows.end(p, y, baseline, y + height);
-        y += height + gap;
+        // The scroll's mark stands past the "2"s.
+        rows.show(p, scroll, x, right + 16.0 * u);
     }
-    if audio {
-        let rect = p.rect(left - dot_x, y - gap / 2.0, right, y + night_h + gap / 2.0);
-        let hov = rows.hovered(state, rect);
-        let alpha = if night_mode {
-            1.0
-        } else if hov {
-            DIM
-        } else {
-            FAINT
-        };
-        let size = (mark * 0.85).max(8.0 * density);
-        let mid = y + night_h * 0.5;
-        let cx = left - dot_x + size / 2.0;
-        if night_mode {
-            dot(p, cx, mid, size, rgba(245, 194, 96, 1.0));
-        } else {
-            dot(p, cx, mid, size, white(if hov { SOFT } else { FAINT }));
-            dot(p, cx, mid, (size - 3.0).max(2.0), rgba(14, 14, 16, 0.92));
-        }
-        let night_style = p.style_min(38.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
-        let label = fit(
-            Msg::NightMode.text(p.lang),
-            &night_style,
-            right - left,
-            measure,
-        );
-        let baseline = baseline_in(y, night_h, night_style.size);
-        p.text(night_style, &label, left, baseline, 0.0);
-        p.hits.push(HitRect {
-            rect,
-            action: Action::ToggleNightMode,
-        });
-        rows.end(p, y, baseline, y + night_h);
-    }
-    rows.show(p, state.scroll, left - dot_x, right);
 }
 
 // ------------------------------------------------------------------------------ help modal

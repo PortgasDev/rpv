@@ -2236,38 +2236,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
     }
 }
 
-/// Column measures of `.sheet` (mockup 4), on the 1440 page.
-const SHEET_COLUMN: f32 = 760.0;
-const SHEET_GAP: f32 = 220.0;
-/// `.col h2`: a 38 px line and 46 px under it.
-const SHEET_HEAD: f32 = 38.0 + 46.0;
-/// `.it .n` is 84 px on a 1.02 line, `.it .d` 34 px on a 1.3 line 6 px under it, and each
-/// entry keeps 44 px below.
-const ENTRY_NAME: f32 = 84.0 * 1.02;
-const ENTRY_DETAIL: f32 = 6.0 + 34.0 * 1.3;
-const ENTRY_GAP: f32 = 44.0;
-/// Room the sheet keeps between the episode corner and the controls; a taller list turns to
-/// one-line entries.
-const SHEET_ROOM: f32 = 1040.0;
-/// Where the one-line lists start and where every list ends, above the subtitle and the bar.
-const SHEET_COMPACT_TOP: f32 = 230.0;
-const SHEET_BOTTOM: f32 = 1010.0;
-/// Room between the episode's title and the panel.
-const SHEET_UNDER_TITLE: f32 = 88.0;
-
-/// The height of a two-line-mode entry whose detail takes `lines` lines.
-fn entry_height(lines: usize) -> f32 {
-    ENTRY_NAME
-        + if lines > 0 {
-            ENTRY_DETAIL + (lines - 1) as f32 * 34.0 * 1.3
-        } else {
-            0.0
-        }
-        + ENTRY_GAP
-}
-
-/// `.sheet` of mockup 4: audio and subtitle columns, the active entry white with a dot, the
-/// entry under the mouse brighter, each entry a click that selects it.
+/// The audio and subtitle lists the file has; [`super::panels::tracks`] lays them out.
 fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
     let mut columns: Vec<(&str, &[TrackItem], bool)> = Vec::new();
     if !data.audio.is_empty() {
@@ -2282,455 +2251,12 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
         let text = Msg::NoTracks.text(p.lang);
         let tw = measure(&style, text, 0.0);
         let x = ((p.width - tw) / 2.0).max(p.v(EDGE));
-        let y = (p.height / 2.0).max(p.header + p.v(SHEET_UNDER_TITLE));
+        // Clear of the episode's title on a low window.
+        let y = (p.height / 2.0).max(p.header + p.v(88.0));
         p.text(style, text, x, y, 0.0);
         return;
     }
-    if p.class == Class::Tall || p.compact {
-        return super::panels::tracks_one(p, state, &columns, data.night_mode, measure);
-    }
-    let span = columns.len() as f32 * SHEET_COLUMN + (columns.len() - 1) as f32 * SHEET_GAP;
-    // A screen narrower than 16:9 narrows the columns and their gap, keeping the dots of the
-    // first column 70 px in from the edge.
-    let kx = ((p.width - 2.0 * p.v(70.0)) / p.v(span)).min(1.0);
-    let (column, gap) = (p.v(SHEET_COLUMN) * kx, p.v(SHEET_GAP) * kx);
-    let left = (p.width - p.v(span) * kx) / 2.0;
-    // Each entry's detail on at most two lines.
-    let detail_style = |p: &Page, alpha: f32| p.style(34.0, 400.0, white(alpha));
-    let details: Vec<Vec<Vec<String>>> = columns
-        .iter()
-        .map(|(_, items, _)| {
-            items
-                .iter()
-                .map(|item| match &item.detail {
-                    Some(d) => wrap_lines(d, &detail_style(p, FAINT), column, 2, measure),
-                    None => Vec::new(),
-                })
-                .collect()
-        })
-        .collect();
-    const NIGHT_ROW: f32 = 76.0;
-    let natural = columns
-        .iter()
-        .zip(&details)
-        .map(|(&(_, _, is_audio), lines)| {
-            SHEET_HEAD
-                + lines.iter().map(|l| entry_height(l.len())).sum::<f32>()
-                + if is_audio { NIGHT_ROW } else { 0.0 }
-        })
-        .fold(0.0, f32::max);
-    // `top: 50%; transform: translateY(-54%)`, which Chrome lands on a whole pixel, kept
-    // under the episode's title.
-    let top = p
-        .v((720.0 - 0.54 * natural).round())
-        .max(p.header + p.v(SHEET_UNDER_TITLE));
-    if natural > SHEET_ROOM || top + p.v(natural) > p.v(720.0 + 0.46 * SHEET_ROOM) {
-        return tracks_compact(
-            p,
-            state,
-            &columns,
-            data.night_mode,
-            (left, column, gap),
-            measure,
-        );
-    }
-    let sheet = p.rect(
-        left - p.v(60.0),
-        top,
-        left + p.v(span) * kx,
-        top + p.v(natural),
-    );
-    p.hits.push(HitRect {
-        rect: sheet,
-        action: Action::Inside,
-    });
-    let hover = state.hover;
-    let mut left = left;
-    for ((head, items, audio), details) in columns.into_iter().zip(details) {
-        let style = p.style(38.0, 400.0, white(DIM)).italic();
-        // `padding-left: 2px`.
-        p.text(
-            style,
-            head,
-            left + p.v(2.0),
-            top + p.v(baseline_in(0.0, 38.0, 38.0)),
-            0.0,
-        );
-        let selectable_subs = if audio {
-            0
-        } else {
-            items
-                .iter()
-                .filter(|t| t.id.is_some() || t.external)
-                .count()
-        };
-        let show_secondary = !audio && selectable_subs >= 2;
-        let pill_size = p.v(34.0);
-        let pill_gap = p.v(16.0);
-        let pill_hit_w = secondary_pill_metrics(p.density(), pill_size).3;
-        let pill_reserve = if show_secondary {
-            pill_hit_w + pill_gap
-        } else {
-            0.0
-        };
-        let mut y = top + p.v(SHEET_HEAD);
-        for (item, lines) in items.iter().zip(details) {
-            let height = p.v(entry_height(lines.len()));
-            let action = pick(item, audio);
-            let has_pill = show_secondary && !item.active && (item.id.is_some() || item.external);
-            let area_right = if has_pill {
-                left + column - pill_hit_w
-            } else {
-                left + column
-            };
-            let area = HitRect {
-                rect: p.rect(
-                    left - p.v(60.0),
-                    y - p.v(ENTRY_GAP / 2.0),
-                    area_right,
-                    y + height - p.v(ENTRY_GAP / 2.0),
-                ),
-                action: action.unwrap_or(Action::Inside),
-            };
-            let hovered = hover.is_some_and(|(x, y)| area.contains(x, y));
-            let (name_alpha, detail_alpha) = entry_alphas(item.active || item.secondary, hovered);
-            if item.active || item.secondary {
-                // `.it.act::before`: an 18 px dot 50 px left of the entry, 38 px down.
-                let dot = p.rect(
-                    left - p.v(50.0),
-                    y + p.v(38.0),
-                    left - p.v(50.0) + p.v(18.0),
-                    y + p.v(38.0) + p.v(18.0),
-                );
-                let dot_color = if item.active {
-                    white(1.0)
-                } else {
-                    rgba(245, 194, 96, 1.0)
-                };
-                p.shape(Shape::solid(dot, dot.h as f32 / 2.0, dot_color));
-            }
-            let row_room = if show_secondary && !item.active && (item.id.is_some() || item.external)
-            {
-                (column - pill_reserve).max(0.0)
-            } else {
-                column
-            };
-            let name_style = p.style(84.0, 350.0, white(name_alpha)).opsz(72.0);
-            let name = fit(&item.name, &name_style, row_room, measure);
-            p.text(
-                name_style,
-                &name,
-                left,
-                y + p.v(baseline_in(0.0, ENTRY_NAME, 84.0)),
-                0.0,
-            );
-            for (n, line) in lines.iter().enumerate() {
-                let baseline =
-                    ENTRY_NAME + baseline_in(6.0, 34.0 * 1.3, 34.0) + n as f32 * 34.0 * 1.3;
-                p.text(
-                    detail_style(p, detail_alpha),
-                    line,
-                    left,
-                    y + p.v(baseline),
-                    0.0,
-                );
-            }
-            if action.is_some() {
-                p.hits.push(area);
-            }
-            if show_secondary
-                && !item.active
-                && (item.id.is_some() || item.external)
-                && let Some((pill_hit, _)) = draw_secondary_pill(
-                    p,
-                    item,
-                    (left + column, y + p.v(47.0), pill_size, 0.0),
-                    hover,
-                    None,
-                    measure,
-                )
-            {
-                p.hits.push(pill_hit);
-            }
-            y += height;
-        }
-        if audio {
-            let row_h = p.v(NIGHT_ROW);
-            let area = HitRect {
-                rect: p.rect(left - p.v(60.0), y, left + column, y + row_h),
-                action: Action::ToggleNightMode,
-            };
-            let hovered = hover.is_some_and(|(x, hy)| area.contains(x, hy));
-            let alpha = if data.night_mode {
-                1.0
-            } else if hovered {
-                DIM
-            } else {
-                FAINT
-            };
-            let size = p.v(14.0).max(8.0);
-            let mid = y + row_h * 0.5;
-            let dot_left = left - p.v(48.0);
-            let outer = p.rect(
-                dot_left,
-                mid - size / 2.0,
-                dot_left + size,
-                mid + size / 2.0,
-            );
-            if data.night_mode {
-                p.shape(Shape::solid(
-                    outer,
-                    outer.h as f32 / 2.0,
-                    rgba(245, 194, 96, 1.0),
-                ));
-            } else {
-                let ring_col = white(if hovered { SOFT } else { FAINT });
-                p.shape(Shape::solid(outer, outer.h as f32 / 2.0, ring_col));
-                let inner = p.rect(
-                    dot_left + 1.5,
-                    mid - size / 2.0 + 1.5,
-                    (dot_left + size - 1.5).max(dot_left + 1.5),
-                    (mid + size / 2.0 - 1.5).max(mid - size / 2.0 + 1.5),
-                );
-                p.shape(Shape::solid(
-                    inner,
-                    (inner.h as f32 / 2.0).max(0.0),
-                    rgba(14, 14, 16, 0.92),
-                ));
-            }
-            let night_style = p.style_min(38.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
-            let label = fit(Msg::NightMode.text(p.lang), &night_style, column, measure);
-            let baseline = y + (row_h - night_style.size) * 0.5 + night_style.size * 0.82;
-            p.text(night_style, &label, left, baseline, 0.0);
-            p.hits.push(area);
-        }
-        left += column + gap;
-    }
-}
-
-/// Name and detail alphas of a tracks entry: the active one white, the one under the mouse
-/// brighter, the others faint.
-fn entry_alphas(active: bool, hovered: bool) -> (f32, f32) {
-    if active {
-        (1.0, DIM)
-    } else if hovered {
-        (DIM, SOFT)
-    } else {
-        (FAINT, FAINT)
-    }
-}
-
-/// One-line entries (52 px name, detail beside it), for files with more tracks than the room
-/// holds: each column scrolls on its own between the title and the subtitle, its header
-/// counting the tracks.
-fn tracks_compact(
-    p: &mut Page,
-    state: &UiState,
-    columns: &[(&str, &[TrackItem], bool)],
-    night_mode: bool,
-    (mut left, column, gap): (f32, f32, f32),
-    measure: &mut Measure,
-) {
-    const HEAD: f32 = 30.0;
-    const NAME: f32 = 52.0;
-    const DETAIL: f32 = 30.0;
-    const PITCH: f32 = 76.0;
-    // The first name's box 70 px under the header's top.
-    const FIRST: f32 = 70.0;
-    let top = p
-        .v(SHEET_COMPACT_TOP)
-        .max(p.header + p.v(SHEET_UNDER_TITLE));
-    let bottom = p.v(SHEET_BOTTOM);
-    let list_top = top + p.v(FIRST - (PITCH - NAME) / 2.0);
-    let sheet = p.rect(left - p.v(60.0), top, p.width - left + p.v(60.0), bottom);
-    p.hits.push(HitRect {
-        rect: sheet,
-        action: Action::Inside,
-    });
-    let hover = state.hover;
-    let fade = p.f(48.0, 28.0);
-    let room = bottom - list_top;
-    for &(head, items, audio) in columns {
-        let extra = usize::from(audio);
-        let total_h = p.v(PITCH) * (items.len() + extra) as f32;
-        let scrolls = total_h > room + 0.5;
-        let max_scroll = if scrolls {
-            (total_h - room + fade).ceil()
-        } else {
-            0.0
-        };
-        let dy = if scrolls {
-            state.scroll.clamp(0.0, max_scroll).round()
-        } else {
-            0.0
-        };
-        let style = p.style(HEAD, 400.0, white(DIM)).italic();
-        let x = left + p.v(2.0);
-        let baseline = top + p.v(baseline_in(0.0, HEAD, HEAD));
-        p.text(style, head, x, baseline, 0.0);
-        if scrolls {
-            // Tracks, not "Sem legenda".
-            let count = items
-                .iter()
-                .filter(|t| t.id.is_some() || t.external)
-                .count();
-            let width = measure(&style, head, 0.0);
-            let plain = p.style(HEAD, 400.0, white(DIM));
-            p.text(plain, &format!(" · {count}"), x + width, baseline, 0.0);
-        }
-        let selectable_subs = if audio {
-            0
-        } else {
-            items
-                .iter()
-                .filter(|t| t.id.is_some() || t.external)
-                .count()
-        };
-        let show_secondary = !audio && selectable_subs >= 2;
-        let pill_size = p.v(28.0);
-        let pill_gap = p.v(12.0);
-        let pill_hit_w = secondary_pill_metrics(p.density(), pill_size).3;
-        let pill_reserve = if show_secondary {
-            pill_hit_w + pill_gap
-        } else {
-            0.0
-        };
-        let mut rows = super::panels::Rows::new_scrolled(p, list_top, bottom, dy);
-        let mut y = list_top;
-        for item in items.iter() {
-            let action = pick(item, audio);
-            let has_pill = show_secondary && !item.active && (item.id.is_some() || item.external);
-            let area_right = if has_pill {
-                left + column - pill_hit_w
-            } else {
-                left + column
-            };
-            let area = HitRect {
-                rect: p.rect(left - p.v(60.0), y, area_right, y + p.v(PITCH)),
-                action: action.unwrap_or(Action::Inside),
-            };
-            // The mouse meets the row where scrolling moved it, only inside the visible viewport.
-            let hovered = hover.is_some_and(|(hx, hy)| {
-                hy >= list_top && hy <= bottom && area.contains(hx, hy + dy)
-            });
-            let (name_alpha, detail_alpha) = entry_alphas(item.active || item.secondary, hovered);
-            let name_top = y + p.v((PITCH - NAME) / 2.0);
-            if item.active || item.secondary {
-                let size = p.v(10.0);
-                let mid = name_top + p.v(NAME * 0.55);
-                let dot = p.rect(
-                    left - p.v(38.0),
-                    mid - size / 2.0,
-                    left - p.v(38.0) + size,
-                    mid + size / 2.0,
-                );
-                let dot_color = if item.active {
-                    white(1.0)
-                } else {
-                    rgba(245, 194, 96, 1.0)
-                };
-                p.shape(Shape::solid(dot, dot.h as f32 / 2.0, dot_color));
-            }
-            let row_right =
-                if show_secondary && !item.active && (item.id.is_some() || item.external) {
-                    left + column - pill_reserve
-                } else {
-                    left + column
-                };
-            let row_room = (row_right - left).max(0.0);
-            let name_style = p.style(NAME, 350.0, white(name_alpha)).opsz(NAME);
-            let name_baseline = name_top + p.v(baseline_in(0.0, NAME * 1.02, NAME));
-            let name = fit(&item.name, &name_style, row_room, measure);
-            let name_width = measure(&name_style, &name, 0.0);
-            p.text(name_style, &name, left, name_baseline, 0.0);
-            if let Some(detail) = &item.detail {
-                let style = p.style(DETAIL, 400.0, white(detail_alpha));
-                let x = left + name_width + p.v(18.0);
-                let room = row_right - x;
-                if room > p.v(60.0) {
-                    let detail = fit(detail, &style, room, measure);
-                    p.text(style, &detail, x, name_baseline, 0.0);
-                }
-            }
-            if action.is_some() {
-                p.hits.push(area);
-            }
-            if show_secondary
-                && !item.active
-                && (item.id.is_some() || item.external)
-                && let Some((pill_hit, _)) = draw_secondary_pill(
-                    p,
-                    item,
-                    (left + column, name_top + p.v(NAME * 0.55), pill_size, dy),
-                    hover,
-                    Some((list_top, bottom)),
-                    measure,
-                )
-            {
-                p.hits.push(pill_hit);
-            }
-            rows.end(p, y, name_baseline, y + p.v(PITCH));
-            y += p.v(PITCH);
-        }
-        if audio {
-            let area = HitRect {
-                rect: p.rect(left - p.v(60.0), y, left + column, y + p.v(PITCH)),
-                action: Action::ToggleNightMode,
-            };
-            let hovered = hover.is_some_and(|(hx, hy)| {
-                hy >= list_top && hy <= bottom && area.contains(hx, hy + dy)
-            });
-            let alpha = if night_mode {
-                1.0
-            } else if hovered {
-                DIM
-            } else {
-                FAINT
-            };
-            let name_top = y + p.v((PITCH - NAME) / 2.0);
-            let size = p.v(10.0).max(7.0);
-            let mid = name_top + p.v(NAME * 0.55);
-            let dot_left = left - p.v(38.0);
-            let outer = p.rect(
-                dot_left,
-                mid - size / 2.0,
-                dot_left + size,
-                mid + size / 2.0,
-            );
-            if night_mode {
-                p.shape(Shape::solid(
-                    outer,
-                    outer.h as f32 / 2.0,
-                    rgba(245, 194, 96, 1.0),
-                ));
-            } else {
-                p.shape(Shape::solid(
-                    outer,
-                    outer.h as f32 / 2.0,
-                    white(if hovered { SOFT } else { FAINT }),
-                ));
-                let inner = p.rect(
-                    dot_left + 1.5,
-                    mid - size / 2.0 + 1.5,
-                    (dot_left + size - 1.5).max(dot_left + 1.5),
-                    (mid + size / 2.0 - 1.5).max(mid - size / 2.0 + 1.5),
-                );
-                p.shape(Shape::solid(
-                    inner,
-                    (inner.h as f32 / 2.0).max(0.0),
-                    rgba(14, 14, 16, 0.92),
-                ));
-            }
-            let night_style = p.style_min(34.0, FLOOR_TEXT, 400.0, white(alpha)).italic();
-            let name_baseline = name_top + p.v(baseline_in(0.0, NAME * 1.02, NAME));
-            let label = fit(Msg::NightMode.text(p.lang), &night_style, column, measure);
-            p.text(night_style, &label, left, name_baseline, 0.0);
-            p.hits.push(area);
-            rows.end(p, y, name_baseline, y + p.v(PITCH));
-        }
-        rows.show(p, state.scroll, left - p.v(60.0), left + column);
-        left += column + gap;
-    }
+    super::panels::tracks(p, state, &columns, data.night_mode, measure);
 }
 
 /// The stats overlay (`i`), over the playing picture: the file's name, then the stages the
@@ -3971,9 +3497,22 @@ mod tests {
                 assert!(apart, "{a:?} {ra:?} overlaps {b:?} {rb:?}");
             }
         }
-        // Outside the sheet a click closes the panel; the controls still answer.
+        // The names stand on the settings' columns, each with its format or its credit under it.
+        let rows = texts(&items);
+        let place = |text: &str| {
+            let row = rows.iter().find(|r| r.0 == text).unwrap();
+            (row.1, row.2)
+        };
+        assert_eq!(place("Áudio"), (96.0, 258));
+        assert_eq!(place("Legenda"), (1536.0, 258));
+        assert_eq!(place("Português"), (156.0, 372));
+        assert_eq!(place("Álamo AC3 2.0"), (156.0, 422));
+        assert_eq!(place("Japonês"), (156.0, 536));
+        assert_eq!(place("AC3 2.0"), (156.0, 586));
+        assert_eq!(place("Modo noite"), (96.0, 721));
+        // Outside the lists a click closes the panel; the controls still answer.
         assert_eq!(
-            hit(&hits, 100.0, 700.0).map(|h| h.action),
+            hit(&hits, 100.0, 1000.0).map(|h| h.action),
             Some(Action::ClosePanel)
         );
         assert_eq!(
@@ -4104,7 +3643,7 @@ mod tests {
         let detail = t.iter().find(|(s, ..)| s == "SDH").unwrap();
         assert_eq!(name.2, detail.2);
         assert!(detail.1 > name.1);
-        // The shown rows keep between the title and the subtitle's line.
+        // The shown rows keep between the title and the controls.
         let entries: Vec<_> = hits
             .iter()
             .filter(|h| matches!(h.action, Action::Subtitle(_)))
@@ -4120,9 +3659,13 @@ mod tests {
             .map(|h| h.rect.y + h.rect.h as i32)
             .max()
             .unwrap();
-        assert!(top >= 230 && bottom <= 1010, "{top}..{bottom}");
-        // Scrolled to its end, the list shows "Sem legenda" and still ends above the subtitle.
-        let max = scroll_room(&hits, Some((1500.0, 600.0))).expect("the list scrolls");
+        let controls = |hits: &[HitRect]| {
+            let tracks = hits.iter().find(|h| h.action == Action::Tracks).unwrap();
+            tracks.rect.y
+        };
+        assert!(top >= 258 && bottom <= controls(&hits), "{top}..{bottom}");
+        // Scrolled to its end, the list shows "Sem legenda" and still ends above the controls.
+        let max = scroll_room(&hits, Some((1600.0, 600.0))).expect("the list scrolls");
         let mut end = state.clone();
         end.scroll = max;
         let (items, hits) = layout(&end, &data, (2560, 1440), &mut fixed);
@@ -4131,7 +3674,7 @@ mod tests {
         assert!(
             hits.iter()
                 .filter(|h| matches!(h.action, Action::Subtitle(_)))
-                .all(|h| h.rect.y + h.rect.h as i32 <= 1010)
+                .all(|h| h.rect.y + h.rect.h as i32 <= controls(&hits))
         );
         // A 1280 x 720 window lays out the same, at half the size.
         let (_, small) = layout(&state, &data, (1280, 720), &mut fixed);

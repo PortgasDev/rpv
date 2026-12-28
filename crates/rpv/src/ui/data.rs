@@ -1024,13 +1024,11 @@ pub fn track_items(
             (rank, item)
         })
         .collect();
-    // Tracks still alike are told apart by codec, and audio by speaker layout.
-    let codec = |s: &rpv_core::StreamInfo| {
-        let codec = codec_name(&s.codec);
-        match channels_text(s.channels, lang).filter(|_| !subtitle) {
-            Some(layout) => format!("{codec} {layout}"),
-            None => codec,
-        }
+    // Every audio track says its codec and speaker layout, unless its title already does;
+    // subtitles still alike are told apart by codec.
+    let plain = |text: &str| -> String {
+        let kept = text.chars().filter(|c| c.is_alphanumeric());
+        kept.flat_map(char::to_lowercase).collect()
     };
     let alike: Vec<bool> = items
         .iter()
@@ -1043,14 +1041,18 @@ pub fn track_items(
         })
         .collect();
     for (i, ((_, item), s)) in items.iter_mut().zip(&own).enumerate() {
-        // An audio track with no language says at least what it is.
-        if alike[i] || (!subtitle && s.language.is_none()) {
-            let c = codec(s);
-            item.detail = Some(match item.detail.take() {
-                Some(d) => format!("{d} · {c}"),
-                None => c,
-            });
-        }
+        let format = if !subtitle {
+            audio_codec_detail(s, lang)
+        } else if alike[i] {
+            codec_name(&s.codec)
+        } else {
+            continue;
+        };
+        item.detail = Some(match item.detail.take() {
+            Some(said) if plain(&said).contains(&plain(&format)) => said,
+            Some(said) => format!("{said} · {format}"),
+            None => format,
+        });
     }
     // Preferred languages first, the rest by name; the sort is stable, so a language keeps
     // its tracks in file order.
@@ -1958,6 +1960,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             [None]
         );
+        // What the title says of the format is not said twice.
+        let titled = |title: &str| {
+            let named = stream(
+                7,
+                StreamKind::Audio,
+                rpv_core::Codec::Ac3,
+                Some("jpn"),
+                Some(title),
+            );
+            let audio = StreamKind::Audio;
+            let mut items = track_items(&[named], audio, None, None, &[], &[], None, UiLang::Pt);
+            items.remove(0).detail
+        };
+        assert_eq!(titled("Álamo AC-3 2.0").as_deref(), Some("Álamo AC-3 2.0"));
+        assert_eq!(titled("Álamo").as_deref(), Some("Álamo · AC3 2.0"));
         // Without language or title: numbered, with the codec and layout.
         let bare = vec![stream(
             7,
