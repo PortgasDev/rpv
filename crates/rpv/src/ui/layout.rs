@@ -27,7 +27,7 @@ use crate::settings::Key;
 /// Text colors of style.css: `--dim`, `--soft`, `--faint`.
 pub(super) const DIM: f32 = 0.84;
 pub(super) const SOFT: f32 = 0.72;
-pub(super) const FAINT: f32 = 0.48;
+pub(super) const FAINT: f32 = 0.60;
 
 /// Newsreader's ascent and descent (hhea and typo metrics, 1470 and 530 of 2000 units), so
 /// CSS `line-height: normal` is one em.
@@ -617,9 +617,19 @@ pub fn layout(
         return (p.items, p.hits);
     }
     if let Some(home) = &data.home {
-        let settings = data.settings.as_ref().filter(|_| state.panel == Panel::Settings);
+        let settings = data
+            .settings
+            .as_ref()
+            .filter(|_| state.panel == Panel::Settings);
         let help = state.panel == Panel::Help;
-        super::home::layout(&mut p, state, data, home, help || settings.is_some(), measure);
+        super::home::layout(
+            &mut p,
+            state,
+            data,
+            home,
+            help || settings.is_some(),
+            measure,
+        );
         if let Some(view) = settings {
             super::panels::settings(&mut p, state, view, data, measure);
         } else if help {
@@ -658,21 +668,24 @@ pub fn layout(
         return (p.items, p.hits);
     }
     let shown = controls_shown(state, data);
+    // The stats overlay keeps the picture playing beside it: no shade, and clicks act as usual.
+    let panel = state.panel.holds_controls();
     // Dedicated Audio Mode: opaque dark backdrop + centered cover/disc card, persistent HUD.
     if data.audio_only {
         p.fill(0.0, 0.0, w, h, rgba(10, 10, 14, 1.0));
         audio_mode(&mut p, data, measure);
-    } else if let Some((split, treated)) = data.ab_split {
-        curtain(&mut p, split, treated, measure);
+    } else {
+        if data.paused && !panel {
+            // `.dim`: the paused picture steps back, under the curtain.
+            p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.18));
+        }
+        if let Some((split, treated)) = data.ab_split {
+            curtain(&mut p, split, treated, measure);
+        }
     }
-    // The stats overlay keeps the picture playing beside it: no shade, and clicks act as usual.
-    let panel = state.panel.holds_controls();
     if panel {
         p.set_layer(super::draw::LAYER_PANEL);
         panel_dim(&mut p);
-    } else if data.paused && !data.audio_only {
-        // `.dim`: the paused picture steps back.
-        p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.18));
     }
     let bar_from = p.items.len();
     let chips = place_chips(&p, data, measure);
@@ -1803,7 +1816,8 @@ fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cel
                     rect: slider,
                     action: Action::Volume,
                 });
-                p.bar.push(p.rect(left, center - half, right, center + half));
+                p.bar
+                    .push(p.rect(left, center - half, right, center + half));
             }
             Part::VolumeNumber | Part::TracksLabel => {
                 let (text, color) = match cell.part {
@@ -1859,13 +1873,7 @@ fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cel
 
 /// The volume from `at`, `width` long: up to 100 % a white line, then the boost to 150 %
 /// apart and thinner, filled in amber.
-fn volume_track(
-    p: &mut Page,
-    data: &UiData,
-    (left, top): (f32, f32),
-    width: f32,
-    thick: f32,
-) {
+fn volume_track(p: &mut Page, data: &UiData, (left, top): (f32, f32), width: f32, thick: f32) {
     let volume = if data.muted {
         0.0
     } else {
@@ -1877,10 +1885,22 @@ fn volume_track(
     let thin = (thick / 2.0).max(1.0);
     p.fill(left, top, unity, top + thick, white(0.30));
     let boost_top = top + (thick - thin) / 2.0;
-    p.fill(unity + gap, boost_top, left + width, boost_top + thin, white(0.30));
+    p.fill(
+        unity + gap,
+        boost_top,
+        left + width,
+        boost_top + thin,
+        white(0.30),
+    );
     p.fill(left, top, at(volume.min(100.0)), top + thick, white(1.0));
     if volume > 100.0 {
-        p.fill(unity + gap, top, at(volume).max(unity + gap), top + thick, AMBER);
+        p.fill(
+            unity + gap,
+            top,
+            at(volume).max(unity + gap),
+            top + thick,
+            AMBER,
+        );
     }
 }
 
@@ -2023,7 +2043,12 @@ fn progress(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, measure: &m
     let thumb_y = ((top + bottom) / 2.0)
         .clamp(half_d, (p.height - half_d).max(half_d))
         .round() as i32;
-    p.shape(Shape::circle(x.round() as i32, thumb_y, thumb_d, white(1.0)));
+    p.shape(Shape::circle(
+        x.round() as i32,
+        thumb_y,
+        thumb_d,
+        white(1.0),
+    ));
     let time_style = p.style(30.0, 500.0, white(1.0));
     let chapter_style = p.style(30.0, 400.0, white(DIM)).italic();
     let time = time_text(seconds, Some(duration));
@@ -2113,10 +2138,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             Msg::Speed.text(lang),
             Notice::speed_text(hundredths, lang).into(),
         ),
-        Notice::SubDelay(ms) => (
-            Msg::HelpSubDelay.text(lang),
-            Notice::delay_text(ms).into(),
-        ),
+        Notice::SubDelay(ms) => (Msg::HelpSubDelay.text(lang), Notice::delay_text(ms).into()),
         Notice::AudioDelay(ms) => (
             Msg::HelpAudioDelay.text(lang),
             Notice::delay_text(ms).into(),
@@ -3066,7 +3088,7 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::KeepOpen
         | Key::NightMode => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
-        Key::HdrOutput => &[KindAuto, OffFem],
+        Key::HdrOutput => &[Auto, OffFem],
         Key::Hwdec => &[Auto, Never],
         Key::CadenceDedup | Key::Deinterlace | Key::MeasurePeak => &[Auto, OffMasc],
         Key::SubSize => &[Small, Medium, Large],
@@ -3074,7 +3096,7 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         Key::AutoplayNext => &[AutoplayOn, OffMasc],
         Key::Pacing => &[Auto, Nearest],
         Key::Interp => &[OffMasc, Light, Camera, FullMasc],
-        Key::ImageNeural => &[OffFem, KindAuto, Anime, Film],
+        Key::ImageNeural => &[OffFem, Auto, Anime, Film],
     };
     msgs.iter().map(|m| m.text(lang)).collect()
 }
@@ -3247,7 +3269,12 @@ fn place_chips(p: &Page, data: &UiData, measure: &mut Measure) -> Chips {
 /// A rounded label with a one-pixel outline, its text set by the caller.
 pub(super) fn pill(p: &mut Page, rect: Rect, radius: f32, fill: u32, border: u32) {
     p.shape(Shape::solid(rect, radius, fill));
-    p.shape(Shape::ring(rect, radius, p.density().round().max(1.0), border));
+    p.shape(Shape::ring(
+        rect,
+        radius,
+        p.density().round().max(1.0),
+        border,
+    ));
 }
 
 /// Clickable amber status pills: what is out of the ordinary in this session.
@@ -3282,7 +3309,11 @@ fn curtain(p: &mut Page, split: f32, treated: &str, measure: &mut Measure) {
     p.shape(Shape::solid(solid, 0.0, white(0.8)));
     p.shape(Shape {
         color_b: white(0.0),
-        ..Shape::solid(p.rect(x - half, 0.7 * h, x + half, 0.8 * h), 0.0, white(0.8))
+        ..Shape::solid(
+            p.rect(x - half, 0.7 * h, x + half, 0.8 * h),
+            0.0,
+            white(0.8),
+        )
     });
     let center = (h / 2.0).round();
     let radius = p.f(13.0, 9.0).round();
@@ -4226,23 +4257,43 @@ mod tests {
         let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
         let t = texts(&items);
         let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
-        // Columns of 600, 690 and the rest at 180, 880 and 1670; the titles 2 px in.
-        assert_eq!(at("Imagem").1, 182.0);
-        assert_eq!(at("Movimento").1, 882.0);
-        assert_eq!(at("Idiomas").1, 1672.0);
+        // The three columns every panel shares, their headings on one line.
+        assert_eq!(at("Imagem").1, 96.0);
+        assert_eq!(at("Movimento").1, 796.0);
+        assert_eq!(at("Idiomas").1, 1536.0);
         assert_eq!(at("Imagem").2, at("Movimento").2);
+        assert_eq!(at("Imagem").2, at("Idiomas").2);
+        // The rows of the three columns stand on one grid, and a column's choices start on one
+        // line, whatever their names.
+        assert_eq!(
+            at("Remover quadros repetidos").2,
+            at("Retomar de onde parou").2
+        );
+        let first = |key: Key| {
+            let action = Action::Setting(key, Some(0));
+            hits.iter().find(|h| h.action == action).unwrap().rect.x
+        };
+        for column in [
+            &[Key::ImageEdgeUpscale, Key::HdrOutput, Key::Hwdec][..],
+            &[Key::Pacing, Key::Deinterlace, Key::SubPosition],
+            &[Key::Resume, Key::ClickPause, Key::AutoUpdate],
+        ] {
+            for &key in column {
+                assert_eq!(first(key), first(column[0]), "{key:?}");
+            }
+        }
         // The image ladder: the steps passed soft, "Redesenhada" white with the kinds under it,
         // "Anime" on.
-        assert_eq!(at("Original").3, white(SOFT));
+        assert_eq!(at("Original").3, white(0.78));
         assert_eq!(at("Redesenhada").3, white(1.0));
         assert_eq!(at("Anime").3, white(1.0));
-        assert_eq!(at("Automática").3, white(FAINT));
+        assert_eq!(at("Auto").3, white(FAINT));
         assert!(at("Anime").2 > at("Redesenhada").2);
         // Motion asks for "Completo", which the engine refuses: "Câmera" runs and "Completo"
         // is struck through.
         assert_eq!(at("Câmera").3, white(1.0));
         let full = at("Completo");
-        assert_eq!(full.3, white(0.26));
+        assert_eq!(full.3, white(0.34));
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
                 && (s.rect.y - full.2).abs() < 30)));
@@ -4250,7 +4301,7 @@ mod tests {
         let rules = items
             .iter()
             .filter(
-                |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
+                |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.18)),
             )
             .count();
         assert_eq!(rules, 3 + 4 + 12);
@@ -4288,7 +4339,7 @@ mod tests {
         );
         // Between the columns the panel keeps the click; above it the click closes.
         assert_eq!(
-            hit(&hits, 830.0, 600.0).map(|h| h.action),
+            hit(&hits, 746.0, 600.0).map(|h| h.action),
             Some(Action::Inside)
         );
         assert_eq!(
@@ -4321,7 +4372,7 @@ mod tests {
         let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
         let t = texts(&items);
         let color = |name: &str| t.iter().find(|r| r.0 == name).unwrap().3;
-        assert_eq!(color("Nunca"), white(SOFT));
+        assert_eq!(color("Nunca"), white(DIM));
         assert_eq!(color("Ligada"), white(FAINT));
         assert_eq!(color("Espanhol"), white(FAINT));
         // Only ranked languages get a number: "1" and "2" twice (audio has three).

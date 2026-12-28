@@ -542,7 +542,14 @@ fn home_settings_button(p: &mut Page, state: &UiState) {
     } else {
         DIM
     };
-    p.icon_px(icons::GEAR, cx - side / 2.0, center, side, 3.2, white(alpha));
+    p.icon_px(
+        icons::GEAR,
+        cx - side / 2.0,
+        center,
+        side,
+        3.2,
+        white(alpha),
+    );
     if open {
         open_mark(p, cx, center, side);
     }
