@@ -2120,8 +2120,9 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
     }
     // One continuous shade down the whole side, so the words read over a bright scene.
     let side = p.rect(w - p.v(1060.0), 0.0, w, p.height);
-    p.vignette(
+    p.vignette_in(
         side,
+        GradientDir::Horizontal,
         &[(0.0, 0.0), (0.35, 0.16), (0.62, 0.44), (1.0, 0.72)],
         &[(0.0, 1.0), (1.0, 1.0)],
     );
@@ -4294,6 +4295,24 @@ mod tests {
                 .max()
         };
         assert_eq!(track(&items), Some(2464));
+        // The shade behind them darkens toward the edge, the same all the way down.
+        let shade: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                DrawItem::Shape(s) if s.flags & SHAPE_SHADE != 0 => {
+                    Some((s.rect.x, s.rect.y, s.rect.h, s.color_b >> 24))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shade,
+            [
+                (1500, 0, 1440, 41),
+                (1871, 0, 1440, 112),
+                (2157, 0, 1440, 184)
+            ]
+        );
         d.volume = 130;
         let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
         assert_eq!((t[1].0.as_str(), t[1].3), ("130", AMBER));
@@ -4805,6 +4824,22 @@ mod tests {
                             "unlocalized keycap '{k}' contains '{forbidden}'"
                         );
                     }
+                }
+            }
+            if size == (2560, 1440) {
+                // The descriptions of a column all start at the same x, whatever their group.
+                let shown = texts(&items);
+                for groups in super::super::shortcuts::Group::THREE {
+                    let starts: Vec<f32> = super::super::shortcuts::SHORTCUTS
+                        .iter()
+                        .filter(|s| groups.contains(&s.group))
+                        .map(|s| s.label.text(hd.lang))
+                        .map(|label| shown.iter().find(|t| t.0 == label).unwrap().1)
+                        .collect();
+                    assert!(
+                        starts.iter().all(|x| (x - starts[0]).abs() < 0.5),
+                        "{groups:?}: {starts:?}"
+                    );
                 }
             }
             if size == (800, 600) {

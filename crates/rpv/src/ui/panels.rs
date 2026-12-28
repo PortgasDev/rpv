@@ -1513,22 +1513,25 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
     let (cap, pad, between) = (37.0 * k, 13.0 * k, 8.0 * k);
     let pitch = p.v(55.0).max(cap + 6.0 * k);
     let of = |group: Group| SHORTCUTS.iter().filter(move |s| s.group == group);
-    // Where a group's descriptions start, past its widest keys, and where the longest one ends.
-    let extent = |group: Group, measure: &mut Measure| {
-        let keys = of(group)
+    // Where a column's descriptions start, past its widest keys, and where the longest one ends.
+    let extent = |groups: &[Group], measure: &mut Measure| {
+        let column = || groups.iter().flat_map(|&group| of(group));
+        let keys = column()
             .map(|s| {
                 let words = s.keys.iter().map(|c| measure(&key, c.text(lang), 0.0));
                 words.map(|word| word + 2.0 * pad + between).sum::<f32>() - between
             })
             .fold(0.0, f32::max);
-        let words = of(group)
+        let words = column()
             .map(|s| measure(&label, s.label.text(lang), 0.0))
             .fold(0.0, f32::max);
         let start = keys + 24.0 * k;
         (start, start + words)
     };
     let half = (w - 2.0 * edge - p.f(100.0, 32.0)) / 2.0;
-    let two = SHORTCUTS.iter().all(|s| extent(s.group, measure).1 <= half);
+    let two = Group::TWO
+        .iter()
+        .all(|groups| extent(groups, measure).1 <= half);
     let columns: Vec<(f32, f32, &[Group])> = if p.class == Class::Wide && !p.compact {
         let extra = (w - 2560.0 * u).max(0.0);
         let at = [
@@ -1554,11 +1557,11 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
     let mut rows = Rows::new_scrolled(p, first - cfg.head.size, bottom, state.scroll);
     let right = columns.last().map_or(w, |&(x, width, _)| x + width);
     for (x, width, groups) in columns {
+        let (start, _) = extent(groups, measure);
         let mut base = first;
         for &group in groups {
             p.text(cfg.head, group.label(lang), x, base, 0.0);
             rows.end(p, base - cfg.head.size, base, base);
-            let (start, _) = extent(group, measure);
             let mut y = base + 23.5 * h;
             for s in of(group) {
                 let mid = y + pitch / 2.0;
