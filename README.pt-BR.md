@@ -108,7 +108,7 @@ chmod +x rpv-x86_64.AppImage
 
 <p align="center"><sub>Capturas alinhadas em 1440p de anime comprimido 720p (recorte 3x) e 480p (recorte 3,5x): o Anime4K Mode A (HQ) alisa o grão natural da pele e da parede, enquanto o rpv v0.3.0 limpa os blocos e preserva o grão. <a href="https://pedronalis.github.io/rpv/pt-BR/">Arraste o comparador Anime4K vs rpv em 1440p</a>. Veja também <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> e <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a> (em inglês).</sub></p>
 
-| | rpv | mpv + Anime4K | SVP 4 | madVR |
+|  | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
 | O que é | Player para arquivos locais, com restauração e interpolação dentro dele | Player mpv mais o Anime4K, um conjunto de shaders GLSL de ampliação e redução de ruído | Interpolação de quadros (RIFE, NVIDIA Optical Flow) que se encaixa em outros players | Renderizador DirectShow; o changelog lista escala NGU e a opção "reduce compression artifacts" |
 | Instalação | Um instalador ou AppImage, restauração ligada na primeira abertura | Instalar o mpv e depois os shaders, seguindo as instruções GLSL do Anime4K | Instalar o SVP e um player compatível (VLC ou mpv no Linux; VLC, IINA ou mpv no macOS) | Descompactar, rodar `install.bat` como administrador e escolher o madVR como renderizador no player |
@@ -130,9 +130,9 @@ chmod +x rpv-x86_64.AppImage
 
 | Passada / Build | 480p | 720p | 1080p | Notas |
 | --- | ---: | ---: | ---: | --- |
-| `Redesenhada 2x` (rede neural de 317 KB) | 0,63 ms | 1,26 ms | 4,30 ms | RTX 3080 Ti, Vulkan `rgba16f`, grão mantido |
-| `Câmera` (`RIFE-Canvas` 4.26) | - | - | 1,63 ms | GPU aquecida, pula quadros de personagem em 12 fps |
-| Abertura a quente | - | - | 0,6 a 1,0 s | Cache de shaders aquecido, zero dependência de FFmpeg |
+| `Redesenhada 2x` (rede neural de 317 KB) | 0,63&nbsp;ms | 1,26&nbsp;ms | 4,30&nbsp;ms | RTX 3080 Ti, Vulkan `rgba16f`, grão mantido |
+| `Câmera` (`RIFE-Canvas` 4.26) | - | - | 1,63&nbsp;ms | GPU aquecida, pula quadros de personagem em 12 fps |
+| Abertura a quente | - | - | 0,6 a 1,0&nbsp;s | Cache de shaders aquecido, zero dependência de FFmpeg |
 | Binários (`v1.0.0`) | - | - | 26,0 / 27,0 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
 
 - **Demuxers e decodificadores próprios em Rust:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (incluindo Hi10p 10 bits), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA e outros.

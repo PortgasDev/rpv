@@ -130,9 +130,9 @@ chmod +x rpv-x86_64.AppImage
 
 | Pass / Build | 480p | 720p | 1080p | Notes |
 | --- | ---: | ---: | ---: | --- |
-| `Redrawn 2x` (317 KB neural) | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
-| `Camera` (`RIFE-Canvas` 4.26) | - | - | 1.63 ms | Warm GPU, skips 12 fps character steps |
-| Cold-to-warm launch | - | - | 0.6 to 1.0 s | Shader cache warm, zero FFmpeg deps |
+| `Redrawn 2x` (317 KB neural) | 0.63&nbsp;ms | 1.26&nbsp;ms | 4.30&nbsp;ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
+| `Camera` (`RIFE-Canvas` 4.26) | - | - | 1.63&nbsp;ms | Warm GPU, skips 12 fps character steps |
+| Cold-to-warm launch | - | - | 0.6 to 1.0&nbsp;s | Shader cache warm, zero FFmpeg deps |
 | Binaries (`v1.0.0`) | - | - | 26.0 / 27.0 MiB | Linux AppImage / Windows setup, Ed25519-signed |
 
 - **Pure-Rust demuxers and software decoders:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (including 10-bit Hi10p), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA, and more.

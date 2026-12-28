@@ -108,7 +108,7 @@ chmod +x rpv-x86_64.AppImage
 
 <p align="center"><sub>圧縮された 720p（3 倍切り抜き）と 480p（3.5 倍切り抜き）アニメの 1440p 比較：Anime4K Mode A (HQ) は肌や壁の自然なグレインまで平坦化しますが、rpv v0.3.0 はブロックノイズを除きつつグレインを残します。<a href="https://pedronalis.github.io/rpv/ja/">1440p Anime4K vs rpv スライダーを試す</a>。<a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a>、<a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英語）。</sub></p>
 
-| | rpv | mpv + Anime4K | SVP 4 | madVR |
+| &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
 | 概要 | ローカルファイル用の単体プレーヤー。修復とフレーム補間を内蔵 | mpv プレーヤーと、GLSL のアップスケール・ノイズ除去シェーダー集 Anime4K の組み合わせ | 他のプレーヤーに組み込んで使うフレーム補間（RIFE、NVIDIA Optical Flow） | DirectShow 動画レンダラー。変更履歴に NGU スケーリングと「reduce compression artifacts」オプションの記載あり |
 | 導入 | インストーラーか AppImage 1 つで、初回起動から修復が有効 | mpv を入れてから、Anime4K の GLSL 手順に沿ってシェーダーを追加 | SVP と対応プレーヤーをインストール（Linux は VLC か mpv、macOS は VLC、IINA、mpv） | 解凍し、管理者権限で `install.bat` を実行して、プレーヤーでレンダラーに madVR を選択 |
@@ -130,9 +130,9 @@ chmod +x rpv-x86_64.AppImage
 
 | パス / ビルド | 480p | 720p | 1080p | 備考 |
 | --- | ---: | ---: | ---: | --- |
-| `Redrawn 2x`（317 KB） | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti、Vulkan `rgba16f`、グレイン保持 |
-| `Camera`（`RIFE-Canvas` 4.26） | - | - | 1.63 ms | ウォーム時、12 fps 作画を維持 |
-| ウォーム起動 | - | - | 0.6〜1.0 s | シェーダーキャッシュ済み、FFmpeg 不要 |
+| `Redrawn 2x`（317 KB） | 0.63&nbsp;ms | 1.26&nbsp;ms | 4.30&nbsp;ms | RTX 3080 Ti、Vulkan `rgba16f`、グレイン保持 |
+| `Camera`（`RIFE-Canvas` 4.26） | - | - | 1.63&nbsp;ms | ウォーム時、12 fps 作画を維持 |
+| ウォーム起動 | - | - | 0.6〜1.0&nbsp;s | シェーダーキャッシュ済み、FFmpeg 不要 |
 
 - **純 Rust 製デマルチプレクサー＆ソフトウェアデコーダー：** MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg、H.264（10bit Hi10p 含む）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora、AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA などを自前で処理。
 - **Vulkan Video ハードウェアデコード：** H.264、HEVC、AV1、VP9 は Vulkan Video（`ash`）でデコードし、非対応の映像は自動的に Rust ソフトウェアデコーダーへフォールバック。

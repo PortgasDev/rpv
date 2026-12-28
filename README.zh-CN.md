@@ -110,7 +110,7 @@ chmod +x rpv-x86_64.AppImage
 
 <p align="center"><sub>压缩 720p（3 倍裁切）与 480p（3.5 倍裁切）动画的 1440p 同帧对比：Anime4K Mode A (HQ) 会抹平皮肤与背景原有的颗粒感，而 rpv v0.3.0 在去色块的同时保留颗粒。<a href="https://pedronalis.github.io/rpv/zh-CN/">体验 1440p Anime4K vs rpv 交互滑块</a>。参见 <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> 与 <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英文）。</sub></p>
 
-| | rpv | mpv + Anime4K | SVP 4 | madVR |
+| &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
 | 是什么 | 播放本地文件的独立播放器，内置画质修复与插帧 | mpv 播放器加 Anime4K（一组 GLSL 放大与降噪着色器） | 接入其他播放器使用的插帧工具（RIFE、NVIDIA Optical Flow） | DirectShow 视频渲染器；更新日志列有 NGU 缩放和“reduce compression artifacts”选项 |
 | 安装 | 一个安装程序或 AppImage，首次运行即开启画面修复 | 先装 mpv，再按 Anime4K 的 GLSL 说明添加着色器 | 安装 SVP 和一个支持的播放器（Linux 上为 VLC 或 mpv；macOS 上为 VLC、IINA 或 mpv） | 解压，以管理员权限运行 `install.bat`，再在播放器里选择 madVR 作为渲染器 |
@@ -132,9 +132,9 @@ chmod +x rpv-x86_64.AppImage
 
 | 阶段 / 构建 | 480p | 720p | 1080p | 备注 |
 | --- | ---: | ---: | ---: | --- |
-| `Redrawn 2x`（317 KB） | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti，Vulkan `rgba16f`，保留颗粒 |
-| `Camera`（`RIFE-Canvas` 4.26） | - | - | 1.63 ms | 热态，跳过 12 fps 角色换帧 |
-| 热启动 | - | - | 0.6–1.0 s | 着色器已缓存，零 FFmpeg 依赖 |
+| `Redrawn 2x`（317 KB） | 0.63&nbsp;ms | 1.26&nbsp;ms | 4.30&nbsp;ms | RTX 3080 Ti，Vulkan `rgba16f`，保留颗粒 |
+| `Camera`（`RIFE-Canvas` 4.26） | - | - | 1.63&nbsp;ms | 热态，跳过 12 fps 角色换帧 |
+| 热启动 | - | - | 0.6–1.0&nbsp;s | 着色器已缓存，零 FFmpeg 依赖 |
 
 - **纯 Rust 解复用与软件解码器：** 支持 MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg；H.264（含 10-bit Hi10p）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora；AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA 等。
 - **Vulkan Video 硬件解码：** H.264、HEVC、AV1 与 VP9 通过 Vulkan Video（`ash`）解码，硬件不支持时自动交由 Rust 软件解码器处理。
