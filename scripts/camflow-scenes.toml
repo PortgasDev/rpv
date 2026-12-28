@@ -23,7 +23,6 @@ orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.A
 hack = "/media/Backup HD/Animes/hack Sign/Hack_Sign 01 - DVD DUAL.mkv"
 gnosia = "/media/Backup HD/Animes/GNOSIA.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22/GNOSIA.S01E01.Starting.Point.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22.mkv"
 hikaru = "/media/SSD/Animes/The.Summer.Hikaru.Died.S01.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS/The.Summer.Hikaru.Died.S01E01.Replacement.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS.mkv"
-solo = "/media/SSD/Animes/Solo.Leveling.2024.1080p.BluRay.FLAC.x264.DUAL-Weezy/Solo.Leveling.S01E01.1080p.BluRay.FLAC.2.0.x264.DUAL-Weezy.mkv"
 kekkai = "/media/Backup HD/Animes/[2015] Kekkai Sensen [BD 1080p HEVC DUAL] [YusukeFLA]/Kekkai Sensen - 02 [BD 1080p HEVC DUAL] [YusukeFLA].mkv"
 # general (final test)
 witchbeast = "/media/Backup HD/Animes/The.Witch.and.the.Beast.S01.1080p.CR.WEB-DL.AAC2.0.H.264-OLYMPUS/The.Witch.and.the.Beast.S01E01.The.Witch.and.the.City.of.Blazing.Red.1080p.CR.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv"
@@ -60,7 +59,6 @@ hyouge = "/media/SSD/Animes/Hyouge Mono (2011)/Season 01/Hyouge Mono S01E01.mkv"
 hack1 = "/media/Backup HD/Animes/hack Sign/Hack_Sign 01 - DVD DUAL.mkv"
 texh1 = "/media/Backup HD/Animes/Texhnolyze/Texhnolyze_-_01_[Zettai][86A66215].mkv"
 regios1 = "/media/SSD/Animes/[Aya]_Chrome_Shelled_Regios_/[Aya]_Chrome_Shelled_Regios_01_[DVD][296D375B].mkv"
-sonny1 = "/run/media/pedro/LaCIE NTFS/Animes/Sonny Boy S01 - Completo + OSTs/Sonny Boy S01E01 1080p Dual Audio BDRip 10 bits x265.mkv"
 
 # ---- quick ----
 
@@ -234,11 +232,11 @@ metric = "control"
 complaint = "Control; CamFlow runs on about half its pairs since 18/12, so pairs the candidate marks as CamFlow are judged by the motion metrics instead"
 
 [[scene]]
-name = "solo_173"
-video = "solo"
-start = 171.5
+name = "hyouge_held"
+video = "hyouge"
+start = 55.4
 duration = 3.5
-tracks = [2, 3]
+tracks = [1, 2]
 tier = "quick"
 profile = "pedro"
 step = 2
@@ -629,17 +627,6 @@ metric = "timing"
 complaint = "Drawing on twos over a still background taken for a pan (875.7-876.3 s, 27/12)"
 
 # ---- general2: source-selected windows, qualified only on the baseline ----
-
-[[scene]]
-name = "uncovered_sonny1"
-video = "sonny1"
-start = 60.8
-duration = 4.2
-tracks = [4, 3]
-tier = "timing"
-profile = "pedro"
-metric = "timing"
-complaint = "Pillar edge bulges where it uncovers the floor (62.35 s, 28/12)"
 
 [[scene]]
 name = "trigun_diner"
