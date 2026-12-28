@@ -1905,8 +1905,14 @@ impl Gpu {
         // for: the next draw rewrites the parameters it reads).
         self.poll_slices(self.present_id + 1, "draw");
         self.neural_poll();
-        let osd_linear = overlay
-            .is_some_and(|w| !self.interface_after_encode() || super::osd::has_subtitle_items(w));
+        let ab_active = self.ab_mode != AbMode::Off;
+        let ahead = rpv::interp::chain_ahead() && !ab_active && deint.is_none();
+        // Without kept clean canvases (A/B curtain, deinterlacing) a screenshot reads the
+        // encoded picture, so the shades go into it only when there are subtitles to clear.
+        self.shades_below = ahead
+            || !self.subtitle_frame.images.is_empty()
+            || overlay.is_some_and(super::osd::has_subtitle_items);
+        let osd_linear = self.linear_items(overlay);
         if self.subtitle_dirty
             || (self.overlay_dirty && (osd_linear || self.quality_had_osd_linear))
         {
@@ -1915,11 +1921,8 @@ impl Gpu {
         self.quality_had_osd_linear = osd_linear;
         self.prepare_subtitles();
         let linear_overlay = !self.subtitle_frame.images.is_empty() || osd_linear;
-        let has_interface =
-            self.interface_after_encode() && overlay.is_some_and(super::osd::has_interface_items);
+        let has_interface = self.encoded_items(overlay);
         let overlay_token = self.quality_overlay_epoch.wrapping_mul(2) | u64::from(linear_overlay);
-        let ab_active = self.ab_mode != AbMode::Off;
-        let ahead = rpv::interp::chain_ahead() && !ab_active && deint.is_none();
         let source_ns = self
             .metadata
             .get(&(self.present_id + 1))

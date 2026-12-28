@@ -1,0 +1,1 @@
+rpv(()=>{bg('../../shots/p1-cortina.png');const m='linear-gradient(180deg,transparent 70%,#000 80%)';bg('../../shots/p1-barra.png',`clip-path:inset(0 1270px 0 1270px);-webkit-mask-image:${m};mask-image:${m}`);bg('../../shots/p1-cortina.png','clip-path:inset(649px 1316px 760px 1186px);transform:translateY(55px)');layer();sides()})

@@ -1,0 +1,4 @@
+@font-face{font-family:NR;src:url(fonts/Newsreader-VF.ttf);font-weight:200 800}
+@font-face{font-family:NRI;src:url(fonts/Newsreader-Italic-VF.ttf);font-weight:200 800}
+html,body{margin:0;background:#000;overflow:hidden}
+svg text{font-optical-sizing:none;-webkit-font-smoothing:antialiased;text-rendering:geometricPrecision}

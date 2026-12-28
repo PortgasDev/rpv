@@ -1,0 +1,30 @@
+# Revisão visual da interface (16 ajustes)
+
+**Objetivo:** deixar cada tela do player com a mesma margem, a mesma grade e uma regra só para cada cor e cada aviso, seguindo os 16 desenhos.
+**Aprovado por Pedro em 28/12/2026**, pela página de comparação: os 16, nenhum de fora. Base: `feat/restore2x-anime-v3` (`cd650f41`), o que está instalado.
+
+## Contratos
+
+- Desenhos e medidas: `docs/design/interface/mockups/revisao-visual/` (`rpv.js` tem as peças comuns, `telas/<nome>.js` uma tela cada, página de 2560×1440).
+- Branco é o escolhido. Âmbar (`layout::AMBER`) é só o que foge do normal: selo de atenção, volume acima de 100 e recurso que o player rebaixou sozinho.
+- Margem `EDGE` (96) em tudo. Botões da janela, selos e número do episódio na linha `HEADER_ROW` (103).
+- Painéis: colunas em 96, 796 e 1536, opções em 436, 1180 e 1936, linhas `291 + 61·k`, fundo escurecido em .72.
+- `Shape` com `SHAPE_SHADE` é a sombra sob a legenda (tipo 5 em `osd.wgsl`); `Shape::ring` é contorno por dentro da borda.
+- Todo texto novo sai em pt, en, zh e ja.
+
+## Etapas
+
+- [x] 1. Itens 1 a 7, 14 e 15: legenda sobre a sombra, barra fixa, tempo do mouse, início, aviso único, botões e selos, cortina, contagem. Prova: `cargo test -p rpv --lib ui::` (10 s) e captura de cada tela no Hyprland isolado (~5 min).
+- [ ] 2. Itens 8, 9, 10, 11, 12 e 13: ajustes, faixas, atalhos, informações, âmbar, "Motion". Mesma prova.
+- [ ] 3. Item 16: estilos de legenda. Mesma prova.
+- [ ] 4. Fechamento: biblioteca inteira (~3 min), larguras do projeto, quatro idiomas, página de antes e depois. 🔍 (o item 1 mexe no motor de desenho)
+
+## Riscos
+
+- O item 1 muda a ordem de desenho na placa: conferir legenda clara sobre a sombra, cortina, captura limpa e sumiço da barra com o vídeo pausado.
+- Em português os textos são mais largos que no desenho (inglês): a grade cede para a coluna seguinte, nunca corta.
+
+## Decisões
+
+- Meia janela: a linha dos botões acompanha a do número do episódio.
+- Fora de escopo, sem desenho aprovado: painéis em alturas diferentes na meia janela, aviso por cima do painel aberto, tecla O com dois sentidos.

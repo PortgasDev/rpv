@@ -169,6 +169,8 @@ pub struct Gpu {
     hdr_support_cache: rpv::hdr_output::SupportCache,
     quality_overlay_epoch: u64,
     quality_had_osd_linear: bool,
+    /// The shades of the interface go on the linear canvas, under the subtitles.
+    shades_below: bool,
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
@@ -827,6 +829,7 @@ impl Gpu {
             hdr_support_cache: Default::default(),
             quality_overlay_epoch: 0,
             quality_had_osd_linear: false,
+            shades_below: false,
             profile,
             video: None,
             decode_context,
@@ -949,11 +952,8 @@ impl Gpu {
     pub fn set_osd_layers(&mut self, layers: osd::OsdLayers) {
         if self.osd_layers != layers {
             self.osd_layers = layers;
-            if !self.interface_after_encode()
-                && let Some(q) = self.quality.as_mut()
-            {
-                q.saved_overlay = None;
-            }
+            // Items on the linear canvas are part of the encoded picture: it is encoded again.
+            self.overlay_dirty |= self.quality_had_osd_linear;
             self.must_present = true;
         }
     }

@@ -212,8 +212,9 @@ pub struct UiData {
     pub status_chips: Vec<StatusChip>,
     /// Filename of the last saved screenshot (keeps [`Notice`] `Copy`).
     pub screenshot_name: Option<String>,
-    /// Active A/B curtain split fraction (`0.0..=1.0`) when curtain comparison is enabled.
-    pub ab_split: Option<f32>,
+    /// The A/B curtain: how far across it stands (`0.0..=1.0`) and the name of the picture
+    /// at its right.
+    pub ab_split: Option<(f32, &'static str)>,
 }
 
 /// Content displayed by the dedicated Audio Mode screen.
@@ -422,34 +423,45 @@ pub fn time_text(seconds: f64, like: Option<f64>) -> String {
 pub use super::text::language_name;
 use super::text::{Msg, UiLang};
 
-/// "Português · Português" (or "Português · Português + English" with a secondary subtitle):
-/// the active audio and subtitle(s), by language, else by track title.
+/// "Japanese audio · Portuguese + English subtitles": the active audio and subtitles, each
+/// said to be what it is. A track without a language goes by its title.
 pub fn tracks_text(
     audio: Option<(&Option<String>, &Option<String>)>,
     subtitle: Option<(&Option<String>, &Option<String>)>,
     secondary_subtitle: Option<(&Option<String>, &Option<String>)>,
     lang: UiLang,
 ) -> String {
-    let name = |(language, title): (&Option<String>, &Option<String>)| {
-        language
-            .as_deref()
-            .and_then(|code| language_name(code, lang))
+    let language = |code: &Option<String>| {
+        let name = language_name(code.as_deref()?, lang)?;
+        // Portuguese writes a language in lower case inside a phrase.
+        Some(match lang {
+            UiLang::Pt => name.to_lowercase(),
+            _ => name,
+        })
+    };
+    let audio = audio.and_then(|(code, title)| {
+        language(code)
+            .map(|name| Msg::AudioIn.fill(lang, name))
             .or_else(|| title.clone())
+    });
+    let shown: Vec<_> = subtitle.into_iter().chain(secondary_subtitle).collect();
+    let languages: Option<Vec<_>> = shown.iter().map(|(code, _)| language(code)).collect();
+    let subtitles = if shown.is_empty() {
+        Msg::NoSubtitles.text(lang).to_owned()
+    } else if let Some(languages) = languages {
+        Msg::SubtitlesIn.fill(lang, languages.join(" + "))
+    } else {
+        let name = |(code, title): &(&Option<String>, &Option<String>)| {
+            code.as_deref()
+                .and_then(|code| language_name(code, lang))
+                .or_else(|| (*title).clone())
+                .unwrap_or_else(|| Msg::Subtitles.text(lang).to_owned())
+        };
+        shown.iter().map(name).collect::<Vec<_>>().join(" + ")
     };
-    let audio = audio.and_then(name);
-    let primary = match subtitle {
-        Some(track) => name(track).or_else(|| Some(Msg::Subtitles.text(lang).to_owned())),
-        None => Some(Msg::NoSubtitles.text(lang).to_owned()),
-    };
-    let subtitle = match (primary, secondary_subtitle.map(name)) {
-        (Some(p), Some(Some(s))) => Some(format!("{p} + {s}")),
-        (Some(p), Some(None)) => Some(format!("{p} + {}", Msg::SecondarySubtitle.text(lang))),
-        (p, None) => p,
-        (None, Some(s)) => s,
-    };
-    [audio, subtitle]
+    audio
         .into_iter()
-        .flatten()
+        .chain([subtitles])
         .collect::<Vec<_>>()
         .join(" · ")
 }
@@ -1335,7 +1347,7 @@ pub fn pipeline(
     }
 }
 
-fn image_mode_name(mode: crate::stats::ImageMode, lang: UiLang) -> &'static str {
+pub fn image_mode_name(mode: crate::stats::ImageMode, lang: UiLang) -> &'static str {
     use crate::stats::ImageMode;
     match mode {
         ImageMode::Original => Msg::Original,
@@ -1717,11 +1729,11 @@ mod tests {
         let title = Some("Dekinai".to_owned());
         assert_eq!(
             tracks_text(Some((&por, &none)), Some((&por, &title)), None, UiLang::Pt),
-            "Português · Português"
+            "Áudio em português · Legenda em português"
         );
         assert_eq!(
             tracks_text(Some((&jpn, &none)), None, None, UiLang::Pt),
-            "Japonês · Sem legenda"
+            "Áudio em japonês · Sem legenda"
         );
         assert_eq!(
             tracks_text(None, Some((&none, &title)), None, UiLang::Pt),
@@ -2300,11 +2312,11 @@ mod tests {
         let (por, jpn, none) = (Some("por".to_owned()), Some("jpn".to_owned()), None);
         assert_eq!(
             tracks_text(Some((&jpn, &none)), None, None, UiLang::En),
-            "Japanese · No subtitles"
+            "Japanese audio · No subtitles"
         );
         assert_eq!(
             tracks_text(Some((&por, &none)), Some((&por, &none)), None, UiLang::Ja),
-            "ポルトガル語 · ポルトガル語"
+            "ポルトガル語音声 · ポルトガル語字幕"
         );
         assert_eq!(Notice::seek_text(-60, UiLang::Zh), "\u{2212}1 分钟");
         assert_eq!(missed_text(1204, UiLang::En), "1,204 missed frames");
@@ -2520,7 +2532,7 @@ mod tests {
                 Some((&eng, &none)),
                 UiLang::Pt
             ),
-            "Português · Português + Inglês"
+            "Áudio em português · Legenda em português + inglês"
         );
         assert_eq!(
             tracks_text(
@@ -2529,7 +2541,7 @@ mod tests {
                 Some((&eng, &none)),
                 UiLang::En
             ),
-            "Portuguese · Portuguese + English"
+            "Portuguese audio · Portuguese + English subtitles"
         );
         let streams = bokurano();
         let items = track_items(
@@ -2549,10 +2561,8 @@ mod tests {
         assert!(!items.iter().find(|t| t.id.is_none()).unwrap().secondary);
 
         let en_sec = Msg::HelpSubSecondary.text(UiLang::En);
-        let en_none = Msg::NoSecondarySubtitle.text(UiLang::En);
         for lang in [UiLang::Pt, UiLang::Zh, UiLang::Ja] {
             assert_ne!(Msg::HelpSubSecondary.text(lang), en_sec);
-            assert_ne!(Msg::NoSecondarySubtitle.text(lang), en_none);
             assert_ne!(
                 Msg::SecondarySubtitle.text(lang),
                 Msg::SecondarySubtitle.text(UiLang::En)

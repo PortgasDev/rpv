@@ -5916,7 +5916,10 @@ impl App {
                     };
                     let ab_active = gpu.ab_mode() != gpu::AbMode::Off;
                     let ab_split = match gpu.ab_mode() {
-                        gpu::AbMode::Curtain(f) => Some(f),
+                        gpu::AbMode::Curtain(f) => Some((
+                            f,
+                            rpv::ui::data::image_mode_name(self.stats.image_mode, self.ui_lang),
+                        )),
                         _ => None,
                     };
                     let mut interface = ui_frame(
@@ -7353,7 +7356,7 @@ fn ui_frame(
     ab_active: bool,
     on_top: bool,
     night_mode: bool,
-    ab_split: Option<f32>,
+    ab_split: Option<(f32, &'static str)>,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
     let duration = media.duration().map(|d| d.as_secs_f64());

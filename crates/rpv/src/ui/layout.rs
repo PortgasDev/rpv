@@ -10,11 +10,16 @@
 //! click targets 32, in physical pixels times the desktop's scale factor
 //! (`docs/design/interface/mockups/config-v2/responsivo`).
 
+use std::borrow::Cow;
+
 use super::data::{
     Cost, NextUp, Node, Notice, Panel, Pipeline, Stage, TrackItem, UiData, UiState, UpdateUi,
     time_text,
 };
-use super::draw::{GradientDir, Rect, Shape, TextStyle, black, reversed, rgba, white};
+use super::draw::{
+    GradientDir, Rect, SHAPE_SHADE, SHAPE_SMOOTH_CURVE, Shape, TextStyle, black, reversed, rgba,
+    white,
+};
 use super::icons;
 use super::text::{Msg, UiLang};
 use crate::settings::Key;
@@ -40,6 +45,13 @@ pub(super) fn baseline_in(top: f32, line: f32, size: f32) -> f32 {
 /// Distance of the corner blocks from the screen edges (`--edge`).
 pub(super) const EDGE: f32 = 96.0;
 /// Baselines on the 1440 page, measured from Chrome's rendering of the mockups.
+/// The row of the episode number, the status chips and the window's buttons.
+const HEADER_ROW: f32 = 103.0;
+/// What is out of the ordinary: a boosted volume, a warning, a forced setting.
+pub(super) const AMBER: u32 = rgba(245, 194, 96, 1.0);
+/// A white pill: a name over the picture that asks for nothing.
+pub(super) const PILL: u32 = rgba(14, 15, 20, 0.78);
+pub(super) const PILL_BORDER: u32 = white(0.45);
 const SERIES_BASELINE: f32 = 92.0;
 const TITLE_BASELINE: f32 = 135.0;
 const TIME_BASELINE: f32 = 1374.0;
@@ -468,7 +480,8 @@ impl Page {
             action,
         });
     }
-    /// A CSS linear gradient under a linear-gradient mask, as in [`super::draw::vignette`].
+    /// A CSS linear gradient under a linear-gradient mask, as in [`super::draw::vignette`]: a
+    /// shade over the video, so the subtitles stay bright on top of it.
     pub(super) fn vignette(&mut self, rect: Rect, along: &[(f32, f32)], across: &[(f32, f32)]) {
         self.vignette_in(rect, GradientDir::Vertical, along, across);
     }
@@ -515,7 +528,7 @@ impl Page {
                     color_b: black(along[i + 1].1),
                     gradient_dir,
                     mask: [byte(across[j].1), byte(across[j + 1].1)],
-                    flags: super::draw::SHAPE_SMOOTH_CURVE,
+                    flags: SHAPE_SMOOTH_CURVE | SHAPE_SHADE,
                 });
             }
         }
@@ -604,28 +617,12 @@ pub fn layout(
         return (p.items, p.hits);
     }
     if let Some(home) = &data.home {
-        super::home::layout(&mut p, state, data, home, measure);
-        if state.panel == Panel::Settings
-            && let Some(view) = &data.settings
-        {
-            p.set_layer(super::draw::LAYER_PANEL);
-            p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.72));
-            let all = p.rect(0.0, 0.0, w, h);
-            p.hits.push(HitRect {
-                rect: all,
-                action: Action::ClosePanel,
-            });
-            window_controls(&mut p, state, data);
+        let settings = data.settings.as_ref().filter(|_| state.panel == Panel::Settings);
+        let help = state.panel == Panel::Help;
+        super::home::layout(&mut p, state, data, home, help || settings.is_some(), measure);
+        if let Some(view) = settings {
             super::panels::settings(&mut p, state, view, data, measure);
-        } else if state.panel == Panel::Help {
-            p.set_layer(super::draw::LAYER_PANEL);
-            p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.72));
-            let all = p.rect(0.0, 0.0, w, h);
-            p.hits.push(HitRect {
-                rect: all,
-                action: Action::ClosePanel,
-            });
-            window_controls(&mut p, state, data);
+        } else if help {
             super::panels::help(&mut p, state, measure);
         }
         if let Some((notice, _)) = state.notice {
@@ -649,15 +646,15 @@ pub fn layout(
         bottom_corners(&mut p);
         top_right_corner(&mut p);
         window_controls(&mut p, state, data);
-        next_up(&mut p, next, measure);
+        next_up(&mut p, next, data.total, measure);
         let bar = Bar::new(&p, data, false, false, measure);
         let band = bar.band(&p);
         p.hits.push(HitRect {
             rect: band,
             action: Action::Seek,
         });
-        let time_left = time(&mut p, data, &bar, measure);
-        progress(&mut p, state, data, &bar, time_left, measure);
+        time(&mut p, data, &bar, measure);
+        progress(&mut p, state, data, &bar, measure);
         return (p.items, p.hits);
     }
     let shown = controls_shown(state, data);
@@ -665,42 +662,21 @@ pub fn layout(
     if data.audio_only {
         p.fill(0.0, 0.0, w, h, rgba(10, 10, 14, 1.0));
         audio_mode(&mut p, data, measure);
-    } else if let Some(split) = data.ab_split {
-        // A/B curtain hairline and grab handle drawn on the static layer under HUD/panels.
-        let s = p.density();
-        let x = (split.clamp(0.0, 1.0) * w).round();
-        p.fill(x - 2.0 * s, 0.0, x + 2.0 * s, h, black(0.45));
-        p.fill(x - 1.0 * s, 0.0, x + 1.0 * s, h, white(0.82));
-        let diam = (24.0 * s).round().max(12.0) as u32;
-        p.shape(Shape::circle(
-            x as i32,
-            (h / 2.0).round() as i32,
-            diam,
-            black(0.45),
-        ));
-        p.shape(Shape::circle(
-            x as i32,
-            (h / 2.0).round() as i32,
-            diam.saturating_sub(2).max(8),
-            white(0.88),
-        ));
+    } else if let Some((split, treated)) = data.ab_split {
+        curtain(&mut p, split, treated, measure);
     }
     // The stats overlay keeps the picture playing beside it: no shade, and clicks act as usual.
     let panel = state.panel.holds_controls();
     if panel {
         p.set_layer(super::draw::LAYER_PANEL);
-        // `.dim.deep`: a panel sets the picture well back; a click outside it closes it.
-        p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.55));
-        let all = p.rect(0.0, 0.0, w, h);
-        p.hits.push(HitRect {
-            rect: all,
-            action: Action::ClosePanel,
-        });
+        panel_dim(&mut p);
     } else if data.paused && !data.audio_only {
         // `.dim`: the paused picture steps back.
         p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.18));
     }
     let bar_from = p.items.len();
+    let chips = place_chips(&p, data, measure);
+    let chips = Some(chips).filter(|c| shown && !panel && !c.boxes.is_empty());
     if shown {
         p.set_layer(super::draw::LAYER_HUD);
         if !panel && !data.audio_only {
@@ -711,11 +687,13 @@ pub fn layout(
         }
         // The stats overlay takes the top left corner and names the file itself.
         if state.panel != Panel::Info && !data.audio_only {
-            episode(&mut p, data, measure);
+            let controls_left = p.width - window_controls_right_extent(&p);
+            let clear = chips.as_ref().filter(|c| c.on_row).and_then(Chips::left);
+            episode(&mut p, data, clear.unwrap_or(controls_left), measure);
         }
         window_controls(&mut p, state, data);
-        if !data.status_chips.is_empty() && !panel {
-            status_chips(&mut p, state, data, measure);
+        if let Some(chips) = &chips {
+            status_chips(&mut p, state, data, chips);
         }
     }
     let bar_from = if shown { p.items.len() } else { bar_from };
@@ -728,8 +706,8 @@ pub fn layout(
             action: Action::Seek,
         });
         controls(&mut p, state, data, &bar, measure);
-        let time_left = time(&mut p, data, &bar, measure);
-        progress(&mut p, state, data, &bar, time_left, measure);
+        time(&mut p, data, &bar, measure);
+        progress(&mut p, state, data, &bar, measure);
     }
     p.hud_shadow = 0;
     // After the bar, whose top bounds the panel; neither covers the other.
@@ -780,11 +758,9 @@ pub fn layout(
         p.set_layer(super::draw::LAYER_HUD);
         let controls_top = window_controls_bottom(&p)
             + p.f(18.0, 10.0)
-            + if !data.status_chips.is_empty() && shown {
-                p.f(38.0, FLOOR_TARGET).round() + p.f(14.0, 8.0)
-            } else {
-                0.0
-            };
+            + chips
+                .filter(|c| !c.on_row)
+                .map_or(0.0, |c| c.height + p.f(14.0, 8.0));
         let num_sz = p.f(96.0, FLOOR_PRIMARY);
         let title_sz = p.f(44.0, FLOOR_PRIMARY);
         let base_floor = p
@@ -844,9 +820,8 @@ pub(super) fn update_toast(
     if state.update_dismissed {
         return;
     }
-    const AMBER: u32 = rgba(236, 184, 110, 1.0);
-    const AMBER_SOFT: u32 = rgba(236, 184, 110, 0.16);
-    const AMBER_RING: u32 = rgba(236, 184, 110, 0.38);
+    const AMBER_SOFT: u32 = rgba(245, 194, 96, 0.16);
+    const AMBER_RING: u32 = rgba(245, 194, 96, 0.38);
     const SURFACE_TOP: u32 = rgba(22, 23, 29, 0.94);
     const SURFACE_BOT: u32 = rgba(12, 13, 17, 0.96);
     const BTN_INK: u32 = rgba(16, 16, 20, 1.0);
@@ -1076,11 +1051,11 @@ pub(super) fn update_toast(
 /// behind the window close button.
 fn corners(p: &mut Page) {
     floor(p);
-    let tl = p.rect(0.0, 0.0, p.v(1200.0), p.v(420.0));
+    let tl = p.rect(0.0, 0.0, p.v(1640.0), p.v(420.0));
     p.vignette(
         tl,
         &[(0.0, 0.72), (0.45, 0.38), (1.0, 0.0)],
-        &[(0.0, 1.0), (0.4, 0.75), (1.0, 0.0)],
+        &[(0.0, 1.0), (0.62, 0.86), (1.0, 0.0)],
     );
     top_right_corner(p);
     lower_corners(p);
@@ -1088,7 +1063,7 @@ fn corners(p: &mut Page) {
 
 fn top_right_corner(p: &mut Page) {
     let w = p.width;
-    let tr = p.rect((w - p.v(560.0)).max(0.0), 0.0, w, p.v(260.0));
+    let tr = p.rect((w - p.v(960.0)).max(0.0), 0.0, w, p.v(300.0));
     p.vignette(
         tr,
         &[(0.0, 0.64), (0.5, 0.28), (1.0, 0.0)],
@@ -1096,36 +1071,61 @@ fn top_right_corner(p: &mut Page) {
     );
 }
 
-/// Geometry of the top-right `−`, `□`/`❐`, `×` window controls: `(side, hit_pad, step, outer)`.
-pub(super) fn window_controls_metrics(p: &Page) -> (f32, i32, f32, i32) {
-    let side = p.f(40.0, FLOOR_ICON);
+/// Geometry of the top-right `−`, `□`/`❐`, `×` window controls: `(side, hit_pad, step, center
+/// of the close button)`. They stand on the row of the episode number, the ink of the `×` on
+/// the page's margin.
+pub(super) fn window_controls_metrics(p: &Page) -> (f32, i32, f32, (f32, f32)) {
+    let side = if p.class == Class::Wide {
+        p.f(40.0, FLOOR_ICON)
+    } else {
+        p.f(51.0, FLOOR_ICON)
+    };
     let floor = FLOOR_TARGET * p.density();
     let pad = p.v(4.0).round().max(((floor - side) / 2.0).ceil()) as i32;
+    let step = p.f(60.0, 34.0).max(side.round() + 2.0 * pad as f32);
     // Keep hit targets outside the 7 * scale frameless resize border in main.rs.
-    let outer = p.f(10.0, 8.0).ceil() as i32;
-    let hit_w = side.round() + 2.0 * pad as f32;
-    let step = (side + p.f(20.0, 14.0)).max(hit_w + 2.0 * p.density());
-    (side, pad, step, outer)
+    let inset = p.f(10.0, 8.0).ceil() + pad as f32 + side / 2.0;
+    let close = (
+        p.width - (p.v(EDGE) + 0.225 * side).max(inset),
+        p.v(HEADER_ROW).max(inset),
+    );
+    (side, pad, step, close)
 }
 
 /// Distance from the right edge of the window to the left edge of the minimize hit target.
 pub(super) fn window_controls_right_extent(p: &Page) -> f32 {
-    let (side, pad, step, outer) = window_controls_metrics(p);
-    (outer + 2 * pad) as f32 + 2.0 * step + side.round()
+    let (side, pad, step, close) = window_controls_metrics(p);
+    p.width - close.0 + 2.0 * step + side / 2.0 + pad as f32
 }
 
 /// Bottom edge of the top-right window controls' hit targets.
 pub(super) fn window_controls_bottom(p: &Page) -> f32 {
-    let (side, pad, _, outer) = window_controls_metrics(p);
-    (outer + 2 * pad) as f32 + side.round()
+    let (side, pad, _, close) = window_controls_metrics(p);
+    close.1 + side / 2.0 + pad as f32
+}
+
+/// The white stroke under the button of the open panel.
+pub(super) fn open_mark(p: &mut Page, cx: f32, cy: f32, side: f32) {
+    let width = (0.64 * side).round();
+    let (x, top) = ((cx - width / 2.0).round(), (cy + 0.75 * side).round());
+    let bottom = top + p.f(3.0, 2.0).round();
+    p.fill(x, top, x + width, bottom, white(1.0));
+}
+
+/// `.dim.deep`: an open panel sets the picture well back; a click outside it closes it.
+pub(super) fn panel_dim(p: &mut Page) {
+    let all = p.rect(0.0, 0.0, p.width, p.height);
+    p.shape(Shape::solid(all, 0.0, rgba(6, 6, 9, 0.72)));
+    p.hits.push(HitRect {
+        rect: all,
+        action: Action::ClosePanel,
+    });
 }
 
 /// Top-right minimize, maximize/restore and close window controls.
 pub(super) fn window_controls(p: &mut Page, state: &UiState, data: &UiData) {
-    let (side, pad, step, outer) = window_controls_metrics(p);
-    let inset = (outer + pad) as f32;
-    let close_x = (p.width - inset - side).floor();
-    let center = inset + side / 2.0;
+    let (side, pad, step, (close, center)) = window_controls_metrics(p);
+    let close_x = close - side / 2.0;
     let max_icon = if data.maximized || data.fullscreen {
         icons::RESTORE
     } else {
@@ -1180,7 +1180,7 @@ fn floor(p: &mut Page) {
         color_b: black(0.52),
         gradient_dir: GradientDir::Vertical,
         mask: [255, 255],
-        flags: 0,
+        flags: SHAPE_SHADE,
     });
 }
 
@@ -1202,8 +1202,9 @@ fn lower_corners(p: &mut Page) {
 }
 
 /// `.ep`: number, "de N", series in italic over the title, on one baseline. A compact window
-/// sheds "de N" and then the series while the title does not fit.
-fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
+/// sheds "de N" and then the series while the title does not fit. The title stops short of
+/// `clear`, where the chips or the window controls begin.
+fn episode(p: &mut Page, data: &UiData, clear: f32, measure: &mut Measure) {
     let e = &data.episode;
     let (series, title) = match (&e.serie, &e.titulo) {
         (Some(series), Some(title)) if e.numero.is_some() => (Some(series), title),
@@ -1221,7 +1222,7 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
     let title_style = p
         .style_min(44.0, FLOOR_PRIMARY, 400.0, white(1.0))
         .opsz(72.0);
-    let number = e.numero.map(|n| n.to_string());
+    let number = e.numero.map(super::home::number);
     let of = data
         .total
         .filter(|_| e.numero.is_some())
@@ -1255,9 +1256,8 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         number_style.size,
     );
     // The wide title may run to 1700 px from the page's edge, on two lines, while keeping
-    // clear of the top-right window controls.
-    let close_reserve = window_controls_right_extent(p) + p.f(36.0, 16.0);
-    let max_right = width - close_reserve;
+    // clear of the chips and the window controls.
+    let max_right = clear - p.f(36.0, 16.0);
     let long_room = p.v(1700.0);
     let room = |x: f32| {
         if wide {
@@ -1490,11 +1490,11 @@ enum Part {
     Volume,
     Slider,
     VolumeNumber,
-    Tracks,
-    TracksLabel,
     Info,
     Settings,
     Fullscreen,
+    Tracks,
+    TracksLabel,
 }
 
 /// A part of a row: its drawn width, the target padding around it, and the design gap and
@@ -1601,7 +1601,8 @@ impl Bar {
         (elapsed, total, elapsed_style, total_style)
     }
 
-    /// The parts of the left and the right group; one row keeps them all on the left.
+    /// The parts of the left and the right group; one row keeps them all on the left, where
+    /// nothing before the tracks changes width, so no button ever moves.
     fn cells(&self, p: &Page, data: &UiData, measure: &mut Measure) -> (Vec<Cell>, Vec<Cell>) {
         let label = p.style(26.0, 400.0, white(SOFT));
         let icon = |part, gap, floor| Cell {
@@ -1623,12 +1624,12 @@ impl Bar {
                 extra: 0.0,
             },
             icon(Part::Next, 34.0, 12.0),
-            icon(Part::Volume, 94.0, 24.0),
+            icon(Part::Volume, 93.0, 24.0),
             Cell {
                 part: Part::Slider,
                 width: p.f(130.0, 48.0),
                 inset: 0.0,
-                gap: 16.0,
+                gap: 17.0,
                 floor: 6.0,
                 extra: 0.0,
             },
@@ -1636,40 +1637,41 @@ impl Bar {
         if self.rows == 1 && self.shed < 2 {
             left.push(Cell {
                 part: Part::VolumeNumber,
-                width: measure(&label, &data.volume.to_string(), 0.0),
+                width: p.v(44.0).max(measure(&label, "150", 0.0)),
                 inset: 0.0,
                 gap: 16.0,
                 floor: 6.0,
                 extra: 0.0,
             });
         }
-        let mut right = if self.rows == 1 {
-            vec![icon(Part::Tracks, 94.0, 24.0)]
-        } else {
-            vec![icon(Part::Tracks, 0.0, 0.0)]
+        let tracks_label = (self.shed < 3).then(|| Cell {
+            part: Part::TracksLabel,
+            width: measure(&label, &data.tracks, 0.0),
+            inset: 0.0,
+            gap: 16.0,
+            floor: 6.0,
+            extra: 0.0,
+        });
+        let buttons = |gap, floor, extra| {
+            [
+                Cell {
+                    extra,
+                    ..icon(Part::Info, gap, floor)
+                },
+                icon(Part::Settings, 34.0, 12.0),
+                icon(Part::Fullscreen, 34.0, 12.0),
+            ]
         };
-        if self.shed < 3 {
-            right.push(Cell {
-                part: Part::TracksLabel,
-                width: measure(&label, &data.tracks, 0.0),
-                inset: 0.0,
-                gap: 16.0,
-                floor: 6.0,
-                extra: 0.0,
-            });
-        }
-        let info = Cell {
-            extra: if self.shed < 3 { 0.0 } else { self.pad },
-            ..icon(Part::Info, 34.0, 12.0)
-        };
-        right.extend([
-            info,
-            icon(Part::Settings, 34.0, 12.0),
-            icon(Part::Fullscreen, 34.0, 12.0),
-        ]);
         if self.rows == 1 {
-            left.append(&mut right);
+            left.extend(buttons(94.0, 24.0, 0.0));
+            left.push(icon(Part::Tracks, 78.0, 24.0));
+            left.extend(tracks_label);
+            return (left, Vec::new());
         }
+        let extra = if self.shed < 3 { 0.0 } else { self.pad };
+        let mut right = vec![icon(Part::Tracks, 0.0, 0.0)];
+        right.extend(tracks_label);
+        right.extend(buttons(34.0, 12.0, extra));
         (left, right)
     }
 
@@ -1735,7 +1737,7 @@ impl Bar {
     }
 }
 
-/// `.ctl`: previous, play or pause, next; volume; tracks; info, settings, full screen.
+/// `.ctl`: previous, play or pause, next; volume; info, settings, full screen; tracks.
 fn controls(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, measure: &mut Measure) {
     let (left, right) = bar.cells(p, data, measure);
     if bar.rows == 1 {
@@ -1763,7 +1765,6 @@ fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cel
     let label = p.style(26.0, 400.0, white(SOFT));
     // A 26 px line set on the row's middle.
     let label_baseline = center + (ASCENT - 0.5) * label.size;
-    let mut underline = None;
     let mut x = start;
     for (i, cell) in cells.iter().enumerate() {
         if i > 0 {
@@ -1793,55 +1794,25 @@ fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cel
                 p.bar.push(rect);
             }
             Part::Slider => {
-                // A 4 px track covering 0..=150% with 100% at 2/3 width; amber fill above 100%.
                 let (left, right) = (x, x + cell.width);
-                let span = right - left;
                 let half = p.f(2.0, 1.5);
-                let (top, bottom) = (center - half, center + half);
-                let unity_x = left + span * (2.0 / 3.0);
-                p.fill(left, top, right, bottom, white(0.30));
-                let vol = if data.muted {
-                    0.0
-                } else {
-                    f32::from(data.volume.min(150))
-                };
-                let unity_fill = (vol.min(100.0) / 150.0) * span;
-                if unity_fill > 0.0 {
-                    p.fill(left, top, left + unity_fill, bottom, white(1.0));
-                }
-                if vol > 100.0 {
-                    let boost_fill = (vol / 150.0) * span;
-                    p.fill(
-                        unity_x,
-                        top,
-                        left + boost_fill,
-                        bottom,
-                        rgba(245, 165, 36, 0.95),
-                    );
-                }
-                // Subtle tick marking 100% unity gain.
-                let tick_w = p.density().max(1.0);
-                let tick_h = half * 2.4;
-                p.fill(
-                    unity_x - tick_w / 2.0,
-                    center - tick_h,
-                    unity_x + tick_w / 2.0,
-                    center + tick_h,
-                    white(0.55),
-                );
+                volume_track(p, data, (left, center - half), cell.width, 2.0 * half);
                 let reach = p.f(22.0, FLOOR_TARGET / 2.0);
                 let slider = p.rect(left, center - reach, right, center + reach);
                 p.hits.push(HitRect {
                     rect: slider,
                     action: Action::Volume,
                 });
-                p.bar.push(p.rect(left, top, right, bottom));
+                p.bar.push(p.rect(left, center - half, right, center + half));
             }
             Part::VolumeNumber | Part::TracksLabel => {
-                let text = match cell.part {
-                    Part::VolumeNumber => data.volume.to_string(),
-                    _ => data.tracks.clone(),
+                let (text, color) = match cell.part {
+                    Part::VolumeNumber if data.muted => (data.volume.to_string(), white(0.36)),
+                    Part::VolumeNumber if data.volume > 100 => (data.volume.to_string(), AMBER),
+                    Part::VolumeNumber => (data.volume.to_string(), label.color),
+                    _ => (data.tracks.clone(), label.color),
                 };
+                let label = TextStyle { color, ..label };
                 p.text(label, &text, x, label_baseline, 0.0);
                 let rect = text_box(p, &label, x, cell.width, label_baseline);
                 p.bar.push(rect);
@@ -1849,7 +1820,7 @@ fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cel
             Part::Tracks => {
                 let rect = icon(p, icons::TRACKS);
                 if state.panel == Panel::Tracks {
-                    underline = Some(rect);
+                    open_mark(p, x + bar.icon / 2.0, center, bar.icon);
                 }
                 // One target over the icon and its label.
                 let label_end = cells
@@ -1877,19 +1848,39 @@ fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cel
                 let rect = icon(p, path);
                 p.hit(rect, 12.0, action);
                 if panel != Panel::None && state.panel == panel {
-                    underline = Some(rect);
+                    open_mark(p, x + bar.icon / 2.0, center, bar.icon);
                 }
                 p.bar.push(rect);
             }
         }
         x += cell.width;
     }
-    // `.on::after`: a 28 x 3 line 14 px under the icon of the open panel.
-    if let Some(icon) = underline {
-        let left = icon.x as f32 + p.f(8.0, 4.0);
-        let bottom = (icon.y + icon.h as i32) as f32 + p.f(14.0, 5.0);
-        let (width, height) = (p.f(28.0, 12.0), p.f(3.0, 2.0));
-        p.fill(left, bottom - height, left + width, bottom, white(1.0));
+}
+
+/// The volume from `at`, `width` long: up to 100 % a white line, then the boost to 150 %
+/// apart and thinner, filled in amber.
+fn volume_track(
+    p: &mut Page,
+    data: &UiData,
+    (left, top): (f32, f32),
+    width: f32,
+    thick: f32,
+) {
+    let volume = if data.muted {
+        0.0
+    } else {
+        f32::from(data.volume.min(150))
+    };
+    let unity = left + width * 2.0 / 3.0;
+    let at = |v: f32| left + width * v / 150.0;
+    let gap = p.f(4.0, 2.0);
+    let thin = (thick / 2.0).max(1.0);
+    p.fill(left, top, unity, top + thick, white(0.30));
+    let boost_top = top + (thick - thin) / 2.0;
+    p.fill(unity + gap, boost_top, left + width, boost_top + thin, white(0.30));
+    p.fill(left, top, at(volume.min(100.0)), top + thick, white(1.0));
+    if volume > 100.0 {
+        p.fill(unity + gap, top, at(volume).max(unity + gap), top + thick, AMBER);
     }
 }
 
@@ -1920,8 +1911,8 @@ fn time_styles(p: &Page) -> (TextStyle, TextStyle, TextStyle) {
 
 /// `.time`: clock and end time (not under a panel, as in mockups 4 and 5), elapsed,
 /// duration; right-aligned on one baseline. Two rows set the elapsed at the left edge and
-/// the total at the right, the line between them. Returns where the time begins.
-fn time(p: &mut Page, data: &UiData, bar: &Bar, measure: &mut Measure) -> f32 {
+/// the total at the right, the line between them.
+fn time(p: &mut Page, data: &UiData, bar: &Bar, measure: &mut Measure) {
     if bar.rows == 2 {
         let (elapsed, total, elapsed_style, total_style) = bar.row_times(p, data);
         let baseline = bar.time_baseline;
@@ -1936,7 +1927,7 @@ fn time(p: &mut Page, data: &UiData, bar: &Bar, measure: &mut Measure) -> f32 {
             p.text(total_style, &total, x, baseline, 0.0);
             p.bar.push(text_box(p, &total_style, x, advance, baseline));
         }
-        return p.width;
+        return;
     }
     let baseline = p.height - p.v(1440.0 - TIME_BASELINE);
     let (clock_style, elapsed_style, duration_style) = time_styles(p);
@@ -1956,28 +1947,19 @@ fn time(p: &mut Page, data: &UiData, bar: &Bar, measure: &mut Measure) -> f32 {
     p.bar
         .push(text_box(p, &elapsed_style, x, advance, baseline));
     if !bar.with_clock || bar.shed >= 1 {
-        return x;
+        return;
     }
     // 16 px gap plus the 22 px margin of `.clock`.
     let advance = measure(&clock_style, &clock, 0.0);
     x -= p.f(16.0, 6.0) + p.f(22.0, 4.0) + advance;
     p.text(clock_style, &clock, x, baseline, 0.0);
     p.bar.push(text_box(p, &clock_style, x, advance, baseline));
-    x
 }
 
 /// `.prog`: the line with chapter cuts, no position dot; under the cursor it thickens and
-/// `.hov` names the time and chapter there. One row lays it along the bottom edge, two rows
-/// between the elapsed and the total time. `time_left` is where one row's time begins: the
-/// label stops short of it, and rises over any part of the bar it would touch.
-fn progress(
-    p: &mut Page,
-    state: &UiState,
-    data: &UiData,
-    bar: &Bar,
-    time_left: f32,
-    measure: &mut Measure,
-) {
+/// `.hov` names the time and chapter there, right over the line. One row lays it along the
+/// bottom edge, two rows between the elapsed and the total time.
+fn progress(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, measure: &mut Measure) {
     let band = bar.band(p);
     let hover = state.hover.filter(|&(x, y)| {
         x >= band.x as f32
@@ -2041,87 +2023,36 @@ fn progress(
     let thumb_y = ((top + bottom) / 2.0)
         .clamp(half_d, (p.height - half_d).max(half_d))
         .round() as i32;
-    p.shape(Shape::circle(
-        x.round() as i32,
-        thumb_y,
-        thumb_d,
-        if snapped_idx.is_some() {
-            rgba(245, 194, 96, 1.0)
-        } else {
-            white(1.0)
-        },
-    ));
-    let time_style = p.style(32.0, 450.0, white(1.0));
-    let chapter_style = p.style(32.0, 400.0, white(DIM)).italic();
+    p.shape(Shape::circle(x.round() as i32, thumb_y, thumb_d, white(1.0)));
+    let time_style = p.style(30.0, 500.0, white(1.0));
+    let chapter_style = p.style(30.0, 400.0, white(DIM)).italic();
     let time = time_text(seconds, Some(duration));
     let chapter = snapped_idx
         .and_then(|i| data.chapters.get(i))
         .or_else(|| data.chapter_at(seconds))
         .map(|c| format!("· {}", c.name));
-    let time = if chapter.is_some() {
-        format!("{time} ")
-    } else {
-        time
-    };
+    let gap = chapter.as_ref().map_or(0.0, |_| 0.3 * time_style.size);
     let time_width = measure(&time_style, &time, 0.0);
+    // Centered on the cursor, sliding in at the ends: between the two times in two rows.
+    let (from, to) = if bar.rows == 1 {
+        (p.v(16.0), p.width - p.v(16.0))
+    } else {
+        bar.line
+    };
+    let chapter = chapter.map(|c| {
+        let room = to - from - time_width - gap;
+        fit(&c, &chapter_style, room, measure)
+    });
     let chapter_width = chapter
         .as_ref()
         .map_or(0.0, |c| measure(&chapter_style, c, 0.0));
-    let (pad_top, pad_side, pad_bottom) = (p.f(10.0, 4.0), p.f(16.0, 6.0), p.f(12.0, 5.0));
-    let (stem, stem_width, tip_gap) = (p.f(20.0, 8.0), p.f(3.0, 2.0), p.f(12.0, 4.0));
-    // `.hov i`: a 3 x 20 tick on the line, then the label 12 px above it.
-    let tick_bottom = top;
-    let mut tick_top = tick_bottom - stem;
-    let box_width = 2.0 * pad_side + time_width + chapter_width;
-    let box_height = pad_top + time_style.size + pad_bottom;
-    let mut box_bottom = tick_top - tip_gap;
-    // Toward the ends it slides in, never over the time at the right; the tick stays.
-    let limit = if bar.rows == 1 {
-        time_left - p.v(16.0)
-    } else {
-        p.width
-    };
-    let left_edge = (x - box_width / 2.0)
-        .floor()
-        .clamp(0.0, (limit - box_width).max(0.0));
-    // Over a part of the bar, the label rises above the row and the tick reaches up to it.
-    let near = |r: &Rect| {
-        (r.x as f32) < left_edge + box_width + bar.gap
-            && (r.x + r.w as i32) as f32 > left_edge - bar.gap
-    };
-    let touches = |r: &Rect, bottom: f32| {
-        (r.x as f32) < left_edge + box_width
-            && (r.x + r.w as i32) as f32 > left_edge
-            && (r.y as f32) < bottom
-            && (r.y + r.h as i32) as f32 > bottom - box_height
-    };
-    if p.bar.iter().any(|r| touches(r, box_bottom)) {
-        let highest = p
-            .bar
-            .iter()
-            .filter(|r| near(r))
-            .map(|r| r.y as f32)
-            .fold(box_bottom + tip_gap, f32::min);
-        box_bottom = highest - tip_gap;
-        tick_top = box_bottom + tip_gap;
-    }
-    // Centered on the cursor, snapped left as Chrome snaps the mockup's half pixels.
-    let tick_left = (x - stem_width / 2.0).floor();
-    p.fill(
-        tick_left,
-        tick_top,
-        tick_left + stem_width,
-        tick_bottom,
-        white(1.0),
-    );
-    let box_top = box_bottom - box_height;
-    let rect = p.rect(left_edge, box_top, left_edge + box_width, box_bottom);
-    p.shape(Shape::solid(rect, p.f(6.0, 3.0), black(0.74)));
-    let baseline = box_top + pad_top + 0.75 * time_style.size;
-    let text_x = left_edge + pad_side;
-    p.text(time_style, &time, text_x, baseline, 0.0);
+    let width = time_width + gap + chapter_width;
+    let left = (x - width / 2.0).min(to - width).max(from);
+    let baseline = top - p.f(13.0, 5.0);
+    p.text(time_style, &time, left, baseline, 0.0);
     if let Some(chapter) = chapter {
-        p.text(chapter_style, &chapter, text_x + time_width, baseline, 0.0);
+        let at = left + time_width + gap;
+        p.text(chapter_style, &chapter, at, baseline, 0.0);
     }
 }
 
@@ -2133,8 +2064,8 @@ pub(super) fn setting_notice_line(p: &Page) -> (TextStyle, f32) {
     (style, baseline)
 }
 
-/// `.vig.r` and `.notice` of mockup 3: the volume gauge with its number, or the same corner
-/// with the track now playing or the jump just made.
+/// The one notice: what changed over its new value, right-aligned on the middle rows. Every
+/// notice has this size and this place.
 fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measure) {
     let w = p.width;
     let setting = match notice {
@@ -2151,293 +2082,134 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         p.text(style, &text, x, baseline, 0.0);
         return;
     }
-    // `.vig.r`: 800 x 900 at the right edge, darkest at the edge, faded at top and bottom.
-    let rect = p.rect(w - p.v(800.0), p.mid(270.0), w, p.mid(1170.0));
-    p.vignette_in(
-        rect,
-        GradientDir::Horizontal,
-        &reversed(&[(0.0, 0.62), (0.45, 0.30), (1.0, 0.0)]),
-        &[(0.0, 0.0), (0.3, 1.0), (0.7, 1.0), (1.0, 0.0)],
+    // One continuous shade down the whole side, so the words read over a bright scene.
+    let side = p.rect(w - p.v(1060.0), 0.0, w, p.height);
+    p.vignette(
+        side,
+        &[(0.0, 0.0), (0.35, 0.16), (0.62, 0.44), (1.0, 0.72)],
+        &[(0.0, 1.0), (1.0, 1.0)],
     );
+    let lang = p.lang;
+    let masc = |on: bool| if on { Msg::OnMasc } else { Msg::OffMasc }.text(lang);
+    let fem = |on: bool| if on { Msg::OnFem } else { Msg::OffFem }.text(lang);
+    let mut ink = white(1.0);
+    let mut detail: Option<&str> = None;
+    // What changed, and what it is now. A jump says both by itself.
+    let (label, value): (&str, Cow<str>) = match notice {
+        Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen => return,
+        Notice::Volume => {
+            if data.volume > 100 && !data.muted {
+                ink = AMBER;
+            }
+            let value = if data.muted {
+                Msg::Muted.text(lang).into()
+            } else {
+                data.volume.to_string().into()
+            };
+            (Msg::Volume.text(lang), value)
+        }
+        Notice::Seek(seconds) => ("", Notice::seek_text(seconds, lang).into()),
+        Notice::Speed(hundredths) => (
+            Msg::Speed.text(lang),
+            Notice::speed_text(hundredths, lang).into(),
+        ),
+        Notice::SubDelay(ms) => (
+            Msg::HelpSubDelay.text(lang),
+            Notice::delay_text(ms).into(),
+        ),
+        Notice::AudioDelay(ms) => (
+            Msg::HelpAudioDelay.text(lang),
+            Notice::delay_text(ms).into(),
+        ),
+        Notice::Screenshot => {
+            detail = data.screenshot_name.as_deref();
+            (Msg::Screenshot.text(lang), Msg::Saved.text(lang).into())
+        }
+        Notice::Loop(on) => (Msg::Loop.text(lang), fem(on).into()),
+        Notice::NightMode(on) => (Msg::NightMode.text(lang), masc(on).into()),
+        Notice::OnTop(on) => (Msg::HelpOnTop.text(lang), masc(on).into()),
+        Notice::Ab(on) => (Msg::AbCompare.text(lang), fem(on).into()),
+        Notice::HudPin(on) => (Msg::HelpHudPin.text(lang), masc(on).into()),
+        Notice::Reset => (
+            Msg::Overrides.text(lang),
+            Msg::OverridesReset.text(lang).into(),
+        ),
+        Notice::Aspect(aspect) => (
+            Msg::Aspect.text(lang),
+            match aspect {
+                crate::display_shape::AspectOverride::Auto => Msg::AspectAuto.text(lang).into(),
+                other => other.label().into(),
+            },
+        ),
+        Notice::Interp(mode) => (
+            Msg::Motion.text(lang),
+            match mode {
+                Some(crate::interp::Mode::Off) => Msg::OffMasc,
+                Some(crate::interp::Mode::Steady) => Msg::Light,
+                Some(crate::interp::Mode::Camera) => Msg::Camera,
+                Some(crate::interp::Mode::All) => Msg::FullMasc,
+                None => Msg::Unavailable,
+            }
+            .text(lang)
+            .into(),
+        ),
+        Notice::DolbyVisionProfile5 => {
+            detail = Some(Msg::DolbyVisionProfile5Detail.text(lang));
+            (
+                Msg::DolbyVision.text(lang),
+                Msg::DolbyVisionProfile5.text(lang).into(),
+            )
+        }
+        Notice::SecondarySubtitle => {
+            let shown = data.subtitles.iter().find(|t| t.secondary);
+            detail = shown.and_then(|t| t.detail.as_deref());
+            (
+                Msg::SecondarySubtitle.text(lang),
+                shown
+                    .map_or(Msg::NoneFem.text(lang), |t| t.name.as_str())
+                    .into(),
+            )
+        }
+        Notice::Audio | Notice::AudioFallback | Notice::Subtitle => {
+            let (label, items, empty) = match notice {
+                Notice::Audio => (Msg::Audio, &data.audio, Msg::NoAudio),
+                Notice::AudioFallback => (Msg::AudioFallback, &data.audio, Msg::NoAudio),
+                _ => (Msg::Subtitles, &data.subtitles, Msg::NoSubtitles),
+            };
+            let shown = items.iter().find(|t| t.active);
+            detail = shown.and_then(|t| {
+                if notice == Notice::AudioFallback {
+                    data.audio_fallback_detail.as_deref()
+                } else {
+                    t.detail.as_deref()
+                }
+            });
+            (
+                label.text(lang),
+                shown.map_or(empty.text(lang), |t| t.name.as_str()).into(),
+            )
+        }
+    };
     let right = w - p.v(EDGE);
-    match notice {
-        Notice::Volume => volume_notice(p, data, measure),
-        Notice::Seek(seconds) => {
-            let style = p.style(112.0, 360.0, white(1.0)).opsz(72.0);
-            let text = Notice::seek_text(seconds, p.lang);
+    let label_style = p.style(38.0, 400.0, white(0.9)).italic();
+    let value_style = p.style(84.0, 350.0, ink).opsz(72.0);
+    let detail_style = p.style(38.0, 400.0, white(0.85));
+    for (style, text, row) in [
+        (label_style, label, 678.0),
+        (value_style, &*value, 763.0),
+        (detail_style, detail.unwrap_or_default(), 826.0),
+    ] {
+        if !text.is_empty() {
+            let text = fit(text, &style, p.v(760.0), measure);
             let x = right - measure(&style, &text, 0.0);
-            // One 112 px line centered on the screen's middle.
-            p.text(
-                style,
-                &text,
-                x,
-                p.mid(baseline_in(664.0, 112.0, 112.0)),
-                0.0,
-            );
-        }
-        Notice::Speed(hundredths) => {
-            let style = p.style(112.0, 360.0, white(1.0)).opsz(72.0);
-            let text = Notice::speed_text(hundredths, p.lang);
-            let x = right - measure(&style, &text, 0.0);
-            p.text(
-                style,
-                &text,
-                x,
-                p.mid(baseline_in(664.0, 112.0, 112.0)),
-                0.0,
-            );
-        }
-        Notice::SubDelay(ms) | Notice::AudioDelay(ms) => {
-            let label = if matches!(notice, Notice::SubDelay(_)) {
-                Msg::Subtitles.text(p.lang)
-            } else {
-                Msg::Audio.text(p.lang)
-            };
-            let value = Notice::delay_text(ms);
-            let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
-            let head = p.style(38.0, 400.0, white(DIM)).italic();
-            let x = right - measure(&head, label, 0.0);
-            p.text(head, label, x, p.mid(baseline_in(top, 38.0, 38.0)), 0.0);
-            let style = p.style(84.0, 350.0, white(1.0)).opsz(72.0);
-            let x = right - measure(&style, &value, 0.0);
-            let baseline = baseline_in(top + 52.0, 85.68, 84.0);
-            p.text(style, &value, x, p.mid(baseline), 0.0);
-        }
-        Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen => {}
-        Notice::Screenshot
-        | Notice::Loop(_)
-        | Notice::NightMode(_)
-        | Notice::OnTop(_)
-        | Notice::Aspect(_)
-        | Notice::Ab(_)
-        | Notice::HudPin(_)
-        | Notice::Reset => {
-            let (label, value): (&str, Option<String>) = match notice {
-                Notice::Screenshot => (
-                    Msg::ScreenshotSaved.text(p.lang),
-                    data.screenshot_name.clone(),
-                ),
-                Notice::Loop(on) => (
-                    if on { Msg::LoopOn } else { Msg::LoopOff }.text(p.lang),
-                    None,
-                ),
-                Notice::NightMode(on) => (
-                    if on {
-                        Msg::NightModeOn
-                    } else {
-                        Msg::NightModeOff
-                    }
-                    .text(p.lang),
-                    None,
-                ),
-                Notice::OnTop(on) => (
-                    if on { Msg::OnTopOn } else { Msg::OnTopOff }.text(p.lang),
-                    None,
-                ),
-                Notice::Aspect(a) => (
-                    Msg::Aspect.text(p.lang),
-                    Some(match a {
-                        crate::display_shape::AspectOverride::Auto => {
-                            Msg::AspectAuto.text(p.lang).into()
-                        }
-                        other => other.label().into(),
-                    }),
-                ),
-                Notice::Ab(on) => (
-                    Msg::AbCompare.text(p.lang),
-                    Some(
-                        if on { Msg::OnFem } else { Msg::OffFem }
-                            .text(p.lang)
-                            .into(),
-                    ),
-                ),
-                Notice::HudPin(on) => (
-                    if on { Msg::HudPinOn } else { Msg::HudPinOff }.text(p.lang),
-                    None,
-                ),
-                Notice::Reset => (Msg::ResetOverrides.text(p.lang), None),
-                _ => unreachable!(),
-            };
-            if let Some(val) = value {
-                let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
-                let head = p.style(38.0, 400.0, white(DIM)).italic();
-                let label = fit(label, &head, (right - p.v(EDGE)).max(0.0), measure);
-                let x = right - measure(&head, &label, 0.0);
-                p.text(head, &label, x, p.mid(baseline_in(top, 38.0, 38.0)), 0.0);
-                let style = p.style(72.0, 360.0, white(1.0)).opsz(72.0);
-                let val = fit(&val, &style, p.v(760.0), measure);
-                let x = right - measure(&style, &val, 0.0);
-                let baseline = baseline_in(top + 52.0, 85.68, 72.0);
-                p.text(style, &val, x, p.mid(baseline), 0.0);
-            } else {
-                let style = p.style(72.0, 360.0, white(1.0)).opsz(72.0);
-                let label = fit(label, &style, p.v(760.0), measure);
-                let x = right - measure(&style, &label, 0.0);
-                p.text(style, &label, x, p.mid(baseline_in(676.0, 88.0, 72.0)), 0.0);
-            }
-        }
-        Notice::Audio
-        | Notice::AudioFallback
-        | Notice::Subtitle
-        | Notice::SecondarySubtitle
-        | Notice::Interp(_)
-        | Notice::DolbyVisionProfile5 => {
-            let (label, name, detail) = match notice {
-                Notice::DolbyVisionProfile5 => (
-                    Msg::DolbyVision.text(p.lang),
-                    Msg::DolbyVisionProfile5.text(p.lang),
-                    Some(Msg::DolbyVisionProfile5Detail.text(p.lang)),
-                ),
-                Notice::Interp(on) => (
-                    Msg::Interpolation.text(p.lang),
-                    match on {
-                        Some(crate::interp::Mode::Off) => Msg::OffMasc,
-                        Some(crate::interp::Mode::Steady) => Msg::Light,
-                        Some(crate::interp::Mode::Camera) => Msg::Camera,
-                        Some(crate::interp::Mode::All) => Msg::FullMasc,
-                        None => Msg::Unavailable,
-                    }
-                    .text(p.lang),
-                    None,
-                ),
-                Notice::SecondarySubtitle => {
-                    let active = data.subtitles.iter().find(|t| t.secondary);
-                    let name = active.map_or_else(
-                        || Msg::NoSecondarySubtitle.text(p.lang),
-                        |t| t.name.as_str(),
-                    );
-                    let detail = active.and_then(|t| t.detail.as_deref());
-                    (Msg::SecondarySubtitle.text(p.lang), name, detail)
-                }
-                _ => {
-                    let (label, items, empty) = match notice {
-                        Notice::Audio => (Msg::Audio, &data.audio, Msg::NoAudio),
-                        Notice::AudioFallback => (Msg::AudioFallback, &data.audio, Msg::NoAudio),
-                        _ => (Msg::Subtitles, &data.subtitles, Msg::NoSubtitles),
-                    };
-                    let active = items.iter().find(|t| t.active);
-                    let name = active.map_or_else(|| empty.text(p.lang), |t| t.name.as_str());
-                    let detail = active.and_then(|t| {
-                        if notice == Notice::AudioFallback {
-                            data.audio_fallback_detail.as_deref()
-                        } else {
-                            t.detail.as_deref()
-                        }
-                    });
-                    (label.text(p.lang), name, detail)
-                }
-            };
-            // The panel's column head over its entry name, centered on the middle: a 38 px
-            // line, 14 px, an 85.68 px line.
-            let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
-            let head = p.style(38.0, 400.0, white(DIM)).italic();
-            let label = fit(label, &head, (right - p.v(EDGE)).max(0.0), measure);
-            let x = right - measure(&head, &label, 0.0);
-            p.text(head, &label, x, p.mid(baseline_in(top, 38.0, 38.0)), 0.0);
-            let style = p.style(84.0, 350.0, white(1.0)).opsz(72.0);
-            let name = fit(name, &style, p.v(760.0), measure);
-            let x = right - measure(&style, &name, 0.0);
-            let baseline = baseline_in(top + 52.0, 85.68, 84.0);
-            p.text(style, &name, x, p.mid(baseline), 0.0);
-            // What tells the track apart ("SDH"), under its name.
-            if let Some(detail) = detail {
-                let style = p.style(38.0, 400.0, white(0.85));
-                let detail = fit(detail, &style, p.v(760.0), measure);
-                let x = right - measure(&style, &detail, 0.0);
-                let baseline = baseline_in(top + 52.0 + 85.68 + 6.0, 38.0 * 1.3, 38.0);
-                p.text(style, &detail, x, p.mid(baseline), 0.0);
-            }
+            p.text(style, &text, x, p.mid(row), 0.0);
         }
     }
-}
-
-/// `.notice` of mockup 3: number over the speaker, and the 5 x 500 gauge with its tick.
-fn volume_notice(p: &mut Page, data: &UiData, measure: &mut Measure) {
-    let gauge_right = p.width - p.v(EDGE);
-    let gauge_left = gauge_right - p.v(5.0);
-    let (top, bottom) = (p.mid(470.0), p.mid(970.0));
-    let vol = f32::from(data.volume.min(150));
-    let level = (vol / 150.0).clamp(0.0, 1.0);
-    let unity = 2.0 / 3.0;
-    let filled = if data.muted { 0.0 } else { level };
-    p.fill(gauge_left, top, gauge_right, bottom, black(0.4));
-    p.fill(gauge_left, top, gauge_right, bottom, white(0.3));
-    let h = bottom - top;
-    let unity_y = bottom - h * unity;
-    let filled_unity = filled.min(unity);
-    if filled_unity > 0.0 {
-        p.fill(
-            gauge_left,
-            bottom - h * filled_unity,
-            gauge_right,
-            bottom,
-            white(1.0),
-        );
+    if notice == Notice::Volume {
+        let width = p.v(300.0);
+        let at = (right - width, p.mid(804.0));
+        volume_track(p, data, at, width, p.f(6.0, 3.0));
     }
-    if filled > unity {
-        p.fill(
-            gauge_left,
-            bottom - h * filled,
-            gauge_right,
-            unity_y,
-            rgba(245, 165, 36, 0.95),
-        );
-    }
-    // `.gauge b`: 23 x 3 from 9 px left of the gauge, its top at the level.
-    let tick = top + h * (1.0 - level);
-    p.fill(
-        gauge_left - p.v(9.0),
-        tick,
-        gauge_left - p.v(9.0) + p.v(23.0),
-        tick + p.v(3.0),
-        if vol > 100.0 && !data.muted {
-            rgba(245, 165, 36, 1.0)
-        } else {
-            white(1.0)
-        },
-    );
-    // Reference notch at 100% unity gain.
-    p.fill(
-        gauge_left - p.v(5.0),
-        unity_y,
-        gauge_right + p.v(3.0),
-        unity_y + p.density().max(1.0),
-        white(0.5),
-    );
-    // `.read`: 200 px wide, 36 px left of the gauge.
-    let read_right = gauge_left - p.v(36.0);
-    // `.val`: top at the level, lifted by 60 % of its 112 px line; kept over the speaker.
-    let ink = if vol > 100.0 && !data.muted {
-        rgba(245, 194, 96, 1.0)
-    } else {
-        white(1.0)
-    };
-    let style = p.style(112.0, 360.0, ink).opsz(72.0);
-    let text = if data.muted {
-        Msg::Muted.text(p.lang).to_owned()
-    } else {
-        data.volume.to_string()
-    };
-    let value_top = 470.0 + 500.0 * (1.0 - level) - 0.6 * 112.0;
-    let baseline = baseline_in(value_top, 112.0, 112.0).min(916.0);
-    let x = read_right - measure(&style, &text, 0.0);
-    p.text(style, &text, x, p.mid(baseline), 0.0);
-    // `.ico`: 40 px, 2 px in from the right of `.read`, its bottom 6 px under the gauge.
-    let side = p.v(40.0);
-    let center = bottom + p.v(6.0) - side / 2.0;
-    let icon = if data.muted {
-        icons::VOL_MUTED
-    } else {
-        icons::VOL
-    };
-    p.icon_colored(
-        icon,
-        read_right - p.v(2.0) - side,
-        center,
-        40.0,
-        3.0,
-        white(DIM),
-    );
 }
 
 /// Column measures of `.sheet` (mockup 4), on the 1440 page.
@@ -3411,51 +3183,134 @@ fn audio_mode(p: &mut Page, data: &UiData, measure: &mut Measure) {
     }
 }
 
-/// Clickable amber status pills below the top-right window controls (uniform 1 px border,
-/// tonal surface — no thick colored sidebars).
-fn status_chips(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
-    let style = p.style_min(22.0, FLOOR_TEXT, 500.0, rgba(245, 194, 96, 1.0));
-    let chip_h = p.f(38.0, FLOOR_TARGET).round();
-    let pad_x = p.f(16.0, 10.0);
-    let gap = p.f(12.0, 8.0);
+/// Where the status chips stand: left of the minimize button on its row, or under the window
+/// controls when they would take the title's room.
+struct Chips {
+    /// Index in `UiData::status_chips`, left edge and width, from the right.
+    boxes: Vec<(usize, f32, f32)>,
+    top: f32,
+    height: f32,
+    on_row: bool,
+}
+
+impl Chips {
+    fn left(&self) -> Option<f32> {
+        self.boxes.last().map(|b| b.1)
+    }
+}
+
+fn chip_style(p: &Page) -> TextStyle {
+    p.style_min(22.0, FLOOR_TEXT, 500.0, AMBER)
+}
+
+/// The baseline that sets capitals of `size` in the middle of a row at `center`.
+pub(super) fn pill_baseline(center: f32, size: f32) -> f32 {
+    center + 0.34 * size
+}
+
+fn place_chips(p: &Page, data: &UiData, measure: &mut Measure) -> Chips {
+    let style = chip_style(p);
+    let (pad, gap) = (p.f(16.0, 10.0), p.f(12.0, 8.0));
+    let height = p.f(37.0, FLOOR_TARGET).round();
     let edge = p.v(EDGE);
-    let top = window_controls_bottom(p) + p.f(16.0, 10.0);
-    let radius = chip_h / 2.0;
-    let mut right = p.width - edge;
-    for chip in data.status_chips.iter().rev() {
-        let tw = measure(&style, &chip.label, 0.0);
-        let chip_w = (tw + 2.0 * pad_x).max(FLOOR_TARGET * p.density());
-        let left = right - chip_w;
+    let widths: Vec<f32> = data
+        .status_chips
+        .iter()
+        .map(|c| (measure(&style, &c.label, 0.0) + 2.0 * pad).max(FLOOR_TARGET * p.density()))
+        .collect();
+    let total = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+    let center = window_controls_metrics(p).3.1;
+    let row_right = p.width - window_controls_right_extent(p) - p.f(30.0, 10.0);
+    let on_row = row_right - total >= 0.55 * p.width;
+    let (mut right, top) = if on_row {
+        (row_right, (center - height / 2.0).round())
+    } else {
+        (p.width - edge, window_controls_bottom(p) + p.f(16.0, 10.0))
+    };
+    let mut boxes = Vec::new();
+    for (i, width) in widths.into_iter().enumerate().rev() {
+        let left = right - width;
         if left < edge {
             break;
         }
-        let outer = p.rect(left, top, right, top + chip_h);
-        let inner = p.rect(
-            left + 1.0,
-            top + 1.0,
-            (right - 1.0).max(left + 1.0),
-            (top + chip_h - 1.0).max(top + 1.0),
-        );
-        let hov = super::panels::hovered(state, outer);
-        let border = if hov {
-            rgba(245, 165, 36, 0.85)
+        boxes.push((i, left, width));
+        right = left - gap;
+    }
+    Chips {
+        boxes,
+        top,
+        height,
+        on_row,
+    }
+}
+
+/// A rounded label with a one-pixel outline, its text set by the caller.
+pub(super) fn pill(p: &mut Page, rect: Rect, radius: f32, fill: u32, border: u32) {
+    p.shape(Shape::solid(rect, radius, fill));
+    p.shape(Shape::ring(rect, radius, p.density().round().max(1.0), border));
+}
+
+/// Clickable amber status pills: what is out of the ordinary in this session.
+fn status_chips(p: &mut Page, state: &UiState, data: &UiData, chips: &Chips) {
+    let style = chip_style(p);
+    let pad = p.f(16.0, 10.0);
+    let base = pill_baseline(chips.top + chips.height / 2.0, style.size);
+    for &(i, left, width) in &chips.boxes {
+        let chip = &data.status_chips[i];
+        let rect = p.rect(left, chips.top, left + width, chips.top + chips.height);
+        let (fill, border) = if super::panels::hovered(state, rect) {
+            (rgba(32, 27, 18, 0.88), rgba(245, 165, 36, 0.85))
         } else {
-            rgba(245, 165, 36, 0.50)
+            (rgba(18, 16, 12, 0.78), rgba(245, 165, 36, 0.50))
         };
-        let fill = if hov {
-            rgba(32, 27, 18, 0.88)
-        } else {
-            rgba(18, 16, 12, 0.78)
-        };
-        p.shape(Shape::solid(outer, radius, border));
-        p.shape(Shape::solid(inner, (radius - 1.0).max(0.0), fill));
-        let base = baseline_in(top, chip_h, style.size);
-        p.text(style, &chip.label, left + pad_x, base, 0.0);
+        pill(p, rect, chips.height / 2.0, fill, border);
+        p.text(style, &chip.label, left + pad, base, 0.0);
         p.hits.push(HitRect {
-            rect: outer,
+            rect,
             action: Action::Chip(chip.action),
         });
-        right = left - gap;
+    }
+}
+
+/// The A/B curtain: the line, its handle and the name of each side, under the controls.
+fn curtain(p: &mut Page, split: f32, treated: &str, measure: &mut Measure) {
+    let (w, h) = (p.width, p.height);
+    let x = (split.clamp(0.0, 1.0) * w).round();
+    let half = p.density().round().max(1.0);
+    // The line fades out before the bar.
+    let solid = p.rect(x - half, 0.0, x + half, 0.7 * h);
+    p.shape(Shape::solid(solid, 0.0, white(0.8)));
+    p.shape(Shape {
+        color_b: white(0.0),
+        ..Shape::solid(p.rect(x - half, 0.7 * h, x + half, 0.8 * h), 0.0, white(0.8))
+    });
+    let center = (h / 2.0).round();
+    let radius = p.f(13.0, 9.0).round();
+    let stroke = p.f(1.0, 1.0).round().max(1.0);
+    let disc = |r: f32| Rect {
+        x: (x - r) as i32,
+        y: (center - r) as i32,
+        w: (2.0 * r) as u32,
+        h: (2.0 * r) as u32,
+    };
+    p.shape(Shape::solid(disc(radius), radius, white(0.92)));
+    let outer = radius + stroke;
+    p.shape(Shape::ring(disc(outer), outer, 2.0 * stroke, black(0.4)));
+    let style = p.style_min(22.0, FLOOR_TEXT, 500.0, white(1.0));
+    let (pad, away, height) = (p.f(16.0, 10.0), p.f(28.0, 18.0), p.f(37.0, 24.0).round());
+    let base = pill_baseline(center, style.size);
+    let original = Msg::Original.text(p.lang);
+    for (name, on_left) in [(original, true), (treated, false)] {
+        let width = measure(&style, name, 0.0) + 2.0 * pad;
+        let left = if on_left { x - away - width } else { x + away };
+        // A side dragged too narrow for its name goes without.
+        if left < pad || left + width > w - pad {
+            continue;
+        }
+        let top = center - height / 2.0;
+        let rect = p.rect(left, top, left + width, top + height);
+        pill(p, rect, height / 2.0, PILL, PILL_BORDER);
+        p.text(style, name, left + pad, base, 0.0);
     }
 }
 
@@ -3483,7 +3338,8 @@ fn fit_screen(p: &mut Page, fit: &super::data::FitView, data: &UiData, measure: 
         &[(0.0, 1.0), (1.0, 1.0)],
     );
     corners(p);
-    episode(p, data, measure);
+    let clear = p.width - window_controls_right_extent(p);
+    episode(p, data, clear, measure);
 
     // The load on the 1440 page: 0 at row 1000, the 0.8 limit at row 636, a heavier load
     // eased under the top so a struggling card still reads as a line.
@@ -3647,9 +3503,9 @@ fn fit_screen(p: &mut Page, fit: &super::data::FitView, data: &UiData, measure: 
     );
 }
 
-/// `.next` of mockup 6: the next episode's number, "Próximo" over its title, and the
-/// countdown line with the seconds left.
-fn next_up(p: &mut Page, next: &NextUp, measure: &mut Measure) {
+/// `.next` of mockup 6: the next episode's number as the header writes it, "Próximo" over
+/// its title, and the countdown line with the seconds left.
+fn next_up(p: &mut Page, next: &NextUp, total: Option<u32>, measure: &mut Measure) {
     let left = p.v(EDGE);
     let h = p.height;
     // `bottom: calc(var(--base) + 4px)`: the countdown is a 30 px line, 28 px under the row.
@@ -3692,14 +3548,21 @@ fn next_up(p: &mut Page, next: &NextUp, measure: &mut Measure) {
     let mut x = left;
     if let Some(number) = next.episode.numero {
         let tracking = -0.02 * n;
+        let small = p.style(26.0, 400.0, white(SOFT));
         if let Some(prefix) = p.lang.episode_prefix() {
-            let pre_style = p.style(26.0, 400.0, white(SOFT));
-            p.text(pre_style, prefix, x, baseline, 0.0);
-            x += measure(&pre_style, prefix, 0.0);
+            p.text(small, prefix, x, baseline, 0.0);
+            x += measure(&small, prefix, 0.0);
         }
-        let text = number.to_string();
+        let text = super::home::number(number);
         p.text(number_style, &text, x, baseline, tracking);
-        x += measure(&number_style, &text, tracking) + p.f(30.0, 8.0);
+        x += measure(&number_style, &text, tracking);
+        if let Some(total) = total {
+            let of = Msg::EpisodeOf.fill(p.lang, total);
+            x += p.f(12.0, 4.0);
+            p.text(small, &of, x, baseline, 0.0);
+            x += measure(&small, &of, 0.0);
+        }
+        x += p.f(36.0, 8.0);
     }
     let stack_top = baseline - title_baseline;
     p.text(
@@ -3790,10 +3653,10 @@ mod tests {
             Action::Next,
             Action::Mute,
             Action::Volume,
-            Action::Tracks,
             Action::Info,
             Action::Settings,
             Action::Fullscreen,
+            Action::Tracks,
         ];
         let mut last = 0.0;
         for action in order {
@@ -3895,7 +3758,7 @@ mod tests {
         assert!(!plain.iter().any(|t| t.starts_with("14:02")));
         state.hover = Some((1543.0, 1430.0));
         let hovered = texts(&state);
-        assert!(hovered.contains(&"14:02 ".to_owned()), "{hovered:?}");
+        assert!(hovered.contains(&"14:02".to_owned()), "{hovered:?}");
         assert!(hovered.contains(&"· Episódio".to_owned()));
         // Above the band, no label.
         state.hover = Some((1543.0, 1300.0));
@@ -3903,7 +3766,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hover_label_at_the_end_of_the_line_stays_clear_of_the_time() {
+    fn the_hover_label_sits_under_the_time_and_inside_the_window() {
         let shown_texts = |hover: Option<(f32, f32)>| {
             let mut state = shown();
             state.hover = hover;
@@ -3911,31 +3774,34 @@ mod tests {
             items
                 .into_iter()
                 .filter_map(|i| match i {
-                    DrawItem::Text { text, x, style, .. } => {
-                        Some((text.clone(), x, x + fixed(&style, &text, 0.0)))
-                    }
+                    DrawItem::Text {
+                        text,
+                        x,
+                        baseline,
+                        style,
+                        ..
+                    } => Some((
+                        x,
+                        x + fixed(&style, &text, 0.0),
+                        baseline as f32 - 0.7 * style.size,
+                        baseline,
+                        text,
+                    )),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
         let plain = shown_texts(None);
-        let time_left = plain
-            .iter()
-            .filter(|t| t.0 == "10:55" || t.0.starts_with("/ ") || t.0.contains("termina"))
-            .map(|t| t.1)
-            .fold(f32::MAX, f32::min);
-        for x in [2559.0, 2400.0, 2000.0] {
+        let time = plain.iter().find(|t| t.4 == "10:55").unwrap().3;
+        for x in [0.0, 2559.0, 2400.0, 2000.0] {
             let label: Vec<_> = shown_texts(Some((x, 1430.0)))
                 .into_iter()
                 .filter(|t| !plain.contains(t))
                 .collect();
             assert!(!label.is_empty());
-            // The text, its 16 px padding and 16 px of air end before the time begins.
-            for (text, _, right) in &label {
-                assert!(
-                    right + 32.0 <= time_left + 0.01,
-                    "{text} {right} {time_left}"
-                );
+            for (left, right, top, _, text) in &label {
+                assert!(*left >= 16.0 && *right <= 2544.0, "{text} {left} {right}");
+                assert!(*top > time as f32, "{text} {top} {time}");
             }
         }
     }
@@ -4662,15 +4528,15 @@ mod tests {
                 )
         )));
         assert_eq!(
-            hit(&hits, 2560.0 - 14.0 - 20.0 - 120.0, 14.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2335.0, 103.0).map(|h| h.action),
             Some(Action::Minimize)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 14.0 - 20.0 - 60.0, 14.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2395.0, 103.0).map(|h| h.action),
             Some(Action::Maximize)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 14.0 - 20.0, 14.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2455.0, 103.0).map(|h| h.action),
             Some(Action::Close)
         );
         // The line: 400 px, 80 % white, 4 px tall at 1359.
@@ -4781,19 +4647,30 @@ mod tests {
         let (items, hits) = layout(&state, &d, (2560, 1440), &mut fixed);
         assert!(hits.is_empty(), "{hits:?}");
         let t = texts(&items);
-        assert_eq!(t.len(), 1, "{t:?}");
-        // "65" ends 36 px left of the gauge, its baseline at the 65 / 150 % tick.
-        let style = TextStyle::new(112.0, 360.0, 0);
-        assert!((t[0].1 + fixed(&style, "65", 0.0) - 2423.0).abs() < 0.5);
-        assert_eq!(t[0].2, 768);
-        assert!(
+        // The name over the value, and under them the track, all ending at the margin.
+        let found: Vec<_> = t.iter().map(|r| (r.0.as_str(), r.2, r.3)).collect();
+        assert_eq!(
+            found,
+            [("Volume", 678, white(0.90)), ("65", 763, white(1.0))]
+        );
+        let track = |items: &[DrawItem]| {
             items
                 .iter()
-                .any(|i| matches!(i, DrawItem::Icon { path, .. } if *path == icons::VOL))
-        );
+                .filter_map(|i| match i {
+                    DrawItem::Shape(s) if s.rect.x >= 2164 && s.rect.h <= 6 => {
+                        Some(s.rect.x + s.rect.w as i32)
+                    }
+                    _ => None,
+                })
+                .max()
+        };
+        assert_eq!(track(&items), Some(2464));
+        d.volume = 130;
+        let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
+        assert_eq!((t[1].0.as_str(), t[1].3), ("130", AMBER));
         d.muted = true;
         let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
-        assert_eq!(t[0].0, "Mudo");
+        assert_eq!((t[1].0.as_str(), t[1].3), ("Mudo", white(1.0)));
         for (notice, words) in [
             (Notice::Audio, ["Áudio", "Português", "Álamo AC3 2.0"]),
             (
@@ -4976,17 +4853,9 @@ mod tests {
                     let cx = rect.x as f32 + rect.w as f32 / 2.0;
                     let cy = rect.y as f32 + rect.h as f32 / 2.0;
                     assert_eq!(hit(&hits, cx, cy).map(|h| h.action), Some(action));
-                    if action == Action::Close {
-                        assert!(
-                            (8..=16).contains(&rect.y),
-                            "{scr:?} {screen:?}: close top {} not snug",
-                            rect.y
-                        );
-                        let right_gap = screen.0 as i32 - (rect.x + rect.w as i32);
-                        assert!(
-                            (8..=16).contains(&right_gap),
-                            "{scr:?} {screen:?}: close right gap {right_gap} not snug"
-                        );
+                    // On the row of the episode number, the × ending at the page's margin.
+                    if action == Action::Close && screen == (2560, 1440) {
+                        assert_eq!((cx, cy), (2455.0, 103.0), "{scr:?}");
                     }
                     rects.push(rect);
                 }

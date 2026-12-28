@@ -1815,7 +1815,9 @@ impl Gpu {
             let reencode_slot = {
                 let q = self.quality.as_ref().unwrap();
                 let need_clean = !with_subtitles && self.has_linear_overlay(overlay);
-                let need_sub_only = with_subtitles && !self.interface_after_encode();
+                let need_sub_only = with_subtitles
+                    && (!self.interface_after_encode()
+                        || self.shades_below && overlay.is_some_and(super::osd::has_shade_items));
                 if need_clean || need_sub_only {
                     q.saved.iter().position(|s| {
                         s.canvas.is_some()
