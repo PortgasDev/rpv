@@ -1,6 +1,6 @@
-//! The panels in the shapes of the responsive mockups (`config-v2/responsivo`): the settings of
-//! variant C in three, two or one column, the tracks and the information in one column on a
-//! Tall or compact window, and the scrolling all of them share.
+//! The panels in the shapes of the mockups (`config-v2/responsivo`, `revisao-visual`): the
+//! settings, the tracks, the subtitle styles and the shortcuts on the same three columns, two or
+//! one on a narrower window, and the scrolling all of them share.
 //!
 //! A one-column panel shows one section at a time under a line of section names. A panel
 //! taller than its room, between the header and the bar, scrolls: the rows past the window are

@@ -91,7 +91,7 @@ pub struct TrackItem {
     /// What tells tracks of one language apart: "Forçada", "Álamo AC3 2.0".
     pub detail: Option<String>,
     pub active: bool,
-    /// Currently shown as the simultaneous secondary subtitle (amber dot / "2" pill).
+    /// Currently shown as the simultaneous secondary subtitle (white dot and "2" pill).
     pub secondary: bool,
     /// The subtitle file beside the video ("Arquivo externo").
     pub external: bool,
