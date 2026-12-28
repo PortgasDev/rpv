@@ -224,8 +224,15 @@ def register() -> None:
                 return F.softplus(-(real_pred.float() - fake_pred.float())).mean()
 
             def zero_centered_gp(self, pred: Tensor, inp: Tensor) -> Tensor:
+                # Average spatial/channel outputs per sample before differentiating so
+                # dense U-Net discriminators match d_loss_relativistic's spatial mean.
+                reduced = (
+                    pred.float().mean(dim=tuple(range(1, pred.ndim)))
+                    if pred.ndim > 1
+                    else pred.float()
+                )
                 grad = autograd.grad(
-                    outputs=pred.float().sum(),
+                    outputs=reduced.sum(),
                     inputs=inp,
                     create_graph=True,
                 )[0]

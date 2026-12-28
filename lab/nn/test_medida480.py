@@ -1,5 +1,8 @@
 import math
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -57,6 +60,27 @@ class Polar(unittest.TestCase):
     def test_flat_stays_flat(self):
         out = m.polar(np.full((8, 8, 3), 0.4, np.float32), 20, 15)
         self.assertTrue(np.allclose(out, 0.4, atol=1e-6))
+
+
+class DecodeTests(unittest.TestCase):
+    def test_decode_scales_source_to_requested_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "src.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24",
+                    "-t", "0.15", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+                    str(mp4),
+                ],
+                check=True,
+            )
+            native = m.decode(str(mp4), 0.0, (160, 120))
+            self.assertEqual(native.dtype, np.uint8)
+            self.assertEqual(native.shape, (120, 160, 3))
+            scaled = m.decode(str(mp4), 0.0, (80, 60))
+            self.assertEqual(scaled.dtype, np.uint8)
+            self.assertEqual(scaled.shape, (60, 80, 3))
 
 
 if __name__ == "__main__":

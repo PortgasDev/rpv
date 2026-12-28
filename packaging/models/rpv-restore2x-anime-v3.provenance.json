@@ -1,0 +1,12 @@
+{
+  "schema": "rpv-model-provenance/v1",
+  "model_file": "rpv-restore2x-anime-v3.rpvnn",
+  "model_sha256": "acf4b3a6de3329c89805d6921489c3102819d726cb003f5ab4e690a9a22a6f42",
+  "config_file": "R2V3g.yml",
+  "config_sha256": "e7e2cfd1da47ac88665a760718fa25337e70a9c2c0c1862f38f65152eb550836",
+  "pretrain_network_g": "experiments/rpv-R2V3p/models/net_g_ema_30000.safetensors",
+  "manifest_file": "/media/SSD/IA/rpv-nn/anime-v3/manifest.json",
+  "manifest_sha256": "828525b1bd1d75378c64b1a5373436cc30c3d2c40d0d55ff924918a2d8307747",
+  "dataset_license": "BSD-3-Clause / own-synthetic",
+  "teacher": "realesr-animevideov3.pth (BSD-3-Clause)"
+}

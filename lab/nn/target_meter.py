@@ -46,7 +46,7 @@ GATES = dict(level=0.3, edge=0.98, t1=(0.80, 0.88), t2=(0.90, None))
 
 def tile_names(source):
     names = sorted(n for n in os.listdir(source) if n.endswith(".png"))
-    return random.Random(SEED).sample(names, LEVEL_TILES)
+    return random.Random(SEED).sample(names, min(LEVEL_TILES, len(names)))
 
 
 def load(path):

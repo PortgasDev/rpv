@@ -31,7 +31,7 @@ fn model(net: &str) -> rpv_nn::Model {
     } else {
         let name = match net {
             "net_C_64x48" => "rpv-restore1x-anime-v1.rpvnn",
-            "net_A_64x48" => "rpv-restore2x-anime-v2.rpvnn",
+            "net_A_64x48" => "rpv-restore2x-anime-v3.rpvnn",
             _ => panic!("no listed model for {net}"),
         };
         include_str!("../../../rpv-nn/models.sha256")

@@ -3,6 +3,7 @@
     python3 scripts/cpu-proof-guard.py --heavy -- env CUDA_VISIBLE_DEVICES= lab/nn/.venv/bin/python -m unittest lab/nn/test_target_meter.py
 """
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -28,6 +29,31 @@ class Periodicity(unittest.TestCase):
             self.assertLess(per_grid[p], 1.6, f"grid, odd control {p}")
         textured = (100 + rng.normal(0, 6, (128, 128))).astype(np.float32)
         self.assertIsNone(tm.step_periodicity(textured, grid), "a source with no flat area has no measure")
+
+
+class TileNames(unittest.TestCase):
+    def test_clamps_sample_size_when_folder_has_fewer_than_level_tiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            expected = [f"tile_{i:02d}.png" for i in range(5)]
+            for name in expected:
+                (folder / name).write_bytes(b"")
+            (folder / "notes.json").write_text("{}")
+            first = tm.tile_names(folder)
+            second = tm.tile_names(folder)
+            self.assertEqual(first, second)
+            self.assertEqual(sorted(first), expected)
+
+    def test_caps_sample_size_at_level_tiles_when_folder_is_larger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for i in range(tm.LEVEL_TILES + 10):
+                (folder / f"tile_{i:04d}.png").write_bytes(b"")
+            first = tm.tile_names(folder)
+            second = tm.tile_names(folder)
+            self.assertEqual(first, second)
+            self.assertEqual(len(first), tm.LEVEL_TILES)
+            self.assertEqual(len(set(first)), tm.LEVEL_TILES)
 
 
 if __name__ == "__main__":

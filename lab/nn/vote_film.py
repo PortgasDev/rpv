@@ -119,7 +119,7 @@ def build_vote_pack_from_frames(
     for res_class, sid, f_src_rel, f_cand_rel, first_a in repeat_picks:
         add_pair("whole_picture_1440p", res_class, sid, f_src_rel, f_cand_rel, is_repeat=True, swap_from=first_a)
 
-    (out / "index.html").write_text(vote_v3.render_html(html_rows, title="Comparação cega 2-gates — Filme 1×"))
+    (out / "index.html").write_text(vote_v3.render_html(html_rows, title="Comparação cega 2-gates — Filme 1×", vote_id="voto-filme-1x"))
     key_doc = {"schema": "rpv-blind-vote-film1x/v1", "seed": seed, "rows": answer_key}
     (out / "key.json").write_text(json.dumps(key_doc, indent=2) + "\n")
     return {"out_dir": str(out), "rows": len(html_rows), "repeats": len(repeat_picks)}

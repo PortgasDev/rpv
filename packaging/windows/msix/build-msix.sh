@@ -13,8 +13,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 RPV_EXE="${1:-}"
 OUT_MSIX="${2:-$SCRIPT_DIR/rpv.msix}"
-MSIX_PUBLISHER="${MSIX_PUBLISHER:-CN=PLACEHOLDER-PARTNER-CENTER-PUBLISHER}"
-MSIX_NAME="${MSIX_NAME:-pedronalis.rpv}"
+MSIX_PUBLISHER="${MSIX_PUBLISHER:-CN=D4A2DE2C-3F17-483A-9C70-E5E550F80B37}"
+MSIX_NAME="${MSIX_NAME:-PedroNalis.rpv}"
+MSIX_PUBLISHER_DISPLAY_NAME="${MSIX_PUBLISHER_DISPLAY_NAME:-Pedro Nalis}"
 MSIX_VERSION="${MSIX_VERSION:-1.0.0.0}"
 
 if [ -z "$RPV_EXE" ] || [ ! -f "$RPV_EXE" ]; then
@@ -90,13 +91,36 @@ fi
 printf 'msix\n' >"$STAGE/share/rpv/managed-package"
 
 # Render AppxManifest.xml with caller-supplied identity fields.
-python3 - "$SCRIPT_DIR/AppxManifest.xml" "$STAGE/AppxManifest.xml" "$MSIX_NAME" "$MSIX_PUBLISHER" "$MSIX_VERSION" <<'PY'
-import sys, xml.etree.ElementTree as ET
-src, dst, name, pub, ver = sys.argv[1:]
+python3 - "$SCRIPT_DIR/AppxManifest.xml" "$STAGE/AppxManifest.xml" "$MSIX_NAME" "$MSIX_PUBLISHER" "$MSIX_VERSION" "$MSIX_PUBLISHER_DISPLAY_NAME" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape, quoteattr
+
+src, dst, name, pub, ver, pub_display = sys.argv[1:]
 text = open(src, 'r', encoding='utf-8').read()
-text = text.replace('Name="pedronalis.rpv"', f'Name="{name}"', 1)
-text = text.replace('Publisher="CN=PLACEHOLDER-PARTNER-CENTER-PUBLISHER"', f'Publisher="{pub}"', 1)
-text = text.replace('Version="1.0.0.0"', f'Version="{ver}"', 1)
+
+def replace_identity(match: re.Match[str]) -> str:
+    tag = match.group(0)
+    tag, n1 = re.subn(r'Name="[^"]*"', f'Name={quoteattr(name)}', tag, count=1)
+    tag, n2 = re.subn(r'Publisher="[^"]*"', f'Publisher={quoteattr(pub)}', tag, count=1)
+    tag, n3 = re.subn(r'Version="[^"]*"', f'Version={quoteattr(ver)}', tag, count=1)
+    if (n1, n2, n3) != (1, 1, 1):
+        raise SystemExit(f"Expected Name, Publisher, and Version in <Identity>, got {(n1, n2, n3)}")
+    return tag
+
+text, n_id = re.subn(r'<Identity\b[^>]*/>', replace_identity, text, count=1)
+if n_id != 1:
+    raise SystemExit("Failed to locate <Identity .../> in AppxManifest.xml")
+
+text, n_pd = re.subn(
+    r'<PublisherDisplayName>.*?</PublisherDisplayName>',
+    lambda _: f'<PublisherDisplayName>{escape(pub_display)}</PublisherDisplayName>',
+    text,
+    count=1,
+    flags=re.DOTALL,
+)
+if n_pd != 1:
+    raise SystemExit("Failed to locate <PublisherDisplayName> in AppxManifest.xml")
+
 ET.fromstring(text)
 open(dst, 'w', encoding='utf-8').write(text)
 PY
@@ -107,8 +131,11 @@ if command -v makeappx.exe >/dev/null 2>&1; then
 elif command -v makemsix >/dev/null 2>&1; then
   makemsix pack -d "$STAGE" -p "$OUT_MSIX"
   echo "Built $OUT_MSIX with makemsix"
+elif [ -f "$SCRIPT_DIR/pack-msix.py" ]; then
+  python3 "$SCRIPT_DIR/pack-msix.py" "$STAGE" "$OUT_MSIX"
+  echo "Built $OUT_MSIX with pack-msix.py"
 else
-  echo "Staged successfully at $STAGE (no makeappx.exe or makemsix found in PATH)." >&2
+  echo "Staged successfully at $STAGE (no makeappx.exe, makemsix, or pack-msix.py found)." >&2
   echo "On Windows SDK: makeappx.exe pack /d <stage> /p $OUT_MSIX /o" >&2
   echo "On Linux (msix-packaging): makemsix pack -d <stage> -p $OUT_MSIX" >&2
   exit 1

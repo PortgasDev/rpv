@@ -750,7 +750,7 @@ impl Net {
     ];
     pub fn file_name(self) -> &'static str {
         match self {
-            Net::Restore2xAnime => "rpv-restore2x-anime-v2.rpvnn",
+            Net::Restore2xAnime => "rpv-restore2x-anime-v3.rpvnn",
             Net::Restore2xAnimeSd => "rpv-restore2x-anime-sd-v1.rpvnn",
             Net::Restore1xAnime => "rpv-restore1x-anime-v1.rpvnn",
             Net::Restore1xFilm => "rpv-restore1x-film-v1.rpvnn",

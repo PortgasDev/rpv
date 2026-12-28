@@ -185,14 +185,14 @@ O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se 
 ## Créditos
 
 - O modo de movimento Completa roda os pesos do [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) no código de placa do próprio rpv.
-- Os pesos de `rpv-restore2x-anime-v2` foram treinados internamente; a destilação offline usou [AnimeJaNai](https://github.com/the-database/mpv-upscale-2x_animejanai) (CC BY-NC-SA 4.0) e [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause) como modelos professores. Nem o código nem os pesos desses professores são distribuídos com o rpv.
+- Os pesos de `rpv-restore2x-anime-v3` foram treinados internamente com degradações sintéticas e [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (`realesr-animevideov3.pth`, BSD-3-Clause) como único modelo professor offline. Nem o código nem os pesos do professor são distribuídos com o rpv.
 - A interface usa a fonte [Newsreader](https://github.com/productiontype/Newsreader) (SIL Open Font License 1.1).
 - O instalador do Windows é compilado com o [Inno Setup](https://jrsoftware.org/isinfo.php) (Inno Setup License).
 - mpv, Anime4K, SVP, madVR, MPC-HC, VLC e IINA são marcas ou projetos dos respectivos donos e aparecem aqui só para comparação.
 
 ## Licença e contribuições
 
-O motor em Rust, os shaders WGSL e a documentação do `rpv` são software livre e de código aberto sob a licença **GNU General Public License v3.0 ou posterior** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Os pesos de modelo e componentes de terceiros seguem proveniência distinta documentada em [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): `RIFE 4.26` é MIT, `Newsreader` é SIL OFL 1.1 e `rpv-restore2x-anime-v2` foi treinado offline com saídas de professores sob CC BY-NC-SA 4.0 / BSD-3-Clause. Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).
+O motor em Rust, os shaders WGSL e a documentação do `rpv` são software livre e de código aberto sob a licença **GNU General Public License v3.0 ou posterior** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Os pesos de modelo e componentes de terceiros seguem proveniência distinta documentada em [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): `RIFE 4.26` é MIT, `Newsreader` é SIL OFL 1.1 e `rpv-restore2x-anime-v3` foi treinado offline com saídas de professor sob BSD-3-Clause e degradações sintéticas. Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).
 
 A política de assinatura do Windows (quem aprova cada versão, como os arquivos são montados e o que o rpv acessa na rede) está em [Code signing policy](README.md#code-signing-policy).
 

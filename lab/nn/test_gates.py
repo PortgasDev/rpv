@@ -99,8 +99,8 @@ class Targets(unittest.TestCase):
             [gates.V3_DATA / "target-medium", gates.V3_DATA / "target-medium/a.png", gates.V3_DATA / "lq2x-medium/a.png"],
         )
 
-    def test_v3_verdicts_include_chroma_and_installed_points_to_v2(self):
-        self.assertEqual(gates.INSTALLED.name, "rpv-restore2x-anime-v2.rpvnn")
+    def test_v3_verdicts_include_chroma_and_installed_points_to_v3(self):
+        self.assertEqual(gates.INSTALLED.name, "rpv-restore2x-anime-v3.rpvnn")
         v3_res = dict(
             targets=gates.V3_TARGET,
             tiles=dict(light=dict(ratio=0.95, worst_band=0.2, worst_chroma=0.4)),
@@ -113,8 +113,8 @@ class Targets(unittest.TestCase):
         )
         v3_res["tiles"]["light"]["worst_chroma"] = 0.6
         self.assertFalse(gates.verdicts(v3_res)["chroma"])
-        # Resolves v2 from packaging/models even if home install dir does not have it.
-        m = gates.installed_model(Path("/nonexistent/rpv-restore2x-anime-v2.rpvnn"))
+        # Resolves v3 from packaging/models even if home install dir does not have it.
+        m = gates.installed_model(Path("/nonexistent/rpv-restore2x-anime-v3.rpvnn"))
         self.assertEqual(m.header["scale"], 2)
 
     def test_film_1x_verdicts_check_texture_bounds_and_chroma(self):
