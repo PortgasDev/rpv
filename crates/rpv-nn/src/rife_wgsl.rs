@@ -882,7 +882,9 @@ workgroupBarrier();
 if (check && li < 50u) {
 let g = around[li % 25u];
 var s = 0.0;
-for (var k = 0u; k < 16u; k++) {
+// Every other point, as on a chessboard: a cut misfits everywhere and would pay for all sixteen.
+for (var n = 0u; n < 8u; n++) {
+let k = n * 2u + (n / 2u) % 2u;
 let q = vec2<f32>(f32(wg_id.x * 8u + (k & 3u) * 2u), f32(wg_id.y * 8u + (k >> 2u) * 2u));
 if (li < 25u) {
 let at = q + flow_at[k].xy + g;
@@ -892,7 +894,7 @@ let at = q + flow_at[k].zw - g;
 s += largest(warp1[k] - bil_pic0(at.x, at.y).xyz);
 }
 }
-apart[li] = s * 0.0625;
+apart[li] = s * 0.125;
 }
 workgroupBarrier();
 if (li != 0u) { return; }

@@ -238,7 +238,7 @@ Mend pass, for the canvas and YUV final passes of a pair with a camera move (`fi
 where the drawing itself changed, both warps bend. After its sixteen values the fit pass writes, per cell, `far` =
 the mean over the 16 pixels of the largest channel of `|d|`, `(X, Y)` = the mean of `(F[2] - F[0], F[3] - F[1])`, and
 `near` = the smallest such difference over the motions of the 25 cells around it (`far` itself where the cell
-fits). The hold pass writes `noise` = the median of `far` over the cells `mu` reads (64 bins of one level),
+fits), each read at 8 of the 16 pixels, as on a chessboard. The hold pass writes `noise` = the median of `far` over the cells `mu` reads (64 bins of one level),
 `bad = clamp((far - noise - 6) / 12, 0, 1)`, `G` = the mean of `bad` over them, and per texel the sums over its 16
 cells of `(X, Y, 1) (1 - bad)^2` and of `near` through the same clamp. `s(a, b, x)` = smoothstep. Per cell, the mend
 pass keeps `S` = the Gaussian sum (sigma 1.5 texels, 9x9) of the first three and `W = max(soft, s(0.30, 0.38, G), h)`:
@@ -248,7 +248,7 @@ unexplained misfit within 5 texels; `h` as above at the cell's centre. Two drawi
 too, but a motion near them explains it, so `soft` leaves them to the network. The close pass's first group writes
 the share of 64 px points where the slope of `S.xy / S.z` passes `s(0.3, 0.5, .)` pixels per pixel; above 0.08
 `soft` is 0 for the whole pair. The final passes read `S` and `W` bilinearly: `V = (S.xy + 20 C) / (S.z + 20)`, `C` =
-the camera's displacement at the pixel (`V = C` as `G` passes 0.38), `F` goes to `(-t V, (1 - t) V)` and `m` to 1 by
+the camera's displacement at the pixel (`V` falls to 0 as `G` passes 0.38), `F` goes to `(-t V, (1 - t) V)` and `m` to 1 by
 `W`, each picture fading out over the last 24 px before its own edge. The camera's part waits for the final pass
 because the anchor may be recorded before the pan is known.
 

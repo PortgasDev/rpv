@@ -2760,13 +2760,18 @@ impl Gpu {
         if self.quality.as_ref().is_some_and(|q| q.saved_disabled) {
             return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
         }
+        // Once the pair's features are gone its last picture cannot be composed again: a new subtitle or
+        // interface waits one refresh, since drawing A instead would jump the pan back.
+        let taken = cs.shift.is_none()
+            && !self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()));
         let can_reuse_blit = !reset_peak
             && self.pending_2x.is_none()
             && self.quality_neural.camera_rife.last_drawn_synth_id == Some(cs.id)
             && self
                 .quality
                 .as_ref()
-                .is_some_and(|q| q.saved_overlay == Some(overlay_token));
+                .and_then(|q| q.saved_overlay)
+                .is_some_and(|saved| taken || saved == overlay_token);
         if can_reuse_blit {
             self.quality_neural.new_picture = false;
             self.start_ahead();
