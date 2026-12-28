@@ -18,8 +18,8 @@ use crate::sub_style::{Backdrop, Field, Outline, Rgb, SWATCHES, Shadow, SubStyle
 
 /// What the columns behind the open font list keep of their ink (`.back`).
 const BACK: f32 = 0.42;
-/// The ink of a look's name that is not the active one.
-const RESTING: f32 = 0.8;
+/// The dot of a look under the mouse: what a click would choose.
+const OFFERED: f32 = 0.42;
 
 /// The sizes of the list of looks.
 struct Sizes {
@@ -60,29 +60,27 @@ fn color(rgb: Rgb, alpha: f32) -> u32 {
 }
 
 /// The interface text of `look` at `size`: its family, weight, slant and colour.
-fn look_style(look: &SubStyle, size: f32, alpha: f32) -> TextStyle {
+fn look_style(look: &SubStyle, size: f32) -> TextStyle {
     let style = TextStyle::new(
         size,
         if look.bold { 700.0 } else { 400.0 },
-        color(look.color, alpha),
+        color(look.color, 1.0),
     )
     .in_family(&look.family);
     if look.italic { style.italic() } else { style }
 }
 
 /// `text` drawn in `look` with its left edge at `x`: the box, the shadow, the outline and the
-/// text, all times `alpha`. Returns its width.
-#[allow(clippy::too_many_arguments)]
+/// text. Returns its width.
 fn look_text(
     p: &mut Page,
     look: &SubStyle,
     text: &str,
     size: f32,
     (x, baseline): (f32, f32),
-    alpha: f32,
     measure: &mut Measure,
 ) -> f32 {
-    let style = look_style(look, size, alpha);
+    let style = look_style(look, size);
     let advance = measure(&style, text, 0.0);
     let boxed = look.backdrop != Backdrop::None;
     let pad = if boxed { 0.22 * size } else { 0.0 };
@@ -97,7 +95,7 @@ fn look_text(
             baseline - 0.96 * size,
             x + advance + 2.0 * pad,
             baseline + 0.3 * size,
-            color(look.outline_color, shade * alpha),
+            color(look.outline_color, shade),
         );
     }
     let x = x + pad;
@@ -108,7 +106,7 @@ fn look_text(
     };
     if shade > 0.0 {
         let shadow = TextStyle {
-            color: rgba(0, 0, 0, shade * alpha),
+            color: rgba(0, 0, 0, shade),
             ..style
         };
         p.text(shadow, text, x + dx, baseline + dy, 0.0);
@@ -122,7 +120,7 @@ fn look_text(
     };
     if ring > 0.0 {
         let edge = TextStyle {
-            color: color(look.outline_color, alpha),
+            color: color(look.outline_color, 1.0),
             ..style
         };
         for (ox, oy) in [
@@ -149,7 +147,7 @@ fn look_width(look: &SubStyle, text: &str, size: f32, measure: &mut Measure) -> 
     } else {
         0.44 * size
     };
-    measure(&look_style(look, size, 1.0), text, 0.0) + pad
+    measure(&look_style(look, size), text, 0.0) + pad
 }
 
 /// Every item drawn since `from` times `alpha`.
@@ -226,7 +224,7 @@ fn shown_name(
     measure: &mut Measure,
 ) -> (String, Option<String>) {
     let look = &view.looks[i];
-    let style = look_style(look, size, 1.0);
+    let style = look_style(look, size);
     let room = room - (look_width(look, "", size, measure));
     match &state.name_edit {
         Some(edit) if Some(i) == view.look().map(|(a, _)| a) => {
@@ -261,7 +259,7 @@ fn edit_marks(
     } else {
         0.22 * size
     };
-    let style = look_style(look, size, 1.0);
+    let style = look_style(look, size);
     let typed = measure(&style, done, 0.0);
     let x = x + pad;
     if edit.selected && !edit.text.is_empty() {
@@ -409,25 +407,13 @@ fn list(
         );
         let rect = p.rect(x, y, x + width, y + sizes.line);
         let baseline = y + sizes.line / 2.0 + 0.26 * sizes.name;
-        if on {
+        if on || rows.hovered(state, rect) {
             let side = (18.0 * k).max(10.0 * p.density());
             let middle = baseline - 0.32 * sizes.name;
-            dot(p, x + cfg.rail, middle, side, white(1.0));
+            let ink = white(if on { 1.0 } else { OFFERED });
+            dot(p, x + cfg.rail, middle, side, ink);
         }
-        let alpha = if on || rows.hovered(state, rect) {
-            1.0
-        } else {
-            RESTING
-        };
-        look_text(
-            p,
-            style,
-            &name,
-            sizes.name,
-            (x + indent, baseline),
-            alpha,
-            measure,
-        );
+        look_text(p, style, &name, sizes.name, (x + indent, baseline), measure);
         if let Some(done) = done {
             edit_marks(
                 p,
@@ -724,7 +710,7 @@ pub(super) fn style_row(
     let room = place.1 - cfg.opts - 40.0 * cfg.s() - look_width(look, "", size, measure);
     let name = fit(
         look_name(&look.name, p.lang),
-        &look_style(look, size, 1.0),
+        &look_style(look, size),
         room,
         measure,
     );
@@ -738,7 +724,7 @@ pub(super) fn style_row(
         place,
         value,
         &mut |p, vx, baseline, measure| {
-            look_text(p, look, &name, size, (vx, baseline), 1.0, measure);
+            look_text(p, look, &name, size, (vx, baseline), measure);
         },
         measure,
     )
