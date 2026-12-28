@@ -13,8 +13,7 @@
 use std::borrow::Cow;
 
 use super::data::{
-    Cost, NextUp, Node, Notice, Panel, Pipeline, Stage, TrackItem, UiData, UiState, UpdateUi,
-    time_text,
+    NextUp, Node, Notice, Panel, Pipeline, TrackItem, UiData, UiState, UpdateUi, time_text,
 };
 use super::draw::{
     GradientDir, Rect, SHAPE_SHADE, SHAPE_SMOOTH_CURVE, Shape, TextStyle, black, reversed, rgba,

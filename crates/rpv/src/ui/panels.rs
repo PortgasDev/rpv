@@ -662,7 +662,7 @@ pub(super) fn settings(
     let one = one_column(p);
     let mut cfg = Cfg::new(p, one);
     let (w, u) = (p.width, p.v(1.0));
-    let start = p.header + p.f(66.0, 16.0);
+    let start = p.header + p.f(62.0, 16.0);
     let mut bottom = p.bar_top() - p.f(24.0, 16.0);
     if let Some((Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen, _)) = state.notice {
         // The rows stop over that line while it shows; the rest scrolls in.
@@ -1284,7 +1284,7 @@ pub(super) fn tracks(
     let one = one_column(p);
     let mut cfg = Cfg::new(p, one);
     let (w, u, edge) = (p.width, p.v(1.0), p.v(EDGE));
-    let start = p.header + p.f(66.0, 16.0);
+    let start = p.header + p.f(62.0, 16.0);
     let bottom = p.bar_top() - p.f(24.0, 16.0);
     let first = (291.0 * u).max(start + cfg.head.size + cfg.rise());
     let large = p
@@ -1538,7 +1538,7 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
     } else {
         vec![(edge, w - 2.0 * edge, Group::ONE[0])]
     };
-    let first = (258.0 * u).max(p.header + p.f(66.0, 16.0) + cfg.head.size);
+    let first = (258.0 * u).max(p.header + p.f(62.0, 16.0) + cfg.head.size);
     let bottom = p.bar_top() - p.f(24.0, 16.0);
     let mut rows = Rows::new_scrolled(p, first - cfg.head.size, bottom, state.scroll);
     let right = columns.last().map_or(w, |&(x, width, _)| x + width);

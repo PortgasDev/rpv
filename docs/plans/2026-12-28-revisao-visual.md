@@ -27,4 +27,8 @@
 ## Decisões
 
 - Meia janela: a linha dos botões acompanha a do número do episódio.
+- Faixas: o formato entra só quando o título ainda não o diz; as duas listas têm 928 de largura; se uma lista não cabe, as duas viram uma linha por faixa.
+- Legenda secundária e legenda ativa têm o mesmo ponto branco; a secundária se distingue pelo selo "2" cheio.
+- Informações: passo de 107, 140 e 173 entre etapas, conforme as linhas de cada uma; motivo por "qualidade de imagem desligada" continua âmbar, porque o usuário pediu movimento e não recebe.
+- Captura usa `cargo build --release` (sem LTO); `--profile dist` só para a build a instalar.
 - Fora de escopo, sem desenho aprovado: painéis em alturas diferentes na meia janela, aviso por cima do painel aberto, tecla O com dois sentidos.
