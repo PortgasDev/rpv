@@ -2112,7 +2112,7 @@ impl Gpu {
             let ep_a = cr.pair_a.as_ref().ok_or("missing pair_a")?.clone();
             let ep_b = cr.pair_b.as_ref().ok_or("missing pair_b")?.clone();
             let shared_size = shared.size;
-            let (_, total_bytes) = rpv_nn::FrameOut::layout(shared_size, dst_ten);
+            let (_, _, total_bytes) = rpv_nn::final_yuv_layout(shared_size, dst_ten);
             let device = self.device.clone();
             let res: Res<(u64, bool, vk::Buffer, vk::DeviceMemory, *mut u8)> = (|| unsafe {
                 let run_gen = cr.generation;
@@ -2124,19 +2124,9 @@ impl Gpu {
                     finished_anchor = true;
                 }
                 shared.rife.record_instant(run_gen, cb, t)?;
-                let out_buf = if camera_rife::can_use_final_yuv(shared_size) {
-                    let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, Some(&ep_b), dst_ten);
-                    shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
-                    shared.rife.output().0
-                } else {
-                    shared.rife.record_final_legacy(run_gen, cb)?;
-                    if let Some(frame_out) = shared.frame_out.as_mut() {
-                        frame_out.record(cb, dst_ten)?;
-                        frame_out.buffer().0
-                    } else {
-                        shared.rife.output().0
-                    }
-                };
+                let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, Some(&ep_b), dst_ten);
+                shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
+                let out_buf = shared.rife.output().0;
                 let host_buf = device.create_buffer(
                     &vk::BufferCreateInfo::default()
                         .size(total_bytes)
@@ -2248,20 +2238,21 @@ impl Gpu {
         }
         self.wait_slices();
         let [w, h] = shared_size;
-        let (uv_off, _) = rpv_nn::FrameOut::layout(shared_size, dst_ten);
+        let (row, uv_off, _) = rpv_nn::final_yuv_layout(shared_size, dst_ten);
         let cw = w.div_ceil(2) as usize;
         let ch = h.div_ceil(2) as usize;
         let mut yuv420 = Vec::with_capacity((w as usize) * (h as usize) + cw * ch * 2);
         unsafe {
             let src = std::slice::from_raw_parts(ptr, total_bytes as usize);
-            let y_len = (w as usize) * (h as usize);
-            yuv420.extend_from_slice(&src[..y_len]);
-            let uv = &src[uv_off as usize..];
-            for i in 0..cw * ch {
-                yuv420.push(uv[i * 2]);
+            let row = row as usize;
+            for line in src[..row * h as usize].chunks_exact(row) {
+                yuv420.extend_from_slice(&line[..w as usize]);
             }
-            for i in 0..cw * ch {
-                yuv420.push(uv[i * 2 + 1]);
+            let uv = &src[uv_off as usize..];
+            for plane in 0..2 {
+                for line in uv[..row * ch].chunks_exact(row) {
+                    yuv420.extend((0..cw).map(|x| line[x * 2 + plane]));
+                }
             }
             self.device.unmap_memory(host_mem);
             self.device.destroy_buffer(host_buf, None);
@@ -3235,9 +3226,6 @@ impl Gpu {
             let ep_b = cr.pair_b.as_ref().ok_or("missing pair_b")?.clone();
             (ep_a, Some(ep_b))
         } else {
-            if !camera_rife::can_use_final_yuv(shared.size) {
-                return Err("steady target video requires final_yuv".into());
-            }
             let ep_a = unsafe {
                 camera_rife::resolve_pair_ep(
                     &device,
@@ -3280,25 +3268,11 @@ impl Gpu {
                 cr.last_was_sliced = false;
             }
         }
-        let out_buf = if camera_rife::can_use_final_yuv(shared.size) {
-            let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, ep_b.as_ref(), dst_ten);
-            unsafe {
-                shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
-            }
-            shared.rife.output().0
-        } else {
-            unsafe {
-                shared.rife.record_final_legacy(run_gen, cb)?;
-            }
-            if let Some(frame_out) = shared.frame_out.as_mut() {
-                unsafe {
-                    frame_out.record(cb, dst_ten)?;
-                }
-                frame_out.buffer().0
-            } else {
-                shared.rife.output().0
-            }
-        };
+        let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, ep_b.as_ref(), dst_ten);
+        unsafe {
+            shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
+        }
+        let out_buf = shared.rife.output().0;
         let views = unsafe {
             cr.synth_yuv.record_copy_from_out(
                 &device,

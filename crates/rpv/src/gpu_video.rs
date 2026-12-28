@@ -851,12 +851,7 @@ impl Gpu {
         self.prepare_subtitles();
         let cr_synth = match synth {
             Some(SynthDraw::CameraRife(cs, frame_a, frame_b))
-                if (cs.shift.is_some()
-                    && self
-                        .quality_neural
-                        .shared_rife
-                        .as_ref()
-                        .is_some_and(|s| camera_rife::can_use_final_yuv(s.size)))
+                if (cs.shift.is_some() && self.quality_neural.shared_rife.is_some())
                     || self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()))
                     || self
                         .quality_neural

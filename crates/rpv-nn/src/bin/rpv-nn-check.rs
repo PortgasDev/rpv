@@ -3144,13 +3144,18 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         report.insert("formats".into(), Value::Array(fmt_rows));
     }
 
-    // 5. final_yuv zero-RGB-roundtrip
-    {
-        let (w, h) = (128u32, 128u32);
-        let px = (w * h) as usize;
-        let y0 = vec![0.5f32; px];
-        let u0 = vec![0.45f32; px / 4];
-        let v0 = vec![0.55f32; px / 4];
+    // 5. final_yuv zero-RGB-roundtrip: a still pair gives the source back, sample by sample, at any width
+    let mut yuv_rows = Vec::new();
+    for (w, h) in [(128u32, 128u32), (126, 128), (125, 128)] {
+        let (cw, ch) = (w.div_ceil(2), h / 2);
+        let ramp = |w: u32, h: u32, from: f32, dx: f32, dy: f32| -> Vec<f32> {
+            (0..w * h)
+                .map(|i| from + dx * (i % w) as f32 / w as f32 + dy * (i / w) as f32 / h as f32)
+                .collect()
+        };
+        let y0 = ramp(w, h, 0.3, 0.3, 0.1);
+        let u0 = ramp(cw, ch, 0.4, 0.0, 0.1);
+        let v0 = ramp(cw, ch, 0.5, 0.1, 0.0);
         let uv0: Vec<f32> = u0.iter().zip(&v0).flat_map(|(&u, &v)| [u, v]).collect();
         let mut r = Rife::new_with_options(
             owner.clone(),
@@ -3169,7 +3174,6 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 ..RifeOptions::default()
             },
         )?;
-        let mut yuv_rows = Vec::new();
         for (name, chroma, bd, dst_ten) in [
             ("sp420_8b", ChromaLayout::SemiPlanar420, 8u8, false),
             ("sp420_10b", ChromaLayout::SemiPlanar420, 10u8, true),
@@ -3207,8 +3211,8 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                     2u8,
                     TestImg::create_uploaded(
                         gpu,
-                        w / 2,
-                        h / 2,
+                        cw,
+                        ch,
                         f2,
                         vk::ImageUsageFlags::SAMPLED,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -3221,8 +3225,8 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                     3u8,
                     TestImg::create_uploaded(
                         gpu,
-                        w / 2,
-                        h / 2,
+                        cw,
+                        ch,
                         f1,
                         vk::ImageUsageFlags::SAMPLED,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -3230,8 +3234,8 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                     )?,
                     Some(TestImg::create_uploaded(
                         gpu,
-                        w / 2,
-                        h / 2,
+                        cw,
+                        ch,
                         f1,
                         vk::ImageUsageFlags::SAMPLED,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -3292,34 +3296,37 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             })?;
             let (ob, ol) = r.output();
             let raw = download(&*owner, q, f, ob, ol)?;
-            let (uv_off, expected_len) = rpv_nn::FrameOut::layout([w, h], dst_ten);
-            let uv_off = uv_off as usize;
-            let nonzero = raw[..uv_off].iter().any(|&b| b != 0);
-            let mean_y = if dst_ten {
-                raw[..uv_off]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| (u16::from_le_bytes(*c) >> 6) as f64 / 1020.0)
-                    .sum::<f64>()
-                    / px as f64
-            } else {
-                raw[..uv_off]
-                    .iter()
-                    .map(|&b| f64::from(b) / 255.0)
-                    .sum::<f64>()
-                    / px as f64
+            let (row, uv_off, expected_len) = rpv_nn::final_yuv_layout([w, h], dst_ten);
+            let row = row as usize;
+            let code = |base: usize, i: usize| {
+                if dst_ten {
+                    let at = base + i * 2;
+                    f32::from(u16::from_le_bytes([raw[at], raw[at + 1]]) >> 6) / 1023.0
+                } else {
+                    f32::from(raw[base + i]) / 255.0
+                }
             };
-            let pass = ol >= expected_len && nonzero && (mean_y - 0.5).abs() < 0.08;
+            let uv_off = uv_off as usize;
+            let mut worst = 0.0f32;
+            for (i, &want) in y0.iter().enumerate() {
+                let (x, y) = (i % w as usize, i / w as usize);
+                worst = worst.max((code(0, y * row + x) - want).abs());
+            }
+            for (i, &want) in uv0.iter().enumerate() {
+                let (x, y) = (i % (cw as usize * 2), i / (cw as usize * 2));
+                worst = worst.max((code(uv_off, y * row + x) - want).abs());
+            }
+            let pass = ol >= expected_len && worst < 0.012;
             all_ok &= pass;
             println!(
-                "{} final_yuv {name}: mean_y={mean_y:.3} len={ol}",
+                "{} final_yuv {w}x{h} {name}: worst={worst:.4} len={ol}",
                 if pass { "pass" } else { "FAIL" }
             );
-            yuv_rows.push(json!({"name": name, "mean_y": mean_y, "len": ol, "pass": pass}));
+            yuv_rows
+                .push(json!({"name": name, "width": w, "worst": worst, "len": ol, "pass": pass}));
         }
-        report.insert("final_yuv".into(), Value::Array(yuv_rows));
     }
+    report.insert("final_yuv".into(), Value::Array(yuv_rows));
 
     // 6. Pan-aware bad_fit (hold_wgsl)
     {

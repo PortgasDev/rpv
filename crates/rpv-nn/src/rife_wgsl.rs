@@ -2749,7 +2749,7 @@ fn main(
 }
 
 /// Direct YUV-to-YUV warp for `Original` / rotated video: warps decoded Y/UV (or Y/U/V) directly
-/// into `FrameOut::layout(src_size, dst_ten)` with zero RGB round-trip. Catmull-Rom 5-tap + `var_b`
+/// into `final_yuv_layout(src_size, dst_ten)` with zero RGB round-trip. Catmull-Rom 5-tap + `var_b`
 /// grain residual on luma, fast bilinear on chroma.
 pub fn final_yuv_wgsl() -> String {
     let mut out = String::from(
@@ -3129,20 +3129,26 @@ fn main(
  workgroupBarrier();
  if (!in_pic) { return; }
  let base_li = l.y * 16u + l.x;
+ // Rows are whole words; the last column repeats into the padding.
+ let row = (p.sw + 3u) / 4u;
+ let last = p.sw - 1u - id.x;
+ let c1 = base_li + min(1u, last);
+ let c2 = base_li + min(2u, last);
+ let c3 = base_li + min(3u, last);
  if (dst_ten) {
   if ((l.x & 1u) == 0u) {
    let y0 = pack_code(out_y[base_li], true);
    let y1 = pack_code(out_y[base_li + 1u], true);
-   dst[id.y * (p.sw / 2u) + id.x / 2u] = y0 | (y1 << 16u);
+   dst[id.y * row * 2u + id.x / 2u] = y0 | (y1 << 16u);
    if ((l.y & 1u) == 0u) {
-    var s = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[base_li + 1u], out_cr[base_li + 1u]);
+    var s = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[c1], out_cr[c1]);
     var n = 2.0;
     if (id.y + 1u < p.sh) {
-     s += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[base_li + 17u], out_cr[base_li + 17u]);
+     s += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[c1 + 16u], out_cr[c1 + 16u]);
      n += 2.0;
     }
     s /= n;
-    dst[p.uv_off + (id.y / 2u) * (p.sw / 2u) + id.x / 2u] = pack_code(s.x, true) | (pack_code(s.y, true) << 16u);
+    dst[p.uv_off + (id.y / 2u) * row * 2u + id.x / 2u] = pack_code(s.x, true) | (pack_code(s.y, true) << 16u);
    }
   }
  } else {
@@ -3151,19 +3157,19 @@ fn main(
    let y1 = pack_code(out_y[base_li + 1u], false);
    let y2 = pack_code(out_y[base_li + 2u], false);
    let y3 = pack_code(out_y[base_li + 3u], false);
-   dst[id.y * (p.sw / 4u) + id.x / 4u] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
+   dst[id.y * row + id.x / 4u] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
    if ((l.y & 1u) == 0u) {
-    var s0 = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[base_li + 1u], out_cr[base_li + 1u]);
-    var s1 = vec2<f32>(out_cb[base_li + 2u], out_cr[base_li + 2u]) + vec2<f32>(out_cb[base_li + 3u], out_cr[base_li + 3u]);
+    var s0 = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[c1], out_cr[c1]);
+    var s1 = vec2<f32>(out_cb[c2], out_cr[c2]) + vec2<f32>(out_cb[c3], out_cr[c3]);
     var n = 2.0;
     if (id.y + 1u < p.sh) {
-     s0 += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[base_li + 17u], out_cr[base_li + 17u]);
-     s1 += vec2<f32>(out_cb[base_li + 18u], out_cr[base_li + 18u]) + vec2<f32>(out_cb[base_li + 19u], out_cr[base_li + 19u]);
+     s0 += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[c1 + 16u], out_cr[c1 + 16u]);
+     s1 += vec2<f32>(out_cb[c2 + 16u], out_cr[c2 + 16u]) + vec2<f32>(out_cb[c3 + 16u], out_cr[c3 + 16u]);
      n += 2.0;
     }
     s0 /= n;
     s1 /= n;
-    dst[p.uv_off + (id.y / 2u) * (p.sw / 4u) + id.x / 4u] =
+    dst[p.uv_off + (id.y / 2u) * row + id.x / 4u] =
      pack_code(s0.x, false) | (pack_code(s0.y, false) << 8u) | (pack_code(s1.x, false) << 16u) | (pack_code(s1.y, false) << 24u);
    }
   }

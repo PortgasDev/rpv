@@ -161,6 +161,14 @@ pub struct RifeFrameIn {
     pub full_range: bool,
 }
 
+/// (Luma samples per row, chroma offset, total bytes) of the 4:2:0 picture [`Rife::record_final_yuv`] writes:
+/// `FrameOut::layout` with every row padded to a multiple of 4 samples, so no two rows share a word.
+pub fn final_yuv_layout([w, h]: [u32; 2], ten: bool) -> (u32, u64, u64) {
+    let row = w.next_multiple_of(4);
+    let (uv, total) = crate::FrameOut::layout([row, h], ten);
+    (row, uv, total)
+}
+
 /// Per-pair camera pan and grain parameters applied by `hold`, `final_canvas`, and `final_yuv`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RifePanParams {
@@ -3263,24 +3271,6 @@ impl Rife {
         unsafe { self.replay(generation, cb, steps) }
     }
 
-    /// Records the legacy `final` pass (`pass6..pass6+1`), using `record` when the cache cursor
-    /// has not yet passed it and `replay` on subsequent instants of the same pair (needed when
-    /// source width is not a multiple of 4 and `record_final_yuv` is unavailable).
-    /// # Safety
-    /// As [`Rife::record`] / [`Rife::replay`].
-    pub unsafe fn record_final_legacy(
-        &mut self,
-        generation: u64,
-        cb: vk::CommandBuffer,
-    ) -> Result<()> {
-        let pass6 = self.steps().saturating_sub(1);
-        if self.cache.next.is_some_and(|next| next <= pass6) {
-            unsafe { self.record(generation, cb, pass6..pass6 + 1, None) }
-        } else {
-            unsafe { self.replay(generation, cb, pass6..pass6 + 1) }
-        }
-    }
-
     /// Synthesizes post-restoration linear `SavedCanvas` RGB into `target.target` using RIFE's 5-block
     /// pyramid, Catmull-Rom 5-tap, pan-aware `bad_fit` (`H_cam`), perceptual guards, and `var_b` grain.
     /// # Safety
@@ -3417,7 +3407,7 @@ impl Rife {
     }
 
     /// Synthesizes directly from decoded Y/UV (or Y/U/V) frames into `buffers[OUT]` in
-    /// `FrameOut::layout(source_size, target.dst_ten)` with zero RGB round-trip.
+    /// [`final_yuv_layout`]`(source_size, target.dst_ten)` with zero RGB round-trip.
     /// # Safety
     /// All image views stay valid in their declared layouts until `cb` completes.
     pub unsafe fn record_final_yuv(
@@ -3433,16 +3423,13 @@ impl Rife {
             return Err(inv("record_final_yuv unavailable when canvas_only=true"));
         }
         let [sw, sh] = self.source_size;
-        if !sw.is_multiple_of(4) {
-            return Err(inv("record_final_yuv requires source width multiple of 4"));
-        }
         crate::frame::frame_in_crop(self.source_size, target.extent, target.crop)?;
         let semiplanar = matches!(
             target.chroma,
             ChromaLayout::SemiPlanar420 | ChromaLayout::SemiPlanar422 | ChromaLayout::SemiPlanar444
         );
         let (scale, unit) = code_scale_unit(target.src_bit_depth, target.src_high_aligned)?;
-        let (uv_bytes, _) = crate::FrameOut::layout(self.source_size, target.dst_ten);
+        let (_, uv_bytes, _) = final_yuv_layout(self.source_size, target.dst_ten);
         self.ten = target.dst_ten;
         let ext = self
             .ext

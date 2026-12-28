@@ -22,7 +22,6 @@ pub(super) struct SharedRife {
     /// Owns the non-fused `FrameIn` buffer bound to `rife` when `RPV_RIFE2X_DUMP` is set.
     #[allow(dead_code)]
     pub(super) frame_in: Option<rpv_nn::FrameIn>,
-    pub(super) frame_out: Option<rpv_nn::FrameOut>,
 }
 
 impl SharedRife {
@@ -49,7 +48,6 @@ pub(super) fn build_shared_rife(
     closing()?;
     let dump_enabled = std::env::var_os("RPV_RIFE2X_DUMP").is_some();
     let fused_in = !dump_enabled;
-    let fused_out = size[0].is_multiple_of(4);
     let frame_in = if fused_in {
         None
     } else {
@@ -61,7 +59,7 @@ pub(super) fn build_shared_rife(
         hold: rpv_nn::rife_hold(),
         keep_block4_feat: false,
         fused_frame_in: fused_in,
-        fused_frame_out: fused_out,
+        fused_frame_out: true,
         tmu_input: true,
         internal_scale: 0,
         canvas_only: false,
@@ -79,16 +77,10 @@ pub(super) fn build_shared_rife(
     )
     .map_err(e)?;
     closing()?;
-    let frame_out = if rife.fused_frame_out() {
-        None
-    } else {
-        Some(rpv_nn::FrameOut::new(owner, size, rife.output()).map_err(e)?)
-    };
     Ok(SharedRife {
         size,
         rife,
         frame_in,
-        frame_out,
     })
 }
 
@@ -729,7 +721,7 @@ impl SynthYuvSlots {
             self.slots[idx] = Some(create_synth_yuv_slot(device, size, dst_ten, memory_type)?);
         }
         let slot = self.slots[idx].as_mut().unwrap();
-        let (uv_off, _) = rpv_nn::FrameOut::layout(size, dst_ten);
+        let (row, uv_off, _) = rpv_nn::final_yuv_layout(size, dst_ten);
         let cw = size[0].div_ceil(2);
         let ch = size[1].div_ceil(2);
         let sub = vk::ImageSubresourceRange::default()
@@ -778,6 +770,7 @@ impl SynthYuvSlots {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[vk::BufferImageCopy::default()
                     .buffer_offset(0)
+                    .buffer_row_length(row)
                     .image_subresource(layers)
                     .image_extent(vk::Extent3D {
                         width: size[0],
@@ -792,6 +785,7 @@ impl SynthYuvSlots {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[vk::BufferImageCopy::default()
                     .buffer_offset(uv_off)
+                    .buffer_row_length(row / 2)
                     .image_subresource(layers)
                     .image_extent(vk::Extent3D {
                         width: cw,
@@ -1661,11 +1655,6 @@ pub(super) fn should_handover(
 /// Helper to read `RPV_NN_NO_COOP` for initial `Stride-2` floor.
 pub(super) fn no_coop_mode(quality_coop: bool) -> bool {
     !quality_coop || rpv_nn::coop_disabled()
-}
-
-/// Helper to compute `SharedRife` internal scale error check for `final_yuv`.
-pub(super) fn can_use_final_yuv(source_size: [u32; 2]) -> bool {
-    source_size[0].is_multiple_of(4)
 }
 
 #[cfg(test)]
