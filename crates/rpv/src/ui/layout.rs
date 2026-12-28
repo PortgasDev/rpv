@@ -5205,20 +5205,23 @@ mod tests {
             "audio mode must omit 'Sem legenda': {found:?}"
         );
 
-        for size in [(2560, 1440), (1280, 720), (800, 600)] {
+        for size in [(2560, 1440), (1264, 1418), (1280, 720), (800, 600)] {
             let (mut hs, hd, _) = crate::ui::Screen::Ajuda.fixture(size).unwrap();
             let (items, hits) = layout(&hs, &hd, size, &mut fixed);
             let shown_texts: Vec<String> = texts(&items).into_iter().map(|(s, ..)| s).collect();
             assert!(
                 shown_texts
                     .iter()
-                    .any(|s| s == Msg::HelpTitle.text(hd.lang)),
-                "help title missing at {size:?}"
+                    .any(|s| s == Msg::HelpGroupPlayback.text(hd.lang)),
+                "help heading missing at {size:?}"
             );
             if hd.lang == UiLang::Pt {
-                for sc in super::super::shortcuts::SHORTCUTS {
-                    let k = sc.keys_text(UiLang::Pt);
-                    for forbidden in ["Space", "Wheel", "hold", "Dbl-click"] {
+                for key in super::super::shortcuts::SHORTCUTS
+                    .iter()
+                    .flat_map(|s| s.keys)
+                {
+                    let k = key.text(UiLang::Pt);
+                    for forbidden in ["Space", "Wheel", "Dbl-click"] {
                         assert!(
                             !k.contains(forbidden),
                             "unlocalized keycap '{k}' contains '{forbidden}'"
@@ -5236,8 +5239,8 @@ mod tests {
                     })
                     .expect("expected scroll area at (800, 600)");
                 let mut seen = std::collections::BTreeSet::new();
-                for frac in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
-                    hs.scroll = max * frac;
+                for frac in 0..=20 {
+                    hs.scroll = max * frac as f32 / 20.0;
                     let (scrolled, _) = layout(&hs, &hd, size, &mut fixed);
                     for (s, ..) in texts(&scrolled) {
                         seen.insert(s);
@@ -5262,11 +5265,13 @@ mod tests {
                         shown_texts.iter().any(|s| s == label),
                         "help shortcut '{label}' missing at {size:?}"
                     );
-                    let keys = sc.keys_text(hd.lang);
-                    assert!(
-                        shown_texts.iter().any(|s| s == keys),
-                        "help keycap '{keys}' missing at {size:?}"
-                    );
+                    for key in sc.keys {
+                        let key = key.text(hd.lang);
+                        assert!(
+                            shown_texts.iter().any(|s| s == key),
+                            "help keycap '{key}' missing at {size:?}"
+                        );
+                    }
                 }
             }
         }
