@@ -24,6 +24,7 @@ O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes,
 ## Baixar e ver funcionando
 
 <p align="center">
+  <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><img alt="Instalar pela Microsoft Store" src="https://img.shields.io/badge/Windows-Microsoft%20Store-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
   <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe"><img alt="Baixar para Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
   <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage"><img alt="Baixar para Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
@@ -113,14 +114,14 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` (27,0 MiB) e abra. Na página da versão também tem um zip portátil de 24,6 MiB, ou instale via Scoop:
+**Windows:** instale pela [Microsoft Store](https://apps.microsoft.com/detail/9NGRKFDMGC6B) ou baixe o `rpv-setup.exe` (27,0 MiB) e abra. Na página da versão também tem um zip portátil de 24,6 MiB, ou instale via Scoop:
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
 scoop install rpv
 ```
 
-Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
+Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**. Pela Microsoft Store esse aviso não aparece.
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 

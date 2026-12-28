@@ -24,6 +24,7 @@ It's one 27.0 MiB installer for Windows 10/11 or a 26.0 MiB AppImage for Linux, 
 ## Download and see it
 
 <p align="center">
+  <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><img alt="Get rpv from the Microsoft Store" src="https://img.shields.io/badge/Windows-Microsoft%20Store-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
   <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
   <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage"><img alt="Download for Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
@@ -113,14 +114,14 @@ rpv is a complete player with 2x restoration and frame interpolation built in. A
 
 ## Install
 
-**Windows:** download `rpv-setup.exe` (27.0 MiB) and open it. A portable zip (24.6 MiB) is also on the release page, or install via Scoop:
+**Windows:** install it from the [Microsoft Store](https://apps.microsoft.com/detail/9NGRKFDMGC6B), or download `rpv-setup.exe` (27.0 MiB) and open it. A portable zip (24.6 MiB) is also on the release page, or install via Scoop:
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
 scoop install rpv
 ```
 
-Because the installer isn't Authenticode-signed yet, SmartScreen warns on first launch: click **More info**, then **Run anyway**.
+Because the installer isn't Authenticode-signed yet, SmartScreen warns on first launch: click **More info**, then **Run anyway**. The Microsoft Store version doesn't show that warning.
 
 <p align="center"><img alt="rpv's installer" src="docs/readme/setup-en.png" width="560"></p>
 
