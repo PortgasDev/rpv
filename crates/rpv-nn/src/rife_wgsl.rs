@@ -1393,9 +1393,10 @@ dst[2u * hw * hh + 1u + id.y * cw + id.x] = vec4<f32>(sum.xy, (sum.z + 20.0) / m
 }
 
 /// `fn mend(sx, sy, fl, m) -> Mend`: the flow and mask of [`mend_wgsl`]'s cells over the network's, for the final
-/// passes that know the camera (`p.h0..h5`). Where picture k, carried, has slid off the frame the network's own
-/// picture stays, over 24 px: the next drawing beside this one would show a seam. A lone picture hands over to the
-/// other within 4 px of its own edge.
+/// passes that know the camera (`p.h0..h5`). Up to half of `W` the pixel goes over to picture k on the network's own
+/// motion, and only then does that motion bend to the carried one: both at once would show two outlines on the way.
+/// Where picture k has slid off the frame, on either motion, the network's own picture stays, over 24 px: the next
+/// drawing beside this one would show a seam. A lone picture hands over to the other within 4 px of its own edge.
 const MEND: &str = "struct Mend { fl: vec4<f32>, m: f32, w: f32 }
 fn mend_cell(x: i32, y: i32) -> vec4<f32> {
  let cx = u32(clamp(x, 0, i32((p.iw + 7u) / 8u) - 1));
@@ -1420,16 +1421,18 @@ fn mend(sx: f32, sy: f32, fl: vec4<f32>, m: f32) -> Mend {
  let size = vec2<f32>(f32(p.iw), f32(p.ih));
  let d = -p.t * move_by;
  let w = v.w * left_over(sx + 0.5 + d.x, size.x, d.x) * left_over(sy + 0.5 + d.y, size.y, d.y);
- let out = mix4(fl, vec4<f32>(d, (1.0 - p.t) * move_by), w);
+ let bend = max(2.0 * w - 1.0, 0.0);
+ let out = mix4(fl, vec4<f32>(d, (1.0 - p.t) * move_by), bend * bend * (3.0 - 2.0 * bend));
  let a = vec2<f32>(sx, sy) + 0.5 + out.xy;
  let b = vec2<f32>(sx, sy) + 0.5 + out.zw;
+ let pic = min(2.0 * w, 1.0) * left_over(a.x, size.x, out.x) * left_over(a.y, size.y, out.y);
  let in_a = clamp(min(min(a.x, size.x - a.x), min(a.y, size.y - a.y)) * 0.25, 0.0, 1.0);
  let in_b = clamp(min(min(b.x, size.x - b.x), min(b.y, size.y - b.y)) * 0.25, 0.0, 1.0);
- var mm = mix1(m, 0.999, w);
- let wa = mm * mix1(1.0, in_a, w);
- let wb = (1.0 - mm) * mix1(1.0, in_b, w);
+ var mm = mix1(m, 0.999, pic);
+ let wa = mm * mix1(1.0, in_a, pic);
+ let wb = (1.0 - mm) * mix1(1.0, in_b, pic);
  if (wa + wb > 1e-5) { mm = wa / (wa + wb); }
- return Mend(out, mm, w);
+ return Mend(out, mm, pic);
 }
 ";
 

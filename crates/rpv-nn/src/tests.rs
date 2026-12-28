@@ -2763,6 +2763,9 @@ fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
     for src in [&fc, &super::rife_wgsl::final_yuv_wgsl()] {
         assert_eq!(src.matches(" = mend(").count(), 2);
         assert!(src.contains("if ((p.flags & 1025u) != 1025u) { return Mend(fl, m, 0.0); }"));
+        // Picture k alone before its motion bends: both at once draw two outlines.
+        assert!(src.contains("let pic = min(2.0 * w, 1.0) * left_over(a.x, size.x, out.x)"));
+        assert!(src.contains("let bend = max(2.0 * w - 1.0, 0.0);"));
     }
     let hold = super::rife_wgsl::hold_wgsl();
     assert!(hold.contains("hist_bin") && hold.contains("sigma_bg"));

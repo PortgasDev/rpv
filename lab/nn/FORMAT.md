@@ -248,9 +248,10 @@ unexplained misfit within 5 texels; `h` as above at the cell's centre. Two drawi
 too, but a motion near them explains it, so `soft` leaves them to the network. The close pass's first group writes
 the share of 64 px points where the slope of `S.xy / S.z` passes `s(0.3, 0.5, .)` pixels per pixel; above 0.08
 `soft` is 0 for the whole pair. The final passes read `S` and `W` bilinearly: `V = (S.xy + 20 C) / (S.z + 20)`, `C` =
-the camera's displacement at the pixel (`V` falls to 0 as `G` passes 0.38), `F` goes to `(-t V, (1 - t) V)` and `m` to 1 by
-`W`, each picture fading out over the last 24 px before its own edge. The camera's part waits for the final pass
-because the anchor may be recorded before the pan is known.
+the camera's displacement at the pixel (`V` falls to 0 as `G` passes 0.38), `m` goes to 1 by `min(2 W, 1)` and then
+`F` to `(-t V, (1 - t) V)` by `s(0.5, 1, W)`: both at once would show two outlines on the way. `W` and then `m`'s
+weight each fade out over the last 24 px before picture k's own edge, on the carried and on the used motion. The
+camera's part waits for the final pass because the anchor may be recorded before the pan is known.
 
 Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
 `(16 + 219 y, 128 + 224 (b - y) / 1.8556, 128 + 224 (r - y) / 1.5748) / 255`, unclamped.
