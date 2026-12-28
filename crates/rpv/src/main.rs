@@ -576,7 +576,7 @@ struct App {
     volume_save_due: Option<Instant>,
     /// Debounced deadline for persisting window geometry.
     geometry_save_due: Option<Instant>,
-    /// A screenshot, with the subtitles or not, taken once a draw left the interface out of the
+    /// A screenshot, with the subtitles or not, taken once a draw kept a clean canvas of the
     /// picture; at the instant, taken as the picture is.
     screenshot_due: Option<(bool, Instant)>,
     /// Background PNG screenshot encoder completion channel.
@@ -3152,15 +3152,15 @@ impl App {
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
+        let overlay = overlay_on(gpu, self.overlay.as_deref());
         let now = Instant::now();
         let due = self.screenshot_due.take();
         let until = due.map_or(now + Duration::from_millis(500), |(_, until)| until);
-        if gpu.lift_shades() && now < until {
+        if gpu.await_clean(with_subtitles, overlay) && now < until {
             self.screenshot_due = Some((with_subtitles, until));
             self.woken = true;
             return;
         }
-        let overlay = overlay_on(gpu, self.overlay.as_deref());
         let captured = match gpu.screenshot_picture(with_subtitles, overlay) {
             Ok(Some((rgba, [w, h]))) => (rgba, w, h),
             Ok(None) => return self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now()),

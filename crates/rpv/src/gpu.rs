@@ -173,8 +173,8 @@ pub struct Gpu {
     shades_below: bool,
     /// The picture last encoded has those shades in it.
     encoded_shades: bool,
-    /// A screenshot waits for a picture without them (`lift_shades`).
-    shades_lifted: bool,
+    /// A screenshot waits for a clean canvas of the picture on screen (`await_clean`).
+    clean_wanted: bool,
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
@@ -835,7 +835,7 @@ impl Gpu {
             quality_had_osd_linear: false,
             shades_below: false,
             encoded_shades: false,
-            shades_lifted: false,
+            clean_wanted: false,
             profile,
             video: None,
             decode_context,
@@ -969,18 +969,18 @@ impl Gpu {
         }
     }
 
-    /// Whether a screenshot has to wait for the next draw: the picture on screen has the shades
-    /// of the interface in it and no clean canvas is kept of it (the A/B curtain,
-    /// deinterlacing, a full card), so that draw puts them over the encoded picture instead.
-    pub fn lift_shades(&mut self) -> bool {
-        self.shades_lifted = self.encoded_shades
-            && self.interface_after_encode()
+    /// Whether a screenshot has to wait for the next draw: something it leaves out is in the
+    /// picture on screen, and no clean canvas is kept of it (the A/B curtain, deinterlacing), so
+    /// that draw copies one aside.
+    pub fn await_clean(&mut self, with_subtitles: bool, overlay: Option<&[u32]>) -> bool {
+        self.clean_wanted = self.uses_linear_overlay()
+            && self.has_interface(with_subtitles, overlay)
             && self
                 .quality
                 .as_ref()
-                .is_some_and(|q| q.clean_slot().is_none());
-        self.must_present |= self.shades_lifted;
-        self.shades_lifted
+                .is_some_and(|q| !q.saved_disabled && q.clean_slot().is_none());
+        self.must_present |= self.clean_wanted;
+        self.clean_wanted
     }
 
     pub fn aspect_override(&self) -> rpv::display_shape::AspectOverride {

@@ -4,9 +4,10 @@
 
 - `Rows::end` notes how many items and click areas the page holds when a row closes, and
   `Rows::show` slices by those numbers. Shortening `p.items` or `p.hits` after it makes the
-  slice run past the end and the player goes down while drawing the panel.
-- The locked update row did that: opening the settings closed the player in every build its
-  package manager updates. A locked row now draws areas with `Action::Inside`, which do nothing.
+  slice run past the end: the interface's thread panics, the panel never opens and over a video
+  no interface is drawn at all, while the window stays up and still obeys the keyboard.
+- The locked update row did that, so the settings never opened in a build its package manager
+  updates. A locked row now draws areas with `Action::Inside`, which do nothing.
 - `update::managed_package()` is read once per process. On Linux, `FLATPAK_ID=x rpv` draws what
   Flatpak, Microsoft Store and AUR builds draw, with no package to build. The test
   `every_screen_draws_in_a_build_its_package_manager_updates` runs the other one again that way.
@@ -22,9 +23,11 @@
 - The bar's shades go on the linear canvas so the subtitles stay on top of them. Whatever reads
   the encoded picture (screenshot, the start screen's card) has them too: call
   `Gpu::clean_encoded` first.
-- It starts from the clean canvas kept of the picture on screen. With none kept (A/B curtain,
-  deinterlacing, a full card), `Gpu::lift_shades` puts the shades over the picture on the next
-  draw and the screenshot waits for it, up to 500 ms.
+- It starts from the clean canvas kept of the picture on screen. The A/B curtain and
+  deinterlacing keep none, so the draw copies one aside (`Quality::clean_copies`, both halves
+  behind the curtain) while the shades are in the picture. With nothing copied, a screenshot
+  asks for it with `Gpu::await_clean` and waits for the next draw, up to 500 ms.
+- On a full card nothing can be kept: the shades then go over the encoded picture.
 
 ## Small windows
 
