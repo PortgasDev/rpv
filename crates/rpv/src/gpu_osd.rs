@@ -1195,6 +1195,7 @@ mod tests {
         words[2 + 16 + 7] = 5;
         assert!(has_shade_items(&words));
         assert!(!has_any_kind(&words, INTERFACE_KINDS));
+        words[2 + 7] = 5;
         words[2 + 8 + 7] = 5;
         assert!(!has_subtitle_items(&words));
     }

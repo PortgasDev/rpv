@@ -576,6 +576,9 @@ struct App {
     volume_save_due: Option<Instant>,
     /// Debounced deadline for persisting window geometry.
     geometry_save_due: Option<Instant>,
+    /// A screenshot, with the subtitles or not, taken once a draw left the interface out of the
+    /// picture; at the instant, taken as the picture is.
+    screenshot_due: Option<(bool, Instant)>,
     /// Background PNG screenshot encoder completion channel.
     screenshot_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Current cursor shape over the frameless window, to skip redundant updates.
@@ -1805,6 +1808,13 @@ fn paused_hold_still(paused: bool, vrr: bool) -> bool {
     paused && !vrr
 }
 
+/// The items of `overlay` when it was packed for the window `gpu` draws.
+fn overlay_on<'a>(gpu: &gpu::Gpu, overlay: Option<&'a rpv::overlay::Overlay>) -> Option<&'a [u32]> {
+    overlay
+        .filter(|o| o.size == (gpu.extent().width, gpu.extent().height))
+        .map(|o| o.words.as_slice())
+}
+
 /// Whether `about_to_wait` can sleep indefinitely until the next window event without requesting
 /// a redraw.
 #[allow(clippy::too_many_arguments)]
@@ -1907,17 +1917,21 @@ impl App {
     /// Keeps the picture on screen as the last frame seen of `video`, for its card on the
     /// start screen. Only the image-quality path has the picture in host-readable RGBA8.
     fn keep_picture(&mut self, video: &std::path::Path) {
-        let rgb = match self.gpu.as_ref().map(|g| g.encoded_thumbnail()) {
-            Some(Ok(Some(rgb))) => rgb,
-            Some(Ok(None)) => match self.gpu.as_ref().map(|g| g.encoded_picture()) {
-                Some(Ok(Some((rgba, [width, height])))) => {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        let overlay = overlay_on(gpu, self.overlay.as_deref());
+        let cleaned = gpu.clean_encoded(true, overlay);
+        let rgb = match cleaned.and_then(|()| gpu.encoded_thumbnail()) {
+            Ok(Some(rgb)) => rgb,
+            Ok(None) => match gpu.encoded_picture() {
+                Ok(Some((rgba, [width, height]))) => {
                     rpv::controls::picture_of(&rgba, width, height)
                 }
-                Some(Err(e)) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
-                _ => return,
+                Ok(None) => return,
+                Err(e) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
             },
-            Some(Err(e)) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
-            None => return,
+            Err(e) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
         };
         self.thumbnail_save.join();
         let path = video.to_path_buf();
@@ -3138,11 +3152,15 @@ impl App {
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
-        let overlay = self
-            .overlay
-            .as_deref()
-            .filter(|o| o.size == (gpu.extent().width, gpu.extent().height))
-            .map(|o| o.words.as_slice());
+        let now = Instant::now();
+        let due = self.screenshot_due.take();
+        let until = due.map_or(now + Duration::from_millis(500), |(_, until)| until);
+        if gpu.lift_shades() && now < until {
+            self.screenshot_due = Some((with_subtitles, until));
+            self.woken = true;
+            return;
+        }
+        let overlay = overlay_on(gpu, self.overlay.as_deref());
         let captured = match gpu.screenshot_picture(with_subtitles, overlay) {
             Ok(Some((rgba, [w, h]))) => (rgba, w, h),
             Ok(None) => return self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now()),
@@ -8629,6 +8647,9 @@ impl ApplicationHandler<AppEvent> for App {
         if self.geometry_save_due.is_some_and(|due| now_wait >= due) {
             self.flush_geometry_save();
         }
+        if let Some((with_subtitles, _)) = self.screenshot_due {
+            self.take_screenshot(with_subtitles);
+        }
         if let Some(rx) = &self.screenshot_rx {
             match rx.try_recv() {
                 Ok(Ok(name)) => {
@@ -9224,6 +9245,7 @@ fn main() -> ExitCode {
         ab_before_hold: None,
         volume_save_due: None,
         geometry_save_due: None,
+        screenshot_due: None,
         screenshot_rx: None,
         cursor_icon: CursorIcon::Default,
         bg_click: Default::default(),

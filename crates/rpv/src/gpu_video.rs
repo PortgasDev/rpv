@@ -1800,103 +1800,105 @@ impl Gpu {
             extent,
         )))
     }
-    /// Captures the current video picture as tightly packed RGBA8 for screenshots.
-    /// When `with_subtitles` is false, re-encodes from a clean saved pre-OSD canvas when
-    /// available so neither HUD nor subtitles appear. Supports RGBA8, RGB10A2 and f16 linear.
+    fn has_subtitles(&self, overlay: Option<&[u32]>) -> bool {
+        !self.subtitle_frame.images.is_empty()
+            || overlay.is_some_and(super::osd::has_subtitle_items)
+    }
+    /// Takes the interface out of the picture last encoded, and the subtitles too unless
+    /// `with_subtitles`: whatever of them went on the linear canvas is in it. It is encoded
+    /// again from its clean canvas, or left as it is when none is kept.
+    pub fn clean_encoded(&mut self, with_subtitles: bool, overlay: Option<&[u32]>) -> Res<()> {
+        let within = self.encoded_shades
+            || if with_subtitles {
+                !self.interface_after_encode()
+            } else {
+                self.has_linear_overlay(overlay)
+            };
+        let quality = self.quality.as_ref();
+        let Some(slot) = quality
+            .filter(|_| self.quality_enabled && within)
+            .and_then(|q| q.clean_slot())
+        else {
+            return Ok(());
+        };
+        self.wait_all_fences()?;
+        let cb = self.cmds[0];
+        let mut submitted = false;
+        let res: Res<()> = (|| {
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let (saved_img, saved_view, linear, linear_view, canvas) = {
+                    let q = self.quality.as_ref().unwrap();
+                    let c = q.saved[slot].canvas.as_ref().unwrap();
+                    let (lin, lin_view, ext) = q.pipeline.linear();
+                    (c.image, c.view, lin, lin_view, ext)
+                };
+                if with_subtitles && self.has_subtitles(overlay) {
+                    self.record_copy_canvas(
+                        cb,
+                        saved_img,
+                        vk::ImageLayout::GENERAL,
+                        linear,
+                        vk::ImageLayout::UNDEFINED,
+                        canvas,
+                    );
+                    self.draw_osd_kinds(
+                        cb,
+                        linear,
+                        linear_view,
+                        overlay.is_some(),
+                        super::osd::SUBTITLE_KINDS,
+                    )?;
+                    self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                } else {
+                    self.quality
+                        .as_mut()
+                        .unwrap()
+                        .pipeline
+                        .record_encode_from(cb, saved_view)?;
+                }
+                self.device.end_command_buffer(cb)?;
+                self.reset_and_submit_slot(
+                    0,
+                    &[vk::SubmitInfo2::default().command_buffer_infos(&[
+                        vk::CommandBufferSubmitInfo::default().command_buffer(cb),
+                    ])],
+                )?;
+                submitted = true;
+                self.wait_slot_fence(0)?;
+            }
+            Ok(())
+        })();
+        if submitted {
+            let _ = self.wait_slot_fence(0);
+        }
+        if let Some(q) = self.quality.as_mut() {
+            q.saved_overlay = None;
+            q.ab_linear_ready = false;
+            q.ab_encoded = None;
+            q.cache.invalidate();
+        }
+        self.must_present = true;
+        res
+    }
+    /// Captures the current video picture as tightly packed RGBA8 for screenshots, without the
+    /// interface, and without the subtitles unless `with_subtitles` (`clean_encoded`).
+    /// Supports RGBA8, RGB10A2 and f16 linear.
     pub fn screenshot_picture(
         &mut self,
         with_subtitles: bool,
         overlay: Option<&[u32]>,
     ) -> Res<Option<(Vec<u8>, [u32; 2])>> {
-        let has_subs = with_subtitles
-            && (!self.subtitle_frame.images.is_empty()
-                || overlay.is_some_and(super::osd::has_subtitle_items));
+        self.shades_lifted = false;
+        let has_subs = with_subtitles && self.has_subtitles(overlay);
         if self.quality.as_ref().is_some_and(|_| self.quality_enabled) {
-            let reencode_slot = {
-                let q = self.quality.as_ref().unwrap();
-                let need_clean = !with_subtitles && self.has_linear_overlay(overlay);
-                let need_sub_only = with_subtitles
-                    && (!self.interface_after_encode()
-                        || self.shades_below && overlay.is_some_and(super::osd::has_shade_items));
-                if need_clean || need_sub_only {
-                    q.saved.iter().position(|s| {
-                        s.canvas.is_some()
-                            && (s.kept().is_some_and(|k| Some(k.raw) == q.encoded_id)
-                                || s.key
-                                    .as_ref()
-                                    .is_some_and(|k| Some(k.picture) == q.encoded_id))
-                    })
-                } else {
-                    None
-                }
-            };
-            if let Some(slot) = reencode_slot {
-                self.wait_all_fences()?;
-                let cb = self.cmds[0];
-                let mut submitted = false;
-                let res: Res<()> = (|| {
-                    unsafe {
-                        self.device
-                            .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-                        self.device.begin_command_buffer(
-                            cb,
-                            &vk::CommandBufferBeginInfo::default()
-                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                        )?;
-                        let (saved_img, saved_view, linear, linear_view, canvas) = {
-                            let q = self.quality.as_ref().unwrap();
-                            let c = q.saved[slot].canvas.as_ref().unwrap();
-                            let (lin, lin_view, ext) = q.pipeline.linear();
-                            (c.image, c.view, lin, lin_view, ext)
-                        };
-                        if has_subs {
-                            self.record_copy_canvas(
-                                cb,
-                                saved_img,
-                                vk::ImageLayout::GENERAL,
-                                linear,
-                                vk::ImageLayout::UNDEFINED,
-                                canvas,
-                            );
-                            self.draw_osd_kinds(
-                                cb,
-                                linear,
-                                linear_view,
-                                overlay.is_some(),
-                                super::osd::SUBTITLE_KINDS,
-                            )?;
-                            self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
-                        } else {
-                            self.quality
-                                .as_mut()
-                                .unwrap()
-                                .pipeline
-                                .record_encode_from(cb, saved_view)?;
-                        }
-                        self.device.end_command_buffer(cb)?;
-                        self.reset_and_submit_slot(
-                            0,
-                            &[vk::SubmitInfo2::default().command_buffer_infos(&[
-                                vk::CommandBufferSubmitInfo::default().command_buffer(cb),
-                            ])],
-                        )?;
-                        submitted = true;
-                        self.wait_slot_fence(0)?;
-                    }
-                    Ok(())
-                })();
-                if submitted {
-                    let _ = self.wait_slot_fence(0);
-                }
-                if let Some(q) = self.quality.as_mut() {
-                    q.saved_overlay = None;
-                    q.ab_linear_ready = false;
-                    q.ab_encoded = None;
-                    q.cache.invalidate();
-                }
-                self.must_present = true;
-                res?;
-            }
+            self.clean_encoded(with_subtitles, overlay)?;
             let (image, format, extent) = self.quality.as_ref().unwrap().pipeline.encoded();
             let bpp: u64 = match format {
                 vk::Format::R8G8B8A8_UNORM | vk::Format::A2B10G10R10_UNORM_PACK32 => 4,

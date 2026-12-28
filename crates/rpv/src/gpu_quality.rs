@@ -211,6 +211,8 @@ pub(super) struct Quality {
     pub(super) saved_disabled: bool,
     pub(super) saved_overlay: Option<u64>,
     pub(super) encoded_id: Option<u64>,
+    /// The last draw took its picture from a kept clean canvas.
+    clean_kept: bool,
     pub(super) last_synth_id: Option<u64>,
     ab_baseline: Option<AbBaseline>,
     pub(super) ab_linear_ready: bool,
@@ -282,6 +284,7 @@ impl Quality {
             saved_disabled: false,
             saved_overlay: None,
             encoded_id: None,
+            clean_kept: false,
             last_synth_id: None,
             ab_baseline: None,
             ab_linear_ready: false,
@@ -1907,13 +1910,21 @@ impl Gpu {
         self.neural_poll();
         let ab_active = self.ab_mode != AbMode::Off;
         let ahead = rpv::interp::chain_ahead() && !ab_active && deint.is_none();
-        // Without kept clean canvases (A/B curtain, deinterlacing) a screenshot reads the
-        // encoded picture, so the shades go into it only when there are subtitles to clear.
-        self.shades_below = ahead
-            || !self.subtitle_frame.images.is_empty()
-            || overlay.is_some_and(super::osd::has_subtitle_items);
+        let clean_kept = self.quality.as_mut().is_some_and(|q| {
+            q.clean_kept = ahead && !q.saved_disabled;
+            q.clean_kept
+        });
+        // Without a kept clean canvas the shades go into the encoded picture only when there
+        // are subtitles to clear, and out of it for a screenshot.
+        self.shades_below = !self.shades_lifted
+            && (clean_kept
+                || !self.subtitle_frame.images.is_empty()
+                || overlay.is_some_and(super::osd::has_subtitle_items));
+        let shades = self.shades_below && overlay.is_some_and(super::osd::has_shade_items);
+        let shades_moved = std::mem::replace(&mut self.encoded_shades, shades) != shades;
         let osd_linear = self.linear_items(overlay);
         if self.subtitle_dirty
+            || shades_moved
             || (self.overlay_dirty && (osd_linear || self.quality_had_osd_linear))
         {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
@@ -3443,6 +3454,22 @@ impl Gpu {
 impl Quality {
     fn cache_picture(&self) -> Option<u64> {
         self.cache.picture()
+    }
+    /// The kept canvas, before the subtitles and the interface, of the picture on screen; of
+    /// the file's own picture beside it when an interpolated one is up.
+    pub(super) fn clean_slot(&self) -> Option<usize> {
+        let extent = self.pipeline.linear().2;
+        self.saved.iter().position(|s| {
+            self.clean_kept
+                && s.canvas.as_ref().is_some_and(|c| c.extent == extent)
+                && match self.encoded_id {
+                    Some(id) => {
+                        s.kept().is_some_and(|k| k.raw == id)
+                            || s.key.as_ref().is_some_and(|k| k.picture == id)
+                    }
+                    None => s.kept().is_some_and(|k| k.shown == Some(self.saved_tick)),
+                }
+        })
     }
     pub(super) fn rendered_canvas(&self) -> Option<(vk::Image, vk::Format, [u32; 2])> {
         (self.encoded_id.is_some()
