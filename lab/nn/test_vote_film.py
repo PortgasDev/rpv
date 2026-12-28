@@ -41,6 +41,7 @@ class VoteFilmTests(unittest.TestCase):
                 "data-vote='igual'",
                 "data-vote='B'",
                 "data-submit",
+                "data-copy-fallback",
                 "data-open-fs",
                 "data-lightbox",
                 "ostler.responder",
@@ -50,6 +51,14 @@ class VoteFilmTests(unittest.TestCase):
                 "voto-filme-1x",
             ):
                 self.assertIn(token, html_text)
+            self.assertLess(
+                html_text.index("class='vote-bar-actions'"),
+                html_text.index("data-status"),
+            )
+            self.assertLess(
+                html_text.index("data-status"),
+                html_text.index("data-submit"),
+            )
             for match in re.finditer(r"<script[^>]*>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE):
                 self.assertNotIn("images/", match.group(1))
             for img_path in (Path(tmp1) / "images").glob("*.png"):

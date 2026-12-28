@@ -46,6 +46,7 @@ class VoteV3Tests(unittest.TestCase):
                 "data-vote='igual'",
                 "data-vote='B'",
                 "data-submit",
+                "data-copy-fallback",
                 "data-open-fs",
                 "data-lightbox",
                 "ostler.responder",
@@ -55,6 +56,27 @@ class VoteV3Tests(unittest.TestCase):
                 "voto-anime-2x",
             ):
                 self.assertIn(token, html_text)
+            meta_match = re.search(r"<script type='application/json' id='vote-meta'>(.*?)</script>", html_text, re.DOTALL)
+            self.assertIsNotNone(meta_match)
+            self.assertNotIn("legacy_store_key", json.loads(meta_match.group(1)))
+            self.assertLess(
+                html_text.index("class='vote-bar-actions'"),
+                html_text.index("data-status"),
+            )
+            self.assertLess(
+                html_text.index("data-status"),
+                html_text.index("data-submit"),
+            )
+
+            migrated_html = vote_v3.render_html(
+                [{"row_id": "r01", "gate": "line_detail_3x", "res_class": "480p", "images": {"A": "images/a.png", "B": "images/b.png"}}],
+                title="Teste",
+                vote_id="voto-novo",
+                legacy_vote_id="voto-antigo",
+            )
+            mig_match = re.search(r"<script type='application/json' id='vote-meta'>(.*?)</script>", migrated_html, re.DOTALL)
+            self.assertIsNotNone(mig_match)
+            self.assertEqual(json.loads(mig_match.group(1)).get("legacy_store_key"), "rpv-vote-voto-antigo")
 
             # Every image URL must be literal in HTML <img> tags; JS must not build images/ paths.
             for match in re.finditer(r"<script[^>]*>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE):

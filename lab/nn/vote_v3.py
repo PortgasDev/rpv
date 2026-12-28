@@ -140,6 +140,7 @@ _SCRIPT = r"""
   const VOTE_ID = cfg.vote_id;
   const ROWS = cfg.rows;
   const STORE_KEY = 'rpv-vote-' + VOTE_ID;
+  const LEGACY_STORE_KEY = cfg.legacy_store_key || '';
   const picks = {};
   let locked = false;
 
@@ -171,7 +172,13 @@ _SCRIPT = r"""
 
   function loadSaved(){
     try {
-      const raw = localStorage.getItem(STORE_KEY);
+      let raw = localStorage.getItem(STORE_KEY);
+      if (!raw && LEGACY_STORE_KEY) {
+        raw = localStorage.getItem(LEGACY_STORE_KEY);
+        if (raw) {
+          try { localStorage.setItem(STORE_KEY, raw); } catch (_) {}
+        }
+      }
       if (!raw) return;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object') return;
@@ -213,25 +220,40 @@ _SCRIPT = r"""
     });
   }
 
+  function showCopyFallback(flag){
+    document.querySelectorAll('[data-copy-fallback]').forEach(btn => {
+      btn.classList.toggle('hidden', !flag);
+    });
+  }
+
   function applyOstlerState(stateObj){
     if (!stateObj || stateObj.estado == null) {
       setLocked(false);
+      showCopyFallback(false);
       setStatus('', '');
       return;
     }
     const st = stateObj.estado;
     if (st === 'recebida') {
       setLocked(true);
+      showCopyFallback(false);
       setStatus('Enviado ao chat', 'ok');
     } else if (st === 'na_fila') {
       setLocked(true);
+      showCopyFallback(false);
       setStatus('Na fila', 'ok');
     } else if (st === 'incerta') {
       setLocked(false);
+      showCopyFallback(true);
       setStatus('Envio incerto', 'warn');
     } else if (st === 'recusada') {
       setLocked(false);
+      showCopyFallback(true);
       setStatus('Recusado (' + (stateObj.motivo || 'erro') + ')', 'err');
+    } else {
+      setLocked(false);
+      showCopyFallback(true);
+      setStatus('Estado: ' + String(st), 'warn');
     }
   }
 
@@ -309,8 +331,40 @@ _SCRIPT = r"""
     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
+  function copyPayload(okMsg, usePromptOnFail){
+    const missIdx = firstMissingIndex();
+    if (missIdx >= 0) {
+      const missing = ROWS.length - votedCount();
+      setStatus(missing === 1 ? 'Falta 1 linha' : 'Faltam ' + missing + ' linhas', 'warn');
+      return;
+    }
+    const payload = buildPayload();
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(payload).then(() => {
+        setStatus(okMsg || 'Copiado', 'ok');
+      }).catch(() => {
+        if (usePromptOnFail) {
+          try { window.prompt('Copie o JSON:', payload); } catch (_) {}
+          setStatus('Copie o JSON', 'warn');
+        } else {
+          setStatus('Use Copiar JSON', 'warn');
+        }
+      });
+      return;
+    }
+    if (usePromptOnFail) {
+      try { window.prompt('Copie o JSON:', payload); } catch (_) {}
+      setStatus('Copie o JSON', 'warn');
+    } else {
+      setStatus('Use Copiar JSON', 'warn');
+    }
+  }
+
   function submitVotes(){
-    if (locked) return;
+    if (locked) {
+      setStatus('Já enviado', 'ok');
+      return;
+    }
     const missIdx = firstMissingIndex();
     if (missIdx >= 0) {
       const missing = ROWS.length - votedCount();
@@ -325,17 +379,30 @@ _SCRIPT = r"""
     }
     const payload = buildPayload();
     if (window.ostler && typeof window.ostler.responder === 'function') {
-      const promise = window.ostler.responder(payload, { id: VOTE_ID });
-      Promise.resolve(promise).then(applyOstlerState).catch(() => {
-        setStatus('Envio incerto', 'warn');
-      });
+      setStatus('Enviando…', '');
+      try {
+        const res = window.ostler.responder(payload, { id: VOTE_ID });
+        Promise.resolve(res).then(stateObj => {
+          if (!stateObj || stateObj.estado == null) {
+            showCopyFallback(true);
+            setStatus('Sem confirmação', 'warn');
+            return;
+          }
+          applyOstlerState(stateObj);
+        }).catch(err => {
+          const msg = err && err.message ? ' (' + String(err.message).slice(0, 40) + ')' : '';
+          showCopyFallback(true);
+          setStatus('Erro ao enviar' + msg, 'err');
+        });
+      } catch (err) {
+        const msg = err && err.message ? ' (' + String(err.message).slice(0, 40) + ')' : '';
+        showCopyFallback(true);
+        setStatus('Erro ao enviar' + msg, 'err');
+      }
       return;
     }
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard.writeText(payload).then(() => setStatus('Copiado', 'ok')).catch(() => setStatus('Copiado', 'warn'));
-    } else {
-      setStatus('Copiado', 'ok');
-    }
+    showCopyFallback(true);
+    copyPayload('Fora do visor · copiado', false);
   }
 
   function renderLightbox(){
@@ -437,6 +504,9 @@ _SCRIPT = r"""
   document.querySelectorAll('[data-submit], [data-fs-submit]').forEach(btn => {
     btn.addEventListener('click', submitVotes);
   });
+  document.querySelectorAll('[data-copy-fallback]').forEach(btn => {
+    btn.addEventListener('click', () => copyPayload('Copiado', true));
+  });
   if (lbJumpBtn) {
     lbJumpBtn.addEventListener('click', () => {
       const missIdx = firstMissingIndex();
@@ -512,9 +582,13 @@ def render_html(
     rows: list[dict],
     title: str = "Comparação cega 2-gates — Anime 2×",
     vote_id: str = "voto-anime-2x",
+    legacy_vote_id: str | None = None,
 ) -> str:
     row_meta = [{"id": r["row_id"], "gate": r["gate"], "res": r["res_class"]} for r in rows]
-    meta_json = json.dumps({"vote_id": vote_id, "rows": row_meta}, ensure_ascii=False).replace("</", "<\\/")
+    meta: dict = {"vote_id": vote_id, "rows": row_meta}
+    if legacy_vote_id:
+        meta["legacy_store_key"] = f"rpv-vote-{legacy_vote_id}"
+    meta_json = json.dumps(meta, ensure_ascii=False).replace("</", "<\\/")
     total = len(rows)
     parts = [
         "<!doctype html>",
@@ -563,11 +637,12 @@ def render_html(
         "<div class='vote-bar'>",
         "<div class='vote-bar-info'>",
         f"<span data-progress>0/{total} escolhidas</span>",
-        "<span class='status-pill' data-status></span>",
         "</div>",
         "<div class='vote-bar-actions'>",
         "<button type='button' data-jump-missing>Próxima sem voto</button>",
+        "<span class='status-pill' data-status></span>",
         "<button type='button' class='submit-btn' data-submit>Enviar escolhas</button>",
+        "<button type='button' class='hidden' data-copy-fallback>Copiar JSON</button>",
         "</div></div>",
         "<div class='lightbox' data-lightbox role='dialog' aria-modal='true' aria-label='Comparação em tela cheia'>",
         "<div class='lb-bar'>",
@@ -608,6 +683,7 @@ def render_html(
         "<div class='lb-group'>",
         "<span class='status-pill' data-status></span>",
         "<button type='button' class='submit-btn hidden' data-fs-submit>Enviar escolhas</button>",
+        "<button type='button' class='hidden' data-copy-fallback>Copiar JSON</button>",
         "</div></div></div>",
         f"<script type='application/json' id='vote-meta'>{meta_json}</script>",
         f"<script>{_SCRIPT}</script>",
