@@ -2408,7 +2408,7 @@ impl Pipeline {
             }
             if self.plan.neural_2x() {
                 // The network's picture feeds the conversion directly; nothing at source size runs.
-                self.record_neural_2x_setup(cb)?;
+                self.record_neural_setup(cb)?;
             }
             self.record_restore_passes(cb)?;
             if self.plan.fuse_2x_scale_h() {
@@ -2464,7 +2464,7 @@ impl Pipeline {
         }
         Ok(())
     }
-    unsafe fn record_neural_2x_setup(&mut self, cb: vk::CommandBuffer) -> Result<()> {
+    unsafe fn record_neural_setup(&mut self, cb: vk::CommandBuffer) -> Result<()> {
         match &self.sliced {
             None => unsafe { self.record_full_neural(cb, true)? },
             // Sliced: the picture is in the hold buffer; a stale one is shown again. Only
@@ -2489,9 +2489,7 @@ impl Pipeline {
         let extent = [s.extent[0].div_ceil(2), s.extent[1]];
         unsafe {
             if self.neural_on() {
-                if self.sliced.is_none() {
-                    self.record_full_neural(cb, true)?;
-                }
+                self.record_neural_setup(cb)?;
                 self.neural_output(cb);
             }
             if self.deblock_active() {
@@ -2557,7 +2555,7 @@ impl Pipeline {
             self.entry_barrier(cb);
             match kind {
                 crate::graph::DirectEncodeKind::Neural2x => {
-                    self.record_neural_2x_setup(cb)?;
+                    self.record_neural_setup(cb)?;
                     self.encoded_barrier(cb);
                     self.stage(cb, DIRECT_ENCODE_2X as u32, self.plan.settings.canvas);
                 }
@@ -2568,7 +2566,7 @@ impl Pipeline {
                 }
                 crate::graph::DirectEncodeKind::Polar => {
                     if self.plan.neural_2x() {
-                        self.record_neural_2x_setup(cb)?;
+                        self.record_neural_setup(cb)?;
                     }
                     self.record_restore_passes(cb)?;
                     if self.plan.edge() {
@@ -2585,7 +2583,7 @@ impl Pipeline {
                 }
                 crate::graph::DirectEncodeKind::ScaleV => {
                     if self.plan.neural_2x() {
-                        self.record_neural_2x_setup(cb)?;
+                        self.record_neural_setup(cb)?;
                     }
                     self.record_restore_passes(cb)?;
                     if self.plan.fuse_2x_scale_h() {
@@ -2610,7 +2608,7 @@ impl Pipeline {
                 crate::graph::DirectEncodeKind::Tone => {
                     let fuses_peak = self.plan.fuses_peak_histogram();
                     if self.plan.neural_2x() {
-                        self.record_neural_2x_setup(cb)?;
+                        self.record_neural_setup(cb)?;
                     }
                     self.record_restore_passes(cb)?;
                     if fuses_peak {
@@ -2971,7 +2969,7 @@ impl Pipeline {
         self.sliced.as_ref().is_some_and(|s| s.hold_id == Some(id))
     }
     /// The next picture recorded is made whole by the network (1x or 2x): no output is held (an
-    /// open or a seek).
+    /// open or a seek). The 1x picture only when shown with the network (`sliced_show(true)`).
     pub fn sliced_makes_whole(&self) -> bool {
         self.sliced.as_ref().is_some_and(|s| s.hold_id.is_none())
     }

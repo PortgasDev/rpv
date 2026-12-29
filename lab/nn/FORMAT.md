@@ -234,6 +234,25 @@ then the texel = the smallest `D` within `R` texels (outside ones count 1). A ho
 held region fills (a face that fits inside a body that does not would show both pictures); nothing held is
 released. Exact (largest and smallest only). The padded texels are not read.
 
+Mend pass, for the canvas and YUV final passes of a pair with a camera move (`final` and `final_420` ignore it):
+where the drawing itself changed, both warps bend. After its sixteen values the fit pass writes, per cell, `far` =
+the mean over the 16 pixels of the largest channel of `|d|`, `(X, Y)` = the mean of `(F[2] - F[0], F[3] - F[1])`, and
+`near` = the smallest such difference over the motions of the 25 cells around it (`far` itself where the cell
+fits), each read at 8 of the 16 pixels, as on a chessboard. The hold pass writes `noise` = the median of `far` over the cells `mu` reads (64 bins of one level),
+`bad = clamp((far - noise - 6) / 12, 0, 1)`, `G` = the mean of `bad` over them, and per texel the sums over its 16
+cells of `(X, Y, 1) (1 - bad)^2` and of `near` through the same clamp. `s(a, b, x)` = smoothstep. Per cell, the mend
+pass keeps `S` = the Gaussian sum (sigma 1.5 texels, 9x9) of the first three and `W = max(soft, s(0.30, 0.38, G), h)`:
+`share` = the tent mean of `bad` (15x15 cells, inside the picture); `soft` = the tent mean (7x7) of the smaller of
+`s(0.30, 0.42, .)` of the largest `share` within 6 cells and the same of the largest tent mean (3x3 texels) of the
+unexplained misfit within 5 texels; `h` as above at the cell's centre. Two drawings that only pass one another misfit
+too, but a motion near them explains it, so `soft` leaves them to the network. The close pass's first group writes
+the share of 64 px points where the slope of `S.xy / S.z` passes `s(0.3, 0.5, .)` pixels per pixel; above 0.08
+`soft` is 0 for the whole pair. The final passes read `S` and `W` bilinearly: `V = (S.xy + 20 C) / (S.z + 20)`, `C` =
+the camera's displacement at the pixel (`V` falls to 0 as `G` passes 0.38), `m` goes to 1 by `min(2 W, 1)` and then
+`F` to `(-t V, (1 - t) V)` by `s(0.5, 1, W)`: both at once would show two outlines on the way. `W` and then `m`'s
+weight each fade out over the last 24 px before picture k's own edge, on the carried and on the used motion. The
+camera's part waits for the final pass because the anchor may be recorded before the pan is known.
+
 Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
 `(16 + 219 y, 128 + 224 (b - y) / 1.8556, 128 + 224 (r - y) / 1.5748) / 255`, unclamped.
 

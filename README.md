@@ -1,66 +1,108 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/design/logo/rpv-wordmark.svg">
-    <img alt="rpv" src="docs/design/logo/rpv-wordmark-light.svg" width="300">
-  </picture>
-</p>
-
-<p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
+<p align="right"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/logo-light.svg"><img alt="rpv" src="docs/readme/logo.svg" width="76" align="left"></picture><b>English</b> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">中⁠文</a>&nbsp;·&nbsp;<a href="README.ja.md">日⁠本⁠語</a></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0"><img alt="Latest release" src="https://img.shields.io/badge/Release-v1.0.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
-  <a href="#built-from-scratch-no-ffmpeg"><img alt="Rust, no FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
-  <a href="#requirements"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
-  <a href="LICENSE"><img alt="GPL-3.0 license" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
-  <a href="https://ko-fi.com/pedronalis"><img alt="Support rpv on Ko-fi" src="https://img.shields.io/badge/Ko--fi-Support%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <img alt="rpv, a video player with GPU upscaling and frame interpolation. Same file, better picture: the same frame of an old anime DVD with a line sweeping across it, the DVD on the left and rpv on the right" src="docs/readme/en/hero.svg" width="100%">
 </p>
-
-# rpv: video player for movies, series and anime with GPU upscaler and frame interpolation
-
-rpv plays the videos already on your computer (movies, series, anime, old DVD rips) and uses the graphics card to clean up compression damage. Blocks, banding and ringing go away, and the grain stays. On anime it goes further as a real-time 2x GPU upscaler that redraws compressed 480p and 720p frames with a network we trained ourselves. Camera mode handles frame interpolation on continuous pans (`RIFE-Canvas` on RIFE 4.26, 1.63 ms warm per interpolated instant at 1080p) while anime drawings keep their own timing.
-
-It's one 27.0 MiB installer for Windows 10/11 or a 26.0 MiB AppImage for Linux, with no mpv shaders to set up. GPL-3.0-or-later, no ads, no telemetry. Get it from the [v1.0.0 release](https://github.com/pedronalis/rpv/releases/tag/v1.0.0), or try the [before/after slider](https://pedronalis.github.io/rpv/) first.
-
-## Download and see it
 
 <p align="center">
-  <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><img alt="Get rpv from the Microsoft Store" src="https://img.shields.io/badge/Windows-Microsoft%20Store-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage"><img alt="Download for Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-store-light.svg"><img alt="Get rpv from the Microsoft Store, for Windows 10 and 11" src="docs/readme/en/get-store.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-windows-light.svg"><img alt="Download the Windows installer, rpv-setup.exe" src="docs/readme/en/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Download the Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
 </p>
-
-<p align="center"><img alt="Before and after comparison showing 480p and 720p anime restoration on GPU" src="docs/readme/before-after.png" width="900"></p>
-
-<p align="center"><a href="https://pedronalis.github.io/rpv/">Interactive 1440p before/after slider</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">Demo video on YouTube</a> · <a href="https://pedronalis.github.io/rpv/guide/480p-anime-on-1440p-monitor.html">480p on 1440p guide</a> · Captured from rpv's 1440p GPU output for demonstration.</p>
-
-<p align="center"><img alt="60 fps motion comparison of Original 24 fps vs Full RIFE 4.26 smearing 12 fps drawings vs rpv Camera mode RIFE-Canvas" src="site/assets/vs-motion-camera.png" width="900"></p>
-
-<p align="center"><sub>Engine midpoint dumps (t = 0.5) on 1080p Orb EP1 (RIFE-Canvas on RIFE 4.26, 1.63 ms warm per interpolated instant): Full RIFE 4.26 smears a 12 fps lip-flap drawing, while Camera mode holds the drawing crisp and advances the 8.0 px/frame diagonal pan smoothly (dashed X-guides show pan displacement).</sub></p>
-
-https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
-
-<p align="center"><sub>Camera motion mode: Original (24 fps) vs rpv Camera mode (60 fps) on a continuous pan.</sub></p>
 
 <p align="center">
-  <img alt="rpv playback bar interface" src="docs/guide/img/playback-bar-en.png" width="440">
-  <img alt="rpv settings panel" src="docs/guide/img/settings-en.png" width="440">
+  rpv plays the movies, series and anime already on your computer.<br>As they play, it cleans up the blocks, banding and halos left by compression.
 </p>
 
-## Movies, series and anime
+<p align="center">
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">Version 1.0.1</a>, 27 MB. Free and open source, with no ads and no telemetry.<br><br>
+</p>
 
-rpv plays any video on your computer and checks on its own whether a file is anime, because a few parts only run on anime for now.
+<p align="center">
+  <img alt="Close-up of a character in a 720p file, as it comes" src="docs/readme/en/close-original.svg" width="50%"><img alt="The same close-up with rpv, with cleaner lines around the eyes and glasses" src="docs/readme/close-rpv.svg" width="50%">
+</p>
 
-| | Movies, series and other video | Anime |
-|---|---|---|
-| Playback, subtitles and GPU decoding | Yes | Yes |
-| Shader cleanup (blocks, banding, ringing, grain kept) | Yes | Yes |
-| Neural cleanup and 2x redraw | Not yet, a live-action network is on the [roadmap](#roadmap) | Yes |
-| Light and Camera motion | Yes | Yes |
-| Full motion (RIFE 4.26) | Not yet, Camera runs instead | Yes |
+<p align="center">
+  On anime, a small network made for rpv redraws every frame at twice the size.<br>On films and series, rpv removes the blocks and banding and keeps the grain.
+</p>
 
-## rpv vs mpv + Anime4K, SVP and madVR
+<p align="center">
+  <a href="https://pedronalis.github.io/rpv/">Drag the slider yourself on the site</a><br><br>
+</p>
 
-rpv is a complete player with 2x restoration and frame interpolation built in. Anime4K is a set of GLSL shaders that you load into mpv. SVP adds frame interpolation to a player you already have, and madVR is a DirectShow renderer that runs inside MPC-HC or another player that supports it. Below are aligned 1440p captures from 2026-12-17 comparing Original, `mpv 0.41` + official Anime4K v4 Mode A (HQ), and `rpv v0.3.0`, plus 60 fps midpoint dumps comparing Original 24 fps, Full interpolation (RIFE 4.26), and rpv Camera mode (`RIFE-Canvas` on RIFE 4.26). For SVP and madVR we did not run comparative captures, so those columns stick to their official documentation (read on 2026-12-14).
+<p align="center">
+  <img alt="rpv's start screen, with the last video ready to resume" src="docs/readme/en/home.webp" width="100%">
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/h-pans-light.svg"><img alt="Smooth pans, untouched drawings" src="docs/readme/en/h-pans.svg" width="622"></picture>
+</p>
+
+<p align="center">
+  <img alt="A camera pan in slow motion, with the original 24 fps on the left and rpv on the right" src="docs/readme/motion.webp" width="100%">
+</p>
+
+<p align="center">
+  When the camera moves, rpv fills in the missing frames. The characters keep their own timing.<br>Shown in slow motion.
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/h-ready-light.svg"><img alt="Ready on the first video" src="docs/readme/en/h-ready.svg" width="622"></picture>
+</p>
+
+<p align="center">
+  <img alt="A film playing in rpv, with the title above and the controls below" src="docs/readme/en/play.webp" width="100%">
+</p>
+
+<p align="center">
+  Restoration is already on when you open a file. Press <kbd>Shift</kbd> <kbd>B</kbd> to compare with the original.
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/h-settings-light.svg"><img alt="Settings without leaving the film" src="docs/readme/en/h-settings.svg" width="622"></picture>
+</p>
+
+<p align="center">
+  <img alt="The settings screen over a paused film: picture, motion, subtitles and languages" src="docs/readme/en/settings.webp" width="100%">
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/h-formats-light.svg"><img alt="It opens what you already have" src="docs/readme/en/h-formats.svg" width="622"></picture>
+</p>
+
+<p align="center">
+  MKV, MP4, AVI, MOV, WMV, the VOB files of a DVD and 37 other extensions, music included.<br>Subtitles in ASS, SRT, WebVTT, PGS, VobSub and DVB. The decoders are written in Rust, with no FFmpeg.
+</p>
+
+<p align="center">
+  <a name="install"></a><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/h-install-light.svg"><img alt="Get rpv" src="docs/readme/en/h-install.svg" width="622"></picture>
+</p>
+
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-store-light.svg"><img alt="Get rpv from the Microsoft Store, for Windows 10 and 11" src="docs/readme/en/get-store.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-windows-light.svg"><img alt="Download the Windows installer, rpv-setup.exe" src="docs/readme/en/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Download the Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
+</p>
+
+Needs Windows 10 or 11, or Linux with glibc 2.35 or newer, and a graphics card with Vulkan 1.3. The Windows installer isn't signed yet, so SmartScreen warns the first time: click **More info**, then **Run anyway**. The Microsoft Store version doesn't show that warning.
+
+With [Scoop](https://scoop.sh):
+
+```sh
+scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
+scoop install rpv
+```
+
+On Linux, let the AppImage run and open it:
+
+```sh
+chmod +x rpv-x86_64.AppImage
+./rpv-x86_64.AppImage
+```
+
+<details>
+<summary><b>How it compares with mpv + Anime4K, SVP and madVR</b></summary>
+<br>
 
 <p align="center"><img alt="1440p comparison of Original 720p and 480p anime vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redrawn 2x" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
 
@@ -75,66 +117,37 @@ rpv is a complete player with 2x restoration and frame interpolation built in. A
 | Price and license | Free, GPL-3.0-or-later | Free; mpv GPLv2+, Anime4K MIT | US$ 12.99 lifetime license per Windows or macOS computer, 30-day trial | Free download from madshi.net; personal-use EULA, no source code |
 | Engine | Own Rust demuxers and decoders, no FFmpeg; Vulkan 1.3 in rgba16f | FFmpeg and libplacebo | Works next to the player you choose | Direct3D; the latest build in madVR.zip is v0.92.17 |
 
-## When mpv, SVP or madVR is the better choice
-
 - **mpv** runs on macOS, Android and BSDs, where rpv has no build. If most of your files are native 1080p, the source Anime4K is built for, mpv with Anime4K where supported is the closer fit, and mpv lets you load your own GLSL shaders with `--glsl-shaders`.
 - **SVP** fits if you want RIFE interpolation on movies and live action, where rpv's Full mode doesn't run yet, if you watch on macOS, or if you want motion smoothing on a phone or TV through its separately sold apps. It also offers NVIDIA Optical Flow and HDR support.
 - **madVR** fits if you already run MPC-HC on Windows and rely on its HDR tone mapping and display calibration settings.
-- **rpv's own limits:** it needs a Vulkan 1.3 graphics card, there is no macOS build, and the Windows installer is not Authenticode-signed yet, so SmartScreen warns on first launch. On an RTX 3080 Ti under Linux Wayland we measured 4.3 ms per 2x restoration pass at 1080p (1.26 ms at 720p, 0.63 ms at 480p) and 1.63 ms warm per interpolated instant at 1080p for Camera mode (`RIFE-Canvas` on RIFE 4.26, adaptive stride up to 165 Hz). Above we captured aligned 1440p frames against `mpv + Anime4K Mode A (HQ)`; SVP and madVR remain documented-spec comparisons only.
+- **rpv's own limits:** it needs a Vulkan 1.3 graphics card, there is no macOS build, and the Windows installer is not Authenticode-signed yet, so SmartScreen warns on first launch. On an RTX 3080 Ti under Linux Wayland we measured 4.3 ms per 2x restoration pass at 1080p (1.26 ms at 720p, 0.63 ms at 480p) and 2.12 ms warm per interpolated instant at 1080p for Camera mode (`RIFE-Canvas` on RIFE 4.26, adaptive stride up to 165 Hz). Above we captured aligned 1440p frames against `mpv + Anime4K Mode A (HQ)`; SVP and madVR remain documented-spec comparisons only.
 
-## What it does
+</details>
 
-- **Plays local video files without FFmpeg.** Native Rust demuxers and decoders handle 43 playable extensions (19 video, 24 audio) with no FFmpeg bundled. Music files play too, with their cover art.
-- **Decodes on the graphics card.** Uses Vulkan Video hardware decoding when available, falling back automatically to rpv's own software decoders.
-- **Cleans any video.** Shader passes reduce blocks, banding and ringing and keep the grain, whether it's a movie, a series or anime.
-- **Restores anime.** Its own neural networks remove blocks, banding and ringing from compressed episodes, keep the grain, and can redraw the picture at twice the size. One 2x pass takes 4.3 ms on an RTX 3080 Ti, and a warm start takes 0.6 to 1.0 s.
-- **Smooth pans without warped drawings.** The Camera motion mode moves only what follows the camera between frames; the drawings still change at their own time. The Full mode runs RIFE 4.26 weights on anime when you want every pixel interpolated.
-- **The usual controls.** Chapters, speed from 0.25x to 4x, frame-by-frame stepping, and audio and subtitle delay.
-- **Subtitles drawn by rpv.** ASS/SSA with their styles, SRT, WebVTT, PGS, VobSub and DVB.
-- **Four languages.** English, Português, 简体中文 and 日本語, chosen in the installer and in the settings.
-
-## Built from scratch, no FFmpeg
+<details>
+<summary><b>Speed, codecs and how it works inside</b></summary>
+<br>
 
 | Pass / Build | 480p | 720p | 1080p | Notes |
 | --- | ---: | ---: | ---: | --- |
-| `Redrawn 2x` (317 KB neural) | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
-| `Camera` (`RIFE-Canvas` 4.26) | - | - | 1.63 ms | Warm GPU, skips 12 fps character steps |
-| Cold-to-warm launch | - | - | 0.6 to 1.0 s | Shader cache warm, zero FFmpeg deps |
-| Binaries (`v1.0.0`) | - | - | 26.0 / 27.0 MiB | Linux AppImage / Windows setup, Ed25519-signed |
+| `Redrawn 2x` (317 KB neural) | 0.63&nbsp;ms | 1.26&nbsp;ms | 4.30&nbsp;ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
+| `Camera` (`RIFE-Canvas` 4.26) | - | - | 2.12&nbsp;ms | Warm GPU, skips 12 fps character steps |
+| Cold-to-warm launch | - | - | 0.6 to 1.0&nbsp;s | Shader cache warm, zero FFmpeg deps |
+| Binaries (`v1.0.1`) | - | - | 26.1 / 27.0 MiB | Linux AppImage / Windows setup, Ed25519-signed |
 
 - **Pure-Rust demuxers and software decoders:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (including 10-bit Hi10p), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA, and more.
 - **Vulkan Video hardware decode:** H.264, HEVC, AV1, and VP9 decode through `ash` / Vulkan Video, falling back automatically to Rust software decoders when needed.
 - **Own WGSL/SPIR-V neural pipeline:** `Restore1xAnime`, `Restore2xAnime` and `RIFE-Canvas` camera interpolation (on RIFE 4.26) run directly in a linear `rgba16f` Vulkan pipeline (with INT8 cooperative-matrix acceleration when supported), sharing refresh budgets cooperatively with motion interpolation.
+- **Slower graphics cards:** while a video plays, rpv checks how busy the graphics card is and, if the card can't keep up, steps motion and then picture down on its own.
 - **Own subtitle & UI stack:** custom ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB rendering directly into GPU overlays.
 
-## Requirements
+</details>
 
-- Windows 10 or 11, 64-bit, or Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later).
-- A graphics card with Vulkan 1.3.
+<details>
+<summary><b>Check the signature of a download</b></summary>
+<br>
 
-## Install
-
-**Windows:** install it from the [Microsoft Store](https://apps.microsoft.com/detail/9NGRKFDMGC6B), or download `rpv-setup.exe` (27.0 MiB) and open it. A portable zip (24.6 MiB) is also on the release page, or install via Scoop:
-
-```sh
-scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
-scoop install rpv
-```
-
-Because the installer isn't Authenticode-signed yet, SmartScreen warns on first launch: click **More info**, then **Run anyway**. The Microsoft Store version doesn't show that warning.
-
-<p align="center"><img alt="rpv's installer" src="docs/readme/setup-en.png" width="560"></p>
-
-**Linux:** download `rpv-x86_64.AppImage` (26.0 MiB):
-
-```sh
-chmod +x rpv-x86_64.AppImage
-./rpv-x86_64.AppImage
-```
-
-As on Windows, the first video opens with restoration on. While it plays, rpv also checks how busy the graphics card is and, if the card can't keep up, steps motion and then picture down on its own. Settings you already chose are left alone. They live in `~/.config/rpv/rpv.conf`.
-
-**Verify releases:** every release publishes `SHA256SUMS.txt` and its raw 64-byte Ed25519 signature `SHA256SUMS.txt.sig`. Save the pinned public key below as `rpv-release.pub` and verify before checking hashes:
+Every release publishes `SHA256SUMS.txt` and its raw 64-byte Ed25519 signature `SHA256SUMS.txt.sig`. Save the pinned public key below as `rpv-release.pub` and verify before checking hashes:
 
 ```sh
 cat <<'EOF' > rpv-release.pub
@@ -146,7 +159,11 @@ openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt 
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
-## Build from source
+</details>
+
+<details>
+<summary><b>Build it from source</b></summary>
+<br>
 
 You need Rust 1.98 and the ALSA headers (`libasound2-dev` or `alsa-lib-devel`).
 
@@ -157,59 +174,30 @@ cargo build --release -p rpv
 
 The network files live in `packaging/models` (9 files): point `RPV_MODELS_DIR` at that folder to run a build from source. `scripts/install.sh` installs a build in `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh`, and `packaging/linux/build-appimage.sh` make the release files.
 
-## Guide
+</details>
 
-Detailed walkthroughs with English UI screenshots live in **[docs/guide/](docs/guide/README.md)**:
-
-- **[Picture and restoration](docs/guide/image.md)** · `Original` to `Redrawn`, grain guard, and Vulkan Video decode.
-- **[Motion and interpolation](docs/guide/motion.md)** · `Light`, `Camera`, and `Full`, pacing, and quality-first fallback.
-- **[Subtitles and styles](docs/guide/subtitles.md)** · Tracks panel (`Tab`), custom fonts, and copying ASS styles.
-- **[Shortcuts, config, and auto-update](docs/guide/shortcuts-and-config.md)** · Keybindings, `rpv.conf`, and updates.
-- **[Info overlay (`I`) and troubleshooting](docs/guide/troubleshooting.md)** · Status messages and logs.
-- **[Kodi external player (local files)](https://pedronalis.github.io/rpv/guide/kodi-external-player.html)** · Ready-to-use `playercorefactory.xml` passing `"{1}" --fullscreen` for all 19 video extensions.
-
-## Roadmap
-
-- **Camera motion mode:** better tracking on fast pans and mixed camera+character scenes, fewer stutters on held pairs, and zero original-frame flashes right after opening or seeking.
-- **Anime redraw:** cleaner contour reconstruction on compressed 480p/576p DVDs and 720p encodes while keeping natural grain and avoiding over-smoothing.
-- **Film compression cleanup:** a dedicated restoration model (`rpv-restore1x-film`) for live-action movies and series without scrubbing real film grain or skin detail.
-- **Instant seek and stability:** keyframe preview while decoding long-GOP seeks, DVD and 4K HDR pacing tuning, and Windows signing/hardware validation.
-
-Full list in [ROADMAP.md](ROADMAP.md).
-
-## Support
-
-`rpv` is free and open-source software built independently. If it makes your videos look better, you can support development on [Ko-fi](https://ko-fi.com/pedronalis).
-
-<a href="https://ko-fi.com/pedronalis"><img alt="Support rpv on Ko-fi" src="https://img.shields.io/badge/Ko--fi-Support%20rpv-ecb86e?style=for-the-badge&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
-
-## Credits
+<details>
+<summary><b>Credits and license</b></summary>
+<br>
 
 - The Full motion mode runs the weights of [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) on rpv's own GPU code.
-- The `rpv-restore2x-anime-v2` weights are trained in-house; offline distillation used [AnimeJaNai](https://github.com/the-database/mpv-upscale-2x_animejanai) (CC BY-NC-SA 4.0) and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause) as teacher models. Neither teacher's code nor weights are shipped with rpv.
+- The `rpv-restore2x-anime-v3` weights are trained in-house using synthetic degradations and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (`realesr-animevideov3.pth`, BSD-3-Clause) as the sole offline teacher. Neither the teacher's code nor weights are shipped with rpv.
 - The interface uses the [Newsreader](https://github.com/productiontype/Newsreader) typeface (SIL Open Font License 1.1).
 - The Windows installer is compiled with [Inno Setup](https://jrsoftware.org/isinfo.php) (Inno Setup License).
 - mpv, Anime4K, SVP, madVR, MPC-HC, VLC and IINA are trademarks or projects of their respective owners and are named here only for comparison.
 
-## License and contributing
+`rpv`'s Rust engine, WGSL shaders, and documentation are free and open-source software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Model weights and third-party components have distinct provenance documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): `RIFE 4.26` is MIT, `Newsreader` is SIL OFL 1.1, and `rpv-restore2x-anime-v3` was trained offline with BSD-3-Clause teacher outputs and synthetic degradations. Bug reports and Pull Requests are governed by [CONTRIBUTING.md](CONTRIBUTING.md).
 
-`rpv`'s Rust engine, WGSL shaders, and documentation are free and open-source software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Model weights and third-party components have distinct provenance documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): `RIFE 4.26` is MIT, `Newsreader` is SIL OFL 1.1, and `rpv-restore2x-anime-v2` was trained offline with CC BY-NC-SA 4.0 / BSD-3-Clause teacher outputs. Bug reports and Pull Requests are governed by [CONTRIBUTING.md](CONTRIBUTING.md).
+</details>
 
-## AI-assisted development
+<details>
+<summary><b>AI-assisted development</b></summary>
+<br>
 
 Large parts of rpv's Rust code, WGSL shaders, and tests were written with AI coding agents under human review and direction. Every shipped build is verified against Vulkan validation layers (`VK_LAYER_KHRONOS_validation`), automated CPU/GPU test suites, isolated Wayland compositor frame-pacing checks, and manual two-stage blind visual comparisons (3x zoomed line crops and full 1440p frames) before release. All shipped code and WGSL shaders are in-house Rust/WGSL licensed under GPL-3.0-or-later; model weights and offline training provenance are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-## Code signing policy
+</details>
 
-The Windows files (`rpv-setup.exe`, `rpv-inno.exe` and the `rpv.exe` inside `rpv-windows-x86_64.zip`) are built by the [Windows release workflow](.github/workflows/windows-release.yml) on GitHub Actions, from this repository only: the Rust source, the network weights in `packaging/models`, and Inno Setup from a container image pinned by digest.
-
-Team roles:
-
-- Committers and reviewers: [Pedro Guina Saltareli](https://github.com/pedronalis)
-- Approvers: [Pedro Guina Saltareli](https://github.com/pedronalis)
-
-Every release is approved by hand before its files are published.
-
-Privacy: rpv has no telemetry and no account. Its only network connection is the update check, which asks `api.github.com` for this repository's latest release when the player opens (at most once an hour) and when the Settings panel opens. A new version is downloaded only when you choose to install it. Turn off Auto-update in Settings, or set `auto-update=no` in `rpv.conf`, and rpv makes no network connection.
-
-Third-party parts shipped in the Windows files: the [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) weights (MIT) and the [Inno Setup](https://jrsoftware.org/isinfo.php) installer engine (Inno Setup License).
+<p align="center">
+  <a href="docs/guide/README.md">Guide</a> · <a href="docs/guide/shortcuts-and-config.md">Shortcuts</a> · <a href="docs/guide/troubleshooting.md">Troubleshooting</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a name="code-signing-policy"></a><a href="docs/code-signing-policy.md">Code signing policy</a> · <a href="https://ko-fi.com/pedronalis">Support rpv on Ko-fi</a>
+</p>

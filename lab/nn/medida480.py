@@ -24,7 +24,7 @@ import eval as lab_eval  # noqa: E402
 import target_meter as tm  # noqa: E402
 
 V1 = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v1.rpvnn"
-INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v2.rpvnn"
+INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v3.rpvnn"
 JANAI = Path("/media/SSD/IA/rpv-nn/yardstick/2x_AnimeJaNai_SD_V1beta34_Compact_1x3xHxW_dyn-HW_strong_fp16_op21_dynamo.onnx")
 W, H = 2560, 1440
 # Vote 1's 480-line scenes (target/votes/piloto-r2s-0612, frames/*.json): the frame the engine dumped, by pts.
@@ -134,7 +134,7 @@ def decode(path, t, size):
     pix = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt",
                           "-of", "csv=p=0", path], capture_output=True, text=True, check=True).stdout.strip()
     deep = "10" in pix
-    vf = (f"select=gte(t\\,{t - 0.004:.6f}),scale=flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,"
+    vf = (f"select=gte(t\\,{t - 0.004:.6f}),scale={w}:{h}:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,"
           f"format={'yuv444p10le' if deep else 'yuv444p'}")
     raw = subprocess.run(["ffmpeg", "-v", "error", "-threads", "4", "-ss", f"{max(t - 3, 0):.3f}", "-copyts", "-i", path,
                           "-map", "0:v:0", "-vf", vf, "-frames:v", "1", "-f", "rawvideo", "-"],

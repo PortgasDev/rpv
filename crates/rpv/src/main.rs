@@ -576,6 +576,9 @@ struct App {
     volume_save_due: Option<Instant>,
     /// Debounced deadline for persisting window geometry.
     geometry_save_due: Option<Instant>,
+    /// A screenshot, with the subtitles or not, taken once a draw kept a clean canvas of the
+    /// picture; at the instant, taken as the picture is.
+    screenshot_due: Option<(bool, Instant)>,
     /// Background PNG screenshot encoder completion channel.
     screenshot_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Current cursor shape over the frameless window, to skip redundant updates.
@@ -1510,7 +1513,7 @@ enum KeyAction {
     CancelNext,
     /// The start screen: play the newest unfinished file.
     Continue,
-    /// The start screen: choose a file to open.
+    /// Choose a file to open (`Ctrl+O`).
     OpenPicker,
     /// Adjust subtitle delay by delta ms (`z`/`x`).
     SubDelay(i32),
@@ -1559,14 +1562,22 @@ fn screenshot_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("rpv-screenshots")
 }
 
-/// The start screen's keys: Enter or space continues, `o` opens the picker, `s`/`,` opens
+/// The start screen's keys: Enter or space continues, `Ctrl+O` opens the picker, `s`/`,` opens
 /// Settings, `?`/`F1` opens shortcuts, `f` and Esc as while playing; the others wait for a file.
 #[cfg(test)]
 fn home_key_action(key: Key<&str>) -> Option<KeyAction> {
-    home_key_action_with(key, rpv::ui::Panel::None)
+    home_key_action_with(
+        key,
+        winit::keyboard::ModifiersState::empty(),
+        rpv::ui::Panel::None,
+    )
 }
 
-fn home_key_action_with(key: Key<&str>, panel: rpv::ui::Panel) -> Option<KeyAction> {
+fn home_key_action_with(
+    key: Key<&str>,
+    mods: winit::keyboard::ModifiersState,
+    panel: rpv::ui::Panel,
+) -> Option<KeyAction> {
     use KeyAction::*;
     let panel_open = panel != rpv::ui::Panel::None;
     Some(match key {
@@ -1578,7 +1589,7 @@ fn home_key_action_with(key: Key<&str>, panel: rpv::ui::Panel) -> Option<KeyActi
         Key::Named(NamedKey::Escape) => ExitFullscreen,
         Key::Character("?") => Panel(rpv::ui::Panel::Help),
         Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-            "o" if !panel_open => OpenPicker,
+            "o" if mods.control_key() => OpenPicker,
             "s" | "," => Panel(rpv::ui::Panel::Settings),
             "q" => Quit,
             "f" => Fullscreen,
@@ -1592,7 +1603,7 @@ fn home_key_action_with(key: Key<&str>, panel: rpv::ui::Panel) -> Option<KeyActi
 /// (settings), `z`/`x`/`Shift+Z` (subtitle delay), `Ctrl+-`/`=`/`0` (audio delay), `.`/`,`
 /// (frame step), `[`/`]`/`Backspace` (speed), `PageUp`/`PageDown` (chapters), `?`/`F1`
 /// (shortcuts), `Shift+S`/`Ctrl+Shift+S` (screenshots), `Shift+B` (A/B curtain), `o`/`t`/`l`/`a`,
-/// and `Ctrl+R` (reset overrides).
+/// `Ctrl+O` (open a file) and `Ctrl+R` (reset overrides).
 #[cfg(test)]
 fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Option<KeyAction> {
     key_action_with(
@@ -1619,6 +1630,7 @@ fn key_action_with(
             "=" | "+" => Some(AudioDelay(50)),
             "0" => Some(AudioDelayReset),
             "s" if mods.shift_key() => Some(Screenshot(true)),
+            "o" => Some(OpenPicker),
             "r" if !mods.shift_key() => Some(ResetOverrides),
             _ => None,
         };
@@ -1805,6 +1817,13 @@ fn paused_hold_still(paused: bool, vrr: bool) -> bool {
     paused && !vrr
 }
 
+/// The items of `overlay` when it was packed for the window `gpu` draws.
+fn overlay_on<'a>(gpu: &gpu::Gpu, overlay: Option<&'a rpv::overlay::Overlay>) -> Option<&'a [u32]> {
+    overlay
+        .filter(|o| o.size == (gpu.extent().width, gpu.extent().height))
+        .map(|o| o.words.as_slice())
+}
+
 /// Whether `about_to_wait` can sleep indefinitely until the next window event without requesting
 /// a redraw.
 #[allow(clippy::too_many_arguments)]
@@ -1907,17 +1926,21 @@ impl App {
     /// Keeps the picture on screen as the last frame seen of `video`, for its card on the
     /// start screen. Only the image-quality path has the picture in host-readable RGBA8.
     fn keep_picture(&mut self, video: &std::path::Path) {
-        let rgb = match self.gpu.as_ref().map(|g| g.encoded_thumbnail()) {
-            Some(Ok(Some(rgb))) => rgb,
-            Some(Ok(None)) => match self.gpu.as_ref().map(|g| g.encoded_picture()) {
-                Some(Ok(Some((rgba, [width, height])))) => {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        let overlay = overlay_on(gpu, self.overlay.as_deref());
+        let cleaned = gpu.clean_encoded(true, overlay);
+        let rgb = match cleaned.and_then(|()| gpu.encoded_thumbnail()) {
+            Ok(Some(rgb)) => rgb,
+            Ok(None) => match gpu.encoded_picture() {
+                Ok(Some((rgba, [width, height]))) => {
                     rpv::controls::picture_of(&rgba, width, height)
                 }
-                Some(Err(e)) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
-                _ => return,
+                Ok(None) => return,
+                Err(e) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
             },
-            Some(Err(e)) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
-            None => return,
+            Err(e) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
         };
         self.thumbnail_save.join();
         let path = video.to_path_buf();
@@ -2594,6 +2617,8 @@ impl App {
         }
         self.picker = None;
         if let Some(path) = path {
+            // `Ctrl+O` works over an open panel too, which would stay over the new file.
+            self.ui.close();
             if rpv::playlist::is_playlist_path(&path) {
                 self.open_playlist_path(&path);
             } else {
@@ -3138,11 +3163,15 @@ impl App {
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
-        let overlay = self
-            .overlay
-            .as_deref()
-            .filter(|o| o.size == (gpu.extent().width, gpu.extent().height))
-            .map(|o| o.words.as_slice());
+        let overlay = overlay_on(gpu, self.overlay.as_deref());
+        let now = Instant::now();
+        let due = self.screenshot_due.take();
+        let until = due.map_or(now + Duration::from_millis(500), |(_, until)| until);
+        if gpu.await_clean(with_subtitles, overlay) && now < until {
+            self.screenshot_due = Some((with_subtitles, until));
+            self.woken = true;
+            return;
+        }
         let captured = match gpu.screenshot_picture(with_subtitles, overlay) {
             Ok(Some((rgba, [w, h]))) => (rgba, w, h),
             Ok(None) => return self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now()),
@@ -5007,6 +5036,11 @@ impl App {
         // proven in I3); everything else paces exactly when the screen allows it.
         // Non-1.0x playback speed suspends exact pacing and frame interpolation.
         let normal_speed = (self.session.speed - 1.0).abs() < 1e-3;
+        match gpu.retry_after_full_vram() {
+            Ok(false) => {}
+            Ok(true) => self.interp.reset(),
+            Err(e) => return self.fail(el, e),
+        }
         let interp_target = gpu.interp_target(self.settings.interp).ok();
         let building = normal_speed
             && self.interp.mode.between()
@@ -5243,6 +5277,7 @@ impl App {
             // pacing mode, the reported refresh (the monitor mode's until the swapchain reports).
             let pace = exact.map(|min_refresh| (min_refresh, caps.vrr));
             let refresh = gpu.reported_refresh_ns().or(mode_refresh_ns);
+            gpu.set_file_step(self.frame_step_ns);
             gpu.set_frame_draws(
                 rpv::neural_slices::frame_draws(self.frame_step_ns, pace, refresh),
                 rpv::neural_slices::present_interval_ns(self.frame_step_ns, pace, refresh),
@@ -5916,7 +5951,10 @@ impl App {
                     };
                     let ab_active = gpu.ab_mode() != gpu::AbMode::Off;
                     let ab_split = match gpu.ab_mode() {
-                        gpu::AbMode::Curtain(f) => Some(f),
+                        gpu::AbMode::Curtain(f) => Some((
+                            f,
+                            rpv::ui::data::image_mode_name(self.stats.image_mode, self.ui_lang),
+                        )),
                         _ => None,
                     };
                     let mut interface = ui_frame(
@@ -7353,7 +7391,7 @@ fn ui_frame(
     ab_active: bool,
     on_top: bool,
     night_mode: bool,
-    ab_split: Option<f32>,
+    ab_split: Option<(f32, &'static str)>,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
     let duration = media.duration().map(|d| d.as_secs_f64());
@@ -7474,11 +7512,14 @@ fn ui_frame(
         }
     });
     let tracks = if session.audio_only {
-        file.track_cache
-            .audio
+        streams
             .iter()
-            .find(|t| t.active)
-            .map(|t| t.name.clone())
+            .find(|s| Some(s.index) == media.audio_index)
+            .and_then(|s| rpv::ui::data::audio_text(&s.language, &s.title, lang))
+            .or_else(|| {
+                let playing = file.track_cache.audio.iter().find(|t| t.active)?;
+                Some(playing.name.clone())
+            })
             .unwrap_or_default()
     } else {
         file.track_cache.tracks_text.clone()
@@ -8489,9 +8530,11 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.home.is_some() {
-                    if let Some(action) =
-                        home_key_action_with(event.logical_key.as_ref(), self.ui.panel)
-                    {
+                    if let Some(action) = home_key_action_with(
+                        event.logical_key.as_ref(),
+                        self.modifiers,
+                        self.ui.panel,
+                    ) {
                         self.key(el, action);
                     }
                 } else if !self.session.audio_only
@@ -8625,6 +8668,9 @@ impl ApplicationHandler<AppEvent> for App {
         }
         if self.geometry_save_due.is_some_and(|due| now_wait >= due) {
             self.flush_geometry_save();
+        }
+        if let Some((with_subtitles, _)) = self.screenshot_due {
+            self.take_screenshot(with_subtitles);
         }
         if let Some(rx) = &self.screenshot_rx {
             match rx.try_recv() {
@@ -9221,6 +9267,7 @@ fn main() -> ExitCode {
         ab_before_hold: None,
         volume_save_due: None,
         geometry_save_due: None,
+        screenshot_due: None,
         screenshot_rx: None,
         cursor_icon: CursorIcon::Default,
         bg_click: Default::default(),
@@ -9886,7 +9933,6 @@ mod subtitle_clock_tests {
         let key = |k: Key<&str>| home_key_action(k);
         assert_eq!(key(Key::Named(NamedKey::Enter)), Some(Continue));
         assert_eq!(key(Key::Named(NamedKey::Space)), Some(Continue));
-        assert_eq!(key(Key::Character("o")), Some(OpenPicker));
         assert_eq!(key(Key::Named(NamedKey::Escape)), Some(ExitFullscreen));
         assert_eq!(key(Key::Character("q")), Some(Quit));
         assert_eq!(key(Key::Character("f")), Some(Fullscreen));
@@ -9900,11 +9946,19 @@ mod subtitle_clock_tests {
         ] {
             assert_eq!(key(other), None);
         }
-        // While playing, `o` pins/unpins the HUD (Home keeps `o` for OpenPicker).
+        // `o` has one meaning: it pins the controls. `Ctrl+O` opens a file everywhere, over the
+        // panel that lists it too.
+        assert_eq!(key(Key::Character("o")), None);
         assert_eq!(
             key_action(Key::Character("o"), rpv::ui::Panel::None, false),
             Some(HudPin)
         );
+        let ctrl = winit::keyboard::ModifiersState::CONTROL;
+        for panel in [rpv::ui::Panel::None, rpv::ui::Panel::Help] {
+            let o = || Key::Character("o");
+            assert_eq!(home_key_action_with(o(), ctrl, panel), Some(OpenPicker));
+            assert_eq!(key_action_with(o(), ctrl, panel, false), Some(OpenPicker));
+        }
         // Caps Lock uppercase shortcuts still trigger the same actions.
         assert_eq!(key(Key::Character("Q")), Some(Quit));
         assert_eq!(key(Key::Character("F")), Some(Fullscreen));
@@ -9934,15 +9988,27 @@ mod subtitle_clock_tests {
         );
         // Etapa 5.7 ergonomics shortcuts: Home Settings, subtitle/audio delay, frame step, speed, chapters.
         assert_eq!(
-            home_key_action_with(Key::Character("s"), rpv::ui::Panel::None),
+            home_key_action_with(
+                Key::Character("s"),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(rpv::ui::Panel::Settings))
         );
         assert_eq!(
-            home_key_action_with(Key::Character(","), rpv::ui::Panel::None),
+            home_key_action_with(
+                Key::Character(","),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(rpv::ui::Panel::Settings))
         );
         assert_eq!(
-            home_key_action_with(Key::Named(NamedKey::Escape), rpv::ui::Panel::Settings),
+            home_key_action_with(
+                Key::Named(NamedKey::Escape),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::Settings
+            ),
             Some(ClosePanel)
         );
         let ctrl = winit::keyboard::ModifiersState::CONTROL;
@@ -10302,23 +10368,43 @@ mod subtitle_clock_tests {
         assert_eq!(k(named(NamedKey::PageUp)), Some(Chapter(1)));
         assert_eq!(k(named(NamedKey::PageDown)), Some(Chapter(-1)));
         assert_eq!(
-            home_key_action_with(ch("s"), rpv::ui::Panel::None),
+            home_key_action_with(
+                ch("s"),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(P::Settings))
         );
         assert_eq!(
-            home_key_action_with(ch(","), rpv::ui::Panel::None),
+            home_key_action_with(
+                ch(","),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(P::Settings))
         );
         assert_eq!(
-            home_key_action_with(named(NamedKey::Escape), rpv::ui::Panel::Settings),
+            home_key_action_with(
+                named(NamedKey::Escape),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::Settings
+            ),
             Some(ClosePanel)
         );
         assert_eq!(
-            home_key_action_with(ch("?"), rpv::ui::Panel::None),
+            home_key_action_with(
+                ch("?"),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(P::Help))
         );
         assert_eq!(
-            home_key_action_with(named(NamedKey::F1), rpv::ui::Panel::None),
+            home_key_action_with(
+                named(NamedKey::F1),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(P::Help))
         );
         assert_eq!(

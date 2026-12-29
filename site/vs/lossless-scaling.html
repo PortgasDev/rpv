@@ -31,12 +31,12 @@
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "VideoPlayer",
         "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
-        "softwareVersion": "1.0.0",
-        "dateModified": "2026-12-27",
+        "softwareVersion": "1.0.1",
+        "dateModified": "2026-12-29",
         "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
         "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
         "url": "https://pedronalis.github.io/rpv/",
-        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v1.0.0",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v1.0.1",
         "codeRepository": "https://github.com/pedronalis/rpv",
         "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
         "screenshot": "https://pedronalis.github.io/rpv/assets/vs-motion-camera.png",
@@ -63,73 +63,37 @@
     ]
   }
   </script>
-  <style>
-    :root {
-      --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f;
-      --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; line-height: 1.55; }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 56px; }
-    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 24px; font-size: 14px; }
-    nav a { color: var(--muted); text-decoration: none; }
-    nav a:hover { color: var(--accent); }
-    h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin-bottom: 12px; overflow-wrap: anywhere; }
-    .lead { color: var(--muted); font-size: 17px; max-width: 72ch; margin-bottom: 20px; }
-    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
-    .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
-    .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
-    section { margin-top: 26px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
-    h2 { font-size: 20px; margin-bottom: 10px; color: var(--text); }
-    p { color: var(--muted); margin-bottom: 12px; max-width: 74ch; overflow-wrap: anywhere; }
-    p:last-child { margin-bottom: 0; }
-    p a { color: var(--accent); }
-    .note { font-size: 13px; margin-top: 12px; }
-    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; margin-top: 12px; }
-    table { width: 100%; min-width: 580px; border-collapse: collapse; font-size: 14px; }
-    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: break-word; vertical-align: top; }
-    th { color: var(--accent); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
-    td { color: var(--text); }
-    td:first-child { color: var(--muted); font-weight: 600; min-width: 150px; overflow-wrap: normal; }
-    figure { margin: 0 0 6px; max-width: 100%; }
-    figure img { display: block; width: 100%; max-width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
-    figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 74ch; overflow-wrap: anywhere; }
-    code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: var(--surface-2); padding: 2px 5px; border-radius: 5px; border: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere; }
-    pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 12px 0; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
-    pre code { background: none; border: 0; padding: 0; font-size: 13px; }
-  </style>
+  <meta name="theme-color" content="#000000">
+  <link rel="preload" href="../assets/fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../assets/fonts/news.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/site.css">
+  <script src="../assets/site.js" defer></script>
 </head>
-<body>
-  <div class="wrap">
-    <nav aria-label="Breadcrumb">
-      <a href="../">rpv Home</a>
-      <a href="../guide/480p-anime-on-1440p-monitor.html">480p Guide</a>
-      <a href="../guide/kodi-external-player.html">Kodi Setup</a>
-      <a href="../blog/psnr-and-gpu-clocks.html">Engineering Blog</a>
-      <a href="svp.html">vs SVP</a>
-      <a href="anime4k.html">vs Anime4K</a>
-      <a href="madvr.html">vs madVR</a>
-      <a href="vlc-mpv.html">vs VLC &amp; mpv</a>
-      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
-    </nav>
-
-    <main>
+<body class="past">
+<nav class="bar glass" aria-label="rpv"><a class="m" href="../"><svg viewBox="7 12 34 23" width="30" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M 9 30.1875 L 9 16.3125 C 9 14.9375 9.6875 14.25 11.0625 14.25 L 36.9375 14.25 C 38.3125 14.25 39 14.9375 39 16.3125 L 39 32.25 M 9 30.1875 C 9 31.5625 9.6875 32.25 11.0625 32.25 L 16 32.25 M 24 32.25 L 39 32.25 M 21.375 18.1875 L 28.6594 22.8656 L 21.375 27.5531 L 21.375 18.1875"/><circle cx="19.3" cy="32.25" r="2.6" fill="currentColor" stroke="none"/></svg>rpv</a><button class="ex" aria-expanded="false" aria-controls="menu">Explore</button><ul id="menu"><li><a href="../#picture">Picture</a></li>
+<li><a href="../#motion">Motion</a></li>
+<li><a href="../#player">Player</a></li>
+<li><a href="../#compare">Compare</a></li>
+<li><a href="../#specs-heading">Specs</a></li>
+<li><a href="../#questions">Questions</a></li></ul><a class="pill" href="../#get">Get rpv</a></nav>
+<main>
+<article class="doc">
       <h1>rpv vs Lossless Scaling: dedicated video player vs screen-capture frame generation</h1>
       <p class="lead">Lossless Scaling (US$6.99 on Steam) captures any Windows application window to upscale games, browsers, and videos with LSFG 3.1, LS1, FSR, or Anime4K. rpv is a free GPL-3.0-or-later local video player for Windows and Linux that restores compressed video inside the decoder pipeline before scaling, and interpolates only camera pans in Camera mode.</p>
       <div class="cta-row">
         <a class="btn primary" href="https://apps.microsoft.com/detail/9NGRKFDMGC6B">Microsoft Store</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe">Download Windows installer</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage">Linux AppImage</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe">Download Windows installer</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage">Linux AppImage</a>
         <a class="btn" href="../">Interactive 1440p comparison</a>
       </div>
       <figure>
         <img src="../assets/vs-motion-camera.webp" alt="60 fps midpoint frames comparing Original 24 fps, Full RIFE 4.26 smearing a 12 fps lip-flap drawing, and rpv Camera mode RIFE-Canvas holding it crisp while smoothing an 8.0 px/frame pan" width="1920" height="1180" fetchpriority="high">
-        <figcaption>Engine midpoint dumps (t = 0.5) on 1080p Orb EP1 (RIFE-Canvas on RIFE 4.26, 1.63 ms warm per interpolated instant). Top row: Full RIFE 4.26 smears a 12 fps lip-flap drawing, while Camera mode holds it crisp. Bottom row: on an 8.0 px/frame diagonal pan, dashed vertical X-guides show midpoint displacement.</figcaption>
+        <figcaption>Engine midpoint dumps (t = 0.5) on 1080p Orb EP1 (RIFE-Canvas on RIFE 4.26, 2.12 ms warm per interpolated instant). Top row: Full RIFE 4.26 smears a 12 fps lip-flap drawing, while Camera mode holds it crisp. Bottom row: on an 8.0 px/frame diagonal pan, dashed vertical X-guides show midpoint displacement.</figcaption>
       </figure>
 
       <section>
         <h2>TL;DR</h2>
-        <p><strong>rpv</strong> is $0 under <code>GPL-3.0-or-later</code> (Windows 10/11 and Linux x86_64, Vulkan 1.3 required), built for local files across 43 extensions (19 video, 24 audio). Measured on RTX 3080 Ti (Linux Wayland, 1440p 165 Hz): <code>0.63 ms</code> (480p), <code>1.26 ms</code> (720p), <code>4.30 ms</code> (1080p INT8) for 2x neural anime redraw; <code>1.63 ms</code> warm / <code>5.28 ms</code> cold for 1080p <code>RIFE-Canvas</code> Camera mode on pans across movies, series, and anime. Limits: local files only, no macOS build, unsigned Windows GitHub installer (Ed25519 checksums and Scoop available). <strong>Choose Lossless Scaling ($6.99) instead if</strong> you need frame gen or upscaling for PC games, emulators, browser streams, or adaptive X2/X3/X4 multipliers.</p>
+        <p><strong>rpv</strong> is $0 under <code>GPL-3.0-or-later</code> (Windows 10/11 and Linux x86_64, Vulkan 1.3 required), built for local files across 43 extensions (19 video, 24 audio). Measured on RTX 3080 Ti (Linux Wayland, 1440p 165 Hz): <code>0.63 ms</code> (480p), <code>1.26 ms</code> (720p), <code>4.30 ms</code> (1080p INT8) for 2x neural anime redraw; <code>2.12 ms</code> warm / <code>8.53 ms</code> cold for 1080p <code>RIFE-Canvas</code> Camera mode on pans across movies, series, and anime. Limits: local files only, no macOS build, unsigned Windows GitHub installer (Ed25519 checksums and Scoop available). <strong>Choose Lossless Scaling ($6.99) instead if</strong> you need frame gen or upscaling for PC games, emulators, browser streams, or adaptive X2/X3/X4 multipliers.</p>
       </section>
 
       <section>
@@ -142,7 +106,7 @@
         <h2>Feature, price, and platform comparison</h2>
         <div class="table-wrap"><table>
           <thead>
-            <tr><th>Feature</th><th>rpv v1.0.0</th><th>Lossless Scaling (LSFG 3.1)</th></tr>
+            <tr><th>Feature</th><th>rpv v1.0.1</th><th>Lossless Scaling (LSFG 3.1)</th></tr>
           </thead>
           <tbody>
             <tr><td>What it is</td><td>Standalone local video player (Windows and Linux)</td><td>Universal window-capture upscaler and frame generator (Steam)</td></tr>
@@ -150,10 +114,10 @@
             <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+, Vulkan 1.3)</td><td>Windows 10 (2004+) / Windows 11 64-bit native; Linux via community <code>lsfg-vk</code></td></tr>
             <tr><td>Works with</td><td>Local files (MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, Ogg)</td><td>Games, emulators, browser streams, and windowed video players</td></tr>
             <tr><td>Upscaling and cleanup</td><td>Built-in shader cleanup with grain guard on all video + 2x neural anime redraw (4.3 ms at 1080p, 1.26 ms at 720p, 0.63 ms at 480p on RTX 3080 Ti, Linux Wayland, 1440p 165 Hz)</td><td>LS1, AMD FSR, NVIDIA Image Scaling (NIS), Integer Scaling, and Anime4K shaders on captured windows</td></tr>
-            <tr><td>Frame generation</td><td>Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26, 1.63 ms warm per instant at 1080p, adaptive stride up to 165 Hz, smooths pans only) and Full mode (RIFE 4.26, anime)</td><td>LSFG 3.1 (X2, X3, X4 multipliers, Adaptive mode, Flow Scale)</td></tr>
+            <tr><td>Frame generation</td><td>Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26, 2.12 ms warm per instant at 1080p, adaptive stride up to 165 Hz, smooths pans only) and Full mode (RIFE 4.26, anime)</td><td>LSFG 3.1 (X2, X3, X4 multipliers, Adaptive mode, Flow Scale)</td></tr>
             <tr><td>Subtitle handling</td><td>Rendered after interpolation as separate GPU overlays (ASS/SSA, SRT, WebVTT, PGS, VobSub, DVB)</td><td>Captured inside the player window, so frame generation can affect static text or HUD</td></tr>
             <tr><td>HDR handling</td><td>Static BT.2390 IPT HDR-to-SDR tone mapping built in</td><td>WGC/DXGI capture-dependent HDR support on Windows 11</td></tr>
-            <tr><td>Download size</td><td>27.0 MiB installer, 24.6 MiB zip, 26.0 MiB AppImage</td><td>Distributed via Steam</td></tr>
+            <tr><td>Download size</td><td>27.0 MiB installer, 24.7 MiB zip, 26.1 MiB AppImage</td><td>Distributed via Steam</td></tr>
           </tbody>
         </table></div>
         <p class="note">Lossless Scaling pricing, LSFG 3.1 features (Adaptive mode, Flow Scale, X2/X3/X4), and Windows/Linux support verified against Steam and losslessscaling.com documentation in December 2026. No side-by-side frame capture against Lossless Scaling's runtime has been published here; compare both directly on the same panning anime scene.</p>
@@ -168,12 +132,34 @@
 
       <section>
         <h2>Install rpv and verify the signature</h2>
-        <p>Download the 27.0 MiB Windows installer (<code>rpv-setup.exe</code>), 24.6 MiB portable zip, or 26.0 MiB Linux AppImage (with <code>.zsync</code> delta updates) from the <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0">v1.0.0 GitHub release</a>. Every release signs <code>SHA256SUMS.txt</code> with Ed25519:</p>
+        <p>Download the 27.0 MiB Windows installer (<code>rpv-setup.exe</code>), 24.7 MiB portable zip, or 26.1 MiB Linux AppImage (with <code>.zsync</code> delta updates) from the <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">v1.0.1 GitHub release</a>. Every release signs <code>SHA256SUMS.txt</code> with Ed25519:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
         <p>See the <a href="../guide/480p-anime-on-1440p-monitor.html">480p anime on a 1440p monitor guide</a>, the <a href="../guide/kodi-external-player.html">Kodi external player recipe</a>, or compare rpv with <a href="svp.html">SVP</a>, <a href="anime4k.html">mpv + Anime4K</a>, <a href="madvr.html">madVR</a>, and <a href="vlc-mpv.html">VLC, mpv, and MPC-HC</a>.</p>
       </section>
-    </main>
-  </div>
+
+</article>
+</main>
+<footer><div class="wrap"><div class="note"><p>Open source under GPL-3.0-or-later. Other licenses are in <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>.</p>
+<p>2x weights trained offline from Real-ESRGAN animevideov3 (BSD-3) and synthetic degradations. Full motion uses RIFE 4.26 weights (MIT).</p>
+<p>Anime4K frame captured at 1440p with rpv 0.3.0 and mpv 0.41. Tears of Steel is by the Blender Foundation, CC BY 3.0.</p></div><div class="cols"><div><h3>rpv</h3><ul><li><a href="https://github.com/pedronalis/rpv">GitHub</a></li>
+<li><a href="https://github.com/pedronalis/rpv/releases">Releases and SHA256SUMS</a></li>
+<li><a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">Guide</a></li>
+<li><a href="https://github.com/pedronalis/rpv/discussions">Discussions</a></li>
+<li><a href="https://ko-fi.com/pedronalis">Ko-fi</a></li>
+<li><a href="../privacy.html">Privacy</a></li></ul></div>
+<div><h3>Compared</h3><ul><li><a href="anime4k.html">rpv and Anime4K</a></li>
+<li><a href="svp.html">rpv and SVP</a></li>
+<li><a href="madvr.html">rpv and madVR</a></li>
+<li><a href="lossless-scaling.html" aria-current="page">rpv and Lossless Scaling</a></li>
+<li><a href="vlc-mpv.html">rpv, VLC and mpv</a></li></ul></div>
+<div><h3>To read</h3><ul><li><a href="../guide/480p-anime-on-1440p-monitor.html">480p on a 1440p monitor</a></li>
+<li><a href="../guide/kodi-external-player.html">Kodi setup</a></li>
+<li><a href="../blog/zero-ffmpeg-rust-vulkan-anime-pans.html">Decoding without FFmpeg</a></li>
+<li><a href="../blog/psnr-and-gpu-clocks.html">PSNR and GPU clocks</a></li></ul></div>
+<div><h3>Languages</h3><ul><li><a href="../" lang="en" hreflang="en">English</a></li>
+<li><a href="../pt-BR/" lang="pt-BR" hreflang="pt-BR">Português</a></li>
+<li><a href="../zh-CN/" lang="zh-CN" hreflang="zh-CN">简体中文</a></li>
+<li><a href="../ja/" lang="ja" hreflang="ja">日本語</a></li></ul></div></div></div></footer>
 </body>
 </html>

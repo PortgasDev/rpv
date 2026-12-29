@@ -2,7 +2,7 @@
 //! with every text and icon inside the screen and clear of the others; and at every shape of
 //! window the responsive mockups draw, above the contract's floors.
 
-use rpv::ui::{DrawItem, Fonts, Screen, UiData, UiLang, UiState, layout};
+use rpv::ui::{Action, DrawItem, Fonts, Screen, UiData, UiLang, UiState, layout};
 
 /// The interface's four languages: every shape is checked in each.
 const LANGS: [UiLang; 4] = UiLang::ALL;
@@ -98,6 +98,35 @@ const SHAPES: [(u32, u32); 8] = [
     (3440, 1440),
     (480, 270),
 ];
+
+/// The shortcuts of a half window, and of a quarter of one, show without scrolling in every
+/// language, on a doubled desktop scale too.
+#[test]
+fn the_shortcuts_of_a_tiled_window_need_no_scrolling() {
+    let mut fonts = Fonts::new(None);
+    let mut scrolled = Vec::new();
+    for (size, density) in [
+        ((1262, 1418), 1.0),
+        ((1280, 1440), 1.0),
+        ((1262, 700), 1.0),
+        ((2560, 1440), 1.0),
+        ((2524, 2836), 2.0),
+    ] {
+        for lang in LANGS {
+            let (state, mut data, _) = Screen::Ajuda.fixture_in(size, lang).unwrap();
+            data.scale_factor = density;
+            let (_, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+                fonts.advance(style, text, tracking).unwrap()
+            });
+            if hits.iter().any(|h| matches!(h.action, Action::Scroll(..))) {
+                scrolled.push((size, density, lang));
+            }
+            inside_and_apart("Ajuda", size, &inks_of(&state, &data, size, &mut fonts));
+        }
+    }
+    assert!(scrolled.is_empty(), "{scrolled:?}");
+}
+
 /// The screens step 2 of the responsive plan lays out at every shape; the panels follow in
 /// step 3.
 const SHAPED: [Screen; 13] = [
@@ -230,6 +259,43 @@ fn every_screen_draws_at_every_shape_of_window() {
                 .unwrap_or_else(|e| panic!("{screen:?} {lang:?} {size:?}: {e}"));
         }
     }
+}
+
+/// A build its package manager updates (Flatpak, Microsoft Store, AUR) shows the update row
+/// locked. The player reads that once per process, so the screens are drawn again in another.
+#[test]
+fn every_screen_draws_in_a_build_its_package_manager_updates() {
+    const ID: &str = "FLATPAK_ID";
+    if std::env::var_os(ID).is_none() {
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["every_screen_draws_", "--test-threads=1"])
+            .env(ID, "io.github.pedronalis.rpv")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(again.status.success(), "{said}");
+        return;
+    }
+    let mut fonts = Fonts::new(None);
+    let size = (2560, 1440);
+    let (state, data, _) = Screen::Config.fixture(size).unwrap();
+    let (items, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+        fonts.advance(style, text, tracking).unwrap()
+    });
+    let name = rpv::ui::Msg::AutoUpdate.text(UiLang::Pt);
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, DrawItem::Text { text, .. } if text == name)),
+        "no update row"
+    );
+    assert!(
+        !hits.iter().any(|h| matches!(
+            h.action,
+            rpv::ui::Action::Setting(rpv::settings::Key::AutoUpdate, _)
+        )),
+        "the locked update row takes a click"
+    );
 }
 
 #[test]
@@ -473,6 +539,27 @@ fn every_field_and_action_of_the_looks_page_answers_a_click() {
     }
 }
 
+/// On the windows the page is drawn for, each field of a look is one line in every language.
+#[test]
+fn a_field_of_the_looks_page_is_one_line_in_every_language() {
+    let mut fonts = Fonts::new(None);
+    for (lang, size) in LANGS.iter().flat_map(|l| SIZES.map(|s| (*l, s))) {
+        fonts.set_lang(lang);
+        let (state, data, _) = Screen::Leg.fixture_in(size, lang).unwrap();
+        let (_, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+            fonts.advance(style, text, tracking).unwrap()
+        });
+        let mut fields = std::collections::BTreeMap::new();
+        for hit in &hits {
+            if let rpv::ui::Action::Field(field, i) = hit.action {
+                let top = *fields.entry(format!("{field:?}")).or_insert(hit.rect.y);
+                assert_eq!(hit.rect.y, top, "{lang:?} {size:?}: {field:?} {i} breaks");
+            }
+        }
+        assert_eq!(fields.len(), 8, "{lang:?} {size:?}");
+    }
+}
+
 /// The stats overlay in its three states of the mock, with the longest reason the engine
 /// writes, under the controls and without them: inside, apart and above the floors in every
 /// language at every shape.
@@ -505,7 +592,6 @@ fn the_stats_overlay_fits_every_state_language_and_shape() {
                 s.interp_off = Some(InterpOff::Engine(rpv::stats::EngineReason::Failed));
             }
         }
-        s.net_ms_recent = [3.7, 4.1, 2.0, 9.9].into();
         s
     };
     let mut fonts = Fonts::new(None);

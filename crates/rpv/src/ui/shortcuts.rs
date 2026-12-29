@@ -1,48 +1,60 @@
-//! Single source of truth for player keyboard shortcuts displayed in the `?` / `F1` help modal.
+//! Single source of truth for the player's keys, as the `?` / `F1` panel shows them.
 
 use super::text::{Msg, UiLang};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Playback,
-    Navigation,
-    AudioSubtitles,
-    ImageCapture,
     WindowPanels,
+    Navigation,
+    ImageMotion,
+    AudioSubtitles,
 }
 
 impl Group {
-    pub const ALL: [Group; 5] = [
+    /// The groups on each of the three columns.
+    pub const THREE: [&'static [Group]; 3] = [
+        &[Group::Playback, Group::WindowPanels],
+        &[Group::Navigation, Group::ImageMotion],
+        &[Group::AudioSubtitles],
+    ];
+    /// On two columns, about as many keys on each.
+    pub const TWO: [&'static [Group]; 2] = [
+        &[Group::Playback, Group::Navigation, Group::ImageMotion],
+        &[Group::AudioSubtitles, Group::WindowPanels],
+    ];
+    pub const ONE: [&'static [Group]; 1] = [&[
         Group::Playback,
         Group::Navigation,
         Group::AudioSubtitles,
-        Group::ImageCapture,
+        Group::ImageMotion,
         Group::WindowPanels,
-    ];
+    ]];
 
     pub fn label(self, lang: UiLang) -> &'static str {
-        let key = match self {
+        match self {
             Group::Playback => Msg::HelpGroupPlayback,
-            Group::Navigation => Msg::HelpGroupNavigation,
-            Group::AudioSubtitles => Msg::HelpGroupAudioSub,
-            Group::ImageCapture => Msg::HelpGroupImageCapture,
             Group::WindowPanels => Msg::HelpGroupWindow,
-        };
-        key.text(lang)
+            Group::Navigation => Msg::HelpGroupNavigation,
+            Group::ImageMotion => Msg::HelpGroupImageMotion,
+            Group::AudioSubtitles => Msg::HelpGroupAudioSub,
+        }
+        .text(lang)
     }
 }
 
+/// The word on one key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Keys {
+pub enum Key {
     Fixed(&'static str),
     Localized(Msg),
 }
 
-impl Keys {
+impl Key {
     pub fn text(self, lang: UiLang) -> &'static str {
         match self {
-            Keys::Fixed(s) => s,
-            Keys::Localized(msg) => msg.text(lang),
+            Key::Fixed(s) => s,
+            Key::Localized(msg) => msg.text(lang),
         }
     }
 }
@@ -50,165 +62,62 @@ impl Keys {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shortcut {
     pub group: Group,
-    pub keys: Keys,
+    /// Each on a cap of its own.
+    pub keys: &'static [Key],
     pub label: Msg,
 }
 
-impl Shortcut {
-    pub fn keys_text(&self, lang: UiLang) -> &'static str {
-        self.keys.text(lang)
-    }
+const fn row(group: Group, keys: &'static [Key], label: Msg) -> Shortcut {
+    Shortcut { group, keys, label }
 }
 
-pub const SHORTCUTS: &[Shortcut] = &[
-    // Playback
-    Shortcut {
-        group: Group::Playback,
-        keys: Keys::Localized(Msg::HelpKeyPlayPause),
-        label: Msg::HelpPlayPause,
-    },
-    Shortcut {
-        group: Group::Playback,
-        keys: Keys::Fixed("[ / ] / Backspace"),
-        label: Msg::HelpSpeed,
-    },
-    Shortcut {
-        group: Group::Playback,
-        keys: Keys::Fixed("L"),
-        label: Msg::HelpLoop,
-    },
-    Shortcut {
-        group: Group::Playback,
-        keys: Keys::Fixed("Ctrl+R"),
-        label: Msg::HelpResetOverrides,
-    },
-    // Navigation
-    Shortcut {
-        group: Group::Navigation,
-        keys: Keys::Fixed("← / →"),
-        label: Msg::HelpSeekShort,
-    },
-    Shortcut {
-        group: Group::Navigation,
-        keys: Keys::Fixed("↑ / ↓"),
-        label: Msg::HelpSeekLong,
-    },
-    Shortcut {
-        group: Group::Navigation,
-        keys: Keys::Fixed(", / ."),
-        label: Msg::HelpFrameStep,
-    },
-    Shortcut {
-        group: Group::Navigation,
-        keys: Keys::Fixed("PgUp / PgDn"),
-        label: Msg::HelpChapter,
-    },
-    Shortcut {
-        group: Group::Navigation,
-        keys: Keys::Fixed("< / >"),
-        label: Msg::HelpPrevNext,
-    },
-    // Audio & subtitles
-    Shortcut {
-        group: Group::AudioSubtitles,
-        keys: Keys::Localized(Msg::HelpKeyVolume),
-        label: Msg::HelpVolume,
-    },
-    Shortcut {
-        group: Group::AudioSubtitles,
-        keys: Keys::Fixed("M"),
-        label: Msg::HelpMute,
-    },
-    Shortcut {
-        group: Group::AudioSubtitles,
-        keys: Keys::Fixed("#"),
-        label: Msg::HelpAudioCycle,
-    },
-    Shortcut {
-        group: Group::AudioSubtitles,
-        keys: Keys::Fixed("J / V"),
-        label: Msg::HelpSubCycle,
-    },
-    Shortcut {
-        group: Group::AudioSubtitles,
-        keys: Keys::Fixed("Alt+J"),
-        label: Msg::HelpSubSecondary,
-    },
-    Shortcut {
-        group: Group::AudioSubtitles,
-        keys: Keys::Fixed("Z / X / Shift+Z"),
-        label: Msg::HelpSubDelay,
-    },
-    Shortcut {
-        group: Group::AudioSubtitles,
-        keys: Keys::Fixed("Ctrl+- / = / 0"),
-        label: Msg::HelpAudioDelay,
-    },
-    // Image, A/B & capture
-    Shortcut {
-        group: Group::ImageCapture,
-        keys: Keys::Localized(Msg::HelpKeyAbHold),
-        label: Msg::HelpAbHold,
-    },
-    Shortcut {
-        group: Group::ImageCapture,
-        keys: Keys::Fixed("Shift+B"),
-        label: Msg::HelpAbCurtain,
-    },
-    Shortcut {
-        group: Group::ImageCapture,
-        keys: Keys::Fixed("Shift+S"),
-        label: Msg::HelpScreenshotClean,
-    },
-    Shortcut {
-        group: Group::ImageCapture,
-        keys: Keys::Fixed("Ctrl+Shift+S"),
-        label: Msg::HelpScreenshotSubs,
-    },
-    Shortcut {
-        group: Group::ImageCapture,
-        keys: Keys::Fixed("A"),
-        label: Msg::HelpAspect,
-    },
-    // Window & panels
-    Shortcut {
-        group: Group::WindowPanels,
-        keys: Keys::Localized(Msg::HelpKeyFullscreen),
-        label: Msg::HelpFullscreen,
-    },
-    Shortcut {
-        group: Group::WindowPanels,
-        keys: Keys::Fixed("O"),
-        label: Msg::HelpHudPin,
-    },
-    Shortcut {
-        group: Group::WindowPanels,
-        keys: Keys::Fixed("T"),
-        label: Msg::HelpOnTop,
-    },
-    Shortcut {
-        group: Group::WindowPanels,
-        keys: Keys::Fixed("Tab"),
-        label: Msg::HelpTracks,
-    },
-    Shortcut {
-        group: Group::WindowPanels,
-        keys: Keys::Fixed("I"),
-        label: Msg::HelpStats,
-    },
-    Shortcut {
-        group: Group::WindowPanels,
-        keys: Keys::Fixed("S"),
-        label: Msg::HelpSettings,
-    },
-    Shortcut {
-        group: Group::WindowPanels,
-        keys: Keys::Fixed("? / F1"),
-        label: Msg::HelpThisModal,
-    },
-    Shortcut {
-        group: Group::WindowPanels,
-        keys: Keys::Fixed("Esc"),
-        label: Msg::HelpEscape,
-    },
-];
+pub const SHORTCUTS: &[Shortcut] = {
+    use Group::{AudioSubtitles, ImageMotion, Navigation, Playback, WindowPanels};
+    use Key::{Fixed as K, Localized as L};
+    use Msg::*;
+    &[
+        row(Playback, &[L(HelpKeySpace), K("P")], HelpPlayPause),
+        row(Playback, &[K("["), K("]"), K("Backspace")], HelpSpeed),
+        row(Playback, &[K("L")], HelpLoop),
+        row(Playback, &[K("Ctrl+R")], HelpResetOverrides),
+        row(WindowPanels, &[K("F"), L(HelpKeyDblClick)], HelpFullscreen),
+        row(WindowPanels, &[K("Ctrl+O")], OpenFile),
+        row(WindowPanels, &[K("O")], HelpHudPin),
+        row(WindowPanels, &[K("T")], HelpOnTop),
+        row(WindowPanels, &[K("Tab")], HelpTracks),
+        row(WindowPanels, &[K("I")], HelpStats),
+        row(WindowPanels, &[K("S")], HelpSettings),
+        row(WindowPanels, &[K("?"), K("F1")], HelpThisModal),
+        row(WindowPanels, &[K("Esc")], HelpEscape),
+        row(Navigation, &[K("←"), K("→")], HelpSeekShort),
+        row(Navigation, &[K("↑"), K("↓")], HelpSeekLong),
+        row(Navigation, &[K(","), K(".")], HelpFrameStep),
+        row(Navigation, &[K("PgUp"), K("PgDn")], HelpChapter),
+        row(Navigation, &[K("<"), K(">")], HelpPrevNext),
+        row(ImageMotion, &[K("U")], HelpMotion),
+        row(ImageMotion, &[K("B")], HelpAbHold),
+        row(ImageMotion, &[K("Shift+B")], HelpAbCurtain),
+        row(ImageMotion, &[K("Shift+S")], HelpScreenshotClean),
+        row(ImageMotion, &[K("Ctrl+Shift+S")], HelpScreenshotSubs),
+        row(ImageMotion, &[K("A")], HelpAspect),
+        row(
+            AudioSubtitles,
+            &[K("9"), K("0"), L(HelpKeyWheel)],
+            HelpVolume,
+        ),
+        row(AudioSubtitles, &[K("M")], HelpMute),
+        row(AudioSubtitles, &[K("#")], HelpAudioCycle),
+        row(AudioSubtitles, &[K("J"), K("V")], HelpSubCycle),
+        row(AudioSubtitles, &[K("Alt+J")], HelpSubSecondary),
+        row(
+            AudioSubtitles,
+            &[K("Z"), K("X"), K("Shift+Z")],
+            HelpSubDelay,
+        ),
+        row(
+            AudioSubtitles,
+            &[K("Ctrl+\u{2212}"), K("Ctrl+="), K("Ctrl+0")],
+            HelpAudioDelay,
+        ),
+    ]
+};

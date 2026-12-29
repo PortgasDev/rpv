@@ -1,6 +1,6 @@
 # Maintainer: Pedro Guina Saltareli <pedroguinasaltareli@gmail.com>
 pkgname=rpv-bin
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 epoch=1
 pkgdesc="Local video player for movies, series and anime in Rust and Vulkan, no FFmpeg, with GPU compression cleanup that keeps the grain, 2x anime redraw and frame interpolation"
@@ -16,7 +16,7 @@ source=(
 )
 noextract=("rpv-${pkgver}-x86_64.AppImage")
 sha256sums=(
-  '0da4b891b979676a45cedf7bce7cb67413d34747ce448a9eae460726450b3f50'
+  'fee2336b0b5c408e05518f77aac42043444fc83ac1f76d8051e5ba946eeb8bda'
 )
 
 package() {
@@ -47,8 +47,8 @@ image-denoise=no
 image-grain-guard=yes
 image-neural=auto
 interp=camera
-pacing=nearest
-cadence-dedup=off
+cadence-dedup=auto
+pacing=auto
 sub-style=Default
 sub-style-ass=off
 auto-update=no

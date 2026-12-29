@@ -1,0 +1,13 @@
+rpv(()=>{bg('../bg/boku-312.png');dim(.72);corners(SHW);SHADOW=false;layer();headerNew({num:'18',of:'of 24',series:'Bokurano',title:'Reality'});winNew();
+ const G=el('g',{opacity:.42});cur=G;const g=GRID,w2=692;
+ head('‹ Subtitles',g.c1);const st=(t,i,o)=>{const y=346+84*i;if(o.boxed)box_(156,y-46,250,62,'rgba(0,0,0,.72)',{r:3});const e=el('text',{x:o.boxed?170:156,y});e.textContent=t;e.style.cssText=`font-family:"Noto Sans";font-weight:${o.boxed?400:700};font-size:50px;fill:${o.c||'#fff'};stroke:#000;stroke-width:${o.boxed?0:4}px;stroke-linejoin:round;paint-order:stroke fill`;if(o.on)dot(107,y-16,18)};
+ st('Default',0,{});st('Classic',1,{});st('Black box',2,{boxed:1});st('Yellow',3,{c:'#ffe14d'});st('Meu anime',4,{c:'#fff3a0',on:1});
+ hair(g.c1,fy(8),g.w1,.18);let x=g.c1;for(const t of ['New style','Duplicate','Rename','Delete']){const q=T(t,x,fy(8)+39,{s:29,a:.9});x=q._r+38}
+ hair(g.c1,fy(9),g.w1,.18);T("Copy from this episode's subtitles",g.c1,fy(9)+39,{s:29,a:.9});
+ head('Style',g.c2);const o={flow:1};const rw=(k,l,c,a)=>{const y=fy(k);hair(g.c2,y,w2,.18);T(l,g.c2,y+40,{s:31,a:.9});let cx=g.o2;c.forEach((t,i)=>{if(i===a)dot(cx-14,y+32,9);const q=T(t,cx,y+39,{s:27,a:i===a?1:.6});cx=q._r+42})};
+ const sw=(k,l,a)=>{const y=fy(k);hair(g.c2,y,w2,.18);T(l,g.c2,y+40,{s:31,a:.9});['#fff','#fbe88a','#8fe3f5','#a8f0a0','#c8c8c8','#000'].forEach((c,i)=>{const cx=g.o2+14+48*i;dot(cx,y+31,28,{fill:c,stroke:wh(.4),sw:1.5});if(i===a)dot(cx,y+31,40,{fill:'none',stroke:wh(1),sw:3})})};
+ rw(1,'Weight',['Regular','Bold'],1);rw(2,'Italic',['On','Off'],1);rw(3,'Size',['Small','Medium','Large'],1);sw(4,'Color',1);rw(5,'Outline',['None','Thin','Thick'],1);sw(6,'Outline color',5);rw(7,'Shadow',['None','Soft','Strong'],1);rw(8,'Background',['None','Box'],0);rw(9,'Position',['Bottom','Top'],0);rw(10,'Apply to styled subtitles',['On','Off'],1);
+ cur=svg;hair(g.c2,fy(0),w2,.18);T('Font',g.c2,fy(0)+40,{s:31});{const e=el('text',{x:g.o2,y:fy(0)+39});e.textContent='Noto Sans';e.style.cssText='font-family:"Noto Sans";font-size:27px;fill:#fff';T('›',g.o2+e.getComputedTextLength()+14,fy(0)+38,{s:27,a:.84})}
+ head('Font',g.c3);hair(g.c3,fy(0),g.w3,.18);T('Search',g.c3,fy(0)+39,{s:27,a:.62});
+ ['Atkinson Hyperlegible','Comfortaa','Inter','Lato','Montserrat','Noto Sans','Noto Sans CJK JP','Open Sans','Oswald','Source Serif 4'].forEach((t,i)=>{const y=fy(1)+61*i,on=t==='Noto Sans';if(!i)hair(g.c3,y,g.w3,.18);const e=el('text',{x:g.c3+60,y:y+42});e.textContent=t;e.style.cssText=`font-family:"${t}",NR;font-size:34px;fill:rgba(255,255,255,${on?1:.72})`;if(on)dot(g.c3+11,y+31,18)});
+ barNew({vol:65,tracks:'Portuguese audio · Portuguese subtitles',open:'gear'});timeNow({el:'05:12',du:'23:17'});progress(.2235,CAPS)})

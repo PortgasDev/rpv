@@ -11,7 +11,7 @@
 | Key | Action |
 |---|---|
 | `Enter` / `Space` | Continue watching the newest item in recent history |
-| `O` | Open the file picker |
+| `Ctrl+O` | Open the file picker |
 | `F` | Toggle fullscreen |
 | `Esc` | Exit fullscreen (never quits) |
 | `Q` | Quit |
@@ -27,10 +27,12 @@
 | `I` | Show or hide the diagnostic Info overlay |
 | `#` / `J` | Cycle audio track / cycle subtitle track |
 | `V` | Show or hide subtitles |
-| `U` | Toggle motion interpolation |
+| `U` | Cycle motion mode (`Off`, `Light`, `Camera`, `Full`) |
 | `M` | Mute or unmute |
 | `9` / `0` | Volume down / up |
 | `<` / `>` | Previous / next video in the same folder |
+| `Ctrl+O` | Open another file |
+| `O` | Pin or unpin the controls |
 | `F` | Toggle fullscreen |
 | `Esc` | Close open panel, cancel next-episode countdown, or exit fullscreen (never quits) |
 | `Q` | Quit |
@@ -59,8 +61,8 @@ Settings changed in the UI are written back while preserving your comments and f
 | `image-edge-upscale` | `yes`, `no` | `no` (`yes` in installers) | Edge-directed 2x luma scaling. |
 | `hwdec` | `auto`, `no` | `auto` | Vulkan Video hardware decode or software decode. |
 | `interp` | `off`, `steady`, `camera`, `all` | `steady` (`camera` in packages) | Motion mode (`Off`, `Light`, `Camera`, `Full`). |
-| `pacing` | `auto`, `nearest` | `auto` (`nearest` in packages) | Refresh pacing mode. The CLI also accepts `exact`. |
-| `cadence-dedup` | `auto`, `off` | `off` | Drops repeated frames in 29.97 fps sources when set to `auto`. |
+| `pacing` | `auto`, `nearest` | `auto` | Refresh pacing mode. The CLI also accepts `exact`. |
+| `cadence-dedup` | `auto`, `off` | `off` (`auto` in packages) | Drops repeated frames in 29.97 fps sources when set to `auto`. |
 | `still-lock` | `yes`, `no` | `no` | Stabilizes minor jitter on static shots. |
 | `audio-lang` | comma list (`jpn,pt,eng`) | OS / list default | Preferred audio language order. |
 | `sub-lang` | comma list (`por,pt,eng`) | OS / list default | Preferred subtitle language order. |
@@ -94,7 +96,7 @@ Official releases (`v2026.12.3` and later) check stable GitHub Releases automati
 | Tecla | Ação |
 |---|---|
 | `Enter` / `Espaço` | Continua o vídeo mais recente do histórico |
-| `O` | Abre o seletor de arquivos |
+| `Ctrl+O` | Abre o seletor de arquivos |
 | `F` | Alterna tela cheia |
 | `Esc` | Sai apenas da tela cheia (nunca fecha o app) |
 | `Q` | Fecha o aplicativo |
@@ -110,10 +112,12 @@ Official releases (`v2026.12.3` and later) check stable GitHub Releases automati
 | `I` | Liga ou desliga o painel de diagnóstico |
 | `#` / `J` | Alterna faixa de áudio / faixa de legenda |
 | `V` | Mostra ou oculta a legenda |
-| `U` | Liga ou desliga a interpolação de movimento |
+| `U` | Troca o modo de movimento (`Desligado`, `Leve`, `Câmera`, `Completa`) |
 | `M` | Silencia ou restaura o som |
 | `9` / `0` | Diminui ou aumenta o volume |
 | `<` / `>` | Episódio anterior ou próximo na mesma pasta |
+| `Ctrl+O` | Abre outro arquivo |
+| `O` | Fixa ou solta os controles |
 | `F` | Alterna tela cheia |
 | `Esc` | Fecha painel aberto, cancela contagem do próximo episódio ou sai da tela cheia (nunca fecha o app) |
 | `Q` | Fecha o aplicativo |

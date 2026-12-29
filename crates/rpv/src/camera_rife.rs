@@ -22,7 +22,6 @@ pub(super) struct SharedRife {
     /// Owns the non-fused `FrameIn` buffer bound to `rife` when `RPV_RIFE2X_DUMP` is set.
     #[allow(dead_code)]
     pub(super) frame_in: Option<rpv_nn::FrameIn>,
-    pub(super) frame_out: Option<rpv_nn::FrameOut>,
 }
 
 impl SharedRife {
@@ -49,7 +48,6 @@ pub(super) fn build_shared_rife(
     closing()?;
     let dump_enabled = std::env::var_os("RPV_RIFE2X_DUMP").is_some();
     let fused_in = !dump_enabled;
-    let fused_out = size[0].is_multiple_of(4);
     let frame_in = if fused_in {
         None
     } else {
@@ -61,7 +59,7 @@ pub(super) fn build_shared_rife(
         hold: rpv_nn::rife_hold(),
         keep_block4_feat: false,
         fused_frame_in: fused_in,
-        fused_frame_out: fused_out,
+        fused_frame_out: true,
         tmu_input: true,
         internal_scale: 0,
         canvas_only: false,
@@ -79,16 +77,10 @@ pub(super) fn build_shared_rife(
     )
     .map_err(e)?;
     closing()?;
-    let frame_out = if rife.fused_frame_out() {
-        None
-    } else {
-        Some(rpv_nn::FrameOut::new(owner, size, rife.output()).map_err(e)?)
-    };
     Ok(SharedRife {
         size,
         rife,
         frame_in,
-        frame_out,
     })
 }
 
@@ -729,7 +721,7 @@ impl SynthYuvSlots {
             self.slots[idx] = Some(create_synth_yuv_slot(device, size, dst_ten, memory_type)?);
         }
         let slot = self.slots[idx].as_mut().unwrap();
-        let (uv_off, _) = rpv_nn::FrameOut::layout(size, dst_ten);
+        let (row, uv_off, _) = rpv_nn::final_yuv_layout(size, dst_ten);
         let cw = size[0].div_ceil(2);
         let ch = size[1].div_ceil(2);
         let sub = vk::ImageSubresourceRange::default()
@@ -778,6 +770,7 @@ impl SynthYuvSlots {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[vk::BufferImageCopy::default()
                     .buffer_offset(0)
+                    .buffer_row_length(row)
                     .image_subresource(layers)
                     .image_extent(vk::Extent3D {
                         width: size[0],
@@ -792,6 +785,7 @@ impl SynthYuvSlots {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[vk::BufferImageCopy::default()
                     .buffer_offset(uv_off)
+                    .buffer_row_length(row / 2)
                     .image_subresource(layers)
                     .image_extent(vk::Extent3D {
                         width: cw,
@@ -1062,6 +1056,8 @@ pub(super) struct CameraRife {
     pub(super) pair_a_ns: Option<i64>,
     /// PTS (ns) of `pair_b` when submitted for `Detect`.
     pub(super) pair_b_ns: Option<i64>,
+    /// The file's nominal time between pictures (0 = unknown).
+    pub(super) step_ns: i64,
     /// Consecutive late pairs observed under `RifeRunMode::All` beside restoration.
     pub(super) co_late_streak: u32,
     pub(super) generation: u64,
@@ -1118,6 +1114,7 @@ impl Default for CameraRife {
             pair_b: None,
             pair_a_ns: None,
             pair_b_ns: None,
+            step_ns: 0,
             co_late_streak: 0,
             generation: 0,
             stage: PairStage::Idle,
@@ -1355,6 +1352,12 @@ impl CameraRife {
                     && cells_len > 0
                 {
                     let cells = coarse.read_cells(cells_len);
+                    self.detector.set_step_ns(self.step_ns);
+                    if self.pair_b.as_ref().is_some_and(|b| b.is_cpu) {
+                        for _ in 0..skipped_repeats(self.pair_a_ns, self.pair_b_ns, self.step_ns) {
+                            self.detector.note_repeat();
+                        }
+                    }
                     let est = self.detector.detect_pair_scaled(
                         &cells,
                         gw,
@@ -1612,6 +1615,15 @@ pub(super) fn camera_rife_supported(quality_int8: bool) -> bool {
     quality_int8
 }
 
+/// Repeated pictures that `resolve_distinct_pair` left out between the two of a CPU-decoded pair (the
+/// detector never sees them; four fill its history).
+fn skipped_repeats(a_ns: Option<i64>, b_ns: Option<i64>, step_ns: i64) -> i64 {
+    match (a_ns, b_ns) {
+        (Some(a), Some(b)) if step_ns > 0 => ((b - a + step_ns / 2) / step_ns - 1).clamp(0, 4),
+        _ => 0,
+    }
+}
+
 /// Returns `true` if `pair` should be handed over to `(B, C)` on the post-present slice.
 pub(super) fn should_handover(
     is_pan: bool,
@@ -1630,13 +1642,13 @@ pub(super) fn should_handover(
     } else {
         b_ns
     };
-    let steps_to_next_synth = if stride <= 1 {
-        2i64
-    } else {
+    // Never while a refresh of (A, B) is still to come: without the pair's features it would show
+    // A itself and jump the pan back.
+    let steps_to_next_synth = i64::from(
         stride
             .saturating_sub(built_ago.unwrap_or(0).min(255) as u8)
-            .max(1) as i64
-    };
+            .max(1),
+    );
     t_ns.saturating_add(steps_to_next_synth.saturating_mul(interval_ns as i64)) >= switch_ns
 }
 
@@ -1645,49 +1657,36 @@ pub(super) fn no_coop_mode(quality_coop: bool) -> bool {
     !quality_coop || rpv_nn::coop_disabled()
 }
 
-/// Helper to compute `SharedRife` internal scale error check for `final_yuv`.
-pub(super) fn can_use_final_yuv(source_size: [u32; 2]) -> bool {
-    source_size[0].is_multiple_of(4)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_repeats_come_from_the_span_of_the_pair() {
+        let step = 41_708_333;
+        let span = |n: i64| skipped_repeats(Some(7), Some(7 + n * step + 900_000), step);
+        assert_eq!([span(1), span(2), span(3), span(40)], [0, 1, 2, 4]);
+        assert_eq!(skipped_repeats(Some(0), Some(3 * step), 0), 0);
+        assert_eq!(skipped_repeats(None, Some(3 * step), step), 0);
+    }
 
     #[test]
     fn should_handover_when_not_pan_or_last_refresh() {
         assert!(should_handover(
             false, 0, 6_000_000, 41_700_000, 1, None, true
         ));
-        // Exact pacing switches at b_ns (Stride-1 hands over 2 refreshes ahead).
+        // Stride 1 hands over only once no refresh of (A, B) is left: exact pacing switches at b_ns...
         assert!(!should_handover(
-            true, 10_000_000, 6_000_000, 41_700_000, 1, None, false
-        ));
-        assert!(!should_handover(
-            true, 29_000_000, 6_000_000, 41_700_000, 1, None, false
+            true, 35_000_000, 6_000_000, 41_700_000, 1, None, false
         ));
         assert!(should_handover(
-            true, 30_000_000, 6_000_000, 41_700_000, 1, None, false
+            true, 36_000_000, 6_000_000, 41_700_000, 1, None, false
         ));
-        // Nearest pacing switches at b_ns - interval/2 (38.7 ms), 2 refreshes ahead at Stride-1.
-        assert!(!should_handover(
-            true,
-            26_000_000,
-            6_000_000,
-            41_700_000,
-            1,
-            Some(0),
-            true
-        ));
-        assert!(should_handover(
-            true,
-            27_000_000,
-            6_000_000,
-            41_700_000,
-            1,
-            Some(0),
-            true
-        ));
+        // ...and nearest pacing at b_ns - interval/2 (38.7 ms).
+        for (t_ns, done) in [(27_000_000, false), (32_000_000, false), (33_000_000, true)] {
+            let got = should_handover(true, t_ns, 6_000_000, 41_700_000, 1, Some(0), true);
+            assert_eq!(got, done, "{t_ns}");
+        }
         // Stride 2 with built_ago=0 hands over early since next synth is 2 refreshes away (12 ms).
         assert!(!should_handover(
             true,

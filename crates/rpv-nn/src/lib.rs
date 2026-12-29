@@ -87,7 +87,7 @@ pub use exec::{
 pub use frame::{FRAME_IN_SETS, FrameIn, FrameOut};
 pub use rife::{
     ChromaLayout, ColorMatrix, Counters, Rife, RifeCanvasTarget, RifeFrameIn, RifeOptions,
-    RifePanParams, RifeYuvTarget, Transfer, rife_hold,
+    RifePanParams, RifeYuvTarget, Transfer, final_yuv_layout, rife_hold,
 };
 use serde_json::Value;
 pub use sha256::{Sha256, sha256};

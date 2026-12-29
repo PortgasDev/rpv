@@ -759,9 +759,26 @@ fn preload_warp_coarse() -> String {
 ///
 /// The workgroup shares a 12x12 tile of the two grays (the cell and a margin of 2) and its horizontal 5-sums;
 /// invocation 0 adds the cell up, in index order.
+///
+/// After every cell's four quads, one more per cell for [`mend_wgsl`]: how far apart the warps are (the mean over
+/// the 16 points of their largest channel difference), the mean motion from picture k to k + 1, and how far apart
+/// they stay once either picture's drawing is looked for in the other where the motion of a place around the cell
+/// (within 6 cells) would put it. Something that passes in front of a drawing explains the first number, not the last.
+/// The last one is packed with what it falls to (see [`UNPACK_OWN`]) once a place seen in one picture only counts as
+/// explained too: carried along one motion around, what the other picture shows there is what another motion brought.
 pub fn fit_wgsl() -> String {
-    warp_planes()
-        + "var<workgroup> gray0: array<f32, 144>;
+    let mut out = warp_planes();
+    for (j, s) in SCALES[..4].iter().enumerate() {
+        out += &bil4(
+            &format!("far_flow{j}"),
+            &format!("gflow{j}"),
+            &format!("(px + 0.5) / {s}.0 - 0.5"),
+            &format!("(py + 0.5) / {s}.0 - 0.5"),
+            &format!("(p.pw / {s}u)"),
+            &format!("(p.ph / {s}u)"),
+        );
+    }
+    out + "var<workgroup> gray0: array<f32, 144>;
 var<workgroup> gray1: array<f32, 144>;
 var<workgroup> row0: array<f32, 96>;
 var<workgroup> row1: array<f32, 96>;
@@ -773,6 +790,21 @@ var<workgroup> row_bal: array<f32, 8>;
 var<workgroup> row_stroke: array<f32, 8>;
 var<workgroup> diff: array<vec4<f32>, 16>;
 var<workgroup> gray: array<f32, 16>;
+var<workgroup> motion: array<vec2<f32>, 16>;
+var<workgroup> flow_at: array<vec4<f32>, 16>;
+var<workgroup> warp0: array<vec3<f32>, 16>;
+var<workgroup> warp1: array<vec3<f32>, 16>;
+var<workgroup> around: array<vec2<f32>, 25>;
+var<workgroup> apart: array<f32, 64>;
+var<workgroup> seen: array<vec3<f32>, 144>;
+fn largest(d: vec3<f32>) -> f32 { let a = abs(d) * 255.0; return max(a.x, max(a.y, a.z)); }
+// The cell's own motion and those 6 cells away.
+fn clean_motion(k: u32) -> vec2<f32> { return around[k / 3u * 10u + k % 3u * 2u]; }
+// Every other of the cell's 16 points, as on a chessboard.
+fn chess(n: u32) -> vec2<f32> {
+ let k = n * 2u + (n / 2u) % 2u;
+ return vec2<f32>(f32((k & 3u) * 2u), f32((k >> 2u) * 2u));
+}
 @compute @workgroup_size(8, 8, 1)
 fn main(
  @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -801,6 +833,10 @@ let wy = wg_id.y * 8u + (li >> 2u) * 2u;
 let s = w0 + w1;
 diff[li] = vec4<f32>(d.x, d.y, d.z, nc((4.0 * m) * (1.0 - m)));
 gray[li] = nc(((s.x + s.y) + s.z) * 255.0);
+motion[li] = fl.zw - fl.xy;
+flow_at[li] = fl;
+warp0[li] = w0.xyz;
+warp1[li] = w1.xyz;
 }
 for (var i = li; i < 96u; i += 64u) {
 let o = (i / 8u) * 12u + i % 8u;
@@ -840,12 +876,83 @@ for (var x = 8u; x > 0u; x--) { r = r * 4.0 + stroke[li * 8u + x - 1u]; }
 row_stroke[li] = r;
 }
 workgroupBarrier();
+var own = 0.0;
+for (var k = 0u; k < 16u; k++) { own += largest(warp0[k] - warp1[k]) * 0.0625; }
+// Below this the cell cannot count as redrawn, whatever the source's noise.
+let check = own > 6.0;
+if (check && li < 25u) {
+let x = u32(clamp(i32(wg_id.x * 8u) + 4 + 24 * (i32(li % 5u) - 2), 0, i32(p.w) - 1));
+let y = u32(clamp(i32(wg_id.y * 8u) + 4 + 24 * (i32(li / 5u) - 2), 0, i32(p.h) - 1));
+let q = vec2<f32>(f32(x), f32(y));
+let f = far_flow0(q.x, q.y) * 16.0 + far_flow1(q.x, q.y) * 8.0 + far_flow2(q.x, q.y) * 4.0 + far_flow3(q.x, q.y) * 2.0
+ + gflow4(x, y);
+around[li] = f.zw - f.xy;
+}
+workgroupBarrier();
+if (check && li < 50u) {
+let g = around[li % 25u];
+var s = 0.0;
+// Every other point, as on a chessboard: a cut misfits everywhere and would pay for all sixteen.
+for (var n = 0u; n < 8u; n++) {
+let k = n * 2u + (n / 2u) % 2u;
+let q = vec2<f32>(f32(wg_id.x * 8u + (k & 3u) * 2u), f32(wg_id.y * 8u + (k >> 2u) * 2u));
+if (li < 25u) {
+let at = q + flow_at[k].xy + g;
+s += largest(warp0[k] - bil_pic1(at.x, at.y).xyz);
+} else {
+let at = q + flow_at[k].zw - g;
+s += largest(warp1[k] - bil_pic0(at.x, at.y).xyz);
+}
+}
+apart[li] = s * 0.125;
+}
+workgroupBarrier();
+if (check) { for (var k = 0u; k < 50u; k++) { own = min(own, apart[k]); } }
+// A strip that a pillar uncovers is in one picture only: where its own motion puts it in the other, the pillar is.
+let again = own > 6.0;
+workgroupBarrier();
+if (again) {
+let cell = vec2<f32>(wg_id.xy * 8u);
+for (var i = li; i < 144u; i += 64u) {
+let reach = clean_motion(i / 8u % 9u) * 0.5;
+if (i < 72u) { let at = cell + chess(i % 8u) - reach; seen[i] = bil_pic0(at.x, at.y).xyz; }
+else { let at = cell + chess(i % 8u) + reach; seen[i] = bil_pic1(at.x, at.y).xyz; }
+}
+}
+workgroupBarrier();
+if (again) {
+let cell = vec2<f32>(wg_id.xy * 8u);
+var best = own;
+for (var i = li; i < 162u; i += 64u) {
+let g = clean_motion(i % 9u);
+let other = clean_motion(i / 9u % 9u);
+if (distance(g, other) < 16.0) { continue; }
+var s = 0.0;
+for (var n = 0u; n < 8u; n++) {
+if (i < 81u) {
+let at = cell + chess(n) - g * 0.5 + other;
+s += largest(seen[(i % 9u) * 8u + n] - bil_pic1(at.x, at.y).xyz);
+} else {
+let at = cell + chess(n) + g * 0.5 - other;
+s += largest(seen[72u + (i % 9u) * 8u + n] - bil_pic0(at.x, at.y).xyz);
+}
+}
+best = min(best, s * 0.125);
+}
+apart[li] = best;
+}
+workgroupBarrier();
 if (li != 0u) { return; }
+var hidden = own;
+if (again) { for (var k = 0u; k < 64u; k++) { hidden = min(hidden, apart[k]); } }
 var sum = vec4<f32>(0.0);
 var gsum = 0.0;
+var far = vec3<f32>(0.0);
 for (var k = 0u; k < 16u; k++) {
 sum = sum + diff[k];
 gsum = gsum + gray[k];
+let a = abs(diff[k]);
+far += vec3<f32>(max(a.x, max(a.y, a.z)), motion[k]);
 }
 let mean = sum * 0.0625;
 let gm = gsum * 0.0625;
@@ -867,6 +974,7 @@ dst[o] = mean;
 dst[o + 1u] = vec4<f32>(dev, tex, se, sb);
 dst[o + 2u] = vec4<f32>(row_stroke[0], row_stroke[1], row_stroke[2], row_stroke[3]);
 dst[o + 3u] = vec4<f32>(row_stroke[4], row_stroke[5], row_stroke[6], row_stroke[7]);
+dst[(p.pw / 8u) * (p.ph / 8u) * 4u + o / 4u] = vec4<f32>(far * 0.0625, floor(own * 16.0) * 4096.0 + floor(hidden * 16.0));
 }
 "
 }
@@ -880,6 +988,11 @@ dst[o + 3u] = vec4<f32>(row_stroke[4], row_stroke[5], row_stroke[6], row_stroke[
 /// them took 0.3 ms at 1080p), then the first adds the rows in order. The workgroup shares the row sums its 8x8
 /// texels read (60 rows of cells, 8 texel columns), then each adds its 32 rows. `mean_rows` covers a padded
 /// height of 4096.
+///
+/// Also what [`mend_wgsl`] starts from, after the hold texels: per texel the sums over its cells of the motion
+/// weighted by how well the warps agree there, of the weights, and of the misfit no motion around explains (with, as
+/// its fraction, 1/32 of what is left once uncovered places count as explained); then one quad with the median distance between
+/// the warps (the source's own noise), the share of the picture that misfits and a place for the close pass.
 pub fn hold_wgsl() -> String {
     header_with_extra(", ten: u32, uv: u32, t: f32, sigma_bg: f32")
         + "@group(0) @binding(2) var<storage, read> fit: array<vec4<f32>>;
@@ -888,9 +1001,14 @@ var<workgroup> mean: vec4<f32>;
 var<workgroup> sigma_eff: f32;
 var<workgroup> mean_part: array<vec4<f32>, 64>;
 var<workgroup> hist_bin: array<atomic<u32>, 64>;
+var<workgroup> far_bin: array<atomic<u32>, 64>;
+var<workgroup> far_eff: vec2<f32>;
 var<workgroup> rows: array<vec2<f32>, 480>;
 var<workgroup> cell_strip: array<vec2<f32>, 480>;
-@compute @workgroup_size(8, 8, 1)
+"
+        + MISFIT
+        + UNPACK_OWN
+        + "@compute @workgroup_size(8, 8, 1)
 fn main(
  @builtin(global_invocation_id) id: vec3<u32>,
  @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -906,6 +1024,7 @@ let hh = ch / 4u;
 let mw = (rw + 1u) / 4u;
 let mh = (rh + 1u) / 4u;
 atomicStore(&hist_bin[li], 0u);
+atomicStore(&far_bin[li], 0u);
 workgroupBarrier();
 var part = vec4<f32>(0.0);
 let auto_sigma = p.sigma_bg < 0.0;
@@ -913,6 +1032,7 @@ for (var y = li; y < mh; y += 64u) {
 for (var x = 0u; x < mw; x++) {
 let base = ((4u * y + 2u) * cw + 4u * x + 2u) * 4u;
 part = part + fit[base];
+atomicAdd(&far_bin[u32(clamp(fit[cw * ch * 4u + base / 4u].x, 0.0, 63.0))], 1u);
 if (auto_sigma) {
 let dev = fit[base + 1u].x;
 let bin = u32(clamp(floor(dev / 46.0), 0.0, 15.0));
@@ -927,11 +1047,23 @@ let count = mw * mh;
 if (count == 0u) {
 mean = vec4<f32>(0.0);
 sigma_eff = 0.0;
+far_eff = vec2<f32>(0.0);
 } else {
 var sum = vec4<f32>(0.0);
 let n = min(mh, 64u);
 for (var i = 0u; i < n; i++) { sum = sum + mean_part[i]; }
 mean = sum / f32(count);
+let half_far = f32(count) * 0.5;
+var below = 0.0;
+var noise = 63.0;
+for (var b = 0u; b < 64u; b++) {
+let c = f32(atomicLoad(&far_bin[b]));
+if (below + c >= half_far) { noise = f32(b) + (half_far - below) / c; break; }
+below += c;
+}
+var share = 0.0;
+for (var b = 0u; b < 64u; b++) { share += f32(atomicLoad(&far_bin[b])) * misfit(f32(b) + 0.5, noise); }
+far_eff = vec2<f32>(noise, share / f32(count));
 if (auto_sigma) {
 let half_cnt = (count + 1u) / 2u;
 var acc = 0u;
@@ -993,9 +1125,37 @@ let nx = min(4 * i32(id.x) + 17, i32(rw) - 1) - max(4 * i32(id.x) - 14, 0) + 1;
 let ny = min(4 * i32(id.y) + 17, i32(rh) - 1) - max(4 * i32(id.y) - 14, 0) + 1;
 f = f / f32(max(max(nx, 0) * max(ny, 0), 1));
 dst[id.y * hw + id.x] = vec4<f32>(f.x, f.y, 0.0, 0.0);
+var kept = vec4<f32>(0.0);
+var hidden = 0.0;
+for (var i = 0u; i < 16u; i++) {
+let cx = 4u * id.x + (i & 3u);
+let cy = 4u * id.y + (i >> 2u);
+if (cx >= rw || cy >= rh) { continue; }
+let v = fit[cw * ch * 4u + cy * cw + cx];
+let good = 1.0 - misfit(v.x, far_eff.x);
+let own = unpack_own(v.w);
+kept += vec4<f32>(vec3<f32>(v.yz, 1.0) * (good * good), misfit(own.x, far_eff.x));
+// What a pillar uncovers is the same drawing, so it must match within the noise: a near match is another drawing.
+hidden += min(misfit(own.x, far_eff.x), clamp((own.y - far_eff.x - 1.0) * 0.25, 0.0, 1.0));
+}
+kept.w = floor(kept.w * 256.0) + hidden / 32.0;
+dst[hw * hh + id.y * hw + id.x] = kept;
+if (id.x == 0u && id.y == 0u) { dst[2u * hw * hh] = vec4<f32>(far_eff, 0.0, 0.0); }
 }
 "
 }
+
+/// How badly a cell's two warps disagree, 0..1, over the source's own noise.
+const MISFIT: &str =
+    "fn misfit(far: f32, noise: f32) -> f32 { return clamp((far - noise - 6.0) / 12.0, 0.0, 1.0); }
+";
+
+/// A cell's misfit left unexplained by the motions around, and by those that also uncover it, as [`fit_wgsl`] packs them.
+const UNPACK_OWN: &str = "fn unpack_own(v: f32) -> vec2<f32> {
+ let whole = floor(v / 4096.0);
+ return vec2<f32>(whole, v - whole * 4096.0) * 0.0625;
+}
+";
 
 /// Radius, in hold texels, of [`close_wgsl`]: a held region's holes up to twice this wide fill in.
 pub const CLOSE_R: u32 = 4;
@@ -1020,6 +1180,11 @@ pub fn close_radius(internal_h: u32) -> u32 {
 /// largest over the (2R+1)^2 texels around each then the smallest of those around it, over the picture's texels only
 /// (`ceil(W / 32)` by `ceil(H / 32)`; outside ones are 0 to the first, 1 to the second), into `.zw`. A face whose
 /// two warps fit each other inside a held body would otherwise show both pictures through the hole.
+///
+/// The first group also leaves, in the third number of the hold pass's last quad, the share of the picture where the
+/// motion [`mend_wgsl`] would carry it by bends (0.3 to 0.5 px per px), one sample per 64 px. Each texel's unexplained
+/// misfit also becomes one number: where that motion bends within a texel (0.3 to 0.6) an uncovered place is explained,
+/// for the network draws a pillar's edge better than a motion between the pillar's and the wall's.
 pub fn close_wgsl() -> String {
     close_wgsl_for(CLOSE_R)
 }
@@ -1036,6 +1201,26 @@ var<workgroup> raw: array<vec2<f32>, {raw}>;
 var<workgroup> row_max: array<vec2<f32>, {row_max}>;
 var<workgroup> dil: array<vec2<f32>, {dil}>;
 var<workgroup> row_min: array<vec2<f32>, {row_min}>;
+// How hard the mend pass's motion bends at a texel, px per px: from its sums `(motion, weight)` and their slopes.
+fn bend(c: vec2<i32>) -> f32 {{
+ let hw = p.pw / 32u;
+ let texels = hw * (p.ph / 32u);
+ let tw = i32((p.w + 31u) / 32u);
+ let th = i32((p.h + 31u) / 32u);
+ var sum = vec3<f32>(0.0);
+ var dx = vec3<f32>(0.0);
+ var dy = vec3<f32>(0.0);
+ for (var j = max(-4, -c.y); j < min(5, th - c.y); j++) {{
+  for (var i = max(-4, -c.x); i < min(5, tw - c.x); i++) {{
+   let v = dst[texels + u32(c.y + j) * hw + u32(c.x + i)].xyz * exp(-f32(i * i + j * j) / 4.5);
+   sum += v;
+   dx += v * f32(i) / 72.0;
+   dy += v * f32(j) / 72.0;
+  }}
+ }}
+ let v = sum.xy / max(sum.z, 1e-3);
+ return length(vec4<f32>(dx.xy - v * dx.z, dy.xy - v * dy.z)) / (sum.z + 20.0);
+}}
 @compute @workgroup_size(8, 8, 1)
 fn main(
  @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -1092,6 +1277,40 @@ if (x < tw && y < th) {{
  dst[at].z = m.x;
  dst[at].w = m.y;
 }}
+let texels = hw * (p.ph / 32u);
+workgroupBarrier();
+for (var i = li; i < 100u; i += 64u) {{
+ let c = vec2<i32>(wg_id.xy * 8u) - 1 + vec2<i32>(i32(i % 10u), i32(i / 10u));
+ var b = 0.0;
+ if (c.x >= 0 && c.y >= 0 && c.x < tw && c.y < th) {{ b = bend(c); }}
+ raw[i].x = b;
+}}
+workgroupBarrier();
+if (x < tw && y < th) {{
+ var b = 0.0;
+ for (var i = 0u; i < 9u; i++) {{ b = max(b, raw[(l.y + i / 3u) * 10u + l.x + i % 3u].x); }}
+ let at = texels + u32(y) * hw + u32(x);
+ let v = dst[at].w;
+ let all = floor(v) / 256.0;
+ dst[at].w = all + (fract(v) * 32.0 - all) * clamp((b - 0.3) / 0.3, 0.0, 1.0);
+}}
+workgroupBarrier();
+if (wg_id.x != 0u || wg_id.y != 0u) {{ return; }}
+let nx = (tw + 1) / 2;
+let ny = (th + 1) / 2;
+var bent = 0.0;
+for (var n = i32(li); n < nx * ny; n += 64) {{
+ let c = 2 * vec2<i32>(n % nx, n / nx);
+ let u = clamp((bend(c) - 0.3) / 0.2, 0.0, 1.0);
+ bent += u * u * (3.0 - 2.0 * u);
+}}
+workgroupBarrier();
+raw[li] = vec2<f32>(bent, 0.0);
+workgroupBarrier();
+if (li == 0u) {{
+ for (var i = 1u; i < 64u; i++) {{ bent += raw[i].x; }}
+ dst[2u * texels].z = bent / f32(max(nx * ny, 1));
+}}
 }}
 ",
             raw = t * t,
@@ -1101,6 +1320,381 @@ if (x < tw && y < th) {{
             r2 = 2 * r,
         )
 }
+
+/// Mend pass, once per pair after the close pass, one quad per 8x8 cell in the hold buffer past what the
+/// hold pass wrote: `(motion sum, weight sum, W)`. Where the drawing itself changed (a redrawn mouth, hand or
+/// sleeve) the network's two warps cannot agree and its flow bends lines, so `W` rises with the bell-weighted share
+/// of misfitting cells within 7, taken at its largest within 6 cells and softened over 3 (a partial `W` over cells
+/// that misfit would ghost the next drawing's outline), and wherever the hold acts. Two drawings that merely pass
+/// one another misfit too (a pillar behind hair, a credit over a pan) and the network draws those well: `W` stays
+/// only within 20 cells of a misfit that the motions around it do not explain (see [`close_wgsl`]). The final pass carries picture
+/// k whole there, by the motion of the drawing around it that does agree (Gaussian, sigma 48 px) rather than its
+/// own. Where that motion bends over a twelfth of the picture the network keeps the pair. Once a third of the picture misfits it all stays still: moving it would show a seam at its edge.
+pub fn mend_wgsl() -> String {
+    String::from(HEADER)
+        + "fn nc2(x: vec2<f32>) -> vec2<f32> { return x; }
+fn step3(x: f32) -> f32 { let u = clamp(x, 0.0, 1.0); return u * u * (3.0 - 2.0 * u); }
+// The bell's weight that falls on cells 0..n around cell x.
+fn inside(x: i32, n: i32) -> f32 {
+ var s = 0.0;
+ for (var k = -7; k < 8; k++) { s += select(0.0, 8.0 - abs(f32(k)), x + k >= 0 && x + k < n); }
+ return s;
+}
+@group(0) @binding(2) var<storage, read> fit: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+// The two tiles take turns, so the group stays under the 16 KiB every device has.
+var<workgroup> tile: array<f32, 1600>;
+var<workgroup> rows: array<f32, 1040>;
+var<workgroup> kept: array<vec3<f32>, 100>;
+fn held(x: i32, y: i32) -> vec2<f32> {
+ let hx = u32(clamp(x, 0, i32((p.w + 31u) / 32u) - 1));
+ let hy = u32(clamp(y, 0, i32((p.h + 31u) / 32u) - 1));
+ return dst[hy * (p.pw / 32u) + hx].zw;
+}
+"
+        + MISFIT
+        + UNPACK_OWN
+        + &spline("holds", "held", 32)
+        + "@compute @workgroup_size(8, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32
+) {
+let cw = p.pw / 8u;
+let ch = p.ph / 8u;
+let rw = i32((p.w + 7u) / 8u);
+let rh = i32((p.h + 7u) / 8u);
+let hw = cw / 4u;
+let hh = ch / 4u;
+let whole = dst[2u * hw * hh].xyz;
+let at = vec2<i32>(id.xy);
+let cell0 = vec2<i32>(wg_id.xy * 8u) - 16;
+let hold0 = vec2<i32>(wg_id.xy * 2u) - 4;
+for (var i = li; i < 1600u; i += 64u) {
+ let c = cell0 + vec2<i32>(i32(i % 40u), i32(i / 40u));
+ var v = 0.0;
+ if (c.x >= 0 && c.y >= 0 && c.x < rw && c.y < rh) {
+  v = misfit(fit[cw * ch * 4u + u32(c.y) * cw + u32(c.x)].x, whole.x);
+ }
+ tile[i] = v;
+}
+for (var i = li; i < 100u; i += 64u) {
+ let c = hold0 + vec2<i32>(i32(i % 10u), i32(i / 10u));
+ var v = vec3<f32>(0.0);
+ if (c.x >= 0 && c.y >= 0 && c.x < i32(hw) && c.y < i32(hh)) {
+  v = dst[hw * hh + u32(c.y) * hw + u32(c.x)].xyz;
+ }
+ kept[i] = v;
+}
+workgroupBarrier();
+for (var i = li; i < 1040u; i += 64u) {
+ var s = 0.0;
+ for (var k = 0u; k < 15u; k++) { s += tile[(i / 26u) * 40u + i % 26u + k] * (8.0 - abs(f32(k) - 7.0)); }
+ rows[i] = s;
+}
+workgroupBarrier();
+for (var i = li; i < 676u; i += 64u) {
+ let c = cell0 + 7 + vec2<i32>(i32(i % 26u), i32(i / 26u));
+ var s = 0.0;
+ if (c.x >= 0 && c.y >= 0 && c.x < rw && c.y < rh) {
+  for (var k = 0u; k < 15u; k++) { s += rows[i + k * 26u] * (8.0 - abs(f32(k) - 7.0)); }
+  s /= inside(c.x, rw) * inside(c.y, rh);
+ }
+ tile[i] = s;
+}
+workgroupBarrier();
+for (var i = li; i < 364u; i += 64u) {
+ var m = 0.0;
+ for (var k = 0u; k < 13u; k++) { m = max(m, tile[(i / 14u) * 26u + i % 14u + k]); }
+ rows[i] = m;
+}
+workgroupBarrier();
+for (var i = li; i < 196u; i += 64u) {
+ var m = 0.0;
+ for (var k = 0u; k < 13u; k++) { m = max(m, rows[i + k * 14u]); }
+ tile[i] = step3((m - 0.30) / 0.12);
+}
+workgroupBarrier();
+// Hold texels -7..8 around the group's own: the misfit left unexplained, its share (tent over 3 texels), its largest
+// share within 5 texels for the texels -1..2 that the softening below reads.
+for (var i = li; i < 256u; i += 64u) {
+ let c = vec2<i32>(wg_id.xy * 2u) - 7 + vec2<i32>(i32(i % 16u), i32(i / 16u));
+ var v = 0.0;
+ if (c.x >= 0 && c.y >= 0 && c.x < i32(hw) && c.y < i32(hh)) { v = dst[hw * hh + u32(c.y) * hw + u32(c.x)].w; }
+ rows[i] = v;
+}
+workgroupBarrier();
+for (var i = li; i < 196u; i += 64u) {
+ let c = vec2<i32>(wg_id.xy * 2u) - 6 + vec2<i32>(i32(i % 14u), i32(i / 14u));
+ var s = 0.0;
+ var n = 0.0;
+ for (var k = 0; k < 9; k++) {
+  let d = vec2<i32>(k % 3, k / 3) - 1;
+  let q = c + d;
+  let weight = f32((2 - abs(d.x)) * (2 - abs(d.y)));
+  let size = clamp(vec2<i32>(rw, rh) - 4 * q, vec2<i32>(0), vec2<i32>(4)) * select(vec2<i32>(0), vec2<i32>(1), q >= vec2<i32>(0));
+  s += weight * rows[u32((i32(i / 14u) + 1 + d.y) * 16 + i32(i % 14u) + 1 + d.x)];
+  n += weight * f32(size.x * size.y);
+ }
+ tile[256u + i] = s / max(n, 1.0);
+}
+workgroupBarrier();
+if (li < 16u) {
+ var m = 0.0;
+ for (var k = 0u; k < 121u; k++) { m = max(m, tile[256u + (li / 4u + k / 11u) * 14u + li % 4u + k % 11u]); }
+ rows[li] = step3((m - 0.30) / 0.12);
+}
+workgroupBarrier();
+var mark = 0.0;
+if (at.x < rw && at.y < rh) {
+var soft = 0.0;
+for (var j = -3; j < 4; j++) {
+ for (var i = -3; i < 4; i++) {
+  let c = clamp(at + vec2<i32>(i, j), vec2<i32>(0), vec2<i32>(rw, rh) - 1) - cell0 - 13;
+  soft += min(tile[u32(c.y * 14 + c.x)], rows[u32((c.y + 1) / 4 * 4 + (c.x + 1) / 4)]) * (4.0 - abs(f32(i))) * (4.0 - abs(f32(j)));
+ }
+}
+let hs = holds(8.0 * f32(id.x) + 3.5, 8.0 * f32(id.y) + 3.5);
+let hold = max(clamp((hs.x - 0.34) * 10.0, 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
+// All or nothing: a share in between would leave the whole picture half mended, with a seam and broken digits.
+let all = select(0.0, 1.0, whole.y > 0.30);
+// A pillar behind hair that sweeps past it: the carried motion runs from one to the other and would fold the pillar.
+soft = select(soft / 256.0, 0.0, whole.z > 0.08);
+let w = max(max(soft, all), hold);
+// The cell's centre in hold texels, from the tile's corner.
+let pos = vec2<f32>(l.xy) * 0.25 + 3.625;
+let near = vec2<u32>(4u + l.xy / 4u);
+var sum = vec3<f32>(0.0);
+for (var j = 0u; j < 9u; j++) {
+ for (var i = 0u; i < 9u; i++) {
+  let c = near + vec2<u32>(i, j) - 4u;
+  let d = vec2<f32>(c) - pos;
+  sum += kept[c.y * 10u + c.x] * exp(-dot(d, d) / 4.5);
+ }
+}
+// The final pass reads the motion as (sum + 20 camera) / (weight + 20): a heavier weight slows it to a stop.
+dst[2u * hw * hh + 1u + id.y * cw + id.x] = vec4<f32>(sum.xy, (sum.z + 20.0) / max(1.0 - all, 1e-4) - 20.0, w);
+// For the grow pass: a drawing (not a flat cell) that the network moves elsewhere than the carried motion or that is
+// another one in the next picture (an edge there would close one eye of two), and a held cell.
+let own = fit[cw * ch * 4u + id.y * cw + id.x];
+let far = distance(own.yz, sum.xy / max(sum.z, 1.0)) > 4.0 * max(f32(p.w) / 1920.0, 0.5);
+let redrawn = misfit(unpack_own(own.w).x, whole.x) > 0.5;
+if (whole.z <= 0.08) {
+ mark = select(0.0, 1.0, (far || redrawn) && fit[(id.y * cw + id.x) * 4u + 1u].y > 384.0) + select(0.0, 32.0, w > 0.5);
+}
+}
+tile[512u + li] = mark;
+workgroupBarrier();
+if (li < 4u) {
+ let q = wg_id.xy * 2u + vec2<u32>(li % 2u, li / 2u);
+ var s = 0.0;
+ for (var k = 0u; k < 16u; k++) { s += tile[512u + (li / 2u * 4u + k / 4u) * 8u + li % 2u * 4u + k % 4u]; }
+ if (q.x < hw && q.y < hh) { dst[2u * hw * hh + 1u + cw * ch + q.y * hw + q.x] = vec4<f32>(s, 0.0, 0.0, 0.0); }
+}
+}
+"
+}
+
+/// Grow pass, one workgroup after the mend pass: the area carried whole must end where the two motions agree, or its
+/// edge crosses a drawing and tears it (half an arm on the network's motion, half on the carried one). From the held
+/// texels that hold a drawing the network moves elsewhere than the carried motion, or a redrawn one, the area spreads
+/// over the texels connected to them that hold one too, then one texel further, and closes the gaps of up to two texels
+/// left beside it: their edges would cross a drawing too. The marks are the mend pass's, one quad per hold texel past
+/// its cells: `.x` the count of such cells, plus 32 per held cell; this pass leaves in `.y` whether the texel is taken.
+///
+/// One bit per texel, a row in four words, so up to 4096 px each way (past that nothing grows); 32 rounds of one row
+/// and four texels sideways.
+pub fn grow_wgsl() -> String {
+    String::from(HEADER)
+        + "@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+var<workgroup> may: array<vec4<u32>, 128>;
+var<workgroup> held: array<vec4<u32>, 128>;
+var<workgroup> got: array<vec4<u32>, 256>;
+fn sides(v: vec4<u32>) -> vec4<u32> {
+ let up = (v << vec4<u32>(1u)) | vec4<u32>(0u, v.x >> 31u, v.y >> 31u, v.z >> 31u);
+ let down = (v >> vec4<u32>(1u)) | vec4<u32>(v.y << 31u, v.z << 31u, v.w << 31u, 0u);
+ return v | up | down;
+}
+fn row(from_: u32, y: i32) -> vec4<u32> {
+ if (y < 0 || y > 127) { return vec4<u32>(0u); }
+ return got[from_ + u32(y)];
+}
+fn wider(from_: u32, y: i32) -> vec4<u32> { return sides(row(from_, y - 1) | row(from_, y) | row(from_, y + 1)); }
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(local_invocation_index) li: u32) {
+let hw = p.pw / 32u;
+let hh = p.ph / 32u;
+let marks = 2u * hw * hh + 1u + (p.pw / 8u) * (p.ph / 8u);
+let fits = hw <= 128u && hh <= 128u;
+// The picture's own texels and cells: the padding past them is neither held nor free.
+let pic = (vec2<u32>(p.w, p.h) + 31u) / 32u;
+let cells = (vec2<u32>(p.w, p.h) + 7u) / 8u;
+for (var y = li; y < 128u; y += 64u) {
+ var m = vec4<u32>(0u);
+ var g = vec4<u32>(0u);
+ var h = vec4<u32>(0u);
+ if (fits && y < hh) {
+  for (var x = 0u; x < hw; x++) {
+   let v = u32(dst[marks + y * hw + x].x);
+   let own = min(cells - min(cells, vec2<u32>(x, y) * 4u), vec2<u32>(4u));
+   if (v >= 32u * max(own.x * own.y, 1u)) { h[x / 32u] |= 1u << (x % 32u); }
+   if ((v & 31u) >= 2u) {
+    m[x / 32u] |= 1u << (x % 32u);
+    if (v >= 32u) { g[x / 32u] |= 1u << (x % 32u); }
+   }
+  }
+ }
+ may[y] = m;
+ got[y] = g;
+ held[y] = h;
+}
+workgroupBarrier();
+for (var n = 0u; n < 32u; n++) {
+ let from_ = (n & 1u) * 128u;
+ for (var y = li; y < 128u; y += 64u) {
+  let m = may[y];
+  var g = got[from_ + y] | (wider(from_, i32(y)) & m);
+  for (var k = 0u; k < 3u; k++) { g |= sides(g) & m; }
+  got[128u - from_ + y] = g;
+ }
+ workgroupBarrier();
+}
+for (var y = li; y < 128u; y += 64u) { got[128u + y] = wider(0u, i32(y)); }
+workgroupBarrier();
+for (var y = li; y < 128u; y += 64u) { held[y] |= got[128u + y]; }
+workgroupBarrier();
+// What the taken and the held texels, one texel wider, leave free inside the picture.
+for (var y = li; y < 128u; y += 64u) {
+ var g = vec4<u32>(0u);
+ if (y < pic.y) {
+  g = held[y];
+  if (y > 0u) { g |= held[y - 1u]; }
+  if (y < 127u) { g |= held[y + 1u]; }
+  g = ~sides(g);
+  for (var k = 0u; k < 4u; k++) {
+   let n = clamp(i32(pic.x) - 32 * i32(k), 0, 32);
+   if (n < 32) { g[k] &= (1u << u32(n)) - 1u; }
+  }
+ }
+ got[y] = g;
+}
+workgroupBarrier();
+if (!fits) { return; }
+for (var y = li; y < hh; y += 64u) {
+ let g = got[128u + y] | (~wider(0u, i32(y)) & wider(128u, i32(y)));
+ for (var x = 0u; x < hw; x++) { dst[marks + y * hw + x].y = f32((g[x / 32u] >> (x % 32u)) & 1u); }
+}
+}
+"
+}
+
+/// Spread pass: the [`grow_wgsl`] texels onto the mend pass's cells, as a soft edge one texel wide on `W`. Their motion
+/// weighs up to 20 times more, so the final pass adds next to no camera to it: the texels were taken for the carried
+/// motion alone, and another one would not meet the network's at the edge. Only where most of the drawing around agrees
+/// on it (a weight of 150 to 200, of 225 at most): with less it is a guess, and the camera keeps it from tearing the
+/// drawing. The camera's share falls evenly between the two: a step from one cell to the next notches the drawing.
+pub fn spread_wgsl() -> String {
+    String::from(HEADER)
+        + "@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+let cw = p.pw / 8u;
+let ch = p.ph / 8u;
+if (id.x >= cw || id.y >= ch) { return; }
+let hw = i32(cw / 4u);
+let hh = i32(ch / 4u);
+let cells = 2u * u32(hw * hh) + 1u;
+let marks = cells + cw * ch;
+let u = (vec2<f32>(id.xy) + 0.5) * 0.25 - 0.5;
+let c = vec2<i32>(floor(u));
+let f = u - floor(u);
+var s = 0.0;
+for (var k = 0; k < 4; k++) {
+ let d = vec2<i32>(k % 2, k / 2);
+ let q = clamp(c + d, vec2<i32>(0), vec2<i32>(hw, hh) - 1);
+ let near = select(1.0 - f, f, d == vec2<i32>(1));
+ s += near.x * near.y * dst[marks + u32(q.y * hw + q.x)].y;
+}
+if (s <= 0.0) { return; }
+let at = cells + id.y * cw + id.x;
+s = s * s * (3.0 - 2.0 * s);
+let v = dst[at];
+let sure = clamp((v.z - 150.0) / 50.0, 0.0, 1.0);
+dst[at] = vec4<f32>(v.xyz / (1.0 - 0.95 * s * sure), max(v.w, s));
+}
+"
+}
+
+/// `fn mend(sx, sy, fl, m) -> Mend`: the flow and mask of [`mend_wgsl`]'s cells over the network's, for the final
+/// passes that know the camera (`p.h0..h5`). Up to half of `W` the pixel goes over to picture k on the network's own
+/// motion, and only then does that motion bend to the carried one: both at once would show two outlines on the way.
+/// Where picture k has slid off the frame, on either motion, the network's own picture stays, over 24 px: the next
+/// drawing beside this one would show a seam. A slide under 32 px a pair on that axis comes to rest at the edge instead,
+/// over five times its length: there the network's motion is not the carried one and would cut a digit in two. From 36 px on
+/// the stretch shows, as a pillar that widens, and so does one the cells are too few for: they must still carry the
+/// picture three times the slide inside. A lone picture hands over to the other within 4 px of its own edge.
+const MEND: &str = "struct Mend { fl: vec4<f32>, m: f32, w: f32 }
+fn mend_cell(x: i32, y: i32) -> vec4<f32> {
+ let cx = u32(clamp(x, 0, i32((p.iw + 7u) / 8u) - 1));
+ let cy = u32(clamp(y, 0, i32((p.ih + 7u) / 8u) - 1));
+ return hold[2u * (p.pw / 32u) * (p.ph / 32u) + 1u + cy * (p.pw / 8u) + cx];
+}
+// The cells at a pixel, between their centres.
+fn mend_at(x: f32, y: f32) -> vec4<f32> {
+ let u = vec2<f32>(x, y) * 0.125 - 0.5;
+ let c = vec2<i32>(floor(u));
+ let f = u - floor(u);
+ return mix4(mix4(mend_cell(c.x, c.y), mend_cell(c.x + 1, c.y), f.x),
+             mix4(mend_cell(c.x, c.y + 1), mend_cell(c.x + 1, c.y + 1), f.x), f.y);
+}
+// How much of a picture carried by `d` is left on one axis: 0 past the edge it slides away from, 1 from 24 px inside.
+fn left_over(at: f32, size: f32, d: f32) -> f32 {
+ let u = clamp(select(size - at, at, d < 0.0) / 24.0, 0.0, 1.0);
+ return mix1(1.0, u * u * (3.0 - 2.0 * u), clamp(abs(d) * 0.5, 0.0, 1.0));
+}
+// The share of `d` left near the edge it slides away from: none at the edge, all from five times `d` inside.
+fn slowed(at: f32, size: f32, d: f32) -> f32 {
+ let u = clamp(select(size - at, at, d < 0.0) / max(5.0 * abs(d), 1e-3), 0.0, 1.0);
+ return u * u * (3.0 - 2.0 * u);
+}
+fn mend(sx: f32, sy: f32, fl: vec4<f32>, m: f32) -> Mend {
+ if ((p.flags & 1025u) != 1025u) { return Mend(fl, m, 0.0); }
+ let at = vec2<f32>(sx, sy) + 0.5;
+ let v = mend_at(at.x, at.y);
+ if (v.w <= 0.0) { return Mend(fl, m, 0.0); }
+ let cam = vec2<f32>(p.h0 * sx + p.h1 * sy + p.h2, p.h3 * sx + p.h4 * sy + p.h5);
+ var move_by = (v.xy + 20.0 * cam) / (v.z + 20.0);
+ let size = vec2<f32>(f32(p.iw), f32(p.ih));
+ let short = clamp((36.0 - abs(move_by)) * 0.25, vec2<f32>(0.0), vec2<f32>(1.0));
+ var rest = short * short * (3.0 - 2.0 * short);
+ // Past 200 px from every edge nothing below reads `rest`: a stretch is 180 px at most.
+ if (max(rest.x, rest.y) > 0.0 && min(min(at.x, size.x - at.x), min(at.y, size.y - at.y)) < 200.0) {
+  let far = 3.0 * abs(move_by);
+  rest *= vec2<f32>(mend_at(select(size.x - far.x, far.x, move_by.x > 0.0), at.y).w,
+                    mend_at(at.x, select(size.y - far.y, far.y, move_by.y > 0.0)).w);
+ }
+ move_by *= vec2<f32>(mix1(1.0, slowed(at.x, size.x, -p.t * move_by.x), rest.x),
+                      mix1(1.0, slowed(at.y, size.y, -p.t * move_by.y), rest.y));
+ let d = -p.t * move_by;
+ let w = v.w * mix1(left_over(at.x + d.x, size.x, d.x), 1.0, rest.x) * mix1(left_over(at.y + d.y, size.y, d.y), 1.0, rest.y);
+ let bend = max(2.0 * w - 1.0, 0.0);
+ let bent = bend * bend * (3.0 - 2.0 * bend);
+ let out = mix4(fl, vec4<f32>(d, (1.0 - p.t) * move_by), bent);
+ let a = at + out.xy;
+ let b = at + out.zw;
+ let pic = min(2.0 * w, 1.0) * mix1(left_over(a.x, size.x, out.x), 1.0, rest.x * bent)
+           * mix1(left_over(a.y, size.y, out.y), 1.0, rest.y * bent);
+ let in_a = clamp(min(min(a.x, size.x - a.x), min(a.y, size.y - a.y)) * 0.25, 0.0, 1.0);
+ let in_b = clamp(min(min(b.x, size.x - b.x), min(b.y, size.y - b.y)) * 0.25, 0.0, 1.0);
+ var mm = mix1(m, 0.999, pic);
+ let wa = mm * mix1(1.0, in_a, pic);
+ let wb = (1.0 - mm) * mix1(1.0, in_b, pic);
+ if (wa + wb > 1e-5) { mm = wa / (wa + wb); }
+ return Mend(out, mm, pic);
+}
+";
 
 /// `fn name(px, py) -> vec2<f32>`: the quadratic B-spline of the plane read by `fetch(x, y)` (signed cell
 /// coordinates, clamped by it), one value per `cell` pixels, rows first. The weights are multiples of
@@ -2129,6 +2723,7 @@ fn held(x: i32, y: i32) -> vec2<f32> {
 ";
     out += &spline("cells", "cell", 8);
     out += &spline("holds", "held", 32);
+    out += MEND;
     out += "fn canvas_uv(pos_out: vec2<f32>) -> vec2<f32> {
  let lo = vec2<f32>(f32(p.ox) + 0.5, f32(p.oy) + 0.5);
  let hi = vec2<f32>(f32(p.ox + p.ow) - 0.5, f32(p.oy + p.oh) - 0.5);
@@ -2221,6 +2816,7 @@ fn main(
  var base_a = vec3<f32>(0.0);
  var fl = vec4<f32>(0.0);
  var m = 1.0;
+ var mend_w = 0.0;
  var sx = 0.0;
  var sy = 0.0;
  var ix = 0u;
@@ -2238,8 +2834,10 @@ fn main(
   let mk = upmask4_b(clamp(sx, 0.0, f32(p.iw - 1u)), clamp(sy, 0.0, f32(p.ih - 1u))).x;
   m = 1.0 / (1.0 + exp(-mk));
   let snap = apply_cam_snap(sx, sy, pos_out, to_out, fl, m);
-  fl = snap.fl;
-  m = snap.m;
+  let mended = mend(sx, sy, snap.fl, snap.m);
+  fl = mended.fl;
+  m = mended.m;
+  mend_w = mended.w;
   w0_c = catmull_rom_5tap(canvas0, pos_out + fl.xy * to_out).xyz;
   w1_c = catmull_rom_5tap(canvas1, pos_out + fl.zw * to_out).xyz;
   base_a = w0_c * m + w1_c * (1.0 - m);
@@ -2278,8 +2876,9 @@ fn main(
     let hmk = upmask4_b(clamp(hsx, 0.0, f32(p.iw - 1u)), clamp(hsy, 0.0, f32(p.ih - 1u))).x;
     let hm_raw = 1.0 / (1.0 + exp(-hmk));
     let hsnap = apply_cam_snap(hsx, hsy, hpos, to_out, hfl_raw, hm_raw);
-    let hfl = hsnap.fl;
-    let hm = hsnap.m;
+    let hmend = mend(hsx, hsy, hsnap.fl, hsnap.m);
+    let hfl = hmend.fl;
+    let hm = hmend.m;
     let hc0 = catmull_rom_5tap(canvas0, hpos + hfl.xy * to_out).xyz;
     let hc1 = catmull_rom_5tap(canvas1, hpos + hfl.zw * to_out).xyz;
     hv = hc0 * hm + hc1 * (1.0 - hm);
@@ -2315,11 +2914,11 @@ fn main(
    }
   }
   let td = clamp((d_max - 1.0) / 2.0, 0.0, 1.0);
-  wg = (1.0 - td * td * (3.0 - 2.0 * td)) * (1.0 - u_mv * u_mv * (3.0 - 2.0 * u_mv));
+  wg = (1.0 - td * td * (3.0 - 2.0 * td)) * (1.0 - u_mv * u_mv * (3.0 - 2.0 * u_mv)) * (1.0 - mend_w);
  }
  var rgb = base_a * (1.0 - wg) + plain_t * wg;
  var hs = vec2<f32>(0.0);
- if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
+ if ((p.flags & 1025u) == 1u) { hs = holds(sx, sy); }
  var fr = 0.0;
  if ((p.flags & 512u) == 0u) {
   let eq = cells(sx, sy);
@@ -2343,7 +2942,7 @@ fn main(
      n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
     }
    }
-   fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
+   fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock * (1.0 - mend_w);
    if (fr > 0.0) { rgb = rgb * (1.0 - fr) + plain_t * fr; }
   }
  }
@@ -2368,7 +2967,7 @@ fn main(
   let agree_diff = max(ad.x, max(ad.y, ad.z));
   let noise_ceil = max(6.0, 2.5 * max(p.sigma_bg, 0.0));
   var s_agree = clamp(1.0 - (agree_diff - 0.5 * noise_ceil) / (0.5 * noise_ceil), 0.0, 1.0);
-  s_agree = s_agree * s_agree * (3.0 - 2.0 * s_agree) * (1.0 - wg) * (1.0 - fr) * (1.0 - h_pan);
+  s_agree = s_agree * s_agree * (3.0 - 2.0 * s_agree) * (1.0 - wg) * (1.0 - fr) * (1.0 - h_pan) * (1.0 - mend_w);
   if (s_agree > 0.0) {
    var mean9 = vec3<f32>(0.0);
    var wsum9 = 0.0;
@@ -2410,7 +3009,7 @@ fn main(
 }
 
 /// Direct YUV-to-YUV warp for `Original` / rotated video: warps decoded Y/UV (or Y/U/V) directly
-/// into `FrameOut::layout(src_size, dst_ten)` with zero RGB round-trip. Catmull-Rom 5-tap + `var_b`
+/// into `final_yuv_layout(src_size, dst_ten)` with zero RGB round-trip. Catmull-Rom 5-tap + `var_b`
 /// grain residual on luma, fast bilinear on chroma.
 pub fn final_yuv_wgsl() -> String {
     let mut out = String::from(
@@ -2472,6 +3071,7 @@ fn held(x: i32, y: i32) -> vec2<f32> {
 ";
     out += &spline("cells", "cell", 8);
     out += &spline("holds", "held", 32);
+    out += MEND;
     out += "fn norm_code(v: f32) -> f32 { return round(v * p.scale) / p.unit; }
 fn pack_code(v: f32, dst_ten: bool) -> u32 {
  if (dst_ten) { return u32(clamp(round(v * 1020.0), 0.0, 1023.0)) << 6u; }
@@ -2604,6 +3204,7 @@ fn main(
  var iy = 0u;
  var fl = vec4<f32>(0.0);
  var m = 1.0;
+ var mend_w = 0.0;
  var y_base = 0.0;
  var uv_base = vec2<f32>(0.5);
  var y0_w = 0.0;
@@ -2616,7 +3217,10 @@ fn main(
   iy = u32(clamp(round(sy), 0.0, f32(p.ih - 1u)));
   fl = sample_flow_at(sx, sy);
   let mk = upmask4_b(clamp(sx, 0.0, f32(p.iw - 1u)), clamp(sy, 0.0, f32(p.ih - 1u))).x;
-  m = 1.0 / (1.0 + exp(-mk));
+  let mended = mend(sx, sy, fl, 1.0 / (1.0 + exp(-mk)));
+  fl = mended.fl;
+  m = mended.m;
+  mend_w = mended.w;
   let s0 = sample_yuv_warped(y0_tex, u0_tex, v0_tex, pos + fl.xy * to_out, semiplanar, is_gbr, p.flags);
   let s1 = sample_yuv_warped(y1_tex, u1_tex, v1_tex, pos + fl.zw * to_out, semiplanar, is_gbr, p.flags);
   y0_w = s0.x;
@@ -2654,9 +3258,11 @@ fn main(
     let hpos = vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5);
     let hsx = hpos.x * to_src.x - 0.5;
     let hsy = hpos.y * to_src.y - 0.5;
-    let hfl = sample_flow_at(hsx, hsy);
+    let hfl_raw = sample_flow_at(hsx, hsy);
     let hmk = upmask4_b(clamp(hsx, 0.0, f32(p.iw - 1u)), clamp(hsy, 0.0, f32(p.ih - 1u))).x;
-    let hm = 1.0 / (1.0 + exp(-hmk));
+    let hmend = mend(hsx, hsy, hfl_raw, 1.0 / (1.0 + exp(-hmk)));
+    let hfl = hmend.fl;
+    let hm = hmend.m;
     if (is_gbr) {
      let hs0 = sample_yuv_warped(y0_tex, u0_tex, v0_tex, hpos + hfl.xy * to_out, semiplanar, true, p.flags);
      let hs1 = sample_yuv_warped(y1_tex, u1_tex, v1_tex, hpos + hfl.zw * to_out, semiplanar, true, p.flags);
@@ -2692,12 +3298,12 @@ fn main(
     }
    }
    let td = clamp((d_max - 1.0) / 2.0, 0.0, 1.0);
-   wg = (1.0 - td * td * (3.0 - 2.0 * td)) * (1.0 - u_mv * u_mv * (3.0 - 2.0 * u_mv));
+   wg = (1.0 - td * td * (3.0 - 2.0 * td)) * (1.0 - u_mv * u_mv * (3.0 - 2.0 * u_mv)) * (1.0 - mend_w);
   }
   y_out = y_out * (1.0 - wg) + y_plain * wg;
   uv_out = uv_out * (1.0 - wg) + uv_plain * wg;
   var hs = vec2<f32>(0.0);
-  if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
+  if ((p.flags & 1025u) == 1u) { hs = holds(sx, sy); }
   var fr = 0.0;
   if ((p.flags & 512u) == 0u) {
    let eq = cells(sx, sy);
@@ -2721,7 +3327,7 @@ fn main(
       n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
      }
     }
-    fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
+    fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock * (1.0 - mend_w);
     if (fr > 0.0) {
      y_out = y_out * (1.0 - fr) + y_plain * fr;
      uv_out = uv_out * (1.0 - fr) + uv_plain * fr;
@@ -2750,7 +3356,7 @@ fn main(
    let agree_diff = max(ad.x, max(ad.y, ad.z));
    let noise_ceil = max(6.0, 2.5 * max(p.sigma_bg, 0.0));
    var s_agree = clamp(1.0 - (agree_diff - 0.5 * noise_ceil) / (0.5 * noise_ceil), 0.0, 1.0);
-   s_agree = s_agree * s_agree * (3.0 - 2.0 * s_agree) * (1.0 - wg) * (1.0 - fr) * (1.0 - h_pan);
+   s_agree = s_agree * s_agree * (3.0 - 2.0 * s_agree) * (1.0 - wg) * (1.0 - fr) * (1.0 - h_pan) * (1.0 - mend_w);
    if (s_agree > 0.0) {
     var mean9 = 0.0;
     var wsum9 = 0.0;
@@ -2783,20 +3389,26 @@ fn main(
  workgroupBarrier();
  if (!in_pic) { return; }
  let base_li = l.y * 16u + l.x;
+ // Rows are whole words; the last column repeats into the padding.
+ let row = (p.sw + 3u) / 4u;
+ let last = p.sw - 1u - id.x;
+ let c1 = base_li + min(1u, last);
+ let c2 = base_li + min(2u, last);
+ let c3 = base_li + min(3u, last);
  if (dst_ten) {
   if ((l.x & 1u) == 0u) {
    let y0 = pack_code(out_y[base_li], true);
    let y1 = pack_code(out_y[base_li + 1u], true);
-   dst[id.y * (p.sw / 2u) + id.x / 2u] = y0 | (y1 << 16u);
+   dst[id.y * row * 2u + id.x / 2u] = y0 | (y1 << 16u);
    if ((l.y & 1u) == 0u) {
-    var s = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[base_li + 1u], out_cr[base_li + 1u]);
+    var s = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[c1], out_cr[c1]);
     var n = 2.0;
     if (id.y + 1u < p.sh) {
-     s += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[base_li + 17u], out_cr[base_li + 17u]);
+     s += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[c1 + 16u], out_cr[c1 + 16u]);
      n += 2.0;
     }
     s /= n;
-    dst[p.uv_off + (id.y / 2u) * (p.sw / 2u) + id.x / 2u] = pack_code(s.x, true) | (pack_code(s.y, true) << 16u);
+    dst[p.uv_off + (id.y / 2u) * row * 2u + id.x / 2u] = pack_code(s.x, true) | (pack_code(s.y, true) << 16u);
    }
   }
  } else {
@@ -2805,19 +3417,19 @@ fn main(
    let y1 = pack_code(out_y[base_li + 1u], false);
    let y2 = pack_code(out_y[base_li + 2u], false);
    let y3 = pack_code(out_y[base_li + 3u], false);
-   dst[id.y * (p.sw / 4u) + id.x / 4u] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
+   dst[id.y * row + id.x / 4u] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
    if ((l.y & 1u) == 0u) {
-    var s0 = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[base_li + 1u], out_cr[base_li + 1u]);
-    var s1 = vec2<f32>(out_cb[base_li + 2u], out_cr[base_li + 2u]) + vec2<f32>(out_cb[base_li + 3u], out_cr[base_li + 3u]);
+    var s0 = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[c1], out_cr[c1]);
+    var s1 = vec2<f32>(out_cb[c2], out_cr[c2]) + vec2<f32>(out_cb[c3], out_cr[c3]);
     var n = 2.0;
     if (id.y + 1u < p.sh) {
-     s0 += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[base_li + 17u], out_cr[base_li + 17u]);
-     s1 += vec2<f32>(out_cb[base_li + 18u], out_cr[base_li + 18u]) + vec2<f32>(out_cb[base_li + 19u], out_cr[base_li + 19u]);
+     s0 += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[c1 + 16u], out_cr[c1 + 16u]);
+     s1 += vec2<f32>(out_cb[c2 + 16u], out_cr[c2 + 16u]) + vec2<f32>(out_cb[c3 + 16u], out_cr[c3 + 16u]);
      n += 2.0;
     }
     s0 /= n;
     s1 /= n;
-    dst[p.uv_off + (id.y / 2u) * (p.sw / 4u) + id.x / 4u] =
+    dst[p.uv_off + (id.y / 2u) * row + id.x / 4u] =
      pack_code(s0.x, false) | (pack_code(s0.y, false) << 8u) | (pack_code(s1.x, false) << 16u) | (pack_code(s1.y, false) << 24u);
    }
   }
@@ -2827,7 +3439,7 @@ fn main(
     out
 }
 
-/// All 50 compiled RIFE passes (`rife.rs` includes them by index/name).
+/// All 53 compiled RIFE passes (`rife.rs` includes them by index/name).
 pub fn passes() -> Vec<(String, String)> {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl_mode(i, false))));
@@ -2857,6 +3469,9 @@ pub fn passes() -> Vec<(String, String)> {
     v.push(("close_r3".into(), close_wgsl_for(3)));
     v.push(("close_r6".into(), close_wgsl_for(6)));
     v.push(("close_r8".into(), close_wgsl_for(8)));
+    v.push(("mend".into(), mend_wgsl()));
+    v.push(("grow".into(), grow_wgsl()));
+    v.push(("spread".into(), spread_wgsl()));
     v
 }
 

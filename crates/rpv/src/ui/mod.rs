@@ -252,10 +252,7 @@ impl Screen {
             // Bokurano 18's streams, as `track_items` names them.
             audio: vec![
                 track(1, &named("por"), "Álamo AC3 2.0", true),
-                TrackItem {
-                    detail: None,
-                    ..track(2, &named("jpn"), "", false)
-                },
+                track(2, &named("jpn"), "AC3 2.0", false),
             ],
             audio_fallback_detail: None,
             subtitles: vec![
@@ -299,7 +296,6 @@ impl Screen {
                 stats.image_restore_active = true;
                 stats.net = Some((crate::neural::Net::Restore1xAnime, [1920, 1080]));
                 stats.net_ms = Some(3.7);
-                stats.net_ms_recent = [3.7, 3.7, 3.8, 3.6, 3.7].into();
                 data::pipeline(&facts, &stats, false, lang)
             }),
             settings: self.settings_shown().then(|| {
@@ -419,7 +415,7 @@ impl Screen {
         if self == Screen::Audio {
             data.volume = 125;
             data.subtitles.clear();
-            data.tracks = named("por");
+            data.tracks = data::audio_text(&por, &None, lang).unwrap_or_default();
         }
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.

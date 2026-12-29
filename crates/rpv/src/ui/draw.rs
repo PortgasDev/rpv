@@ -19,6 +19,7 @@ const ATLAS_ROWS: u32 = 4096;
 const KIND_SHAPE: u32 = 2;
 const KIND_GLYPH: u32 = 3;
 const KIND_PICTURE: u32 = 4;
+const KIND_SHADE: u32 = 5;
 
 /// Animation layer encoded in bits 24..=25 of OSD item word 7 (`osd.wgsl`).
 pub const LAYER_STATIC: u32 = 0;
@@ -28,6 +29,8 @@ pub const LAYER_NOTICE: u32 = 3;
 
 /// `Shape::flags` bit: smooth cubic gradient falloff (used for HUD vignettes).
 pub const SHAPE_SMOOTH_CURVE: u32 = 1 << 17;
+/// `Shape::flags` bit: a black shade over the video, drawn before the subtitles.
+pub const SHAPE_SHADE: u32 = 1 << 21;
 
 type ScaledPictureCache =
     std::sync::Arc<std::sync::Mutex<Option<(u32, u32, std::sync::Arc<[u32]>)>>>;
@@ -161,7 +164,8 @@ pub struct Shape {
     pub color_b: u32,
     pub gradient_dir: GradientDir,
     pub mask: [u8; 2],
-    /// Optional `osd.wgsl` shape flags (`word 5` bits 17..20; `0` = default linear).
+    /// Optional `osd.wgsl` shape flags (`word 5` bits 17..=21; `0` = default linear), and
+    /// from bit 22 the stroke of an outline in 1/16 px (`0` = filled).
     pub flags: u32,
 }
 
@@ -175,6 +179,13 @@ impl Shape {
             gradient_dir: GradientDir::Vertical,
             mask: [255, 255],
             flags: 0,
+        }
+    }
+    /// An outline `stroke` px wide inside the edge of `rect`.
+    pub fn ring(rect: Rect, radius: f32, stroke: f32, color: u32) -> Self {
+        Self {
+            flags: ((stroke * 16.0).round().clamp(1.0, 1023.0) as u32) << 22,
+            ..Self::solid(rect, radius, color)
         }
     }
     pub fn circle(center_x: i32, center_y: i32, diameter: u32, color: u32) -> Self {
@@ -193,6 +204,11 @@ impl Shape {
     fn words(&self) -> [u32; 8] {
         let radius = (self.radius.max(0.0) * 16.0).round().min(65535.0) as u32;
         let horizontal = u32::from(self.gradient_dir == GradientDir::Horizontal);
+        let kind = if self.flags & SHAPE_SHADE == 0 {
+            KIND_SHAPE
+        } else {
+            KIND_SHADE
+        };
         [
             self.rect.x as u32,
             self.rect.y as u32,
@@ -201,7 +217,7 @@ impl Shape {
             self.color_b,
             radius | (horizontal << 16) | self.flags,
             self.color_a,
-            KIND_SHAPE | (u32::from(self.mask[0]) << 8) | (u32::from(self.mask[1]) << 16),
+            kind | (u32::from(self.mask[0]) << 8) | (u32::from(self.mask[1]) << 16),
         ]
     }
 }
@@ -1041,6 +1057,25 @@ pub fn reversed(stops: &[(f32, f32)]) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shapes_pack_their_kind_and_their_stroke() {
+        let rect = Rect {
+            x: 1,
+            y: 2,
+            w: 30,
+            h: 30,
+        };
+        let full = Shape::solid(rect, 15.0, 7).words();
+        assert_eq!((full[7] & 0xff, full[5] >> 22), (KIND_SHAPE, 0));
+        let ring = Shape::ring(rect, 15.0, 2.5, 7).words();
+        assert_eq!((ring[5] & 0xffff, ring[5] >> 22), (15 * 16, 40));
+        let shade = Shape {
+            flags: SHAPE_SHADE,
+            ..Shape::solid(rect, 0.0, 7)
+        };
+        assert_eq!(shade.words()[7] & 0xff, KIND_SHADE);
+    }
 
     #[test]
     fn a_picture_is_redrawn_at_its_card_size_and_packed_with_its_colors() {

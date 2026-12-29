@@ -70,14 +70,17 @@ fn unpack(color: u32) -> vec4<f32> {
 // Coverage of a rounded rectangle at a pixel center, from its signed distance, with a one-pixel
 // antialiased edge. `ui::draw::rounded_coverage` mirrors this for the unit tests.
 fn rounded(local: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
+    return clamp(0.5-rounded_distance(local,size,radius),0.0,1.0);
+}
+fn rounded_distance(local: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
     let r = min(radius,min(size.x,size.y)*0.5);
     let d = abs(local-size*0.5)-(size*0.5-vec2(r));
-    let distance = length(max(d,vec2(0.0)))+min(max(d.x,d.y),0.0)-r;
-    return clamp(0.5-distance,0.0,1.0);
+    return length(max(d,vec2(0.0)))+min(max(d.x,d.y),0.0)-r;
 }
 // Kind 2: rounded rectangle filled with a two-stop gradient (premultiplied, like CSS), times a
 // second alpha ramp across the gradient. Word 4 holds the second color; word 5 the radius in
-// 1/16 px and the direction (bit 16: horizontal); word 7 the two mask alphas.
+// 1/16 px, the direction (bit 16: horizontal) and, from bit 22, the stroke in 1/16 px of an
+// outline drawn inside the edge (0 fills); word 7 the two mask alphas.
 fn ign_dither(pos: vec2<f32>) -> f32 {
     return (fract(52.9829189 * fract(dot(pos, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
 }
@@ -103,7 +106,11 @@ fn shape(q: u32, local: vec2<f32>, screen_pos: vec2<f32>) -> vec4<f32> {
         let falloff = clamp(1.0 - d, 0.0, 1.0);
         ramp = falloff * falloff * (3.0 - 2.0 * falloff);
     }
-    let base_alpha = premultiplied.a*ramp*rounded(local,size,f32(flags & 65535u)/16.0);
+    let radius = f32(flags & 65535u)/16.0;
+    var cover = rounded(local,size,radius);
+    let stroke = f32(flags >> 22u)/16.0;
+    if stroke > 0.0 { cover -= clamp(0.5-stroke-rounded_distance(local,size,radius),0.0,1.0); }
+    let base_alpha = premultiplied.a*ramp*cover;
     let alpha = select(base_alpha, clamp(base_alpha + ign_dither(screen_pos), 0.0, 1.0), base_alpha > 0.0 && base_alpha < 1.0 && !LINEAR);
     if premultiplied.a <= 0.0 { return vec4(0.0); }
     return vec4(overlay_rgb(premultiplied.rgb/premultiplied.a)*alpha,alpha);
@@ -115,11 +122,17 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     let opacity = f32(color >> 24u)/255.0;
     // Word 7, low byte: 0 subtitle glyph (outline and shadow), 1 solid quad, 2 shape,
     // 3 interface glyph or icon (coverage only; byte 1 = optional dark drop-shadow alpha),
-    // 4 picture (straight RGBA atlas words, its corner radius in the second byte of word 7).
+    // 4 picture (straight RGBA atlas words, its corner radius in the second byte of word 7),
+    // 5 shade: a black shape drawn before the subtitles, so they stay bright over it.
     let kind = words[q+7u] & 255u;
     let la = layer_alpha(q);
     if kind == 1u { return vec4(overlay_rgb(ink)*opacity,opacity) * la; }
     if kind == 2u { return shape(q,input.local,input.position.xy) * la; }
+    if kind == 5u {
+        let a = shape(q,input.local,input.position.xy).a * la;
+        // On the linear SDR canvas, darken as much as the same opacity does over encoded sRGB.
+        return vec4(0.0,0.0,0.0,select(a,1.0-pow(1.0-a,2.2),LINEAR && screen.primaries != 9u));
+    }
     if kind == 4u {
         let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
         let c = unpack(texel_rgba(q,vec2<i32>(input.local)));

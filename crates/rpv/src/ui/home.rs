@@ -9,11 +9,13 @@
 //! Chrome's line boxes.
 
 use super::data::{HomeView, Recent, UiData, UiState, time_text};
-use super::draw::{GradientDir, Shape, TextStyle, rgba, white};
+use super::draw::{GradientDir, Rect, Shape, TextStyle, rgba, white};
 use super::episode::Episode;
 use super::icons;
 use super::layout::{
-    ASCENT, Action, Class, DIM, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TIME, Measure, Page, SOFT, fit,
+    ASCENT, Action, Class, DIM, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TEXT, FLOOR_TIME, HitRect,
+    Measure, PILL, PILL_BORDER, Page, SOFT, fit, open_mark, pill, pill_baseline, window_controls,
+    window_controls_metrics, wrap_lines,
 };
 use super::text::Msg;
 
@@ -21,9 +23,9 @@ use super::text::Msg;
 const FULL: &[(f32, f32)] = &[(0.0, 1.0), (1.0, 1.0)];
 /// The baseline the number, "de 24", the series and the title share (`align-items: last
 /// baseline`).
-const HERO_BASELINE: f32 = 1196.9;
+const HERO_BASELINE: f32 = 1200.0;
 /// Baseline of the time and of the captions under the recent files.
-const ROW_BASELINE: f32 = 1356.0;
+const ROW_BASELINE: f32 = 1358.0;
 const CARD: f32 = 288.0;
 const CARD_GAP: f32 = 36.0;
 const EDGE: f32 = 96.0;
@@ -34,22 +36,46 @@ fn y(p: &Page, design: f32) -> f32 {
     p.height - p.v(1440.0 - design)
 }
 
-/// The start screen over the picture of the newest unfinished file, or the first one.
+/// The start screen over the picture of the newest unfinished file, or the first one. Under an
+/// open `panel` only the logo and the buttons stay.
 pub(super) fn layout(
     p: &mut Page,
     state: &UiState,
     data: &UiData,
     home: &HomeView,
+    panel: bool,
     measure: &mut Measure,
 ) {
+    if panel {
+        let (w, h) = (p.width, p.height);
+        if home.recents.is_empty() {
+            p.fill(0.0, 0.0, w, h, super::draw::black(1.0));
+        }
+        p.set_layer(super::draw::LAYER_PANEL);
+        super::layout::panel_dim(p);
+        let top = p.rect(0.0, 0.0, w, p.v(220.0));
+        p.vignette(top, &[(0.0, 0.50), (1.0, 0.0)], FULL);
+        chrome(p, state, data);
+        return;
+    }
     match home.recents.split_first() {
         Some((newest, others)) => start(p, state, data, newest, others, measure),
         None => first(p, state, data, measure),
     }
 }
 
+/// The logo and the buttons of the top row, on one line with the window's.
+fn chrome(p: &mut Page, state: &UiState, data: &UiData) {
+    let (_, _, _, (_, center)) = window_controls_metrics(p);
+    // The frame starts 0.1877 into its square: its ink stands on the margin.
+    let left = p.v(EDGE) - 0.1877 * p.f(77.27, 20.0);
+    logo(p, left, center, 77.27, 0.92);
+    home_settings_button(p, state);
+    window_controls(p, state, data);
+}
+
 /// Episode number as the mockups set it: two digits at least.
-fn number(n: u32) -> String {
+pub(super) fn number(n: u32) -> String {
     format!("{n:02}")
 }
 
@@ -90,15 +116,7 @@ fn start(
         &[(0.0, 0.0), (0.36, 0.28), (0.70, 0.70), (1.0, 0.92)],
         FULL,
     );
-    // `.mark`: the 200 x 66 logo at (88, 58), at 84 %.
-    logo(
-        p,
-        (p.v(77.33), p.v(46.99), 77.27),
-        (p.v(159.02), p.v(103.13), 80.85),
-        0.84,
-    );
-    home_settings_button(p, state);
-    super::layout::window_controls(p, state, data);
+    chrome(p, state, data);
     let top = (super::layout::window_controls_bottom(p) + p.f(24.0, 14.0))
         .max(p.header + p.f(24.0, 12.0));
     let edge = p.v(EDGE);
@@ -158,17 +176,17 @@ fn start(
     for (i, recent) in others.iter().enumerate() {
         recent_picture(p, x, y(p, 1149.0), recent, measure);
         caption(p, &recent.episode, x, y(p, ROW_BASELINE), card, measure);
-        let rect = p.rect(x, y(p, 1149.0), x + card, y(p, 1365.0));
+        let rect = p.rect(x, y(p, 1149.0), x + card, y(p, 1400.0));
         p.hit(rect, 0.0, Action::OpenRecent(i + 1));
         x += p.v(CARD + CARD_GAP);
     }
-    open_picture(p, x, y(p, 1148.0));
+    open_picture(p, x, y(p, 1149.0));
     open_caption(p, x, y(p, ROW_BASELINE), measure);
-    let rect = p.rect(x, y(p, 1148.0), x + card, y(p, 1366.0));
+    let rect = p.rect(x, y(p, 1149.0), x + card, y(p, 1400.0));
     p.hit(rect, 0.0, Action::OpenPicker);
 }
 
-/// The widest caption of the list: the others and "Abrir O".
+/// The widest caption of the list: the others and "Abrir Ctrl+O".
 fn list_captions(p: &Page, others: &[Recent], measure: &mut Measure) -> f32 {
     let (number, rest) = caption_styles(p);
     let widest = others
@@ -186,7 +204,8 @@ fn list_captions(p: &Page, others: &[Recent], measure: &mut Measure) -> f32 {
             }
         })
         .fold(0.0, f32::max);
-    widest.max(measure(&rest, Msg::Open.text(p.lang), 0.0) + p.v(14.0) + key_side(p))
+    let open = measure(&open_style(p), Msg::Open.text(p.lang), 0.0);
+    widest.max(open + p.v(14.0) + key_width(p, measure))
 }
 
 /// The others in a column from `top`: each picture with its caption beside it, centered on
@@ -218,7 +237,8 @@ fn list(p: &mut Page, others: &[Recent], x: f32, top: f32, measure: &mut Measure
 fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Measure) {
     let y = |p: &Page, design: f32| y(p, design) - lift;
     let baseline = y(p, HERO_BASELINE);
-    let mut x = p.v(EDGE);
+    // The zero of the big number starts 8 px into its advance: its ink stands on the margin.
+    let mut x = p.v(EDGE - 8.0);
     let e = &recent.episode;
     if let Some(n) = e.numero {
         let style = p
@@ -250,14 +270,24 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
         (None, None) => (None, ""),
     };
     let room = right - x;
-    let style = p
+    let mut style = p
         .style_min(124.0, FLOOR_PRIMARY, 370.0, white(1.0))
         .opsz(72.0);
+    let mut tracking = -0.012 * style.size;
+    let lines = if measure(&style, title, tracking) <= room {
+        vec![title.to_owned()]
+    } else {
+        style.size = p.f(88.0, FLOOR_PRIMARY);
+        tracking = 0.0;
+        two_lines(title, &style, &style, room, measure)
+    };
+    let step = p.v(100.0).max(1.14 * style.size);
+    let first = baseline - (lines.len() - 1) as f32 * step;
     if let Some(series) = series {
         let series_style = p.style(46.0, 500.0, white(1.0)).italic();
         let series = fit(series, &series_style, room, measure);
         // At the floors the series is larger than the title's scale: it keeps above it.
-        let clear = baseline - ASCENT * style.size - (1.0 - ASCENT) * series_style.size - 1.0;
+        let clear = first - ASCENT * style.size - (1.0 - ASCENT) * series_style.size - 1.0;
         let series_y = y(p, 1091.0).min(clear);
         p.text(series_style, &series, x, series_y, 0.0);
         if recent.up_next {
@@ -270,15 +300,16 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
             );
         }
     } else if recent.up_next {
-        let clear = baseline - ASCENT * style.size - p.f(26.0, 14.0);
+        let clear = first - ASCENT * style.size - p.f(26.0, 14.0);
         up_next_badge(p, x, clear, measure);
     }
-    let title = fit(title, &style, room, measure);
-    p.text(style, &title, x, baseline, -0.012 * style.size);
+    for (i, line) in lines.iter().enumerate() {
+        p.text(style, line, x, first + i as f32 * step, tracking);
+    }
 
     // `.go`: play, the 600 px line (no position dot), "01:04 / 23:17".
     let center = y(p, 1342.0);
-    p.icon(icons::PLAY, p.v(86.0), center, 76.0, 3.0);
+    p.icon(icons::PLAY, p.v(75.5), center, 76.0, 3.0);
     if let Some(duration) = recent.duration.filter(|d| *d > 0.0) {
         let (left, line) = (p.v(192.0), p.v(600.0));
         let thick = p.f(5.0, 3.0);
@@ -289,7 +320,7 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
         p.fill(left, top, at, bottom, white(1.0));
         let style = p.style_min(60.0, FLOOR_TIME, 380.0, white(1.0)).opsz(72.0);
         let elapsed = time_text(recent.position, Some(duration));
-        let x = left + line + p.f(30.0, 8.0) + p.v(6.0);
+        let x = left + line + p.f(40.0, 10.0);
         let advance = measure(&style, &elapsed, 0.0);
         p.text(style, &elapsed, x, y(p, ROW_BASELINE), 0.0);
         let style = p.style(32.0, 450.0, white(DIM));
@@ -297,40 +328,27 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
         p.text(
             style,
             &total,
-            x + advance + p.f(12.0, 4.0),
+            x + advance + p.f(14.0, 4.0),
             y(p, ROW_BASELINE),
             0.0,
         );
     }
-    let rect = p.rect(p.v(86.0), y(p, 1040.0), right, y(p, 1384.0));
+    let top = y(p, 1040.0).min(first - style.size);
+    let rect = p.rect(p.v(75.5), top, right, y(p, 1384.0));
     p.hit(rect, 0.0, Action::Continue);
 }
 
 /// Compact amber-bordered "Up next" pill (uniform 1 px border, tonal fill, no thick sidebar).
 fn up_next_badge(p: &mut Page, left: f32, center_y: f32, measure: &mut Measure) {
     let text = Msg::UpNext.text(p.lang);
-    let style = p.style_min(22.0, 14.0, 500.0, rgba(245, 194, 96, 1.0));
-    let tw = measure(&style, text, 0.0);
+    let style = p.style_min(22.0, 14.0, 500.0, white(1.0));
     let pad_x = p.f(14.0, 8.0);
     let h = p.f(34.0, 22.0);
-    let w = tw + 2.0 * pad_x;
-    let top = center_y - h / 2.0;
-    let radius = h / 2.0;
-    let outer = p.rect(left, top, left + w, top + h);
-    let inner = p.rect(
-        left + 1.0,
-        top + 1.0,
-        (left + w - 1.0).max(left + 1.0),
-        (top + h - 1.0).max(top + 1.0),
-    );
-    p.shape(Shape::solid(outer, radius, rgba(245, 165, 36, 0.50)));
-    p.shape(Shape::solid(
-        inner,
-        (radius - 1.0).max(0.0),
-        rgba(18, 16, 12, 0.78),
-    ));
-    let base = super::layout::baseline_in(top, h, style.size);
-    p.text(style, text, left + pad_x, base, 0.0);
+    let w = measure(&style, text, 0.0) + 2.0 * pad_x;
+    let rect = p.rect(left, center_y - h / 2.0, left + w, center_y + h / 2.0);
+    pill(p, rect, h / 2.0, PILL, PILL_BORDER);
+    let baseline = pill_baseline(center_y, style.size);
+    p.text(style, text, left + pad_x, baseline, 0.0);
 }
 
 /// `.card .pic`: a dark picture `(x, top)` with the line of where the file was left.
@@ -346,33 +364,15 @@ fn recent_picture(p: &mut Page, x: f32, top: f32, recent: &Recent, measure: &mut
         let h = p.f(34.0, 22.0);
         let badge_cy = top + inset + h / 2.0;
         let label = Msg::UpNext.text(p.lang);
-        let st = p.style_min(20.0, 14.0, 500.0, rgba(245, 194, 96, 1.0));
-        let tw = measure(&st, label, 0.0);
+        let st = p.style_min(20.0, 14.0, 500.0, white(1.0));
         let pad_x = p.f(12.0, 6.0);
-        let bw = tw + 2.0 * pad_x;
+        let bw = measure(&st, label, 0.0) + 2.0 * pad_x;
         if bw + 2.0 * inset <= p.v(CARD) {
-            let bl = x + inset;
-            let bt = badge_cy - h / 2.0;
-            let outer = p.rect(bl, bt, bl + bw, bt + h);
-            let inner = p.rect(
-                bl + 1.0,
-                bt + 1.0,
-                (bl + bw - 1.0).max(bl + 1.0),
-                (bt + h - 1.0).max(bt + 1.0),
-            );
-            p.shape(Shape::solid(outer, h / 2.0, rgba(245, 165, 36, 0.50)));
-            p.shape(Shape::solid(
-                inner,
-                (h / 2.0 - 1.0).max(0.0),
-                rgba(18, 16, 12, 0.78),
-            ));
-            p.text(
-                st,
-                label,
-                bl + pad_x,
-                super::layout::baseline_in(bt, h, st.size),
-                0.0,
-            );
+            let left = x + inset;
+            let rect = p.rect(left, badge_cy - h / 2.0, left + bw, badge_cy + h / 2.0);
+            pill(p, rect, h / 2.0, PILL, PILL_BORDER);
+            let baseline = pill_baseline(badge_cy, st.size);
+            p.text(st, label, left + pad_x, baseline, 0.0);
         }
     }
     if let Some(duration) = recent.duration.filter(|d| *d > 0.0) {
@@ -387,34 +387,57 @@ fn recent_picture(p: &mut Page, x: f32, top: f32, recent: &Recent, measure: &mut
 /// The number's and the series' styles of a caption.
 fn caption_styles(p: &Page) -> (TextStyle, TextStyle) {
     (
-        p.style_min(34.0, FLOOR_PRIMARY, 400.0, white(1.0)),
+        p.style_min(34.0, FLOOR_PRIMARY, 400.0, white(0.9)),
         p.style_min(28.0, FLOOR_PRIMARY, 400.0, white(DIM)).italic(),
     )
 }
 
-/// `.cap`: "01 Ao Ashi", the number in 34 px and the series in italic 28 px, within `room`; a
-/// file without a number shows its title.
+/// `text` over two lines: broken at its " - ", which the break replaces, or between words.
+fn two_lines(
+    text: &str,
+    first: &TextStyle,
+    second: &TextStyle,
+    room: f32,
+    measure: &mut Measure,
+) -> Vec<String> {
+    match text.split_once(" - ") {
+        Some((name, rest)) if measure(first, name, 0.0) <= room => {
+            vec![name.to_owned(), fit(rest, second, room, measure)]
+        }
+        _ => wrap_lines(text, first, room, 2, measure),
+    }
+}
+
+/// `.cap`: "01 Ao Ashi", the number in 34 px and the series in italic 28 px, within `room`,
+/// over two lines when it is longer; a file without a number shows its title.
 fn caption(p: &mut Page, e: &Episode, x: f32, baseline: f32, room: f32, measure: &mut Measure) {
     let rest = e.serie.as_deref().or(e.titulo.as_deref()).unwrap_or("");
     let (style, series) = caption_styles(p);
-    let Some(n) = e.numero else {
-        let text = fit(rest, &style, room, measure);
-        p.text(style, &text, x, baseline, 0.0);
-        return;
+    let second = p.style(24.0, 400.0, white(SOFT)).italic();
+    let (first, gap) = match e.numero {
+        Some(n) => {
+            let text = number(n);
+            p.text(style, &text, x, baseline, 0.0);
+            (series, measure(&style, &text, 0.0) + p.f(14.0, 6.0))
+        }
+        None => (style, 0.0),
     };
-    let text = number(n);
-    let advance = measure(&style, &text, 0.0);
-    p.text(style, &text, x, baseline, 0.0);
-    let gap = advance + p.f(14.0, 6.0);
-    let rest = fit(rest, &series, room - gap, measure);
-    p.text(series, &rest, x + gap, baseline, 0.0);
+    let room = room - gap;
+    if measure(&first, rest, 0.0) <= room {
+        p.text(first, rest, x + gap, baseline, 0.0);
+        return;
+    }
+    let lines = two_lines(rest, &first, &second, room, measure);
+    for (line, (style, down)) in lines.iter().zip([(first, 0.0), (second, p.f(32.0, 18.0))]) {
+        p.text(style, line, x + gap, baseline + down, 0.0);
+    }
 }
 
 /// `.card.open .pic`: the folder on a faint square at `(x, top)`.
 fn open_picture(p: &mut Page, x: f32, top: f32) {
     let picture = p.rect(x, top, x + p.v(CARD), top + p.v(162.0));
     p.shape(Shape::solid(picture, p.v(4.0), white(0.07)));
-    let side = p.f(60.0, 20.0);
+    let side = p.f(52.0, 20.0);
     p.icon_px(
         icons::FOLDER,
         x + (p.v(CARD) - side) / 2.0,
@@ -425,125 +448,142 @@ fn open_picture(p: &mut Page, x: f32, top: f32) {
     );
 }
 
-/// `.card.open .cap`: "Abrir O".
+/// `.card.open .cap`: "Abrir Ctrl+O".
 fn open_caption(p: &mut Page, x: f32, baseline: f32, measure: &mut Measure) {
-    let (_, style) = caption_styles(p);
-    let style = TextStyle {
-        italic: false,
-        ..style
-    };
+    let style = open_style(p);
     let open = Msg::Open.text(p.lang);
     let advance = measure(&style, open, 0.0);
     p.text(style, open, x, baseline, 0.0);
     key(
         p,
         x + advance + p.v(14.0),
-        baseline - 0.75 * key_side(p),
+        baseline - KEY_BASELINE * key_side(p),
         measure,
     );
 }
 
-/// The side of the key's square: 40 px, or more with its letter at the text floor.
-fn key_side(p: &Page) -> f32 {
-    p.v(40.0).max(p.f(26.0, 14.0) * 40.0 / 26.0)
+fn open_style(p: &Page) -> TextStyle {
+    p.style_min(30.0, FLOOR_PRIMARY, 400.0, white(DIM))
 }
 
-/// `.key`: "O" on a 40 px rounded square whose top left is `(left, top)`.
+/// The key that opens a file, here and over a video; the `O` alone pins the controls.
+const KEY: &str = "Ctrl+O";
+
+/// Where the key's word stands in its cap, from the top.
+const KEY_BASELINE: f32 = 0.737;
+
+fn key_style(p: &Page) -> TextStyle {
+    p.style(26.0, 400.0, white(0.9))
+}
+
+/// The cap's height: 38 px, or more with its word at the text floor.
+fn key_side(p: &Page) -> f32 {
+    p.v(38.0).max(p.f(26.0, FLOOR_TEXT) * 38.0 / 26.0)
+}
+
+/// The cap's width: its word with the air a single letter has.
+fn key_width(p: &Page, measure: &mut Measure) -> f32 {
+    measure(&key_style(p), KEY, 0.0) + 0.6 * key_side(p)
+}
+
+/// `.key`: [`KEY`] on a rounded cap whose top left is `(left, top)`.
 fn key(p: &mut Page, left: f32, top: f32, measure: &mut Measure) {
-    let side = key_side(p);
-    let rect = p.rect(left, top, left + side, top + side);
+    let (width, side) = (key_width(p, measure), key_side(p));
+    let rect = p.rect(left, top, left + width, top + side);
     p.shape(Shape::solid(rect, p.f(6.0, 3.0), white(0.14)));
-    let style = p.style(26.0, 400.0, white(1.0));
-    let advance = measure(&style, "O", 0.0);
     p.text(
-        style,
-        "O",
-        left + (side - advance) / 2.0,
-        top + side * 0.65,
+        key_style(p),
+        KEY,
+        left + 0.3 * side,
+        top + side * KEY_BASELINE,
         0.0,
     );
 }
 
-/// `rpv-wordmark.svg`: the player frame in its 512-unit square at `icon` (left, top, side in
-/// design pixels) and "rpv" in Newsreader 380 at `word` (pen, baseline, size in design
-/// pixels), both at `alpha`.
-fn logo(p: &mut Page, icon: (f32, f32, f32), word: (f32, f32, f32), alpha: f32) {
-    let (left, top, side) = icon;
-    // The mark is one picture: under the icon floor it scales whole, not icon by letters.
-    let grow = (20.0 * p.density() / p.v(side)).max(1.0);
-    let side_px = p.v(side) * grow;
-    let center = top + side_px / 2.0;
+/// `rpv-wordmark.svg`: the player frame in its 512-unit square of `side` design pixels and
+/// "rpv" in Newsreader 380 beside it, both at `alpha`. One picture: under the icon floor it
+/// scales whole.
+fn logo(p: &mut Page, left: f32, center: f32, side: f32, alpha: f32) {
+    let side = p.f(side, 20.0);
     for (path, stroke, opacity) in [
         (icons::LOGO_REST, 2.25, 0.34),
         (icons::LOGO_FRAME, 2.25, 1.0),
         (icons::LOGO_HEAD, 5.25, 1.0),
         (icons::LOGO_PLAY, 2.0625, 1.0),
     ] {
-        p.icon_px(path, left, center, side_px, stroke, white(alpha * opacity));
+        p.icon_px(path, left, center, side, stroke, white(alpha * opacity));
     }
     // Each letter at its pen position in the SVG (in em), which sets them looser than the
     // font's own spacing and kerning.
-    let (x, baseline, size) = word;
-    let style = TextStyle::new(p.v(size) * grow, 380.0, white(alpha)).opsz(72.0);
-    let style = TextStyle {
-        size: style.size.max(14.0 * p.density()),
-        ..style
-    };
-    let x = left + (x - left) * grow;
-    let baseline = top + (baseline - top) * grow;
+    let size = (1.0463 * side).max(FLOOR_TEXT * p.density());
+    let style = TextStyle::new(size, 380.0, white(alpha)).opsz(72.0);
     for (letter, at) in [("r", 0.0), ("p", 0.4035), ("v", 1.007)] {
-        p.text(style, letter, x + style.size * at, baseline, 0.0);
+        let x = left + 1.057 * side + size * at;
+        p.text(style, letter, x, center + 0.2272 * side, 0.0);
     }
 }
 
-/// Subtle top-right `GEAR` button beside window controls on the start screen (no extra text).
+/// The gear beside the window's buttons, past a hairline; marked while a panel is open.
 fn home_settings_button(p: &mut Page, state: &UiState) {
-    let (side, pad, step, outer) = super::layout::window_controls_metrics(p);
-    let inset = (outer + pad) as f32;
-    let close_x = (p.width - inset - side).floor();
-    let center = inset + side / 2.0;
-    let x = close_x - 3.0 * step - p.f(18.0, 10.0);
-    let div_x = (x + side + p.f(10.0, 6.0)).round();
-    let div_h = (side * 0.85).round();
-    let div_w = p.density().max(1.0);
-    p.fill(
-        div_x,
-        center - div_h / 2.0,
-        div_x + div_w,
-        center + div_h / 2.0,
-        white(0.18),
-    );
-    let hit_rect = super::draw::Rect {
-        x: x.round() as i32 - pad,
-        y: (center - side / 2.0).round() as i32 - pad,
-        w: side.round() as u32 + 2 * pad as u32,
-        h: side.round() as u32 + 2 * pad as u32,
+    let (side, pad, step, (close, center)) = window_controls_metrics(p);
+    let (gap, rule) = if p.class == Class::Wide {
+        (p.f(36.0, 14.0), p.f(46.0, 22.0))
+    } else {
+        (p.f(24.0, 14.0), p.f(37.0, 22.0))
     };
-    let alpha = if super::panels::hovered(state, hit_rect) {
+    let cx = close - 3.0 * step - gap;
+    let (x, half) = ((cx + rule).round(), (p.v(34.0) / 2.0).round());
+    let thick = p.density().max(1.0);
+    p.fill(x, center - half, x + thick, center + half, white(0.24));
+    let icon = p.rect(
+        cx - side / 2.0,
+        center - side / 2.0,
+        cx + side / 2.0,
+        center + side / 2.0,
+    );
+    let rect = Rect {
+        x: icon.x - pad,
+        y: icon.y - pad,
+        w: icon.w + 2 * pad as u32,
+        h: icon.h + 2 * pad as u32,
+    };
+    let open = state.panel == super::data::Panel::Settings;
+    let alpha = if open || super::panels::hovered(state, rect) {
         1.0
     } else {
-        SOFT
+        DIM
     };
-    p.icon_px(icons::GEAR, x, center, side, 3.0, white(alpha));
-    p.hits.push(super::layout::HitRect {
-        rect: hit_rect,
+    p.icon_px(
+        icons::GEAR,
+        cx - side / 2.0,
+        center,
+        side,
+        3.2,
+        white(alpha),
+    );
+    if open {
+        open_mark(p, cx, center, side);
+    }
+    p.hits.push(HitRect {
+        rect,
         action: Action::Settings,
     });
 }
 
 /// `variant-c-primeira`: nothing watched yet. The logo, the invitation to drop a file and
-/// "Abrir arquivo O", centered on black.
+/// "Abrir arquivo Ctrl+O", centered on black.
 fn first(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
     let (w, h) = (p.width, p.height);
     p.fill(0.0, 0.0, w, h, super::draw::black(1.0));
     home_settings_button(p, state);
-    super::layout::window_controls(p, state, data);
+    window_controls(p, state, data);
     let (cx, cy) = (w / 2.0, h / 2.0);
     // The 640 x 212 logo at (960, 476.4): positions from the page's center at (1280, 720).
     logo(
         p,
-        (cx + p.v(925.84 - 1280.0), cy + p.v(441.55 - 720.0), 247.3),
-        (cx + p.v(1187.29 - 1280.0), cy + p.v(621.21 - 720.0), 258.75),
+        cx + p.v(925.84 - 1280.0),
+        cy + p.v(565.2 - 720.0),
+        247.3,
         1.0,
     );
     let style = p.style(64.0, 380.0, white(1.0)).opsz(72.0);
@@ -556,7 +596,7 @@ fn first(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
     let label = Msg::OpenFile.text(p.lang);
     let advance = measure(&style, label, 0.0);
     let side = p.f(46.0, 20.0);
-    let row = side + p.v(18.0 + 28.0) + advance + key_side(p);
+    let row = side + p.v(18.0 + 28.0) + advance + key_width(p, measure);
     let left = cx - row / 2.0;
     let center = cy + p.v(201.8);
     let folder = p.icon_px(icons::FOLDER, left, center, side, 3.0, white(DIM));
@@ -745,7 +785,7 @@ mod tests {
                 "03",
                 "Black Clover",
                 "Abrir",
-                "O",
+                "Ctrl+O",
             ] {
                 assert!(words.contains(&word), "{word} at {width}x{height}");
             }
@@ -785,15 +825,15 @@ mod tests {
             Some(Action::OpenPicker)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 14.0 - 20.0 - 120.0, 14.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2335.0, 103.0).map(|h| h.action),
             Some(Action::Minimize)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 14.0 - 20.0 - 60.0, 14.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2395.0, 103.0).map(|h| h.action),
             Some(Action::Maximize)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 14.0 - 20.0, 14.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2455.0, 103.0).map(|h| h.action),
             Some(Action::Close)
         );
         assert_eq!(hit(&hits, 1280.0, 300.0), None);

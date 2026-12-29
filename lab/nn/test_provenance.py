@@ -19,7 +19,7 @@ import prep_anime_v3  # noqa: E402
 import provenance  # noqa: E402
 import qat  # noqa: E402
 
-REF_V2 = ROOT / "packaging/models/rpv-restore2x-anime-v2.rpvnn"
+REF_V3 = ROOT / "packaging/models/rpv-restore2x-anime-v3.rpvnn"
 RPV_NN_CHECK = ROOT / "target/cpu-proof-builds/185daedf422e94eb/release/rpv-nn-check"
 
 
@@ -109,7 +109,7 @@ class ExportParityAndSidecar(unittest.TestCase):
 
             sidecar = root / "rpv-restore2x-anime-v3.provenance.json"
             provenance.write_sidecar(out_model, cfg_path, man_path, sidecar)
-            self.assertEqual(provenance.audit_sidecar(sidecar, REF_V2), [])
+            self.assertEqual(provenance.audit_sidecar(sidecar, REF_V3), [])
 
             # Optional Rust GPU parity check; never touch Vulkan inside cpu-proof-guard.py.
             if os.environ.get("RPV_PROVENANCE_GPU_CHECK") == "1" and RPV_NN_CHECK.is_file():

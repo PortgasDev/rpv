@@ -65,63 +65,27 @@
   ]
 }
   </script>
-  <style>
-    :root { --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f; --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e; }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", "Noto Sans CJK JP", "Noto Sans CJK SC", sans-serif; line-height: 1.6; }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 56px; }
-    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 14px; font-size: 14px; }
-    nav a { color: var(--muted); text-decoration: none; }
-    nav a:hover, nav a[aria-current] { color: var(--accent); }
-    nav.langs { margin-bottom: 24px; font-size: 13px; }
-    h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin-bottom: 12px; overflow-wrap: anywhere; }
-    .lead { color: var(--muted); font-size: 17px; max-width: 72ch; margin-bottom: 20px; }
-    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
-    .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
-    .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
-    section { margin-top: 26px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
-    h2 { font-size: 20px; margin-bottom: 10px; }
-    p, li { color: var(--muted); max-width: 74ch; overflow-wrap: anywhere; }
-    p { margin-bottom: 12px; }
-    p:last-child { margin-bottom: 0; }
-    ol { padding-left: 22px; }
-    li { margin-bottom: 10px; padding-left: 4px; }
-    li:last-child { margin-bottom: 0; }
-    strong { color: var(--text); font-weight: 600; }
-    p a, li a, .note a { color: var(--accent); }
-    .note { color: var(--muted); font-size: 13px; margin-top: 22px; max-width: 74ch; }
-    figure { margin: 0 0 6px; }
-    figure img { display: block; width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
-    figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 74ch; }
-    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; margin: 14px 0; }
-    table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 13.5px; }
-    th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; vertical-align: top; }
-    th { color: var(--accent); background: var(--surface-2); font-size: 12px; }
-    td { color: var(--text); }
-    td:first-child { color: var(--muted); font-weight: 600; }
-  </style>
+  <meta name="theme-color" content="#000000">
+  <link rel="preload" href="../../assets/fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../../assets/fonts/news.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../../assets/site.css">
+  <script src="../../assets/site.js" defer></script>
 </head>
-<body>
-  <div class="wrap">
-    <nav aria-label="Navegação">
-      <a href="../../pt-BR/">Início do rpv</a>
-      <a href="../../vs/anime4k.html" hreflang="en">mpv + Anime4K</a> <a href="../../vs/lossless-scaling.html" hreflang="en">Lossless Scaling</a> <a href="../../vs/madvr.html" hreflang="en">madVR</a> <a href="../../vs/svp.html" hreflang="en">SVP</a> <a href="../../vs/vlc-mpv.html" hreflang="en">VLC &amp; mpv</a> <a href="../../blog/psnr-and-gpu-clocks.html" hreflang="en">Blog</a>
-      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
-    </nav>
-    <nav class="langs" aria-label="Idioma">
-      <a href="../../guide/480p-anime-on-1440p-monitor.html" hreflang="en" lang="en">English</a>
-      <a href="../../pt-BR/guia/anime-480p-em-monitor-1440p.html" hreflang="pt-BR" lang="pt-BR" aria-current="page">Português</a>
-      <a href="../../ja/guide/480p-anime-1440p-monitor.html" hreflang="ja" lang="ja">日本語</a>
-      <a href="../../zh-CN/guide/480p-anime-1440p-monitor.html" hreflang="zh-CN" lang="zh-CN">简体中文</a>
-    </nav>
-
-    <main>
+<body class="past">
+<nav class="bar glass" aria-label="rpv"><a class="m" href="../"><svg viewBox="7 12 34 23" width="30" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M 9 30.1875 L 9 16.3125 C 9 14.9375 9.6875 14.25 11.0625 14.25 L 36.9375 14.25 C 38.3125 14.25 39 14.9375 39 16.3125 L 39 32.25 M 9 30.1875 C 9 31.5625 9.6875 32.25 11.0625 32.25 L 16 32.25 M 24 32.25 L 39 32.25 M 21.375 18.1875 L 28.6594 22.8656 L 21.375 27.5531 L 21.375 18.1875"/><circle cx="19.3" cy="32.25" r="2.6" fill="currentColor" stroke="none"/></svg>rpv</a><button class="ex" aria-expanded="false" aria-controls="menu">Explorar</button><ul id="menu"><li><a href="../#picture">Imagem</a></li>
+<li><a href="../#motion">Movimento</a></li>
+<li><a href="../#player">Player</a></li>
+<li><a href="../#compare">Comparar</a></li>
+<li><a href="../#specs-heading">Ficha técnica</a></li>
+<li><a href="../#questions">Perguntas</a></li></ul><a class="pill" href="../#get">Baixar</a></nav>
+<main>
+<article class="doc">
       <h1>Como assistir anime 480p num monitor 1440p</h1>
       <p class="lead">Num monitor 1440p, um episódio em 480p é esticado três vezes em cada direção, e todo bloco de compressão, halo e faixa de cor do arquivo cresce junto. O que resolve é limpar esse dano antes e só depois ampliar com uma rede treinada em traço de anime. O rpv faz as duas coisas por padrão, no Windows e no Linux.</p>
       <div class="cta-row">
         <a class="btn primary" href="https://apps.microsoft.com/detail/9NGRKFDMGC6B">Microsoft Store</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe">Baixar para Windows</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage">AppImage para Linux</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe">Baixar para Windows</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage">AppImage para Linux</a>
         <a class="btn" href="../../pt-BR/#compare">Comparar antes e depois</a>
       </div>
       <figure>
@@ -146,7 +110,7 @@
       <section>
         <h2>Como configurar no rpv</h2>
         <ol>
-          <li>Baixe o instalador para Windows ou o AppImage para Linux na <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.0">versão mais recente no GitHub</a>. Você precisa de uma placa de vídeo com Vulkan 1.3. O instalador ainda não tem assinatura de código, então o SmartScreen do Windows avisa na primeira vez.</li>
+          <li>Baixe o instalador para Windows ou o AppImage para Linux na <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">versão mais recente no GitHub</a>. Você precisa de uma placa de vídeo com Vulkan 1.3. O instalador ainda não tem assinatura de código, então o SmartScreen do Windows avisa na primeira vez.</li>
           <li>Aperte <strong>O</strong> para abrir o episódio.</li>
           <li>Deixe <strong>Imagem</strong> em <strong>Redesenhada</strong>, que é como os instaladores oficiais já vêm. Ela limpa blocos, halos e faixas protegendo o grão e depois passa a rede 2x do próprio rpv. Numa RTX 3080 Ti a rede leva 0,63 ms em 480p e 1,26 ms em 720p. Em placa mais fraca, <strong>Restaurada</strong> mantém a limpeza sem a rede.</li>
           <li>Se a série tem muita panorâmica, abra a engrenagem na barra de baixo e escolha <strong>Câmera</strong> em <strong>Movimento</strong>. Ela move nos quadros intermediários só o que acompanha a câmera e deixa o desenho trocar no tempo original. A tecla <strong>U</strong> liga e desliga a interpolação.</li>
@@ -176,8 +140,30 @@
         <p>A rede foi treinada em anime, então live action recebe só a limpeza por shaders. O rpv precisa de placa com Vulkan 1.3 e roda no Windows 10 e 11 de 64 bits e no Linux x86_64 (glibc 2.35 ou mais novo).</p>
       </section>
 
-      <p class="note">O rpv é gratuito, com licença GPL-3.0-or-later, sem conta e sem telemetria. Tempos medidos numa RTX 3080 Ti no Linux Wayland, segundo as especificações da v1.0.0.</p>
-    </main>
-  </div>
+      <p class="note">O rpv é gratuito, com licença GPL-3.0-or-later, sem conta e sem telemetria. Tempos medidos numa RTX 3080 Ti no Linux Wayland, segundo as especificações da v1.0.1.</p>
+
+</article>
+</main>
+<footer><div class="wrap"><div class="note"><p>Código aberto sob GPL-3.0-or-later. As outras licenças estão em <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>.</p>
+<p>Pesos 2x treinados offline sobre Real-ESRGAN animevideov3 (BSD-3) e degradações sintéticas. O modo Completa usa os pesos do RIFE 4.26 (MIT).</p>
+<p>Quadro do Anime4K capturado em 1440p com rpv 0.3.0 e mpv 0.41. Tears of Steel é da Blender Foundation, CC BY 3.0.</p></div><div class="cols"><div><h3>rpv</h3><ul><li><a href="https://github.com/pedronalis/rpv">GitHub</a></li>
+<li><a href="https://github.com/pedronalis/rpv/releases">Versões e SHA256SUMS</a></li>
+<li><a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">Guia</a></li>
+<li><a href="https://github.com/pedronalis/rpv/discussions">Discussões</a></li>
+<li><a href="https://ko-fi.com/pedronalis">Ko-fi</a></li>
+<li><a href="../../privacy.html" hreflang="en">Privacidade</a></li></ul></div>
+<div><h3>Comparações</h3><ul><li><a href="../../vs/anime4k.html" hreflang="en">rpv e Anime4K</a></li>
+<li><a href="../../vs/svp.html" hreflang="en">rpv e SVP</a></li>
+<li><a href="../../vs/madvr.html" hreflang="en">rpv e madVR</a></li>
+<li><a href="../../vs/lossless-scaling.html" hreflang="en">rpv e Lossless Scaling</a></li>
+<li><a href="../../vs/vlc-mpv.html" hreflang="en">rpv, VLC e mpv</a></li></ul></div>
+<div><h3>Para ler</h3><ul><li><a href="anime-480p-em-monitor-1440p.html" aria-current="page">480p num monitor 1440p</a></li>
+<li><a href="../../guide/kodi-external-player.html" hreflang="en">rpv no Kodi</a></li>
+<li><a href="../../blog/zero-ffmpeg-rust-vulkan-anime-pans.html" hreflang="en">Decodificar sem FFmpeg</a></li>
+<li><a href="../../blog/psnr-and-gpu-clocks.html" hreflang="en">PSNR e clock da placa</a></li></ul></div>
+<div><h3>Idiomas</h3><ul><li><a href="../../guide/480p-anime-on-1440p-monitor.html" lang="en" hreflang="en">English</a></li>
+<li><a href="anime-480p-em-monitor-1440p.html" lang="pt-BR" hreflang="pt-BR" aria-current="page">Português</a></li>
+<li><a href="../../zh-CN/guide/480p-anime-1440p-monitor.html" lang="zh-CN" hreflang="zh-CN">简体中文</a></li>
+<li><a href="../../ja/guide/480p-anime-1440p-monitor.html" lang="ja" hreflang="ja">日本語</a></li></ul></div></div></div></footer>
 </body>
 </html>

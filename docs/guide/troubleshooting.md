@@ -22,7 +22,7 @@ Press **`I`** during playback (or click the `(i)` icon in the bottom bar) to ins
 | `only in pans` | Camera mode is active and only interpolates scenes with camera motion, keeping character cuts intact. |
 | `the card couldn't run both` / `Full doesn't fit beside restoration` | Your GPU or refresh rate (for example 60 Hz) could not fit both neural restoration and `Full` interpolation in time, so `rpv` kept restoration on and stepped motion down. |
 | `no Vulkan Video on this card` | Your GPU driver does not expose Vulkan Video hardware decoding, so GPU restoration is disabled. |
-| `out of video memory` | Available GPU VRAM was too low to allocate restoration or RIFE buffers (closing heavy GPU apps frees VRAM). |
+| `out of video memory` | Other programs left too little GPU memory for restoration, interpolation or the whole image treatment. Close heavy GPU apps: `rpv` turns it back on by itself a few seconds after there is room. |
 | `HDR video` | Neural anime models target SDR content and turn off automatically on HDR streams. |
 | `no compression damage` / `content not identified` | In `Auto` mode, the scan saw clean frames or non-anime footage and left neural processing idle. |
 | `model missing` | `.rpvnn` neural model files were not found (for source builds, extract `usr/share/rpv/models` from the AppImage and set `RPV_MODELS_DIR`). |
@@ -55,7 +55,7 @@ Pressione **`I`** durante o vídeo (ou clique no ícone `(i)` da barra inferior)
 | `só em panorâmica` | Modo Câmera ativo interpolando apenas deslocamentos globais de câmera. |
 | `a placa não aguentou as duas` / `Completa não cabe com a restauração` | A placa ou a taxa do monitor (como 60 Hz) não comportaram restauração e RIFE juntos no orçamento do quadro; o `rpv` manteve a restauração ligada e recuou a interpolação. |
 | `placa sem Vulkan Video` | O driver ou placa não expõe decodificação Vulkan Video, desativando a restauração na GPU. |
-| `sem memória de vídeo` | Faltou VRAM livre para alocar os buffers da rede (feche outros aplicativos pesados na placa). |
+| `sem memória de vídeo` | Outros programas deixaram pouca memória na placa para a restauração, a interpolação ou o tratamento de imagem inteiro. Feche o que estiver pesado na placa: o `rpv` religa sozinho alguns segundos depois de sobrar espaço. |
 | `vídeo HDR` | As redes de anime rodam em SDR e desligam automaticamente em faixas HDR. |
 | `sem dano de compressão` / `conteúdo não identificado` | Em modo `Automática`, a leitura inicial detectou vídeo limpo ou fora do perfil de anime. |
 | `modelo ausente` | Os arquivos `.rpvnn` não foram encontrados (em compilação do código, aponte `RPV_MODELS_DIR` para `usr/share/rpv/models` extraída do AppImage). |

@@ -12,8 +12,8 @@ Janela: `04/01/2027` a `06/01/2027` · Prioridade: `P0` · Portal: `https://stor
 - [ ] **Política `10.2.4` (privacidade):** URL pública de privacidade `https://pedronalis.github.io/rpv/privacy.html` (zero telemetria, zero coleta de dados).
 - [ ] **Política `11.16` (IA e pesos embarcados):** pesos neurais fixos e empacotados localmente, sem download oculto de modelo nem geração de conteúdo por nuvem.
 - [ ] **Capacidade `runFullTrust`:** justificada no Partner Center por ser app desktop Win32 em Rust + Vulkan 1.3 que lê arquivos de vídeo locais selecionados pelo usuário.
-- [ ] **Licença e créditos:** código e shaders `GPL-3.0-or-later`; `RIFE 4.26` `MIT`; pesos 2x treinados offline contra alvos de *AnimeJaNai SD Compact* (`CC BY-NC-SA 4.0`) e *Real-ESRGAN animevideov3* (`BSD-3`).
-- [ ] **Versão MSIX:** `0.5.1.0` (quatro octetos numéricos).
+- [ ] **Licença e créditos:** código e shaders `GPL-3.0-or-later`; `RIFE 4.26` `MIT`; pesos 2x (modelo `v3`, desde a `v1.0.1`) treinados offline com *Real-ESRGAN animevideov3* (`BSD-3`) e degradações sintéticas.
+- [ ] **Versão MSIX:** `1.0.1.0` (quatro octetos numéricos; a `v1.0.0` está na loja desde 28/12/2026).
 - [ ] **Listagem geral:** filmes, séries, anime e música (43 extensões locais: 19 vídeo, 24 áudio), zero posicionamento anime-only.
 
 ## Justificativa `runFullTrust` (EN, pronta para colar)
@@ -33,7 +33,7 @@ Store build specifics:
 - Self-updating is disabled (`auto-update=no`) so Microsoft Store handles all updates (Policy 10.2.2).
 - No account login, no ads, no telemetry, and no network streaming. Privacy policy: https://pedronalis.github.io/rpv/privacy.html (Policy 10.2.4).
 - Bundled neural weights are static local files used strictly for local video frame restoration and camera-pan interpolation (Policy 11.16). No remote model downloads or generative cloud APIs are used.
-- Open-source license: GPL-3.0-or-later. Bundled RIFE 4.26 weights are MIT. Offline training teachers for the 2x anime restoration checkpoint are AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3).
+- Open-source license: GPL-3.0-or-later. Bundled RIFE 4.26 weights are MIT. The 2x anime restoration checkpoint was trained offline on synthetic degradations with Real-ESRGAN animevideov3 (BSD-3) as the teacher.
 
 Quick test steps: launch rpv, open any local MKV or MP4 file (41 video/audio formats supported), press I to view the diagnostic overlay, and press Esc or Q to close.
 ```

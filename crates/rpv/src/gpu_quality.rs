@@ -211,6 +211,11 @@ pub(super) struct Quality {
     pub(super) saved_disabled: bool,
     pub(super) saved_overlay: Option<u64>,
     pub(super) encoded_id: Option<u64>,
+    /// The last draw took its picture from a kept clean canvas.
+    clean_kept: bool,
+    /// Clean copies of the picture on screen when it is drawn from no kept canvas: the restored
+    /// one in `saved[0]` and, beside the A/B curtain, the file's own in `saved[1]`.
+    pub(super) clean_copies: usize,
     pub(super) last_synth_id: Option<u64>,
     ab_baseline: Option<AbBaseline>,
     pub(super) ab_linear_ready: bool,
@@ -282,6 +287,8 @@ impl Quality {
             saved_disabled: false,
             saved_overlay: None,
             encoded_id: None,
+            clean_kept: false,
+            clean_copies: 0,
             last_synth_id: None,
             ab_baseline: None,
             ab_linear_ready: false,
@@ -391,7 +398,11 @@ impl Gpu {
         let Some(q) = self.quality.as_ref() else {
             return false;
         };
-        if q.saved_disabled || q.dual_slot_frame.is_some() || q.pipeline.shared_dual_slot(cpu) {
+        if q.saved_disabled
+            || q.clean_copies > 0
+            || q.dual_slot_frame.is_some()
+            || q.pipeline.shared_dual_slot(cpu)
+        {
             return false;
         }
         if let Frame::Gpu(g) = cand {
@@ -645,6 +656,40 @@ impl Gpu {
         Ok(())
     }
 
+    /// Tries again what a full card refused, once there is room for it. True when the whole picture
+    /// treatment was off for it and is back.
+    pub fn retry_after_full_vram(&mut self) -> Res<bool> {
+        let now = std::time::Instant::now();
+        let treatment = self.quality_off
+            == Some(rpv::stats::QualityOff::Failed(
+                rpv::stats::EngineReason::OutOfMemory,
+            ));
+        if !self.quality_neural.vram_look_due(now, treatment) {
+            return Ok(false);
+        }
+        // A card that does not tell its free memory counts as one with room for a network.
+        let room = self
+            .available_vram_bytes()
+            .map_or(rpv_nn::NN_BUDGET, |free| {
+                free.saturating_sub(neural::VRAM_HEADROOM)
+            });
+        let picture_full = self.quality_neural.picture_full;
+        if !self.quality_neural.retry_with_room(now, room, treatment) {
+            return Ok(false);
+        }
+        eprintln!(
+            "rpv: {} MiB of video memory to use, trying again what did not fit",
+            room >> 20
+        );
+        if picture_full && !self.quality_neural.picture_full {
+            self.quality_edge_blocked = None;
+        }
+        if treatment {
+            self.apply_image_options(self.quality_requested, self.quality_options)?;
+        }
+        Ok(treatment)
+    }
+
     fn quality_fallback(
         &mut self,
         error: rpv_image_vk::Error,
@@ -831,6 +876,40 @@ impl Gpu {
                 }
                 false
             }
+        }
+    }
+    /// The first `count` saved slots, ready to take the clean copies of the next picture; none
+    /// without the memory for them.
+    fn ensure_clean_copies(&mut self, count: usize, extent: [u32; 2]) -> usize {
+        if !(0..count).all(|slot| self.ensure_saved_slot(slot, extent)) {
+            return 0;
+        }
+        for s in &mut self.quality.as_mut().unwrap().saved[..count] {
+            s.invalidate();
+        }
+        count
+    }
+    /// Records the copy of `linear`, before anything is drawn over the picture, to saved slot
+    /// `slot`.
+    unsafe fn record_keep_canvas(&self, cb: vk::CommandBuffer, linear: vk::Image, slot: usize) {
+        let c = self.quality.as_ref().unwrap().saved[slot]
+            .canvas
+            .as_ref()
+            .unwrap();
+        let layout = if c.initialized {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
+        unsafe {
+            self.record_copy_canvas(
+                cb,
+                linear,
+                vk::ImageLayout::GENERAL,
+                c.image,
+                layout,
+                c.extent,
+            );
         }
     }
     /// Records an exact `R32G32B32A32_SFLOAT` image copy from `src` to `dst` in `cb`.
@@ -1217,6 +1296,8 @@ impl Gpu {
             .take()
             .filter(|s| s.settings() == &key.settings)
             .or_else(|| self.quality_neural.take_cached_shaders(&key.settings));
+        let held = (self.quality_neural.no_room.len(), self.quality_edge_blocked);
+        let mut full = false;
         let built = loop {
             let attempt = build_settled(
                 key,
@@ -1225,7 +1306,7 @@ impl Gpu {
                 &mut self.quality_edge_blocked,
                 is_fatal_quality_error,
                 |k, with_net| {
-                    replace_completed(&mut self.quality, is_oom, || {
+                    let made = replace_completed(&mut self.quality, is_oom, || {
                         Quality::new(
                             ctx.clone(),
                             k,
@@ -1240,7 +1321,9 @@ impl Gpu {
                             net.clone().filter(|_| with_net),
                             prepared.take().filter(|s| s.settings() == &k.settings),
                         )
-                    })
+                    });
+                    full |= made.as_ref().is_err_and(is_oom);
+                    made
                 },
             );
             match attempt {
@@ -1273,6 +1356,10 @@ impl Gpu {
                 other => break other,
             }
         };
+        // Something waits for room only when the picture was made without it, not when freeing the
+        // in-between engine was enough.
+        self.quality_neural.picture_full |=
+            full && held != (self.quality_neural.no_room.len(), self.quality_edge_blocked);
         if let Some(p) = &mut self.profile {
             p.forget_cost();
         }
@@ -1550,7 +1637,7 @@ impl Gpu {
                         }
                     }
                 }
-                q.pipeline.sliced_show(shown == Shown::Network)?;
+                q.pipeline.sliced_show(shown == Shown::Network || whole)?;
                 if shown == Shown::Network && !whole && !q.pipeline.sliced_holds(key.picture) {
                     adopt = Some(key.picture);
                 }
@@ -1773,17 +1860,8 @@ impl Gpu {
             }
             lock_moved(r.key.shift, p.record_shift(cb, r.key.shift)?);
             p.record_video(cb)?;
-            let (linear, _, canvas) = p.linear();
-            let c = q.saved[r.slot].canvas.as_ref().unwrap();
-            let (image, layout) = (
-                c.image,
-                if c.initialized {
-                    vk::ImageLayout::GENERAL
-                } else {
-                    vk::ImageLayout::UNDEFINED
-                },
-            );
-            self.record_copy_canvas(cb, linear, vk::ImageLayout::GENERAL, image, layout, canvas);
+            let linear = p.linear().0;
+            self.record_keep_canvas(cb, linear, r.slot);
         }
         Ok(())
     }
@@ -1905,9 +1983,36 @@ impl Gpu {
         // for: the next draw rewrites the parameters it reads).
         self.poll_slices(self.present_id + 1, "draw");
         self.neural_poll();
-        let osd_linear = overlay
-            .is_some_and(|w| !self.interface_after_encode() || super::osd::has_subtitle_items(w));
+        let ab_active = self.ab_mode != AbMode::Off;
+        let ahead = rpv::interp::chain_ahead() && !ab_active && deint.is_none();
+        let keeps_clean = self.quality.as_mut().is_none_or(|q| {
+            q.clean_kept = ahead && !q.saved_disabled;
+            if ahead {
+                q.clean_copies = 0;
+            }
+            !q.saved_disabled
+        });
+        let halves = ab_active && self.quality.as_ref().is_none_or(Quality::halves_match);
+        // The shades go into the encoded picture only while a clean canvas of it can be kept
+        // and, where the picture is not drawn from one, there are subtitles to clear.
+        self.shades_below =
+            keeps_clean && (ahead || ((halves || !ab_active) && self.has_subtitles(overlay)));
+        let shades = self.shades_below && overlay.is_some_and(super::osd::has_shade_items);
+        let shades_moved = std::mem::replace(&mut self.encoded_shades, shades) != shades;
+        let osd_linear = self.linear_items(overlay);
+        // Behind the curtain or deinterlaced, the picture is drawn from no kept canvas: a clean
+        // copy is put aside while the shades are in it, or for the screenshot that waits.
+        let copies_due = if keeps_clean && !ahead && (shades || self.clean_wanted) {
+            1 + usize::from(halves)
+        } else {
+            0
+        };
         if self.subtitle_dirty
+            || shades_moved
+            || self
+                .quality
+                .as_ref()
+                .is_some_and(|q| q.clean_copies < copies_due)
             || (self.overlay_dirty && (osd_linear || self.quality_had_osd_linear))
         {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
@@ -1915,11 +2020,8 @@ impl Gpu {
         self.quality_had_osd_linear = osd_linear;
         self.prepare_subtitles();
         let linear_overlay = !self.subtitle_frame.images.is_empty() || osd_linear;
-        let has_interface =
-            self.interface_after_encode() && overlay.is_some_and(super::osd::has_interface_items);
+        let has_interface = self.encoded_items(overlay);
         let overlay_token = self.quality_overlay_epoch.wrapping_mul(2) | u64::from(linear_overlay);
-        let ab_active = self.ab_mode != AbMode::Off;
-        let ahead = rpv::interp::chain_ahead() && !ab_active && deint.is_none();
         let source_ns = self
             .metadata
             .get(&(self.present_id + 1))
@@ -2214,24 +2316,16 @@ impl Gpu {
                 if !valid {
                     self.wait_slices();
                     self.pending_2x.take();
-                } else if let Some(s) = p.slicer.as_ref() {
-                    match pending_2x_action(
+                } else if p.slicer.as_ref().is_some_and(|s| {
+                    pending_2x_ready(
                         s.finished_ids(),
                         key.picture,
                         self.quality_neural.next_seen,
                         None,
-                    ) {
-                        Pending2xAction::Promote => {
-                            if let Err(e) = self.promote_pending_2x() {
-                                return self.quality_fallback(e, frame, overlay);
-                            }
-                        }
-                        Pending2xAction::Discard => {
-                            self.wait_slices();
-                            self.pending_2x.take();
-                        }
-                        Pending2xAction::KeepWarming => {}
-                    }
+                    )
+                }) && let Err(e) = self.promote_pending_2x()
+                {
+                    return self.quality_fallback(e, frame, overlay);
                 }
             }
             if self.pending_2x.is_none()
@@ -2411,8 +2505,9 @@ impl Gpu {
                     self.ab_mode = AbMode::Off;
                     ab_active = false;
                 } else if let Some(b) = self.quality.as_mut().and_then(|q| q.ab_baseline.as_mut()) {
-                    ab_base_dirty =
-                        b.picture_id != Some(key.picture) || b.overlay_token != Some(overlay_token);
+                    ab_base_dirty = redraw
+                        || b.picture_id != Some(key.picture)
+                        || b.overlay_token != Some(overlay_token);
                     if ab_base_dirty {
                         b.pipeline.set_slot(self.frame);
                         let input = if let Some(views) = deint_views {
@@ -2480,6 +2575,12 @@ impl Gpu {
                     }
                 }
             }
+            let clean_copies = if redraw && copies_due > 0 {
+                let halves = ab_active && self.quality.as_ref().unwrap().halves_match();
+                self.ensure_clean_copies(1 + usize::from(halves), key.settings.canvas)
+            } else {
+                0
+            };
             let ab_need_encode = ab_active
                 && self
                     .quality
@@ -2533,6 +2634,7 @@ impl Gpu {
                     let direct_encode = redraw
                         && !ab_active
                         && save_slot.is_none()
+                        && clean_copies == 0
                         && !linear_overlay
                         && self.lock_shift.is_none()
                         && self
@@ -2566,22 +2668,9 @@ impl Gpu {
                         } else {
                             p.record_video(cb)?;
                         }
-                        if let Some(slot) = save_slot {
-                            let q = self.quality.as_ref().unwrap();
-                            let (linear, _, canvas) = q.pipeline.linear();
-                            let c = q.saved[slot].canvas.as_ref().unwrap();
-                            self.record_copy_canvas(
-                                cb,
-                                linear,
-                                vk::ImageLayout::GENERAL,
-                                c.image,
-                                if c.initialized {
-                                    vk::ImageLayout::GENERAL
-                                } else {
-                                    vk::ImageLayout::UNDEFINED
-                                },
-                                canvas,
-                            );
+                        if let Some(slot) = save_slot.or((clean_copies > 0).then_some(0)) {
+                            let linear = self.quality.as_ref().unwrap().pipeline.linear().0;
+                            self.record_keep_canvas(cb, linear, slot);
                         }
                     }
                     if let Some(p) = &self.profile {
@@ -2609,6 +2698,9 @@ impl Gpu {
                                 let (img, view, _) = b.pipeline.linear();
                                 (img, view, b.pipeline.linear_format() == q_fmt)
                             };
+                            if clean_copies == 2 {
+                                self.record_keep_canvas(cb, b_linear, 1);
+                            }
                             if formats_match && self.has_linear_overlay(overlay) {
                                 self.draw_osd(cb, b_linear, b_view, overlay.is_some())?;
                             }
@@ -2705,6 +2797,10 @@ impl Gpu {
                 let key_picture = key.picture;
                 let q = self.quality.as_mut().unwrap();
                 if redraw {
+                    q.clean_copies = clean_copies;
+                    for s in &mut q.saved[..clean_copies] {
+                        s.canvas.as_mut().unwrap().initialized = true;
+                    }
                     q.last_source_ns = source_ns;
                     q.pipeline.neural_committed();
                     if let Frame::Gpu(src) = source {
@@ -2760,13 +2856,18 @@ impl Gpu {
         if self.quality.as_ref().is_some_and(|q| q.saved_disabled) {
             return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
         }
+        // Once the pair's features are gone its last picture cannot be composed again: a new subtitle or
+        // interface waits one refresh, since drawing A instead would jump the pan back.
+        let taken = cs.shift.is_none()
+            && !self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()));
         let can_reuse_blit = !reset_peak
             && self.pending_2x.is_none()
             && self.quality_neural.camera_rife.last_drawn_synth_id == Some(cs.id)
             && self
                 .quality
                 .as_ref()
-                .is_some_and(|q| q.saved_overlay == Some(overlay_token));
+                .and_then(|q| q.saved_overlay)
+                .is_some_and(|saved| taken || saved == overlay_token);
         if can_reuse_blit {
             self.quality_neural.new_picture = false;
             self.start_ahead();
@@ -2870,36 +2971,24 @@ impl Gpu {
             if !matches {
                 self.wait_slices();
                 self.pending_2x.take();
-            } else {
-                let action = p.slicer.as_ref().map_or(Pending2xAction::KeepWarming, |s| {
-                    pending_2x_action(
-                        s.finished_ids(),
-                        raw_a,
-                        Some(raw_b),
-                        self.quality_neural.next_seen,
-                    )
-                });
-                match action {
-                    Pending2xAction::Promote => {
-                        if let Err(e) = self.promote_pending_2x() {
-                            return self.quality_fallback(e, frame, overlay);
-                        }
-                    }
-                    Pending2xAction::Discard => {
-                        self.wait_slices();
-                        self.pending_2x.take();
-                    }
-                    Pending2xAction::KeepWarming => {
-                        if self
-                            .quality
-                            .as_ref()
-                            .is_some_and(|q| !q.pipeline.settings().neural)
-                        {
-                            base_a.set_neural(false, false);
-                            base_b.set_neural(false, false);
-                        }
-                    }
+            } else if p.slicer.as_ref().is_some_and(|s| {
+                pending_2x_ready(
+                    s.finished_ids(),
+                    raw_a,
+                    Some(raw_b),
+                    self.quality_neural.next_seen,
+                )
+            }) {
+                if let Err(e) = self.promote_pending_2x() {
+                    return self.quality_fallback(e, frame, overlay);
                 }
+            } else if self
+                .quality
+                .as_ref()
+                .is_some_and(|q| !q.pipeline.settings().neural)
+            {
+                base_a.set_neural(false, false);
+                base_b.set_neural(false, false);
             }
         }
         let mut replace = self.quality.as_ref().is_none_or(|q| {
@@ -3440,6 +3529,42 @@ impl Gpu {
 impl Quality {
     fn cache_picture(&self) -> Option<u64> {
         self.cache.picture()
+    }
+    /// Whether the interface is drawn on both halves of the A/B curtain: its pipeline takes
+    /// one float format, and a scale in two passes leaves the original in the other.
+    fn halves_match(&self) -> bool {
+        self.ab_baseline
+            .as_ref()
+            .is_none_or(|b| b.pipeline.linear_format() == self.pipeline.linear_format())
+    }
+    /// The file's own picture beside the A/B curtain and the curtain's column, when the
+    /// picture last encoded has one.
+    pub(super) fn curtain(&self) -> Option<(&Pipeline, u32)> {
+        let (_, split) = self.ab_encoded?;
+        Some((&self.ab_baseline.as_ref()?.pipeline, split))
+    }
+    /// The kept canvas, before the subtitles and the interface, of the picture on screen; of
+    /// the file's own picture beside it when an interpolated one is up.
+    pub(super) fn clean_slot(&self) -> Option<usize> {
+        let extent = self.pipeline.linear().2;
+        let fits = |s: &SavedSlot| s.canvas.as_ref().is_some_and(|c| c.extent == extent);
+        if self.clean_copies > 0 {
+            return self.saved[..self.clean_copies]
+                .iter()
+                .all(fits)
+                .then_some(0);
+        }
+        self.saved.iter().position(|s| {
+            self.clean_kept
+                && fits(s)
+                && match self.encoded_id {
+                    Some(id) => {
+                        s.kept().is_some_and(|k| k.raw == id)
+                            || s.key.as_ref().is_some_and(|k| k.picture == id)
+                    }
+                    None => s.kept().is_some_and(|k| k.shown == Some(self.saved_tick)),
+                }
+        })
     }
     pub(super) fn rendered_canvas(&self) -> Option<(vk::Image, vk::Format, [u32; 2])> {
         (self.encoded_id.is_some()
@@ -4146,6 +4271,172 @@ mod tests {
         assert!(n.no_room.is_empty());
     }
 
+    const FULL: rpv::stats::EngineReason = rpv::stats::EngineReason::OutOfMemory;
+    const MIB: u64 = 1 << 20;
+
+    /// What a 1080p file opened on a full card leaves, with the sizes its plans asked for.
+    fn refused_by_a_full_card() -> NeuralState {
+        let src = [1920, 1080];
+        let mut n = NeuralState::new(neural::NeuralKey::Off);
+        for (net, bytes) in [
+            (Net::Restore2xAnime, 298_598_400),
+            (Net::Restore1xAnime, 141_004_800),
+        ] {
+            n.refused.push((net, src, NetOff::Failed(FULL)));
+            n.asked.push((Waits::Net(net, src), bytes, None));
+        }
+        n.camera_rife_failed = Some(FULL);
+        n.paired_refused = Some(FULL);
+        n.paired_co_refused = true;
+        n.asked.push((Waits::Camera, 83_654_720, None));
+        n
+    }
+
+    #[test]
+    fn what_a_full_card_refused_comes_back_with_its_room() {
+        use Net::{Restore1xAnime as X1, Restore2xAnime as X2};
+        // MiB of room, whether the whole treatment is down too; then whether anything is tried,
+        // the networks still refused and whether the in-between pictures still are.
+        for (mib, treatment, tried, nets, camera) in [
+            (40, false, false, vec![X2, X1], true),
+            (100, false, true, vec![X2, X1], false),
+            // Room for either one alone: the restoration goes first.
+            (140, false, true, vec![X2], true),
+            (290, false, true, vec![], true),
+            (400, false, true, vec![], false),
+            // The treatment carries the others: nothing comes back before it.
+            (511, true, false, vec![X2, X1], true),
+            (512, true, true, vec![X2, X1], true),
+            (512 + 140, true, true, vec![X2], true),
+            (512 + 400, true, true, vec![], false),
+        ] {
+            let mut n = refused_by_a_full_card();
+            let now = std::time::Instant::now();
+            assert_eq!(n.retry_with_room(now, mib * MIB, treatment), tried, "{mib}");
+            let left: Vec<Net> = n.refused.iter().map(|r| r.0).collect();
+            assert_eq!(left, nets, "{mib} MiB");
+            assert_eq!(n.camera_rife_failed.is_some(), camera, "{mib} MiB");
+            assert_eq!(n.paired_refused.is_some(), camera, "{mib} MiB");
+            assert_eq!(n.paired_co_refused, camera, "{mib} MiB");
+        }
+    }
+
+    #[test]
+    fn a_full_card_try_that_failed_waits_for_more_room() {
+        let (src, canvas) = ([1920, 1080], [2560, 1440]);
+        let mut n = NeuralState::new(neural::NeuralKey::Off);
+        let start = std::time::Instant::now();
+        let at = |s| start + std::time::Duration::from_secs(s);
+        n.slow
+            .push((Net::Restore1xAnime, src, NetOff::Failed(FULL)));
+        n.note_no_room(Net::Restore2xAnime, src, canvas);
+        assert!(n.vram_look_due(at(60), false));
+        assert!(!n.retry_with_room(at(60), 511 * MIB, false));
+        assert!(n.is_no_room(Net::Restore2xAnime, src, canvas));
+        assert!(!n.vram_look_due(at(64), false));
+        assert!(n.vram_look_due(at(65), false));
+        assert!(n.retry_with_room(at(65), 512 * MIB, false));
+        assert!(n.slow.is_empty() && n.no_room.is_empty() && !n.picture_full);
+        // It fails again with that much: the next try waits half a minute and more room.
+        n.note_no_room(Net::Restore2xAnime, src, canvas);
+        assert!(!n.vram_look_due(at(94), false));
+        assert!(n.vram_look_due(at(95), false));
+        assert!(!n.retry_with_room(at(95), 512 * MIB, false));
+        assert!(n.vram_look_due(at(100), false));
+        assert!(n.retry_with_room(at(100), 640 * MIB, false));
+        // That one lasted: the next full card starts over.
+        assert!(!n.vram_look_due(at(130), false));
+        n.note_no_room(Net::Restore2xAnime, src, canvas);
+        assert!(n.vram_look_due(at(135), false));
+        assert!(n.retry_with_room(at(135), 512 * MIB, false));
+    }
+
+    #[test]
+    fn a_failed_try_is_not_repeated_with_the_same_room() {
+        // Room of the card, then of one that does not tell it.
+        for room in [3 << 30, rpv_nn::NN_BUDGET] {
+            let mut n = NeuralState::new(neural::NeuralKey::Off);
+            let start = std::time::Instant::now();
+            let mut tries = vec![];
+            for s in (0..=660).step_by(5) {
+                let now = start + std::time::Duration::from_secs(s + 1);
+                if n.vram_look_due(now, true) && n.retry_with_room(now, room, true) {
+                    tries.push(s);
+                }
+            }
+            assert_eq!(
+                tries,
+                [0, 300, 600],
+                "{room}: no blinking, and never given up"
+            );
+        }
+        let mut n = NeuralState::new(neural::NeuralKey::Off);
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(n.retry_with_room(at, 3 << 30, true));
+        assert!(
+            n.retry_with_room(at, (3 << 30) + 128 * MIB, true),
+            "more room"
+        );
+    }
+
+    #[test]
+    fn what_came_back_does_not_raise_what_the_others_wait_for() {
+        let src = [1920, 1080];
+        let mut n = NeuralState::new(neural::NeuralKey::Off);
+        let start = std::time::Instant::now();
+        let at = |s| start + std::time::Duration::from_secs(s);
+        // A network over the most one may take waits for good.
+        n.refused
+            .push((Net::Restore2xAnime, src, NetOff::Failed(FULL)));
+        let what = Waits::Net(Net::Restore2xAnime, src);
+        n.asked.push((what, rpv_nn::NN_BUDGET + 1, None));
+        assert!(n.retry_with_room(at(1), 600 * MIB, true));
+        assert!(n.vram_look_due(at(31), false), "the treatment is back");
+        assert!(!n.retry_with_room(at(31), 600 * MIB, false));
+        // The card fills again and the same room is back.
+        assert!(n.vram_look_due(at(36), true));
+        assert!(n.retry_with_room(at(36), 600 * MIB, true));
+    }
+
+    #[test]
+    fn a_new_file_does_not_wait_for_the_last_one() {
+        let (src, canvas) = ([1920, 1080], [2560, 1440]);
+        let mut n = refused_by_a_full_card();
+        let start = std::time::Instant::now();
+        let at = |s| start + std::time::Duration::from_secs(s);
+        n.note_no_room(Net::Restore2xAnime, src, canvas);
+        assert!(n.retry_with_room(at(1), 700 * MIB, true));
+        n.new_file_room(at(2));
+        assert!(!n.picture_full && n.no_room.is_empty());
+        assert!(n.vram_look_due(at(2), true), "looked at right away");
+        assert!(n.retry_with_room(at(2), 700 * MIB, true));
+    }
+
+    #[test]
+    fn room_brings_back_only_what_a_full_card_refused() {
+        use rpv::stats::EngineReason as R;
+        let src = [1920, 1080];
+        let mut n = NeuralState::new(neural::NeuralKey::Off);
+        let start = std::time::Instant::now();
+        let at = |s| start + std::time::Duration::from_secs(s);
+        n.refused
+            .push((Net::Restore2xAnime, src, NetOff::Failed(R::SelfTestFailed)));
+        n.slow.push((Net::Restore1xAnime, src, NetOff::Slow));
+        // Over the picture's own budget at this window size, however free the card is.
+        n.no_room.push((Net::Restore2xAnime, src, [7680, 4320]));
+        n.camera_rife_failed = Some(R::Failed);
+        assert!(!n.vram_look_due(at(60), false));
+        assert!(n.vram_look_due(at(65), true), "the treatment waits");
+        assert!(!n.retry_with_room(at(65), 8000 * MIB, false));
+        assert_eq!((n.refused.len(), n.slow.len(), n.no_room.len()), (1, 1, 1));
+        assert_eq!(n.camera_rife_failed, Some(R::Failed));
+        // A plan above the most a network may take never fits, so it is never tried again.
+        let mut n = refused_by_a_full_card();
+        n.asked[0].1 = rpv_nn::NN_BUDGET + 1;
+        assert!(n.retry_with_room(at(0), 8000 * MIB, false));
+        assert_eq!(n.refused.len(), 1);
+    }
+
     #[test]
     fn etapa32_peek_active_net_is_pure_and_respects_no_room() {
         let src = [1920, 1080];
@@ -4240,27 +4531,17 @@ mod tests {
     }
 
     #[test]
-    fn pending_2x_action_covers_warming_promote_wait_and_discard() {
-        assert_eq!(
-            pending_2x_action([None, None], 10, Some(11), None),
-            Pending2xAction::KeepWarming
-        );
-        assert_eq!(
-            pending_2x_action([None, Some(11)], 10, Some(11), None),
-            Pending2xAction::KeepWarming
-        );
-        assert_eq!(
-            pending_2x_action([None, Some(11)], 10, Some(11), Some(12)),
-            Pending2xAction::KeepWarming
-        );
-        assert_eq!(
-            pending_2x_action([None, Some(11)], 11, Some(12), None),
-            Pending2xAction::Promote
-        );
-        assert_eq!(
-            pending_2x_action([None, Some(11)], 12, Some(13), None),
-            Pending2xAction::Discard
-        );
+    fn a_warm_2x_pipeline_enters_once_even_when_its_picture_already_left() {
+        // Nothing finished yet, or a picture still to come: wait.
+        assert!(!pending_2x_ready([None, None], 10, Some(11), None));
+        assert!(!pending_2x_ready([None, Some(11)], 10, Some(11), None));
+        assert!(!pending_2x_ready([None, Some(12)], 10, Some(11), Some(12)));
+        // The picture on screen.
+        assert!(pending_2x_ready([None, Some(11)], 11, Some(12), None));
+        // One that already left, the busy card's case (29/12): thrown away, it was built again
+        // some three times a second and neither the network nor Camera ever came.
+        assert!(pending_2x_ready([None, Some(11)], 12, Some(13), None));
+        assert!(pending_2x_ready([None, Some(11)], 12, None, None));
     }
 
     #[test]
@@ -4273,13 +4554,6 @@ mod tests {
         lru_insert(&mut entries, 8, 9, |a, b| a == b);
         assert_eq!(entries, vec![3, 4, 5, 6, 7, 8, 2, 9]);
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pending2xAction {
-    KeepWarming,
-    Promote,
-    Discard,
 }
 
 /// Converts a decoded `Frame` (GPU or CPU) into packed 8-bit 4:2:0 bytes for `RPV_INTERP_DEBUG`.
@@ -4395,22 +4669,18 @@ fn pick_saved_slot_for(
         .unwrap_or(0)
 }
 
-fn pending_2x_action(
+/// Whether the pipeline warming behind the one on screen takes its place: once its first picture is
+/// finished, unless that picture is still to come (`ahead`), which is worth the wait. A picture
+/// that already left counts too: it is drawn without the network, as any late one, and the
+/// pipeline is as warm. Building one and drawing its first picture outlasts a picture on screen,
+/// so on a busy card every one finished late, was thrown away for it and built again without end.
+fn pending_2x_ready(
     finished_ids: [Option<u64>; 2],
     target: u64,
-    keep_waiting_a: Option<u64>,
-    keep_waiting_b: Option<u64>,
-) -> Pending2xAction {
-    let Some(ready_id) = finished_ids[1] else {
-        return Pending2xAction::KeepWarming;
-    };
-    if ready_id == target {
-        Pending2xAction::Promote
-    } else if keep_waiting_a == Some(ready_id) || keep_waiting_b == Some(ready_id) {
-        Pending2xAction::KeepWarming
-    } else {
-        Pending2xAction::Discard
-    }
+    ahead_a: Option<u64>,
+    ahead_b: Option<u64>,
+) -> bool {
+    finished_ids[1].is_some_and(|id| id == target || (ahead_a != Some(id) && ahead_b != Some(id)))
 }
 
 #[cfg(test)]

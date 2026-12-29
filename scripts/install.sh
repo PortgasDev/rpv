@@ -88,6 +88,8 @@ for name, want_sha in sorted(expected.items()):
     os.chmod(dst_file, 0o644)
 
 retired = (
+    "rpv-restore2x-anime-v1.rpvnn",
+    "rpv-restore2x-anime-v2.rpvnn",
     "camflow-v1.json",
     "cam_head.rpvnn",
     "cam_block0.rpvnn",

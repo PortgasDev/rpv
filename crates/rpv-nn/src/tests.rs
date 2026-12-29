@@ -2039,15 +2039,15 @@ fn rife_steps_and_picture_cache() {
         steps[..push],
         [Step::Pass(0), Step::Head(0), Step::Head(1), Step::Head(2)]
     );
-    assert_eq!(steps.len(), push + 5 + 9 + 4);
+    assert_eq!(steps.len(), push + 5 + 9 + 7);
     assert_eq!(
         steps[push..push + 3],
         [Step::Pass(1), Step::Block(0, 0), Step::Block(0, 1)]
     );
-    // The fit, hold and close passes feed the final pass.
+    // The fit, hold, close, mend, grow and spread passes feed the final pass.
     assert_eq!(
-        steps[steps.len() - 4..],
-        [Step::Pass(7), Step::Pass(8), Step::Pass(9), Step::Pass(6)]
+        steps[steps.len() - 7..],
+        [7, 8, 9, 10, 11, 12, 6].map(Step::Pass)
     );
     let mut c = Cache::default();
     // Every step the push handed out, recorded in order and submitted (what the player does).
@@ -2540,18 +2540,18 @@ fn rife_bundle_manifest_parses_with_the_vectors_sha() {
 }
 
 #[test]
-fn the_hold_switch_drops_the_hold_and_close_passes_and_nothing_else() {
+fn the_hold_switch_drops_the_hold_to_spread_passes_and_nothing_else() {
     use super::rife::{RIFE_HOLD, Step, parse_hold, step_list};
     let (on, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let (off, push_off) = step_list(3, [2, 1, 1, 1, 4], false);
     assert_eq!(push, push_off);
     assert_eq!(
         on.iter()
-            .filter(|s| !matches!(s, Step::Pass(8 | 9)))
+            .filter(|s| !matches!(s, Step::Pass(8..=12)))
             .collect::<Vec<_>>(),
         off.iter().collect::<Vec<_>>()
     );
-    assert_eq!(on.len(), off.len() + 2);
+    assert_eq!(on.len(), off.len() + 5);
     assert_eq!(off[off.len() - 2..], [Step::Pass(7), Step::Pass(6)]);
     assert!(parse_hold(None) == RIFE_HOLD && parse_hold(Some(" 1 ")) && !parse_hold(Some("0")));
     for bad in ["", "x", "2", "off"] {
@@ -2736,7 +2736,7 @@ fn parse_header_only_matches_full_parse_and_rejects_corrupted_weights() {
 #[test]
 fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
     let passes = super::rife_wgsl::passes();
-    assert_eq!(passes.len(), 50);
+    assert_eq!(passes.len(), 53);
     for (name, src) in &passes {
         let m = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name} wgsl parse: {}", e.emit_to_string(src)));
@@ -2762,6 +2762,25 @@ fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
         ret_pos > barrier_pos,
         "letterbox/oob threads must stay alive past workgroupBarrier()"
     );
+    // Both final shaders mend the centre pixel and the grain's border samples alike, on a pan alone.
+    for src in [&fc, &super::rife_wgsl::final_yuv_wgsl()] {
+        assert_eq!(src.matches(" = mend(").count(), 2);
+        assert!(src.contains("if ((p.flags & 1025u) != 1025u) { return Mend(fl, m, 0.0); }"));
+        // Picture k alone before its motion bends: both at once draw two outlines.
+        assert!(src.contains("let pic = min(2.0 * w, 1.0) * mix1(left_over(a.x, size.x, out.x)"));
+        // Only the bent motion stops at the edge: the network's may still leave the frame, and a hard step shows there.
+        assert!(src.contains("mix1(left_over(a.y, size.y, out.y), 1.0, rest.y * bent);"));
+        // A short slide comes to rest at the edge, in both pictures, instead of handing over to the network there.
+        assert!(src.contains("move_by *= vec2<f32>(mix1(1.0, slowed(at.x, size.x,"));
+        // A longer slide would show the stretch: a pillar at the edge that widens.
+        // Per axis: a long slide sideways must not switch off the rest of a one-pixel one up.
+        assert!(
+            src.contains("clamp((36.0 - abs(move_by)) * 0.25, vec2<f32>(0.0), vec2<f32>(1.0))")
+        );
+        // ... and only where the cells carry the picture far enough inside for the stretch to end.
+        assert!(src.contains("let far = 3.0 * abs(move_by);"));
+        assert!(src.contains("let bend = max(2.0 * w - 1.0, 0.0);"));
+    }
     let hold = super::rife_wgsl::hold_wgsl();
     assert!(hold.contains("hist_bin") && hold.contains("sigma_bg"));
 

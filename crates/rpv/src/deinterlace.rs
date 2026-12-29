@@ -156,30 +156,40 @@ pub fn field_params(scan: ScanMode, second_field: bool) -> (u8, bool) {
     }
 }
 
-#[inline]
-fn sample_luma(frame: &VideoFrame, x: usize, y: usize) -> Option<i32> {
-    let plane = frame.planes.first()?;
-    let depth = frame.format.bit_depth();
-    if depth > 8 {
-        let off = y
-            .checked_mul(plane.stride)?
-            .checked_add(x.checked_mul(2)?)?;
-        let lo = *plane.data.get(off)?;
-        let hi = *plane.data.get(off + 1)?;
-        let raw = u16::from_le_bytes([lo, hi]);
-        let val = if matches!(frame.format, PixelFormat::P010) {
-            raw >> 6
+/// Reads luma row `y` into `out`; `false` when the plane does not hold the whole row.
+fn luma_row(frame: &VideoFrame, y: usize, out: &mut [i16]) -> bool {
+    let Some(plane) = frame.planes.first() else {
+        return false;
+    };
+    let wide = frame.format.bit_depth() > 8;
+    let bytes = out.len() * if wide { 2 } else { 1 };
+    let Some(row) = y
+        .checked_mul(plane.stride)
+        .and_then(|at| plane.data.get(at..at.checked_add(bytes)?))
+    else {
+        return false;
+    };
+    if wide {
+        let shift = if matches!(frame.format, PixelFormat::P010) {
+            6
         } else {
-            raw
+            0
         };
-        Some(i32::from(val))
+        for (o, b) in out.iter_mut().zip(row.as_chunks::<2>().0) {
+            // Samples have at most 12 bits: the mask keeps the sums below inside an i16.
+            *o = ((u16::from_le_bytes(*b) >> shift) & 0xfff) as i16;
+        }
     } else {
-        let off = y.checked_mul(plane.stride)?.checked_add(x)?;
-        Some(i32::from(*plane.data.get(off)?))
+        for (o, b) in out.iter_mut().zip(row) {
+            *o = i16::from(*b);
+        }
     }
+    true
 }
 
 /// CPU moving-comb metric over 16×16 tiles of the Y plane (supports 8/10/12-bit planar and NV12/P010).
+/// Runs on the thread that presents, once per picture: whole rows without branches, so that it
+/// vectorizes (sample by sample took 10 ms at 1080p, more than a 165 Hz refresh).
 pub fn comb_metric_cpu(cur: &VideoFrame, prev: Option<&VideoFrame>) -> CombScore {
     let w = cur.width as usize;
     let h = cur.height as usize;
@@ -195,7 +205,7 @@ pub fn comb_metric_cpu(cur: &VideoFrame, prev: Option<&VideoFrame>) -> CombScore
             && p.height == cur.height
             && std::mem::discriminant(&p.format) == std::mem::discriminant(&cur.format)
     });
-    let scale = 1i32 << (depth - 8);
+    let scale = 1i16 << (depth - 8);
     let d_thresh = 20 * scale;
     let bias = 16 * scale;
     let t_thresh = 10 * scale;
@@ -203,57 +213,51 @@ pub fn comb_metric_cpu(cur: &VideoFrame, prev: Option<&VideoFrame>) -> CombScore
     let tiles_x = w.div_ceil(16);
     let tiles_y = h.div_ceil(16);
     let mut combed_tiles = 0u32;
-    let mut total_tiles = 0u32;
     let mut combed_pixels = 0u32;
+    let mut hits = vec![0u32; tiles_x];
+    let [mut up, mut mid, mut dn, mut old] = std::array::from_fn(|_| vec![0i16; w]);
+    let mut up_ok = luma_row(cur, 0, &mut up);
+    let mut mid_ok = luma_row(cur, 1, &mut mid);
 
-    for ty in 0..tiles_y {
-        let y0 = ty * 16;
-        let y1 = (y0 + 16).min(h);
-        for tx in 0..tiles_x {
-            let x0 = tx * 16;
-            let x1 = (x0 + 16).min(w);
-            total_tiles = total_tiles.saturating_add(1);
-            let mut tile_hits = 0u32;
-            for y in y0.max(1)..y1.min(h - 1) {
-                for x in x0..x1 {
-                    let (Some(up), Some(mid), Some(dn)) = (
-                        sample_luma(cur, x, y - 1),
-                        sample_luma(cur, x, y),
-                        sample_luma(cur, x, y + 1),
-                    ) else {
-                        continue;
-                    };
-                    let d1 = mid - up;
-                    let d2 = mid - dn;
-                    let same_sign =
-                        (d1 > d_thresh && d2 > d_thresh) || (d1 < -d_thresh && d2 < -d_thresh);
-                    if !same_sign {
-                        continue;
-                    }
-                    let cross = d1.abs() + d2.abs();
-                    let same = (up - dn).abs();
-                    if cross * 2 <= same + bias {
-                        continue;
-                    }
-                    if let Some(p) = use_prev
-                        && let Some(pm) = sample_luma(p, x, y)
-                        && (mid - pm).abs() < t_thresh
-                    {
-                        continue;
-                    }
-                    tile_hits += 1;
+    for y in 1..h - 1 {
+        let dn_ok = luma_row(cur, y + 1, &mut dn);
+        if up_ok && mid_ok && dn_ok {
+            let still = if use_prev.is_some_and(|p| luma_row(p, y, &mut old)) {
+                t_thresh
+            } else {
+                0
+            };
+            let rows = up
+                .chunks(16)
+                .zip(mid.chunks(16))
+                .zip(dn.chunks(16).zip(old.chunks(16)));
+            for (tile, ((up, mid), (dn, old))) in hits.iter_mut().zip(rows) {
+                let mut n = 0i16;
+                for (((&u, &m), &d), &o) in up.iter().zip(mid).zip(dn).zip(old) {
+                    let (d1, d2) = (m - u, m - d);
+                    let line =
+                        (d1 > d_thresh) & (d2 > d_thresh) | (d1 < -d_thresh) & (d2 < -d_thresh);
+                    let comb = (d1.abs() + d2.abs()) * 2 > (u - d).abs() + bias;
+                    n += i16::from(line & comb & ((m - o).abs() >= still));
                 }
-            }
-            combed_pixels = combed_pixels.saturating_add(tile_hits);
-            if tile_hits >= 12 {
-                combed_tiles = combed_tiles.saturating_add(1);
+                *tile += n as u32;
             }
         }
+        if y % 16 == 15 || y == h - 2 {
+            for tile in &mut hits {
+                let n = std::mem::take(tile);
+                combed_pixels = combed_pixels.saturating_add(n);
+                combed_tiles += u32::from(n >= 12);
+            }
+        }
+        std::mem::swap(&mut up, &mut mid);
+        std::mem::swap(&mut mid, &mut dn);
+        (up_ok, mid_ok) = (mid_ok, dn_ok);
     }
 
     CombScore {
         combed_tiles,
-        total_tiles,
+        total_tiles: (tiles_x * tiles_y) as u32,
         combed_pixels,
     }
 }
@@ -441,5 +445,183 @@ mod tests {
         assert_ne!(id0, 42);
         assert!(id0 & (1u64 << 63) != 0);
         assert!(id1 & (1u64 << 63) != 0);
+    }
+
+    #[inline]
+    fn sample_luma(frame: &VideoFrame, x: usize, y: usize) -> Option<i32> {
+        let plane = frame.planes.first()?;
+        let depth = frame.format.bit_depth();
+        if depth > 8 {
+            let off = y
+                .checked_mul(plane.stride)?
+                .checked_add(x.checked_mul(2)?)?;
+            let lo = *plane.data.get(off)?;
+            let hi = *plane.data.get(off + 1)?;
+            let raw = u16::from_le_bytes([lo, hi]);
+            let val = if matches!(frame.format, PixelFormat::P010) {
+                raw >> 6
+            } else {
+                raw
+            };
+            Some(i32::from(val))
+        } else {
+            let off = y.checked_mul(plane.stride)?.checked_add(x)?;
+            Some(i32::from(*plane.data.get(off)?))
+        }
+    }
+
+    /// The metric sample by sample, as first written: `comb_metric_cpu` must give the same score.
+    fn comb_metric_reference(cur: &VideoFrame, prev: Option<&VideoFrame>) -> CombScore {
+        let w = cur.width as usize;
+        let h = cur.height as usize;
+        if w < 2 || h < 3 || cur.planes.is_empty() {
+            return CombScore::default();
+        }
+        let depth = cur.format.bit_depth();
+        if !(8..=12).contains(&depth) {
+            return CombScore::default();
+        }
+        let use_prev = prev.filter(|p| {
+            p.width == cur.width
+                && p.height == cur.height
+                && std::mem::discriminant(&p.format) == std::mem::discriminant(&cur.format)
+        });
+        let scale = 1i32 << (depth - 8);
+        let d_thresh = 20 * scale;
+        let bias = 16 * scale;
+        let t_thresh = 10 * scale;
+
+        let tiles_x = w.div_ceil(16);
+        let tiles_y = h.div_ceil(16);
+        let mut combed_tiles = 0u32;
+        let mut total_tiles = 0u32;
+        let mut combed_pixels = 0u32;
+
+        for ty in 0..tiles_y {
+            let y0 = ty * 16;
+            let y1 = (y0 + 16).min(h);
+            for tx in 0..tiles_x {
+                let x0 = tx * 16;
+                let x1 = (x0 + 16).min(w);
+                total_tiles = total_tiles.saturating_add(1);
+                let mut tile_hits = 0u32;
+                for y in y0.max(1)..y1.min(h - 1) {
+                    for x in x0..x1 {
+                        let (Some(up), Some(mid), Some(dn)) = (
+                            sample_luma(cur, x, y - 1),
+                            sample_luma(cur, x, y),
+                            sample_luma(cur, x, y + 1),
+                        ) else {
+                            continue;
+                        };
+                        let d1 = mid - up;
+                        let d2 = mid - dn;
+                        let same_sign =
+                            (d1 > d_thresh && d2 > d_thresh) || (d1 < -d_thresh && d2 < -d_thresh);
+                        if !same_sign {
+                            continue;
+                        }
+                        let cross = d1.abs() + d2.abs();
+                        let same = (up - dn).abs();
+                        if cross * 2 <= same + bias {
+                            continue;
+                        }
+                        if let Some(p) = use_prev
+                            && let Some(pm) = sample_luma(p, x, y)
+                            && (mid - pm).abs() < t_thresh
+                        {
+                            continue;
+                        }
+                        tile_hits += 1;
+                    }
+                }
+                combed_pixels = combed_pixels.saturating_add(tile_hits);
+                if tile_hits >= 12 {
+                    combed_tiles = combed_tiles.saturating_add(1);
+                }
+            }
+        }
+
+        CombScore {
+            combed_tiles,
+            total_tiles,
+            combed_pixels,
+        }
+    }
+
+    #[test]
+    fn comb_metric_cpu_matches_the_sample_by_sample_reference() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let formats = [
+            PixelFormat::Yuv420p,
+            PixelFormat::Nv12,
+            PixelFormat::Yuv420p10,
+            PixelFormat::Yuv420p12,
+            PixelFormat::P010,
+        ];
+        let mut found = 0;
+        for format in formats {
+            for (w, h) in [(2u32, 3u32), (16, 16), (17, 18), (70, 49), (128, 66)] {
+                let depth = format.bit_depth();
+                let mut picture = |offset: u32| {
+                    let stride = w as usize * if depth > 8 { 2 } else { 1 } + 6;
+                    let mut data = vec![0u8; stride * h as usize];
+                    for y in 0..h as usize {
+                        for x in 0..w as usize {
+                            // Combed bars of several heights over a little noise.
+                            let bar = (x as u32 + offset) / 9 % 3 * ((y as u32 % 2) * 30 + 10);
+                            let v = (60 + bar + noise() % 24) << (depth - 8);
+                            if depth > 8 {
+                                let v = if matches!(format, PixelFormat::P010) {
+                                    v << 6
+                                } else {
+                                    v
+                                };
+                                data[y * stride + x * 2..][..2]
+                                    .copy_from_slice(&(v as u16).to_le_bytes());
+                            } else {
+                                data[y * stride + x] = v as u8;
+                            }
+                        }
+                    }
+                    let mut frame = make_8bit(w, h, |_, _| 0);
+                    frame.format = format;
+                    frame.planes[0] = Plane { stride, data };
+                    frame
+                };
+                let (prev, cur) = (picture(0), picture(5));
+                for prev in [None, Some(&prev)] {
+                    let score = comb_metric_cpu(&cur, prev);
+                    assert_eq!(
+                        score,
+                        comb_metric_reference(&cur, prev),
+                        "{format:?} {w}x{h} prev={}",
+                        prev.is_some()
+                    );
+                    found += score.combed_pixels;
+                }
+            }
+        }
+        assert!(found > 1000, "the pictures must comb: {found}");
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn comb_metric_cpu_time_at_1080p() {
+        let cur = make_10bit(1920, 1080, |x, y| ((x * 7 + y * 13) % 700) as u16);
+        let prev = make_10bit(1920, 1080, |x, y| ((x * 7 + y * 13 + 40) % 700) as u16);
+        for f in [comb_metric_reference, comb_metric_cpu] {
+            let start = std::time::Instant::now();
+            for _ in 0..20 {
+                std::hint::black_box(f(&cur, Some(&prev)));
+            }
+            eprintln!("{:.2} ms", start.elapsed().as_secs_f64() * 50.0);
+        }
     }
 }

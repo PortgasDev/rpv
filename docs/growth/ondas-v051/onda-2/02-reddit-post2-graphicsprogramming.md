@@ -20,7 +20,7 @@ What worked in the end was adding a time-bounded cold-GPU recovery test (2 s idl
 
 The main limitation is that every measurement above comes from one NVIDIA RTX 3080 Ti on Linux Wayland. I have not measured how RADV on AMD or ANV on Intel ramp clocks after a 2 s compute pause, and I am curious whether Mesa drivers show a sharper or shorter P-state tail on bursty compute queues.
 
-For Rule 5 AI disclosure, I wrote this post myself, and I used Claude Code for 1,193 of 2,009 commits (59.4%) in the player repository across Rust code, WGSL shaders, and tests under my direction, Khronos validation checks, and isolated Wayland pacing captures. The shipped 2x restoration weights also used offline synthetic targets from AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3), while runtime code and shaders are GPL-3.0-or-later and RIFE 4.26 is MIT.
+For Rule 5 AI disclosure, I wrote this post myself, and I used Claude Code for 1,193 of 2,009 commits (59.4%) in the player repository across Rust code, WGSL shaders, and tests under my direction, Khronos validation checks, and isolated Wayland pacing captures. The shipped 2x restoration weights were also trained offline on synthetic degradations with Real-ESRGAN animevideov3 (BSD-3) as the teacher, while runtime code and shaders are GPL-3.0-or-later and RIFE 4.26 is MIT.
 
 Write-up and harness code (GPL-3.0-or-later): https://github.com/pedronalis/rpv/releases/latest
 ```

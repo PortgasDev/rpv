@@ -136,7 +136,8 @@ pub fn for_each_row(
 /// Offset is in SOURCE sample units; crop and chroma siting must use that unit.
 /// Clamp extension is folded into unique taps, including extreme reductions.
 pub fn weights(filter: Filter, source_len: u32, target_len: u32, offset: f64) -> Result<Weights> {
-    let mut rows = Vec::with_capacity(target_len as usize);
+    // Capped: for_each_row rejects an oversized target only after this reserve.
+    let mut rows = Vec::with_capacity(target_len.min(MAX_DIMENSION) as usize);
     let antiring_enabled =
         for_each_row(filter, source_len, target_len, offset, |taps, central| {
             rows.push(Row {

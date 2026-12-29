@@ -4,7 +4,7 @@
 
 Rejects AnimeJaNai (CC BY-NC-SA 4.0), unlicensed danbooru-pretrained weights, IQA-PyTorch,
 SRFormer, or any ancestor derived from R2J/R2S/R2K/R1J/v2. Also validates exact drop-in
-structural parity against packaging/models/rpv-restore2x-anime-v2.rpvnn.
+structural parity against packaging/models/rpv-restore2x-anime-v3.rpvnn.
 """
 import argparse
 import hashlib
@@ -21,7 +21,7 @@ import gates  # noqa: E402
 import prep_anime_v3  # noqa: E402
 import rpvnn  # noqa: E402
 
-DEFAULT_REFERENCE = ROOT / "packaging/models/rpv-restore2x-anime-v2.rpvnn"
+DEFAULT_REFERENCE = ROOT / "packaging/models/rpv-restore2x-anime-v3.rpvnn"
 EXPECTED_OPS = 59
 EXPECTED_TENSORS = 39
 EXPECTED_PARAMS = 78681

@@ -41,6 +41,9 @@ impl EngineReason {
             || lower.contains("out_of_host_memory")
             || lower.contains("out of video memory")
             || lower.contains("out of memory")
+            // `rpv_nn::Error::TooLarge` and the plain text of a `vk::Result`.
+            || lower.contains("toolarge")
+            || lower.contains("memory allocation has failed")
         {
             Self::OutOfMemory
         } else if lower.contains("self-test") {
@@ -70,6 +73,12 @@ impl EngineReason {
             Self::Failed
         }
     }
+}
+
+/// The bytes a plan asked for when the card had no room for it, from the error's own text.
+pub fn bytes_asked(message: &str) -> Option<u64> {
+    let (_, needed) = message.split_once("TooLarge { needed: ")?;
+    needed.split(',').next()?.parse().ok()
 }
 
 /// Why video is drawn without the image graph.
@@ -218,9 +227,6 @@ pub struct Stats {
     pub net_done_per_s: u32,
     pub net_late_per_s: u32,
     pub net_late: u64,
-    /// `net_ms` at each whole second, the oldest first: the overlay's bars. Cleared while no
-    /// network runs.
-    pub net_ms_recent: std::collections::VecDeque<f32>,
     window: Window,
 }
 
@@ -235,8 +241,6 @@ struct Window {
 
 /// A window longer than this (a pause, a stall) is dropped instead of published.
 const WINDOW_MAX: Duration = Duration::from_millis(1500);
-/// Seconds of `net_ms` the overlay draws.
-const NET_MS_KEPT: usize = 24;
 
 impl Stats {
     /// Counts one refresh that showed `kind` while playing (a held refresh is not counted), at
@@ -267,15 +271,6 @@ impl Stats {
             self.net_done_per_s = rate(done);
             self.net_late_per_s = rate(late);
             self.net_late += late;
-            match self.net_ms {
-                Some(ms) => {
-                    if self.net_ms_recent.len() == NET_MS_KEPT {
-                        self.net_ms_recent.pop_front();
-                    }
-                    self.net_ms_recent.push_back(ms as f32);
-                }
-                None => self.net_ms_recent.clear(),
-            }
         }
         self.window = Window {
             start: Some(now),
@@ -385,6 +380,32 @@ mod tests {
     }
 
     #[test]
+    fn a_full_card_is_never_called_an_engine_error() {
+        use ash::vk::Result as Vk;
+        let too_large = rpv_nn::Error::TooLarge {
+            needed: 83_654_720,
+            budget: 46_137_344,
+        }
+        .to_string();
+        assert_eq!(bytes_asked(&too_large), Some(83_654_720));
+        for message in [
+            too_large,
+            rpv_nn::Error::Vulkan(Vk::ERROR_OUT_OF_DEVICE_MEMORY).to_string(),
+            Vk::ERROR_OUT_OF_DEVICE_MEMORY.to_string(),
+            Vk::ERROR_OUT_OF_HOST_MEMORY.to_string(),
+        ] {
+            assert_eq!(
+                EngineReason::classify(&message),
+                EngineReason::OutOfMemory,
+                "{message}"
+            );
+        }
+        let lost = Vk::ERROR_DEVICE_LOST.to_string();
+        assert_eq!(EngineReason::classify(&lost), EngineReason::Failed);
+        assert_eq!(bytes_asked(&lost), None);
+    }
+
+    #[test]
     fn camera_can_run_on_original_without_bypassing_device_or_engine_failures() {
         use crate::interp::Target;
         let original = Some(&QualityOff::Setting);
@@ -474,10 +495,8 @@ mod tests {
             (0, 0),
             "not a whole second yet"
         );
-        s.net_ms = Some(3.7);
         s.count(Kind::Source, at(1000), (24, 2));
         assert_eq!(s.invented_per_s, 120);
-        assert_eq!(s.net_ms_recent, [3.7]);
         assert_eq!((s.late_per_s, s.late), (5, 5));
         assert_eq!((s.net_done_per_s, s.net_late_per_s, s.net_late), (24, 2, 2));
         // A pause of three seconds: its window is dropped, the rates stay, the totals too.

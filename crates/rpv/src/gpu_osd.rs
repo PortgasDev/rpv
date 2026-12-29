@@ -54,18 +54,19 @@ pub struct Uploads {
 pub use rpv::session::OsdLayers;
 
 /// Item kinds of `osd.wgsl`: subtitle glyphs and solid quads, then interface shapes, glyphs
-/// and pictures.
+/// and pictures, and the shades that go under the subtitles.
 pub(super) const SUBTITLE_KINDS: u32 = 0b0011;
 pub(super) const INTERFACE_KINDS: u32 = 0b11100;
-pub(super) const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS;
+const SHADE_KINDS: u32 = 0b10_0000;
+pub(super) const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS | SHADE_KINDS;
 
 // The shader uses words[1] as the item count and the low byte of each item's final word as its kind.
 pub(super) fn has_subtitle_items(words: &[u32]) -> bool {
     has_any_kind(words, SUBTITLE_KINDS)
 }
 
-pub(super) fn has_interface_items(words: &[u32]) -> bool {
-    has_any_kind(words, INTERFACE_KINDS)
+pub(super) fn has_shade_items(words: &[u32]) -> bool {
+    has_any_kind(words, SHADE_KINDS)
 }
 
 fn has_any_kind(words: &[u32], kinds: u32) -> bool {
@@ -576,10 +577,27 @@ impl Gpu {
     pub(super) fn interface_after_encode(&self) -> bool {
         self.uses_linear_overlay() && self.sc.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
     }
+    /// The kinds drawn over the encoded picture; the others go on the linear canvas, below the
+    /// encode: the subtitles, the shades under them, and the whole interface in HDR.
+    fn encoded_kinds(&self) -> u32 {
+        if !self.interface_after_encode() {
+            0
+        } else if self.shades_below {
+            INTERFACE_KINDS
+        } else {
+            INTERFACE_KINDS | SHADE_KINDS
+        }
+    }
+    pub(super) fn encoded_items(&self, overlay: Option<&[u32]>) -> bool {
+        overlay.is_some_and(|words| has_any_kind(words, self.encoded_kinds()))
+    }
+    pub(super) fn linear_items(&self, overlay: Option<&[u32]>) -> bool {
+        overlay.is_some_and(|words| {
+            !self.interface_after_encode() || has_any_kind(words, ALL_KINDS & !self.encoded_kinds())
+        })
+    }
     pub(super) fn has_linear_overlay(&self, overlay: Option<&[u32]>) -> bool {
-        !self.subtitle_frame.images.is_empty()
-            || overlay
-                .is_some_and(|words| !self.interface_after_encode() || has_subtitle_items(words))
+        !self.subtitle_frame.images.is_empty() || self.linear_items(overlay)
     }
     fn osd_params(&self, kinds: u32) -> [f32; 12] {
         let e = self.sc.extent;
@@ -756,7 +774,7 @@ impl Gpu {
                 &[osd.sets[self.frame]],
                 &[],
             );
-            let params = self.osd_params(INTERFACE_KINDS);
+            let params = self.osd_params(self.encoded_kinds());
             self.device.cmd_push_constants(
                 cb,
                 osd.layout,
@@ -787,12 +805,7 @@ impl Gpu {
         view: vk::ImageView,
         visible: bool,
     ) -> Res<()> {
-        let kinds = if self.interface_after_encode() {
-            SUBTITLE_KINDS
-        } else {
-            ALL_KINDS
-        };
-        self.draw_osd_kinds(cb, image, view, visible, kinds)
+        self.draw_osd_kinds(cb, image, view, visible, ALL_KINDS & !self.encoded_kinds())
     }
 
     pub(super) fn draw_osd_kinds(
@@ -866,8 +879,11 @@ impl Gpu {
                         extent: e,
                     }],
                 );
-                self.draw_subtitles(cb);
-                if let Some(osd) = self.osd.as_ref().filter(|_| visible) {
+                let osd = self.osd.as_ref().filter(|_| visible);
+                let draw = |kinds: u32| {
+                    let Some(osd) = osd.filter(|_| kinds != 0) else {
+                        return;
+                    };
                     self.device.cmd_bind_pipeline(
                         cb,
                         vk::PipelineBindPoint::GRAPHICS,
@@ -890,7 +906,10 @@ impl Gpu {
                         std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 48),
                     );
                     self.device.cmd_draw(cb, 6, osd.count, 0, 0);
-                }
+                };
+                draw(kinds & SHADE_KINDS);
+                self.draw_subtitles(cb);
+                draw(kinds & !SHADE_KINDS);
                 self.device.cmd_end_rendering(cb);
                 barrier(
                     &self.device,
@@ -1165,13 +1184,20 @@ mod tests {
         words[2 + 7] = 0;
         words[2 + 8 + 7] = 1;
         words[2 + 16 + 7] = 0;
-        assert!(!has_interface_items(&words));
+        assert!(!has_any_kind(&words, INTERFACE_KINDS));
         words[2 + 16 + 7] = 3;
-        assert!(has_interface_items(&words));
+        assert!(has_any_kind(&words, INTERFACE_KINDS));
         words[2 + 16 + 7] = 2;
-        assert!(has_interface_items(&words));
+        assert!(has_any_kind(&words, INTERFACE_KINDS));
         words[2 + 16 + 7] = 4;
-        assert!(has_interface_items(&words));
+        assert!(has_any_kind(&words, INTERFACE_KINDS));
+        assert!(!has_shade_items(&words));
+        words[2 + 16 + 7] = 5;
+        assert!(has_shade_items(&words));
+        assert!(!has_any_kind(&words, INTERFACE_KINDS));
+        words[2 + 7] = 5;
+        words[2 + 8 + 7] = 5;
+        assert!(!has_subtitle_items(&words));
     }
 
     #[test]

@@ -61,7 +61,7 @@ SUB_STYLES = HOME / '.config/rpv/sub-styles.conf'
 XID_FILES = (HOME / '.local/share/hypr-isolado/run/XID-ALERT', MAIN / 'target/GPU-XID-STOP')
 RECIPE = 2  # bump when the per-scene recipe changes, so cached baseline runs and frozen lists are redone
 # --log-timing bypasses rpv.conf. Replay the packaged choices on the same frozen source pairs.
-PLAYBACK = ['--cadence-dedup', 'off', '--hwdec', 'auto', '--pacing', 'nearest']
+PLAYBACK = ['--cadence-dedup', 'auto', '--hwdec', 'auto', '--pacing', 'auto']
 RESTORED = ['--image-quality', '--image-deband', '--image-clean', '--image-grain', '--image-chroma-guided',
             '--image-dering', '--image-denoise', '--image-grain-guard']
 PROFILES = {'original': [], 'basic': ['--image-quality'], 'debanded': ['--image-quality', '--image-deband'],

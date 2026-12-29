@@ -1,5 +1,6 @@
 """CPU unit tests for the 2-gate blind vote harness (lab/nn/vote_v3.py)."""
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -31,11 +32,57 @@ class VoteV3Tests(unittest.TestCase):
             self.assertEqual(info1["repeats"], 2)
 
             html_text = (Path(tmp1) / "index.html").read_text()
-            self.assertNotIn("anime-v2", html_text.lower())
-            self.assertNotIn("anime-v3", html_text.lower())
-            self.assertNotIn("border-left", html_text.lower())
-            self.assertNotIn("border-right", html_text.lower())
-            self.assertNotIn("key.json", html_text.replace("o gabarito", ""))
+            low = html_text.lower()
+            self.assertNotIn("anime-v2", low)
+            self.assertNotIn("anime-v3", low)
+            self.assertNotIn("border-left", low)
+            self.assertNotIn("border-right", low)
+            self.assertNotIn("key.json", low)
+
+            # Interactive in-Visor voting + fullscreen comparator contract.
+            self.assertIn("<meta name='viewport'", html_text)
+            for token in (
+                "data-vote='A'",
+                "data-vote='igual'",
+                "data-vote='B'",
+                "data-submit",
+                "data-copy-fallback",
+                "data-open-fs",
+                "data-lightbox",
+                "ostler.responder",
+                "ostler.estado",
+                "ostler-resposta",
+                "requestFullscreen",
+                "voto-anime-2x",
+            ):
+                self.assertIn(token, html_text)
+            meta_match = re.search(r"<script type='application/json' id='vote-meta'>(.*?)</script>", html_text, re.DOTALL)
+            self.assertIsNotNone(meta_match)
+            self.assertNotIn("legacy_store_key", json.loads(meta_match.group(1)))
+            self.assertLess(
+                html_text.index("class='vote-bar-actions'"),
+                html_text.index("data-status"),
+            )
+            self.assertLess(
+                html_text.index("data-status"),
+                html_text.index("data-submit"),
+            )
+
+            migrated_html = vote_v3.render_html(
+                [{"row_id": "r01", "gate": "line_detail_3x", "res_class": "480p", "images": {"A": "images/a.png", "B": "images/b.png"}}],
+                title="Teste",
+                vote_id="voto-novo",
+                legacy_vote_id="voto-antigo",
+            )
+            mig_match = re.search(r"<script type='application/json' id='vote-meta'>(.*?)</script>", migrated_html, re.DOTALL)
+            self.assertIsNotNone(mig_match)
+            self.assertEqual(json.loads(mig_match.group(1)).get("legacy_store_key"), "rpv-vote-voto-antigo")
+
+            # Every image URL must be literal in HTML <img> tags; JS must not build images/ paths.
+            for match in re.finditer(r"<script[^>]*>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE):
+                self.assertNotIn("images/", match.group(1))
+            for img_name in ("sc1_c2_3x.png", "sc1_c3_3x.png", "sc1_f2_1440p.png", "sc1_f3_1440p.png", "sc2_c2_3x.png", "sc2_c3_3x.png", "sc2_f2_1440p.png", "sc2_f3_1440p.png"):
+                self.assertIn(f"src='images/{img_name}'", html_text)
 
             key1 = json.loads((Path(tmp1) / "key.json").read_text())
             key2 = json.loads((Path(tmp2) / "key.json").read_text())

@@ -19,15 +19,15 @@ This folder holds the MSIX manifest, Store visual assets, and staging script for
    - **Policy 10.2.4 (external dependency disclosure):** Declare the Vulkan 1.3 GPU driver requirement at the top of the Store listing description.
    - **Policy 11.16 (generative AI clarification):** Restoration and frame interpolation run fixed, offline-trained neural weights over local video frames; there is no prompt-based content generation.
    - **`runFullTrust` restricted capability justification:** `rpv` is a native desktop Rust + Vulkan 1.3 local video player packaged from an existing Win32 binary.
-   - **License clarity:** Engine code and shaders are `GPL-3.0-or-later`; `RIFE 4.26` weights are MIT; `rpv-restore2x-anime-v2` was trained offline with `AnimeJaNai SD Compact` (`CC BY-NC-SA 4.0`) and `Real-ESRGAN` (`BSD-3-Clause`) teacher outputs (neither teacher shipped). See `THIRD_PARTY_NOTICES.md`.
+   - **License clarity:** Engine code and shaders are `GPL-3.0-or-later`; `RIFE 4.26` weights are MIT; `rpv-restore2x-anime-v3` was trained offline with `Real-ESRGAN` (`BSD-3-Clause`) teacher outputs and synthetic degradations (no `CC BY-NC-SA 4.0`, teacher not shipped). See `THIRD_PARTY_NOTICES.md`.
 
 ## Building the package
 
 ```bash
 MSIX_NAME="your-identity-name" \
 MSIX_PUBLISHER="CN=your-partner-center-cn" \
-MSIX_VERSION="1.0.0.0" \
-./build-msix.sh /path/to/rpv.exe rpv-1.0.0.msix
+MSIX_VERSION="1.0.1.0" \
+./build-msix.sh /path/to/rpv.exe rpv-1.0.1.msix
 ```
 
 - On Windows, install the Windows SDK (`makeappx.exe` is included).

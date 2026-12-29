@@ -34,6 +34,14 @@ pub(super) struct NeuralState {
     /// Networks too slow for this file's frame rate (a step above the slice, or late three frames
     /// in a row): refused until the file changes. More slices than a frame gets draws is `fit`.
     pub(super) slow: Vec<(Net, [u32; 2], NetOff)>,
+    /// Room that what waits on a full card needs: the size its plan told, or, with a time, more
+    /// than its last try had, until then. Nothing kept: `VRAM_UNSIZED`.
+    pub(super) asked: Vec<(Waits, u64, Option<std::time::Instant>)>,
+    /// The picture itself did not fit a full card: `no_room` and `quality_edge_blocked` hold until
+    /// it has room, not for the whole file.
+    pub(super) picture_full: bool,
+    /// When to look next at what a full card refused.
+    vram_look_at: std::time::Instant,
     /// Why the last decision runs no network (or not yet): none while one runs.
     pub(super) off: Option<NetOff>,
     /// The first network the last decision wanted, given up for this file, and why (the 2x one
@@ -217,6 +225,30 @@ pub(super) const SLICE_SLOTS: usize = 3;
 // is in a slice at least `FRAME_IN_SETS` slices back, complete once `SLICE_SLOTS <= FRAME_IN_SETS`: at
 // most `SLICE_SLOTS - 1` recordings are pending, never a set in use.
 const _: () = assert!(SLICE_SLOTS <= rpv_nn::FRAME_IN_SETS);
+/// Why a full card refused something.
+const FULL: rpv::stats::EngineReason = rpv::stats::EngineReason::OutOfMemory;
+/// How often what a full card refused is looked at, and how long a try is left alone.
+const VRAM_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
+const VRAM_TRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Room for what failed without a known size, beside `neural::VRAM_HEADROOM`: the picture
+/// treatment took 537 MiB and a network in it 483 MiB on a 1440p window.
+const VRAM_UNSIZED: u64 = 512 << 20;
+/// What fails again without telling its size is tried again with this much more room, or after
+/// this long (a driver may not tell the free memory): every try stalls the picture.
+const VRAM_MORE: u64 = 128 << 20;
+const VRAM_AGAIN: std::time::Duration = std::time::Duration::from_secs(300);
+/// What waits for room on a full card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Waits {
+    /// The whole picture treatment.
+    Treatment,
+    /// A network, at a source size.
+    Net(Net, [u32; 2]),
+    /// What the picture was made without: `no_room` and `quality_edge_blocked`.
+    Picture,
+    /// The in-between engine (`camera_rife_size` is dropped with it when memory is tight).
+    Camera,
+}
 /// What the worker hands back.
 struct Done {
     /// Set when the worker ran the device check: whether it passed.
@@ -254,6 +286,9 @@ impl NeuralState {
             no_room: vec![],
             no_room_clear_at: None,
             slow: vec![],
+            asked: vec![],
+            picture_full: false,
+            vram_look_at: std::time::Instant::now(),
             off: None,
             skipped: None,
             strength: StrengthLatch::default(),
@@ -346,13 +381,9 @@ impl NeuralState {
         }
     }
     pub(super) fn note_no_room(&mut self, net: Net, source: [u32; 2], canvas: [u32; 2]) {
+        self.picture_full = true;
         if !self.no_room.contains(&(net, source, canvas)) {
             self.no_room.push((net, source, canvas));
-            // Retry periodically in case external GPU memory pressure clears.
-            if self.no_room_clear_at.is_none() {
-                self.no_room_clear_at =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
-            }
         }
     }
     pub(super) fn is_no_room(&self, net: Net, source: [u32; 2], canvas: [u32; 2]) -> bool {
@@ -378,6 +409,103 @@ impl NeuralState {
             return true;
         }
         false
+    }
+    /// What had no room in the last file may have it in the next one: looked at right away.
+    pub(super) fn new_file_room(&mut self, now: std::time::Instant) {
+        self.no_room.clear();
+        self.no_room_clear_at = None;
+        self.picture_full = false;
+        self.asked.retain(|a| a.2.is_none());
+        self.vram_look_at = now;
+    }
+    /// Keeps the size of a plan that did not fit, when `message` tells it.
+    fn note_asked(&mut self, what: Waits, message: &str) {
+        if let Some(bytes) = rpv::stats::bytes_asked(message) {
+            self.asked.retain(|a| a.0 != what);
+            self.asked.push((what, bytes, None));
+        }
+    }
+    /// What a full card refused, in the order it comes back (`treatment`: the whole picture
+    /// treatment is down): the picture goes before the in-between ones.
+    fn waiting(&self, treatment: bool) -> Vec<Waits> {
+        let nets = self
+            .refused
+            .iter()
+            .chain(&self.slow)
+            .filter(|r| r.2 == NetOff::Failed(FULL))
+            .map(|r| Waits::Net(r.0, r.1));
+        let camera = self.camera_rife_failed == Some(FULL) || self.paired_refused == Some(FULL);
+        let mut all: Vec<Waits> = treatment.then_some(Waits::Treatment).into_iter().collect();
+        all.extend(nets);
+        all.extend(self.picture_full.then_some(Waits::Picture));
+        all.extend(camera.then_some(Waits::Camera));
+        all
+    }
+    /// Whether to look now at what a full card refused: only while something waits for room.
+    pub(super) fn vram_look_due(&mut self, now: std::time::Instant, treatment: bool) -> bool {
+        if now < self.vram_look_at {
+            return false;
+        }
+        self.vram_look_at = now + VRAM_LOOK;
+        let waiting = self.waiting(treatment);
+        // What came back asks for nothing at the next full card.
+        self.asked
+            .retain(|a| waiting.contains(&a.0) && a.2.is_none_or(|until| now < until));
+        !waiting.is_empty()
+    }
+    /// Forgets what a full card refused and now fits `room` bytes, so the next picture tries it
+    /// again.
+    pub(super) fn retry_with_room(
+        &mut self,
+        now: std::time::Instant,
+        room: u64,
+        treatment: bool,
+    ) -> bool {
+        let (mut left, mut taken, mut tried) = (room, 0, false);
+        for what in self.waiting(treatment) {
+            if what == Waits::Camera {
+                left -= taken;
+            }
+            let kept = self.asked.iter().find(|a| a.0 == what);
+            let need = kept.map_or(VRAM_UNSIZED, |a| a.1);
+            let told = kept.is_some_and(|a| a.2.is_none());
+            // A plan above the most a network may take never fits.
+            if need > left || (told && need > rpv_nn::NN_BUDGET) {
+                if what == Waits::Treatment {
+                    return false; // the others run in it
+                }
+                continue;
+            }
+            let bytes = if told { need } else { need.min(VRAM_UNSIZED) };
+            self.asked.retain(|a| a.0 != what);
+            self.asked
+                .push((what, left + VRAM_MORE, Some(now + VRAM_AGAIN)));
+            // One network runs at a time, in the picture: the largest is what they take.
+            taken = taken.max(bytes);
+            match what {
+                Waits::Treatment => left -= std::mem::take(&mut taken),
+                Waits::Net(net, size) => {
+                    let gone = (net, size, NetOff::Failed(FULL));
+                    self.refused.retain(|r| *r != gone);
+                    self.slow.retain(|r| *r != gone);
+                }
+                Waits::Picture => {
+                    self.picture_full = false;
+                    self.no_room.clear();
+                }
+                Waits::Camera => {
+                    self.camera_rife_failed.take_if(|why| *why == FULL);
+                    if self.paired_refused.take_if(|why| *why == FULL).is_some() {
+                        self.paired_co_refused = false;
+                    }
+                }
+            }
+            tried = true;
+        }
+        if tried {
+            self.vram_look_at = now + VRAM_TRY;
+        }
+        tried
     }
     pub(super) fn cancel_plan(&mut self) {
         self.discard_prepared();
@@ -534,9 +662,12 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
         });
         device_ok = Some(checked.is_ok());
         if let Err(e) = checked {
+            let message = format!("network off, {e}");
             return Done {
-                device_ok,
-                outcome: Err(format!("network off, {e}")),
+                // A full card says nothing about the device: the next plan checks it again.
+                device_ok: device_ok
+                    .filter(|_| rpv::stats::EngineReason::classify(&message) != FULL),
+                outcome: Err(message),
                 cost_entry: None,
                 prepared: None,
             };
@@ -847,8 +978,10 @@ impl Gpu {
         let _ = job.thread.join();
         let refuse = |me: &mut Self, message: String| {
             let why = NetOff::Failed(rpv::stats::EngineReason::classify(&message));
+            let n = &mut me.quality_neural;
+            n.note_asked(Waits::Net(job.net, job.extent), &message);
+            n.refused.push((job.net, job.extent, why));
             neural::say_once(message);
-            me.quality_neural.refused.push((job.net, job.extent, why));
         };
         let Some(done) = got else {
             refuse(self, "network off, the plan worker failed".into());
@@ -1085,8 +1218,13 @@ impl Gpu {
     /// [`Self::neural_net`]'s decision: whether a restoration network is decided for the file (none
     /// while the models load), the network in `restoration_net` when its plan is ready.
     fn neural_net_decided(&mut self, key: &Key, loss: f64) -> Option<bool> {
-        self.quality_neural
-            .poll_no_room_debounce(std::time::Instant::now());
+        if self
+            .quality_neural
+            .poll_no_room_debounce(std::time::Instant::now())
+            && self.quality_edge_blocked.is_none()
+        {
+            self.quality_neural.picture_full = false;
+        }
         let plan_matches_prev = Self::plan_matches_decided(&self.quality_neural);
         self.quality_neural.restoration_net = None;
         self.quality_neural.decided = None;
@@ -1291,8 +1429,10 @@ impl Gpu {
         self.quality_neural.set_next(None);
         self.quality_neural.next_seen = None;
         self.quality_neural.discard_prepared();
-        self.quality_neural.no_room.clear();
-        self.quality_neural.no_room_clear_at = None;
+        if self.quality_neural.picture_full {
+            self.quality_edge_blocked = None;
+        }
+        self.quality_neural.new_file_room(std::time::Instant::now());
         self.quality_neural.slow.clear();
         self.quality_neural.interp_yielded.clear();
         self.quality_neural.strength.reset();
@@ -2112,7 +2252,7 @@ impl Gpu {
             let ep_a = cr.pair_a.as_ref().ok_or("missing pair_a")?.clone();
             let ep_b = cr.pair_b.as_ref().ok_or("missing pair_b")?.clone();
             let shared_size = shared.size;
-            let (_, total_bytes) = rpv_nn::FrameOut::layout(shared_size, dst_ten);
+            let (_, _, total_bytes) = rpv_nn::final_yuv_layout(shared_size, dst_ten);
             let device = self.device.clone();
             let res: Res<(u64, bool, vk::Buffer, vk::DeviceMemory, *mut u8)> = (|| unsafe {
                 let run_gen = cr.generation;
@@ -2124,19 +2264,9 @@ impl Gpu {
                     finished_anchor = true;
                 }
                 shared.rife.record_instant(run_gen, cb, t)?;
-                let out_buf = if camera_rife::can_use_final_yuv(shared_size) {
-                    let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, Some(&ep_b), dst_ten);
-                    shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
-                    shared.rife.output().0
-                } else {
-                    shared.rife.record_final_legacy(run_gen, cb)?;
-                    if let Some(frame_out) = shared.frame_out.as_mut() {
-                        frame_out.record(cb, dst_ten)?;
-                        frame_out.buffer().0
-                    } else {
-                        shared.rife.output().0
-                    }
-                };
+                let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, Some(&ep_b), dst_ten);
+                shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
+                let out_buf = shared.rife.output().0;
                 let host_buf = device.create_buffer(
                     &vk::BufferCreateInfo::default()
                         .size(total_bytes)
@@ -2248,20 +2378,21 @@ impl Gpu {
         }
         self.wait_slices();
         let [w, h] = shared_size;
-        let (uv_off, _) = rpv_nn::FrameOut::layout(shared_size, dst_ten);
+        let (row, uv_off, _) = rpv_nn::final_yuv_layout(shared_size, dst_ten);
         let cw = w.div_ceil(2) as usize;
         let ch = h.div_ceil(2) as usize;
         let mut yuv420 = Vec::with_capacity((w as usize) * (h as usize) + cw * ch * 2);
         unsafe {
             let src = std::slice::from_raw_parts(ptr, total_bytes as usize);
-            let y_len = (w as usize) * (h as usize);
-            yuv420.extend_from_slice(&src[..y_len]);
-            let uv = &src[uv_off as usize..];
-            for i in 0..cw * ch {
-                yuv420.push(uv[i * 2]);
+            let row = row as usize;
+            for line in src[..row * h as usize].chunks_exact(row) {
+                yuv420.extend_from_slice(&line[..w as usize]);
             }
-            for i in 0..cw * ch {
-                yuv420.push(uv[i * 2 + 1]);
+            let uv = &src[uv_off as usize..];
+            for plane in 0..2 {
+                for line in uv[..row * ch].chunks_exact(row) {
+                    yuv420.extend((0..cw).map(|x| line[x * 2 + plane]));
+                }
             }
             self.device.unmap_memory(host_mem);
             self.device.destroy_buffer(host_buf, None);
@@ -2355,6 +2486,7 @@ impl Gpu {
             }
             Err(e) => {
                 eprintln!("rpv: camera-rife off, {e}");
+                self.quality_neural.note_asked(Waits::Camera, &e);
                 self.quality_neural.camera_rife_failed =
                     Some(rpv::stats::EngineReason::classify(&e));
             }
@@ -3112,11 +3244,15 @@ impl Gpu {
                             }
                         }
                         cr.generation = run_gen;
+                        if cr.pair_a.as_ref().is_none_or(|a| a.id != ep_a.id) {
+                            cr.pair_a_ns = None;
+                        }
                         cr.pair_a = Some(ep_a);
                         cr.pair_b = Some(ep_b);
                         cr.pair_b_ns = Some(b_ns);
                         if target_pair != cur_pair {
                             cr.pair_a_ns = Some(b_ns);
+                            cr.pair_b_ns = next_b_ns;
                         }
                         cr.stage = camera_rife::PairStage::Detecting;
                         cr.half1_done = None;
@@ -3231,9 +3367,6 @@ impl Gpu {
             let ep_b = cr.pair_b.as_ref().ok_or("missing pair_b")?.clone();
             (ep_a, Some(ep_b))
         } else {
-            if !camera_rife::can_use_final_yuv(shared.size) {
-                return Err("steady target video requires final_yuv".into());
-            }
             let ep_a = unsafe {
                 camera_rife::resolve_pair_ep(
                     &device,
@@ -3276,25 +3409,11 @@ impl Gpu {
                 cr.last_was_sliced = false;
             }
         }
-        let out_buf = if camera_rife::can_use_final_yuv(shared.size) {
-            let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, ep_b.as_ref(), dst_ten);
-            unsafe {
-                shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
-            }
-            shared.rife.output().0
-        } else {
-            unsafe {
-                shared.rife.record_final_legacy(run_gen, cb)?;
-            }
-            if let Some(frame_out) = shared.frame_out.as_mut() {
-                unsafe {
-                    frame_out.record(cb, dst_ten)?;
-                }
-                frame_out.buffer().0
-            } else {
-                shared.rife.output().0
-            }
-        };
+        let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, ep_b.as_ref(), dst_ten);
+        unsafe {
+            shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
+        }
+        let out_buf = shared.rife.output().0;
         let views = unsafe {
             cr.synth_yuv.record_copy_from_out(
                 &device,
@@ -3381,6 +3500,11 @@ impl Gpu {
             Err(e) => neural::say_once(format!("a picture could not be restored ahead: {e}")),
         }
     }
+    /// The file's nominal time between pictures, for the pan detector.
+    pub fn set_file_step(&mut self, step_ns: Option<u64>) {
+        self.quality_neural.camera_rife.step_ns = step_ns.unwrap_or(0) as i64;
+    }
+
     /// Draws each source frame gets at the current refresh, frame rate and pacing
     /// ([`neural_slices::frame_draws`]) and the time between presents
     /// ([`neural_slices::present_interval_ns`]). A change cuts the plan in use anew, with no
