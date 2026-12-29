@@ -813,28 +813,31 @@ fn replace_value(line: &str, value: &str) -> String {
     format!("{head}{lead}{value}{trail}{comment}{ending}")
 }
 
-// The installers seed the file once. Only upgrade an untouched factory copy,
-// including the language line appended by Windows Setup. Reading never writes it.
+// Versions 0.4.0 to 1.0.0 seeded these four lines, and the player only rewrites a line whose
+// setting changes, so finding them together means Camera with both settings never touched.
+// Today's file has the two in the other order: Nearest and Off chosen there stay. Reading
+// never writes the file.
 fn camera_defaults(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut lines = text.lines();
-    if !include_str!("rpv-0.3.0.conf")
-        .lines()
-        .all(|line| lines.next() == Some(line))
-        || lines
-            .next()
-            .is_some_and(|line| !line.starts_with("ui-lang="))
-        || lines.next().is_some()
-    {
-        return text.into();
+    for end in ["\n", "\r\n"] {
+        let old = [
+            "interp=camera",
+            "pacing=nearest",
+            "cadence-dedup=off",
+            "sub-style=",
+        ]
+        .join(end);
+        let new = [
+            "interp=camera",
+            "cadence-dedup=auto",
+            "pacing=auto",
+            "sub-style=",
+        ]
+        .join(end);
+        if text.contains(&old) {
+            return text.replacen(&old, &new, 1).into();
+        }
     }
-    rewrite(
-        text,
-        &[
-            (Key::Pacing, "nearest".into()),
-            (Key::CadenceDedup, "off".into()),
-        ],
-    )
-    .into()
+    text.into()
 }
 
 /// Writes `changes` into the file at `path`, creating it and its folder if needed. The file
@@ -1203,43 +1206,53 @@ mod tests {
         let base = dir.join("base.conf");
         let user = dir.join("rpv.conf");
         let packaged = include_str!("../../../packaging/rpv.conf");
-        let old = include_str!("rpv-0.3.0.conf");
+        // The files seeded by 1.0.0 (0.4.0 differs only in the subtitle style) and by 0.3.0.
+        let old = packaged.replace(
+            "cadence-dedup=auto\npacing=auto\n",
+            "pacing=nearest\ncadence-dedup=off\n",
+        );
+        let oldest = packaged.replace("pacing=auto\n", "");
+        assert!(old != packaged && oldest != packaged);
         fs::write(&base, packaged).unwrap();
-        let check = |s: Settings| {
-            assert_eq!(s.interp, crate::interp::Mode::Camera);
-            assert_eq!(s.value(Key::Pacing), "nearest");
-            assert_eq!(s.value(Key::CadenceDedup), "off");
-            assert_eq!((s.active(Key::Pacing), s.active(Key::CadenceDedup)), (1, 1));
-        };
-        check(Settings::load_with_base(Some(&base), &user).unwrap());
-        fs::write(&user, format!("{old}resume=no\n")).unwrap();
-        let custom = Settings::load_with_base(Some(&base), &user).unwrap();
-        assert!(!custom.resume);
-        assert!(custom.cadence_dedup);
-        assert_eq!(custom.value(Key::Pacing), "nearest");
+        let load = || Settings::load_with_base(Some(&base), &user).unwrap();
+        let pair = |s: &Settings| (s.value(Key::Pacing), s.value(Key::CadenceDedup));
+        let both = |pacing: &str, dedup: &str| (pacing.to_owned(), dedup.to_owned());
+
+        assert_eq!(load().interp, crate::interp::Mode::Camera);
+        assert_eq!(pair(&load()), both("auto", "auto"));
         for text in [
             packaged.to_owned(),
-            old.to_owned(),
+            oldest,
+            old.clone(),
+            old.replace("sub-style=Default", "sub-style=Crunchyroll"),
             old.replace('\n', "\r\n") + "ui-lang=en\n",
+            old.replace("image-neural=auto", "image-neural=off") + "volume=80\n",
         ] {
             fs::write(&user, &text).unwrap();
-            check(Settings::load(&user).unwrap());
+            assert_eq!(pair(&load()), both("auto", "auto"), "{text}");
             assert_eq!(fs::read_to_string(&user).unwrap(), text);
             save(&user, &[(Key::Resume, "no".into())]).unwrap();
-            check(Settings::load(&user).unwrap());
-            if text.contains("ui-lang=en") {
-                assert!(fs::read_to_string(&user).unwrap().contains("ui-lang=en\n"));
-            }
+            assert_eq!(pair(&load()), both("auto", "auto"), "{text}");
+            assert_eq!(text.contains("ui-lang=en"), load().ui_lang.is_some());
+
+            // Going back to Nearest and Off by hand stays, in a new file or an upgraded one.
+            save(&user, &[(Key::Pacing, "nearest".into())]).unwrap();
+            save(&user, &[(Key::CadenceDedup, "off".into())]).unwrap();
+            assert_eq!(pair(&load()), both("nearest", "off"), "{text}");
         }
-        fs::write(&user, old).unwrap();
-        save(&user, &[(Key::CadenceDedup, "auto".into())]).unwrap();
-        let manual = Settings::load(&user).unwrap();
-        assert!(manual.cadence_dedup);
-        assert_eq!(manual.value(Key::Pacing), "nearest");
-        fs::write(&user, format!("{old}pacing=auto\n")).unwrap();
-        let manual = Settings::load_with_base(Some(&base), &user).unwrap();
-        assert!(manual.cadence_dedup);
-        assert_eq!(manual.value(Key::Pacing), "auto");
+        // One of the two already changed, or another motion mode: nothing moves.
+        for (from, to, want) in [
+            (
+                "cadence-dedup=off",
+                "cadence-dedup=auto",
+                both("nearest", "auto"),
+            ),
+            ("pacing=nearest", "pacing=auto", both("auto", "off")),
+            ("interp=camera", "interp=steady", both("nearest", "off")),
+        ] {
+            fs::write(&user, old.replace(from, to)).unwrap();
+            assert_eq!(pair(&load()), want, "{to}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]

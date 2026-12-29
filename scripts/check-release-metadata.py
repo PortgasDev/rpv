@@ -248,8 +248,8 @@ def check_all(root: Path) -> list[str]:
         "image-grain-guard": "yes",
         "image-neural": "auto",
         "interp": "camera",
-        "pacing": "nearest",
-        "cadence-dedup": "off",
+        "cadence-dedup": "auto",
+        "pacing": "auto",
         "auto-update": "yes",
     }
     for key, want in required_conf.items():

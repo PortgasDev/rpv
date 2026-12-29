@@ -23,7 +23,7 @@ That is why `Full` appears crossed out in [the Settings screenshot](img/settings
 
 ## Pacing, cadence, and still-camera options
 
-Windows and Linux packages start with **Camera**, **Frame pacing** set to **Nearest** and **Drop repeated frames** set to **Off**. Switching motion modes keeps your pacing and repeated-frame settings.
+Windows and Linux packages start with **Camera**, **Frame pacing** and **Drop repeated frames** both set to **Auto**. Switching motion modes keeps your pacing and repeated-frame settings.
 
 - **Frame pacing (`Auto` / `Nearest`):** `Auto` picks the smoothest cadence alignment (using VRR presentation timing when available). `Nearest` picks the closest refresh slot directly.
 - **Drop repeated frames (`cadence-dedup`):** when set to `Auto`, `rpv` detects 24 fps anime stored inside ~29.97 fps containers, drops the duplicated frame, and re-times the stream cleanly.
@@ -52,7 +52,7 @@ Quando a placa de vídeo ou a taxa de atualização da tela não comportam resta
 
 ## Opções de ritmo e cadência
 
-No Windows e no Linux, o rpv vem com **Câmera**, ritmo em **Mais próximo** e remoção de quadros repetidos **desligada**. Trocar o modo de movimento mantém essas duas escolhas.
+No Windows e no Linux, o rpv vem com **Câmera**, ritmo e remoção de quadros repetidos em **Automático**. Trocar o modo de movimento mantém essas duas escolhas.
 
 - **Ritmo (`Automático` / `Mais próximo`):** `Automático` escolhe o melhor alinhamento temporal (usando VRR quando disponível). `Mais próximo` escolhe direto o instante de atualização mais perto.
 - **Remover quadros repetidos (`cadence-dedup`):** em `Automático`, remove o quadro duplicado típico de animes em 24 fps gravados em ~29,97 fps e corrige o tempo da faixa.

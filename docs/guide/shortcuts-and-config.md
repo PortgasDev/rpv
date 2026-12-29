@@ -61,8 +61,8 @@ Settings changed in the UI are written back while preserving your comments and f
 | `image-edge-upscale` | `yes`, `no` | `no` (`yes` in installers) | Edge-directed 2x luma scaling. |
 | `hwdec` | `auto`, `no` | `auto` | Vulkan Video hardware decode or software decode. |
 | `interp` | `off`, `steady`, `camera`, `all` | `steady` (`camera` in packages) | Motion mode (`Off`, `Light`, `Camera`, `Full`). |
-| `pacing` | `auto`, `nearest` | `auto` (`nearest` in packages) | Refresh pacing mode. The CLI also accepts `exact`. |
-| `cadence-dedup` | `auto`, `off` | `off` | Drops repeated frames in 29.97 fps sources when set to `auto`. |
+| `pacing` | `auto`, `nearest` | `auto` | Refresh pacing mode. The CLI also accepts `exact`. |
+| `cadence-dedup` | `auto`, `off` | `off` (`auto` in packages) | Drops repeated frames in 29.97 fps sources when set to `auto`. |
 | `still-lock` | `yes`, `no` | `no` | Stabilizes minor jitter on static shots. |
 | `audio-lang` | comma list (`jpn,pt,eng`) | OS / list default | Preferred audio language order. |
 | `sub-lang` | comma list (`por,pt,eng`) | OS / list default | Preferred subtitle language order. |
