@@ -19,7 +19,7 @@
 - [x] 3. Item 16: estilos de legenda. Mesma prova.
 - [x] 4. Fechamento: biblioteca inteira (~3 min), larguras do projeto, quatro idiomas, página de antes e depois. 🔍 (o item 1 mexe no motor de desenho)
 
-- [ ] 5. "corrija tudo" (Pedro, 28/12, sobre os pontos que o relato listou): painéis na mesma altura e botões na linha do desenho na meia janela, atalhos sem rolagem nela, nome inteiro no aviso de captura, aviso em uma linha sob o painel aberto, `Ctrl+O` para abrir arquivo. Prova: `cargo test --locked -p rpv --lib --bin rpv --test ui_scale` (~5 min) e captura das telas no Hyprland isolado (~5 min).
+- [x] 5. "corrija tudo" (Pedro, 28/12, sobre os pontos que o relato listou): painéis na mesma altura e botões na linha do desenho na meia janela, atalhos sem rolagem nela, nome inteiro no aviso de captura, aviso em uma linha sob o painel aberto, `Ctrl+O` para abrir arquivo. Prova: `cargo test --locked -p rpv --lib --bin rpv --test ui_scale` (~5 min) e captura das telas no Hyprland isolado (~5 min).
 
 ## Riscos
 
@@ -36,7 +36,7 @@
 - Em 1280x720 lógicos e em inglês, "Keep window open at end" fica a 3 px do ponto da opção: não toca nem corta, sem ajuste.
 - Captura usa `cargo build --release` (sem LTO); `--profile dist` só para a build a instalar.
 - Meia janela (etapa 5): o que tem lugar fixo no topo sobe 16 unidades fora do formato largo, para o 61 do desenho; os quatro painéis partem de `Page::panel_top`. Janela larga não muda.
-- Aviso com painel aberto (etapa 5): uma linha, na altura do aviso de ajuste não salvo; a lista para acima dela e o resto rola.
+- Aviso com painel aberto (etapa 5): uma linha, na altura do aviso de ajuste não salvo. Na janela cheia o painel não perde altura nenhuma; nas menores a lista para acima da linha enquanto o aviso dura. Nome de captura que não cabe na coluna da direita fica fora da linha: inteiro passaria por cima da legenda, cortado diria pouco.
 - Nome da captura (etapa 5): até três linhas, quebrado por palavra e depois por parte do nome; o que não cabe sai do meio, porque as capturas de um episódio só diferem no fim.
 - Tecla O (etapa 5): `O` só fixa os controles; `Ctrl+O` abre arquivo em toda tela, inclusive sobre um painel.
 - Atalhos (etapa 5): fora da janela larga cheia, colunas iguais entre as margens, três onde cabem, senão duas, senão uma; em 1262x700 duas passavam 5 px do fim.

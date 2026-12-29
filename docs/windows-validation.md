@@ -21,7 +21,7 @@ a real Windows 10/11 machine before cutting a stable Windows release.
 ## 4. Default player, file associations & subtitles
 - [ ] Double-click `.mkv`, `.mp4`, `.asf`, `.mts`, and `.vob` files from Windows Explorer; confirm RPV opens directly without a console window flash.
 - [ ] Drag and drop a video file and a sidecar subtitle (`.ass`, `.srt`, `.vtt`, `.idx`+`.sub`) onto an active video; verify instant sidecar loading without restarting playback.
-- [ ] Open the native file picker (`o` / Open button) and verify Windows Explorer dialog opens cleanly and plays the selected file.
+- [ ] Open the native file picker (`Ctrl+O` / Open button) and verify Windows Explorer dialog opens cleanly and plays the selected file.
 - [ ] Verify CJK UI (`zh`, `ja`) and styled ASS subtitles load Windows registry fonts (`Microsoft YaHei UI`, `Yu Gothic UI`, user-installed `%LOCALAPPDATA%\Microsoft\Windows\Fonts`).
 
 ## 5. Portable `.zip` vs Inno Setup (`rpv-setup.exe`) & auto-updater
