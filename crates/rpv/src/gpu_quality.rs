@@ -2316,24 +2316,16 @@ impl Gpu {
                 if !valid {
                     self.wait_slices();
                     self.pending_2x.take();
-                } else if let Some(s) = p.slicer.as_ref() {
-                    match pending_2x_action(
+                } else if p.slicer.as_ref().is_some_and(|s| {
+                    pending_2x_ready(
                         s.finished_ids(),
                         key.picture,
                         self.quality_neural.next_seen,
                         None,
-                    ) {
-                        Pending2xAction::Promote => {
-                            if let Err(e) = self.promote_pending_2x() {
-                                return self.quality_fallback(e, frame, overlay);
-                            }
-                        }
-                        Pending2xAction::Discard => {
-                            self.wait_slices();
-                            self.pending_2x.take();
-                        }
-                        Pending2xAction::KeepWarming => {}
-                    }
+                    )
+                }) && let Err(e) = self.promote_pending_2x()
+                {
+                    return self.quality_fallback(e, frame, overlay);
                 }
             }
             if self.pending_2x.is_none()
@@ -2979,36 +2971,24 @@ impl Gpu {
             if !matches {
                 self.wait_slices();
                 self.pending_2x.take();
-            } else {
-                let action = p.slicer.as_ref().map_or(Pending2xAction::KeepWarming, |s| {
-                    pending_2x_action(
-                        s.finished_ids(),
-                        raw_a,
-                        Some(raw_b),
-                        self.quality_neural.next_seen,
-                    )
-                });
-                match action {
-                    Pending2xAction::Promote => {
-                        if let Err(e) = self.promote_pending_2x() {
-                            return self.quality_fallback(e, frame, overlay);
-                        }
-                    }
-                    Pending2xAction::Discard => {
-                        self.wait_slices();
-                        self.pending_2x.take();
-                    }
-                    Pending2xAction::KeepWarming => {
-                        if self
-                            .quality
-                            .as_ref()
-                            .is_some_and(|q| !q.pipeline.settings().neural)
-                        {
-                            base_a.set_neural(false, false);
-                            base_b.set_neural(false, false);
-                        }
-                    }
+            } else if p.slicer.as_ref().is_some_and(|s| {
+                pending_2x_ready(
+                    s.finished_ids(),
+                    raw_a,
+                    Some(raw_b),
+                    self.quality_neural.next_seen,
+                )
+            }) {
+                if let Err(e) = self.promote_pending_2x() {
+                    return self.quality_fallback(e, frame, overlay);
                 }
+            } else if self
+                .quality
+                .as_ref()
+                .is_some_and(|q| !q.pipeline.settings().neural)
+            {
+                base_a.set_neural(false, false);
+                base_b.set_neural(false, false);
             }
         }
         let mut replace = self.quality.as_ref().is_none_or(|q| {
@@ -4551,27 +4531,17 @@ mod tests {
     }
 
     #[test]
-    fn pending_2x_action_covers_warming_promote_wait_and_discard() {
-        assert_eq!(
-            pending_2x_action([None, None], 10, Some(11), None),
-            Pending2xAction::KeepWarming
-        );
-        assert_eq!(
-            pending_2x_action([None, Some(11)], 10, Some(11), None),
-            Pending2xAction::KeepWarming
-        );
-        assert_eq!(
-            pending_2x_action([None, Some(11)], 10, Some(11), Some(12)),
-            Pending2xAction::KeepWarming
-        );
-        assert_eq!(
-            pending_2x_action([None, Some(11)], 11, Some(12), None),
-            Pending2xAction::Promote
-        );
-        assert_eq!(
-            pending_2x_action([None, Some(11)], 12, Some(13), None),
-            Pending2xAction::Discard
-        );
+    fn a_warm_2x_pipeline_enters_once_even_when_its_picture_already_left() {
+        // Nothing finished yet, or a picture still to come: wait.
+        assert!(!pending_2x_ready([None, None], 10, Some(11), None));
+        assert!(!pending_2x_ready([None, Some(11)], 10, Some(11), None));
+        assert!(!pending_2x_ready([None, Some(12)], 10, Some(11), Some(12)));
+        // The picture on screen.
+        assert!(pending_2x_ready([None, Some(11)], 11, Some(12), None));
+        // One that already left, the busy card's case (29/12): thrown away, it was built again
+        // some three times a second and neither the network nor Camera ever came.
+        assert!(pending_2x_ready([None, Some(11)], 12, Some(13), None));
+        assert!(pending_2x_ready([None, Some(11)], 12, None, None));
     }
 
     #[test]
@@ -4584,13 +4554,6 @@ mod tests {
         lru_insert(&mut entries, 8, 9, |a, b| a == b);
         assert_eq!(entries, vec![3, 4, 5, 6, 7, 8, 2, 9]);
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pending2xAction {
-    KeepWarming,
-    Promote,
-    Discard,
 }
 
 /// Converts a decoded `Frame` (GPU or CPU) into packed 8-bit 4:2:0 bytes for `RPV_INTERP_DEBUG`.
@@ -4706,22 +4669,18 @@ fn pick_saved_slot_for(
         .unwrap_or(0)
 }
 
-fn pending_2x_action(
+/// Whether the pipeline warming behind the one on screen takes its place: once its first picture is
+/// finished, unless that picture is still to come (`ahead`), which is worth the wait. A picture
+/// that already left counts too: it is drawn without the network, as any late one, and the
+/// pipeline is as warm. Building one and drawing its first picture outlasts a picture on screen,
+/// so on a busy card every one finished late, was thrown away for it and built again without end.
+fn pending_2x_ready(
     finished_ids: [Option<u64>; 2],
     target: u64,
-    keep_waiting_a: Option<u64>,
-    keep_waiting_b: Option<u64>,
-) -> Pending2xAction {
-    let Some(ready_id) = finished_ids[1] else {
-        return Pending2xAction::KeepWarming;
-    };
-    if ready_id == target {
-        Pending2xAction::Promote
-    } else if keep_waiting_a == Some(ready_id) || keep_waiting_b == Some(ready_id) {
-        Pending2xAction::KeepWarming
-    } else {
-        Pending2xAction::Discard
-    }
+    ahead_a: Option<u64>,
+    ahead_b: Option<u64>,
+) -> bool {
+    finished_ids[1].is_some_and(|id| id == target || (ahead_a != Some(id) && ahead_b != Some(id)))
 }
 
 #[cfg(test)]
