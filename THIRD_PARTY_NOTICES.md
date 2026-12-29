@@ -27,5 +27,7 @@ model weights, and offline training teachers associated with `rpv`.
 
 - **Newsreader (`Newsreader-VF.ttf`, `Newsreader-Italic-VF.ttf`):** Copyright
   Production Type, licensed under the **SIL Open Font License 1.1**.
+- **Geist (`site/assets/fonts/geist.woff2`, website only):** Copyright 2024 The
+  Geist Project Authors, licensed under the **SIL Open Font License 1.1**.
 - **Inno Setup** (Windows installer compiler, build-time only): Inno Setup
   License (`https://jrsoftware.org/isinfo.php`).
