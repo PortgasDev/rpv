@@ -1456,7 +1456,8 @@ for (var j = -3; j < 4; j++) {
 }
 let hs = holds(8.0 * f32(id.x) + 3.5, 8.0 * f32(id.y) + 3.5);
 let hold = max(clamp((hs.x - 0.34) * 10.0, 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
-let all = step3((whole.y - 0.30) / 0.08);
+// All or nothing: a share in between would leave the whole picture half mended, with a seam and broken digits.
+let all = select(0.0, 1.0, whole.y > 0.30);
 // A pillar behind hair that sweeps past it: the carried motion runs from one to the other and would fold the pillar.
 soft = select(soft / 256.0, 0.0, whole.z > 0.08);
 let w = max(max(soft, all), hold);
