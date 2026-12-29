@@ -2004,7 +2004,8 @@ fn f32_to_f16(v: f32) -> u16 {
     } else if exp >= 31 {
         return sign | 0x7c00;
     }
-    sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+    // `+`, not `|`: a mantissa that rounds up to 1.0 must carry into the exponent.
+    sign | (((exp as u16) << 10) + ((mant + 0x1000) >> 13) as u16)
 }
 
 fn f16_to_f32(h: u16) -> f32 {
