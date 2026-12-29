@@ -424,6 +424,22 @@ pub fn time_text(seconds: f64, like: Option<f64>) -> String {
 pub use super::text::language_name;
 use super::text::{Msg, UiLang};
 
+/// A track's language as a phrase writes it: Portuguese puts it in lower case.
+fn language_in_phrase(code: &Option<String>, lang: UiLang) -> Option<String> {
+    let name = language_name(code.as_deref()?, lang)?;
+    Some(match lang {
+        UiLang::Pt => name.to_lowercase(),
+        _ => name,
+    })
+}
+
+/// "Japanese audio"; a track without a language goes by its title.
+pub fn audio_text(code: &Option<String>, title: &Option<String>, lang: UiLang) -> Option<String> {
+    language_in_phrase(code, lang)
+        .map(|name| Msg::AudioIn.fill(lang, name))
+        .or_else(|| title.clone())
+}
+
 /// "Japanese audio · Portuguese + English subtitles": the active audio and subtitles, each
 /// said to be what it is. A track without a language goes by its title.
 pub fn tracks_text(
@@ -432,21 +448,12 @@ pub fn tracks_text(
     secondary_subtitle: Option<(&Option<String>, &Option<String>)>,
     lang: UiLang,
 ) -> String {
-    let language = |code: &Option<String>| {
-        let name = language_name(code.as_deref()?, lang)?;
-        // Portuguese writes a language in lower case inside a phrase.
-        Some(match lang {
-            UiLang::Pt => name.to_lowercase(),
-            _ => name,
-        })
-    };
-    let audio = audio.and_then(|(code, title)| {
-        language(code)
-            .map(|name| Msg::AudioIn.fill(lang, name))
-            .or_else(|| title.clone())
-    });
+    let audio = audio.and_then(|(code, title)| audio_text(code, title, lang));
     let shown: Vec<_> = subtitle.into_iter().chain(secondary_subtitle).collect();
-    let languages: Option<Vec<_>> = shown.iter().map(|(code, _)| language(code)).collect();
+    let languages: Option<Vec<_>> = shown
+        .iter()
+        .map(|(code, _)| language_in_phrase(code, lang))
+        .collect();
     let subtitles = if shown.is_empty() {
         Msg::NoSubtitles.text(lang).to_owned()
     } else if let Some(languages) = languages {

@@ -27,7 +27,7 @@
 | `I` | Show or hide the diagnostic Info overlay |
 | `#` / `J` | Cycle audio track / cycle subtitle track |
 | `V` | Show or hide subtitles |
-| `U` | Toggle motion interpolation |
+| `U` | Cycle motion mode (`Off`, `Light`, `Camera`, `Full`) |
 | `M` | Mute or unmute |
 | `9` / `0` | Volume down / up |
 | `<` / `>` | Previous / next video in the same folder |
@@ -110,7 +110,7 @@ Official releases (`v2026.12.3` and later) check stable GitHub Releases automati
 | `I` | Liga ou desliga o painel de diagnóstico |
 | `#` / `J` | Alterna faixa de áudio / faixa de legenda |
 | `V` | Mostra ou oculta a legenda |
-| `U` | Liga ou desliga a interpolação de movimento |
+| `U` | Troca o modo de movimento (`Desligado`, `Leve`, `Câmera`, `Completa`) |
 | `M` | Silencia ou restaura o som |
 | `9` / `0` | Diminui ou aumenta o volume |
 | `<` / `>` | Episódio anterior ou próximo na mesma pasta |

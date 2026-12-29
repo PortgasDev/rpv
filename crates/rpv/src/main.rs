@@ -7495,11 +7495,14 @@ fn ui_frame(
         }
     });
     let tracks = if session.audio_only {
-        file.track_cache
-            .audio
+        streams
             .iter()
-            .find(|t| t.active)
-            .map(|t| t.name.clone())
+            .find(|s| Some(s.index) == media.audio_index)
+            .and_then(|s| rpv::ui::data::audio_text(&s.language, &s.title, lang))
+            .or_else(|| {
+                let playing = file.track_cache.audio.iter().find(|t| t.active)?;
+                Some(playing.name.clone())
+            })
             .unwrap_or_default()
     } else {
         file.track_cache.tracks_text.clone()
