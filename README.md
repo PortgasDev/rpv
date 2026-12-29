@@ -133,7 +133,7 @@ chmod +x rpv-x86_64.AppImage
 | `Redrawn 2x` (317 KB neural) | 0.63&nbsp;ms | 1.26&nbsp;ms | 4.30&nbsp;ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
 | `Camera` (`RIFE-Canvas` 4.26) | - | - | 2.12&nbsp;ms | Warm GPU, skips 12 fps character steps |
 | Cold-to-warm launch | - | - | 0.6 to 1.0&nbsp;s | Shader cache warm, zero FFmpeg deps |
-| Binaries (`v1.0.1`) | - | - | 26.0 / 27.0 MiB | Linux AppImage / Windows setup, Ed25519-signed |
+| Binaries (`v1.0.1`) | - | - | 26.1 / 27.0 MiB | Linux AppImage / Windows setup, Ed25519-signed |
 
 - **Pure-Rust demuxers and software decoders:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (including 10-bit Hi10p), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA, and more.
 - **Vulkan Video hardware decode:** H.264, HEVC, AV1, and VP9 decode through `ash` / Vulkan Video, falling back automatically to Rust software decoders when needed.

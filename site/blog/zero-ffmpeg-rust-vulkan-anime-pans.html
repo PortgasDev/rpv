@@ -70,7 +70,7 @@
 
         <figure>
           <img src="../assets/vs-motion-camera.webp" alt="Original 24 fps vs Full RIFE 4.26 smearing a 12 fps lip-flap drawing vs rpv Camera mode RIFE-Canvas keeping drawings crisp during a diagonal pan" width="1920" height="1180" fetchpriority="high">
-          <figcaption>Engine midpoint dumps (t = 0.5) from 1080p Orb EP1 (RIFE-Canvas on RIFE 4.26, 1.63 ms warm per interpolated instant). Full RIFE 4.26 smears a 12 fps lip-flap drawing, while Camera mode advances the 8.0 px/frame diagonal pan smoothly (dashed X-guides mark displacement) and leaves the drawn pose crisp.</figcaption>
+          <figcaption>Engine midpoint dumps (t = 0.5) from 1080p Orb EP1 (RIFE-Canvas on RIFE 4.26, 2.12 ms warm per interpolated instant). Full RIFE 4.26 smears a 12 fps lip-flap drawing, while Camera mode advances the 8.0 px/frame diagonal pan smoothly (dashed X-guides mark displacement) and leaves the drawn pose crisp.</figcaption>
         </figure>
 
         <h2>Why standard frame generation ruins older anime</h2>
@@ -79,12 +79,12 @@
 
         <h2>Separating camera pans from character animation</h2>
         <p>Instead of asking a flow model to interpolate everything blindly, rpv splits the problem. Its Camera mode detects continuous global pan motion and interpolates that layer up to the display refresh rate (measured up to 165 Hz with adaptive stride), while letting stepped character drawings and static text change on their authored frames.</p>
-        <p>In <code>v0.5.0</code>, Camera mode runs on unified <code>RIFE-Canvas</code> (built on MIT-licensed RIFE 4.26 weights inside our own Vulkan 1.3 WGSL shaders). On an RTX 3080 Ti at 1080p, one warm interpolated instant finishes in 1.63 ms. When a shot has no camera pan, interpolation stays out of the way.</p>
+        <p>In <code>v0.5.0</code>, Camera mode runs on unified <code>RIFE-Canvas</code> (built on MIT-licensed RIFE 4.26 weights inside our own Vulkan 1.3 WGSL shaders). On an RTX 3080 Ti at 1080p, one warm interpolated instant finished in 1.63 ms then and takes 2.12 ms in <code>v1.0.1</code>. When a shot has no camera pan, interpolation stays out of the way.</p>
 
         <h2>Why zero FFmpeg?</h2>
         <p>Most desktop players wrap FFmpeg and tack restoration or interpolation on at the end via external scripts, VapourSynth, or screen capture. That works well for general media compatibility, though it creates two awkward boundaries: subtitles often get baked into the image before interpolation, and packaging drags dozens of shared libraries into every platform build.</p>
         <p>rpv is a local video player for movies, series, anime, and music (43 playable extensions: 19 video and 24 audio). Native Rust demuxers and software decoders read MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, and Ogg (including 10-bit H.264 Hi10p, HEVC, AV1, VP9, MPEG-2, and DivX/Xvid), paired with Vulkan Video hardware decoding via <code>ash</code>. Video frames stay in linear <code>rgba16f</code> GPU images through restoration and motion interpolation, and ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB subtitles draw last as separate GPU overlays so dialogue stays razor sharp even during fast pans.</p>
-        <p>The result is a single 26.0 MiB Linux AppImage (with <code>.zsync</code> delta updates) or a 27.0 MiB Windows installer, with zero external codec packs and zero runtime ONNX dependency.</p>
+        <p>The result is a single 26.1 MiB Linux AppImage (with <code>.zsync</code> delta updates) or a 27.0 MiB Windows installer, with zero external codec packs and zero runtime ONNX dependency.</p>
 
         <div class="table-wrap"><table>
           <thead>
@@ -92,7 +92,7 @@
           </thead>
           <tbody>
             <tr><td>Redrawn 2x neural restore (317 KB INT8 WGSL)</td><td>0.63 ms</td><td>1.26 ms</td><td>4.30 ms</td></tr>
-            <tr><td>Camera mode (RIFE-Canvas on RIFE 4.26, warm)</td><td>-</td><td>-</td><td>1.63 ms</td></tr>
+            <tr><td>Camera mode (RIFE-Canvas on RIFE 4.26, warm)</td><td>-</td><td>-</td><td>2.12 ms</td></tr>
             <tr><td>Warm start (post-install shader cache)</td><td>-</td><td>-</td><td>0.6 to 1.0 s</td></tr>
           </tbody>
         </table></div>
@@ -103,7 +103,7 @@
 
         <div class="box">
           <h2>Limits and transparency</h2>
-          <p>rpv targets Windows 10/11 and Linux x86_64 with Vulkan 1.3 (no macOS build, local playback only with no export or streaming). 1,193 of 2,009 commits (59.4%) were written with AI coding agents under human review, checked against <code>VK_LAYER_KHRONOS_validation</code>, automated CPU/GPU test suites, and blind 1440p reviews. Shipped code and WGSL shaders are GPL-3.0-or-later; <code>RIFE 4.26</code> weights are MIT, and <code>rpv-restore2x-anime-v3</code> was trained offline on synthetic degradations with Real-ESRGAN (BSD-3-Clause) as the sole teacher, without shipping its code or weights (see <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>).</p>
+          <p>rpv targets Windows 10/11 and Linux x86_64 with Vulkan 1.3 (no macOS build, local playback only with no export or streaming). 1,249 of 2,077 commits (60.1%) were written with AI coding agents under human review, checked against <code>VK_LAYER_KHRONOS_validation</code>, automated CPU/GPU test suites, and blind 1440p reviews. Shipped code and WGSL shaders are GPL-3.0-or-later; <code>RIFE 4.26</code> weights are MIT, and <code>rpv-restore2x-anime-v3</code> was trained offline on synthetic degradations with Real-ESRGAN (BSD-3-Clause) as the sole teacher, without shipping its code or weights (see <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>).</p>
           <div class="cta-row">
             <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">Download v1.0.1</a>
             <a class="btn" href="../">Interactive 1440p slider</a>

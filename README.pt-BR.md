@@ -133,7 +133,7 @@ chmod +x rpv-x86_64.AppImage
 | `Redesenhada 2x` (rede neural de 317 KB) | 0,63&nbsp;ms | 1,26&nbsp;ms | 4,30&nbsp;ms | RTX 3080 Ti, Vulkan `rgba16f`, grão mantido |
 | `Câmera` (`RIFE-Canvas` 4.26) | - | - | 2,12&nbsp;ms | GPU aquecida, pula quadros de personagem em 12 fps |
 | Abertura a quente | - | - | 0,6 a 1,0&nbsp;s | Cache de shaders aquecido, zero dependência de FFmpeg |
-| Binários (`v1.0.1`) | - | - | 26,0 / 27,0 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
+| Binários (`v1.0.1`) | - | - | 26,1 / 27,0 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
 
 - **Demuxers e decodificadores próprios em Rust:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (incluindo Hi10p 10 bits), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA e outros.
 - **Decodificação em hardware via Vulkan Video:** H.264, HEVC, AV1 e VP9 passam pelo Vulkan Video (`ash`), com queda automática para os decodificadores próprios em Rust quando a placa não suporta.

@@ -8,7 +8,7 @@ Because an earlier local draft manifest was created with AI assistance, it was i
 
 ## Upstream AI & license disclosure requirements
 
-- **Upstream AI extent:** Disclose accurately that `1,193 / 2,009` commits (`59.4%`) on `origin/main` include `Co-Authored-By: Claude` trailers under human specification, Khronos Vulkan validation, isolated 165 Hz pacing captures, and manual visual checks. Note that acceptance remains discretionary.
+- **Upstream AI extent:** Disclose accurately that `1,249 / 2,077` commits (`60.1%`) on `origin/main` include `Co-Authored-By: Claude` trailers under human specification, Khronos Vulkan validation, isolated 165 Hz pacing captures, and manual visual checks. Note that acceptance remains discretionary.
 - **No self-updating or unnecessary network permission:** Rewrite `rpv.conf` to `auto-update=no` during the Flatpak build so Flathub manages updates (runtime `managed_package()` also detects `FLATPAK_ID`), allowing `--share=network` to be omitted from `finish-args`.
 - **License clarity:** Engine code and WGSL shaders are `GPL-3.0-or-later`; bundled `RIFE 4.26` weights are MIT; `rpv-restore2x-anime-v3` was trained offline with `Real-ESRGAN` (`BSD-3-Clause`) teacher outputs and synthetic degradations (no `CC BY-NC-SA 4.0`, teacher not shipped). See `THIRD_PARTY_NOTICES.md`.
 
