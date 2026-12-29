@@ -11,8 +11,8 @@ use super::data::{
 };
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
-    Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TEXT, HitRect,
-    Measure, Page, SOFT, baseline_in, choice_names, fit,
+    ASCENT, Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TEXT,
+    HitRect, Measure, Page, SOFT, baseline_in, choice_names, fit,
 };
 use super::text::{Msg, UiLang};
 use crate::settings::Key;
@@ -422,7 +422,7 @@ fn panel_bottom(p: &Page, state: &UiState) -> f32 {
         return bottom;
     }
     let (style, baseline) = super::layout::notice_line(p);
-    bottom.min(baseline - style.size - p.f(24.0, 8.0))
+    bottom.min(baseline - ASCENT * style.size - p.f(10.0, 4.0))
 }
 
 // ------------------------------------------------------------------------------ settings

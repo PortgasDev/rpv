@@ -2307,22 +2307,26 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, panel: bool, measur
         let gap = 0.45 * line.size;
         let mut room = (w - 2.0 * p.v(EDGE)).max(0.0);
         let mut words = Vec::new();
-        for (style, text, name) in [
-            (tone(white(SOFT), true), label, false),
-            (tone(ink, false), &*value, false),
-            (tone(white(SOFT), false), detail.unwrap_or_default(), true),
+        for (style, text) in [
+            (tone(white(SOFT), true), label),
+            (tone(ink, false), &*value),
         ] {
-            if text.is_empty() || room < 3.0 * line.size {
-                continue;
-            }
-            let text = if name {
-                wrap_name(text, &style, room, 1, measure).swap_remove(0)
-            } else {
-                fit(text, &style, room, measure)
-            };
+            let text = fit(text, &style, room, measure);
             let advance = measure(&style, &text, 0.0);
-            room -= advance + gap;
-            words.push((style, text, advance));
+            if advance > 0.0 {
+                room -= advance + gap;
+                words.push((style, text, advance));
+            }
+        }
+        // What does not fit the right column, a long file name, stays out: cut it says little,
+        // and whole it runs over the subtitles.
+        if let Some(text) = detail {
+            let style = tone(white(SOFT), false);
+            let advance = measure(&style, text, 0.0);
+            let used: f32 = words.iter().map(|w| w.2 + gap).sum();
+            if used + advance <= p.v(928.0) {
+                words.push((style, text.into(), advance));
+            }
         }
         let mut x = right;
         for (style, text, advance) in words.iter().rev() {
@@ -2332,8 +2336,22 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, panel: bool, measur
         }
         return;
     }
-    // One continuous shade down the whole side, so the words read over a bright scene.
-    let side = p.rect(w - p.v(1060.0), 0.0, w, p.height);
+    let detail_style = p.style(38.0, 400.0, white(0.85));
+    let detail = wrap_name(
+        detail.unwrap_or_default(),
+        &detail_style,
+        p.v(760.0),
+        3,
+        measure,
+    );
+    let widest = detail
+        .iter()
+        .map(|line| measure(&detail_style, line, 0.0))
+        .fold(0.0, f32::max);
+    // One continuous shade down the whole side, so the words read over a bright scene: wide
+    // enough for the longest line to start where it is dark.
+    let reach = p.v(1060.0).max((p.v(EDGE) + widest) / 0.38).min(w);
+    let side = p.rect(w - reach, 0.0, w, p.height);
     p.vignette_in(
         side,
         GradientDir::Horizontal,
@@ -2342,7 +2360,6 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, panel: bool, measur
     );
     let label_style = p.style(38.0, 400.0, white(0.9)).italic();
     let value_style = p.style(84.0, 350.0, ink).opsz(72.0);
-    let detail_style = p.style(38.0, 400.0, white(0.85));
     for (style, text, row) in [(label_style, label, 678.0), (value_style, &*value, 763.0)] {
         if !text.is_empty() {
             let text = fit(text, &style, p.v(760.0), measure);
@@ -2350,9 +2367,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, panel: bool, measur
             p.text(style, &text, x, p.mid(row), 0.0);
         }
     }
-    let detail = detail.unwrap_or_default();
-    let lines = wrap_name(detail, &detail_style, p.v(760.0), 3, measure);
-    for (n, text) in lines.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+    for (n, text) in detail.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
         let x = right - measure(&detail_style, text, 0.0);
         let baseline = p.mid(826.0) + n as f32 * 1.2 * detail_style.size;
         p.text(detail_style, text, x, baseline, 0.0);
@@ -4130,10 +4145,16 @@ mod tests {
                 .filter(|r| r.2 > 1200 && r.2 < 1300 && r.0 != "130" && r.0 != "Volume")
                 .collect();
             assert!(near.is_empty(), "{screen:?} {near:?}");
-            // Every row over the line stays where it was.
-            for row in quiet.iter().filter(|r| r.2 < 1100) {
-                assert!(t.iter().any(|r| (&r.0, r.1, r.2) == (&row.0, row.1, row.2)));
+            // Every row of the panel stays as it was, as bright as before.
+            for row in quiet.iter().filter(|r| r.2 < 1200) {
+                assert!(t.contains(row), "{screen:?} {row:?}");
             }
+            // A long file name would run over the subtitles: only its label and value show.
+            data.screenshot_name = Some("Bokurano - S01E18 - Realidade ".repeat(3) + ".png");
+            state.notice = Some((Notice::Screenshot, far));
+            let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+            let said: Vec<_> = texts(&items).into_iter().filter(|r| r.2 == 1250).collect();
+            assert_eq!(said.len(), 2, "{screen:?} {said:?}");
         }
     }
 
