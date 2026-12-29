@@ -211,6 +211,11 @@ pub(super) struct Quality {
     pub(super) saved_disabled: bool,
     pub(super) saved_overlay: Option<u64>,
     pub(super) encoded_id: Option<u64>,
+    /// The last draw took its picture from a kept clean canvas.
+    clean_kept: bool,
+    /// Clean copies of the picture on screen when it is drawn from no kept canvas: the restored
+    /// one in `saved[0]` and, beside the A/B curtain, the file's own in `saved[1]`.
+    pub(super) clean_copies: usize,
     pub(super) last_synth_id: Option<u64>,
     ab_baseline: Option<AbBaseline>,
     pub(super) ab_linear_ready: bool,
@@ -282,6 +287,8 @@ impl Quality {
             saved_disabled: false,
             saved_overlay: None,
             encoded_id: None,
+            clean_kept: false,
+            clean_copies: 0,
             last_synth_id: None,
             ab_baseline: None,
             ab_linear_ready: false,
@@ -391,7 +398,11 @@ impl Gpu {
         let Some(q) = self.quality.as_ref() else {
             return false;
         };
-        if q.saved_disabled || q.dual_slot_frame.is_some() || q.pipeline.shared_dual_slot(cpu) {
+        if q.saved_disabled
+            || q.clean_copies > 0
+            || q.dual_slot_frame.is_some()
+            || q.pipeline.shared_dual_slot(cpu)
+        {
             return false;
         }
         if let Frame::Gpu(g) = cand {
@@ -831,6 +842,40 @@ impl Gpu {
                 }
                 false
             }
+        }
+    }
+    /// The first `count` saved slots, ready to take the clean copies of the next picture; none
+    /// without the memory for them.
+    fn ensure_clean_copies(&mut self, count: usize, extent: [u32; 2]) -> usize {
+        if !(0..count).all(|slot| self.ensure_saved_slot(slot, extent)) {
+            return 0;
+        }
+        for s in &mut self.quality.as_mut().unwrap().saved[..count] {
+            s.invalidate();
+        }
+        count
+    }
+    /// Records the copy of `linear`, before anything is drawn over the picture, to saved slot
+    /// `slot`.
+    unsafe fn record_keep_canvas(&self, cb: vk::CommandBuffer, linear: vk::Image, slot: usize) {
+        let c = self.quality.as_ref().unwrap().saved[slot]
+            .canvas
+            .as_ref()
+            .unwrap();
+        let layout = if c.initialized {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
+        unsafe {
+            self.record_copy_canvas(
+                cb,
+                linear,
+                vk::ImageLayout::GENERAL,
+                c.image,
+                layout,
+                c.extent,
+            );
         }
     }
     /// Records an exact `R32G32B32A32_SFLOAT` image copy from `src` to `dst` in `cb`.
@@ -1773,17 +1818,8 @@ impl Gpu {
             }
             lock_moved(r.key.shift, p.record_shift(cb, r.key.shift)?);
             p.record_video(cb)?;
-            let (linear, _, canvas) = p.linear();
-            let c = q.saved[r.slot].canvas.as_ref().unwrap();
-            let (image, layout) = (
-                c.image,
-                if c.initialized {
-                    vk::ImageLayout::GENERAL
-                } else {
-                    vk::ImageLayout::UNDEFINED
-                },
-            );
-            self.record_copy_canvas(cb, linear, vk::ImageLayout::GENERAL, image, layout, canvas);
+            let linear = p.linear().0;
+            self.record_keep_canvas(cb, linear, r.slot);
         }
         Ok(())
     }
@@ -1905,9 +1941,36 @@ impl Gpu {
         // for: the next draw rewrites the parameters it reads).
         self.poll_slices(self.present_id + 1, "draw");
         self.neural_poll();
-        let osd_linear = overlay
-            .is_some_and(|w| !self.interface_after_encode() || super::osd::has_subtitle_items(w));
+        let ab_active = self.ab_mode != AbMode::Off;
+        let ahead = rpv::interp::chain_ahead() && !ab_active && deint.is_none();
+        let keeps_clean = self.quality.as_mut().is_none_or(|q| {
+            q.clean_kept = ahead && !q.saved_disabled;
+            if ahead {
+                q.clean_copies = 0;
+            }
+            !q.saved_disabled
+        });
+        let halves = ab_active && self.quality.as_ref().is_none_or(Quality::halves_match);
+        // The shades go into the encoded picture only while a clean canvas of it can be kept
+        // and, where the picture is not drawn from one, there are subtitles to clear.
+        self.shades_below =
+            keeps_clean && (ahead || ((halves || !ab_active) && self.has_subtitles(overlay)));
+        let shades = self.shades_below && overlay.is_some_and(super::osd::has_shade_items);
+        let shades_moved = std::mem::replace(&mut self.encoded_shades, shades) != shades;
+        let osd_linear = self.linear_items(overlay);
+        // Behind the curtain or deinterlaced, the picture is drawn from no kept canvas: a clean
+        // copy is put aside while the shades are in it, or for the screenshot that waits.
+        let copies_due = if keeps_clean && !ahead && (shades || self.clean_wanted) {
+            1 + usize::from(halves)
+        } else {
+            0
+        };
         if self.subtitle_dirty
+            || shades_moved
+            || self
+                .quality
+                .as_ref()
+                .is_some_and(|q| q.clean_copies < copies_due)
             || (self.overlay_dirty && (osd_linear || self.quality_had_osd_linear))
         {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
@@ -1915,11 +1978,8 @@ impl Gpu {
         self.quality_had_osd_linear = osd_linear;
         self.prepare_subtitles();
         let linear_overlay = !self.subtitle_frame.images.is_empty() || osd_linear;
-        let has_interface =
-            self.interface_after_encode() && overlay.is_some_and(super::osd::has_interface_items);
+        let has_interface = self.encoded_items(overlay);
         let overlay_token = self.quality_overlay_epoch.wrapping_mul(2) | u64::from(linear_overlay);
-        let ab_active = self.ab_mode != AbMode::Off;
-        let ahead = rpv::interp::chain_ahead() && !ab_active && deint.is_none();
         let source_ns = self
             .metadata
             .get(&(self.present_id + 1))
@@ -2411,8 +2471,9 @@ impl Gpu {
                     self.ab_mode = AbMode::Off;
                     ab_active = false;
                 } else if let Some(b) = self.quality.as_mut().and_then(|q| q.ab_baseline.as_mut()) {
-                    ab_base_dirty =
-                        b.picture_id != Some(key.picture) || b.overlay_token != Some(overlay_token);
+                    ab_base_dirty = redraw
+                        || b.picture_id != Some(key.picture)
+                        || b.overlay_token != Some(overlay_token);
                     if ab_base_dirty {
                         b.pipeline.set_slot(self.frame);
                         let input = if let Some(views) = deint_views {
@@ -2480,6 +2541,12 @@ impl Gpu {
                     }
                 }
             }
+            let clean_copies = if redraw && copies_due > 0 {
+                let halves = ab_active && self.quality.as_ref().unwrap().halves_match();
+                self.ensure_clean_copies(1 + usize::from(halves), key.settings.canvas)
+            } else {
+                0
+            };
             let ab_need_encode = ab_active
                 && self
                     .quality
@@ -2533,6 +2600,7 @@ impl Gpu {
                     let direct_encode = redraw
                         && !ab_active
                         && save_slot.is_none()
+                        && clean_copies == 0
                         && !linear_overlay
                         && self.lock_shift.is_none()
                         && self
@@ -2566,22 +2634,9 @@ impl Gpu {
                         } else {
                             p.record_video(cb)?;
                         }
-                        if let Some(slot) = save_slot {
-                            let q = self.quality.as_ref().unwrap();
-                            let (linear, _, canvas) = q.pipeline.linear();
-                            let c = q.saved[slot].canvas.as_ref().unwrap();
-                            self.record_copy_canvas(
-                                cb,
-                                linear,
-                                vk::ImageLayout::GENERAL,
-                                c.image,
-                                if c.initialized {
-                                    vk::ImageLayout::GENERAL
-                                } else {
-                                    vk::ImageLayout::UNDEFINED
-                                },
-                                canvas,
-                            );
+                        if let Some(slot) = save_slot.or((clean_copies > 0).then_some(0)) {
+                            let linear = self.quality.as_ref().unwrap().pipeline.linear().0;
+                            self.record_keep_canvas(cb, linear, slot);
                         }
                     }
                     if let Some(p) = &self.profile {
@@ -2609,6 +2664,9 @@ impl Gpu {
                                 let (img, view, _) = b.pipeline.linear();
                                 (img, view, b.pipeline.linear_format() == q_fmt)
                             };
+                            if clean_copies == 2 {
+                                self.record_keep_canvas(cb, b_linear, 1);
+                            }
                             if formats_match && self.has_linear_overlay(overlay) {
                                 self.draw_osd(cb, b_linear, b_view, overlay.is_some())?;
                             }
@@ -2705,6 +2763,10 @@ impl Gpu {
                 let key_picture = key.picture;
                 let q = self.quality.as_mut().unwrap();
                 if redraw {
+                    q.clean_copies = clean_copies;
+                    for s in &mut q.saved[..clean_copies] {
+                        s.canvas.as_mut().unwrap().initialized = true;
+                    }
                     q.last_source_ns = source_ns;
                     q.pipeline.neural_committed();
                     if let Frame::Gpu(src) = source {
@@ -3445,6 +3507,42 @@ impl Gpu {
 impl Quality {
     fn cache_picture(&self) -> Option<u64> {
         self.cache.picture()
+    }
+    /// Whether the interface is drawn on both halves of the A/B curtain: its pipeline takes
+    /// one float format, and a scale in two passes leaves the original in the other.
+    fn halves_match(&self) -> bool {
+        self.ab_baseline
+            .as_ref()
+            .is_none_or(|b| b.pipeline.linear_format() == self.pipeline.linear_format())
+    }
+    /// The file's own picture beside the A/B curtain and the curtain's column, when the
+    /// picture last encoded has one.
+    pub(super) fn curtain(&self) -> Option<(&Pipeline, u32)> {
+        let (_, split) = self.ab_encoded?;
+        Some((&self.ab_baseline.as_ref()?.pipeline, split))
+    }
+    /// The kept canvas, before the subtitles and the interface, of the picture on screen; of
+    /// the file's own picture beside it when an interpolated one is up.
+    pub(super) fn clean_slot(&self) -> Option<usize> {
+        let extent = self.pipeline.linear().2;
+        let fits = |s: &SavedSlot| s.canvas.as_ref().is_some_and(|c| c.extent == extent);
+        if self.clean_copies > 0 {
+            return self.saved[..self.clean_copies]
+                .iter()
+                .all(fits)
+                .then_some(0);
+        }
+        self.saved.iter().position(|s| {
+            self.clean_kept
+                && fits(s)
+                && match self.encoded_id {
+                    Some(id) => {
+                        s.kept().is_some_and(|k| k.raw == id)
+                            || s.key.as_ref().is_some_and(|k| k.picture == id)
+                    }
+                    None => s.kept().is_some_and(|k| k.shown == Some(self.saved_tick)),
+                }
+        })
     }
     pub(super) fn rendered_canvas(&self) -> Option<(vk::Image, vk::Format, [u32; 2])> {
         (self.encoded_id.is_some()

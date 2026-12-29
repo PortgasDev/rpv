@@ -169,6 +169,12 @@ pub struct Gpu {
     hdr_support_cache: rpv::hdr_output::SupportCache,
     quality_overlay_epoch: u64,
     quality_had_osd_linear: bool,
+    /// The shades of the interface go on the linear canvas, under the subtitles.
+    shades_below: bool,
+    /// The picture last encoded has those shades in it.
+    encoded_shades: bool,
+    /// A screenshot waits for a clean canvas of the picture on screen (`await_clean`).
+    clean_wanted: bool,
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
@@ -827,6 +833,9 @@ impl Gpu {
             hdr_support_cache: Default::default(),
             quality_overlay_epoch: 0,
             quality_had_osd_linear: false,
+            shades_below: false,
+            encoded_shades: false,
+            clean_wanted: false,
             profile,
             video: None,
             decode_context,
@@ -949,13 +958,29 @@ impl Gpu {
     pub fn set_osd_layers(&mut self, layers: osd::OsdLayers) {
         if self.osd_layers != layers {
             self.osd_layers = layers;
-            if !self.interface_after_encode()
-                && let Some(q) = self.quality.as_mut()
-            {
-                q.saved_overlay = None;
-            }
+            // The shades under the subtitles, and in HDR every item, are part of the encoded
+            // picture: it is encoded again.
+            self.overlay_dirty |= if self.interface_after_encode() {
+                self.encoded_shades
+            } else {
+                self.quality_had_osd_linear
+            };
             self.must_present = true;
         }
+    }
+
+    /// Whether a screenshot has to wait for the next draw: something it leaves out is in the
+    /// picture on screen, and no clean canvas is kept of it (the A/B curtain, deinterlacing), so
+    /// that draw copies one aside.
+    pub fn await_clean(&mut self, with_subtitles: bool, overlay: Option<&[u32]>) -> bool {
+        self.clean_wanted = self.uses_linear_overlay()
+            && self.has_interface(with_subtitles, overlay)
+            && self
+                .quality
+                .as_ref()
+                .is_some_and(|q| !q.saved_disabled && q.clean_slot().is_none());
+        self.must_present |= self.clean_wanted;
+        self.clean_wanted
     }
 
     pub fn aspect_override(&self) -> rpv::display_shape::AspectOverride {

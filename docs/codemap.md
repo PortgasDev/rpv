@@ -16,7 +16,7 @@ The player: window, Vulkan presentation, playback pipeline, pacing, interpolatio
 - `rpv/src/hdr_output.rs`, `rpv/src/hdr_wayland.rs`, `rpv/src/hypr_vrr.rs`: per-surface HDR transactions (`OutputKey`, `SupportCache`) and Hyprland VRR detection (`VrrWatch`).
 - `rpv/src/audio.rs`: device-paced audio and the silent clock fallback. Know `Audio`, `AudioControl`.
 - `rpv/src/subtitle*.rs`, `rpv/src/rich_subtitle.rs`, `rpv/src/subtitle_vtt/`, `rpv/src/overlay.rs`: subtitle decode, layout and OSD text. Know `Overlay`, `TextRenderer`.
-- `rpv/src/ui/` (`home.rs`, `episode.rs`, `card.rs`, `layout.rs`, `draw.rs`, `icons.rs`, `data.rs`): home screen and episode list.
+- `rpv/src/ui/`: the interface. `home.rs`, `episode.rs`, `card.rs` (home screen and episode list), `layout.rs` (player bar, header, info panel, notices, tracks; `Page`), `panels.rs` (the column grid, settings, shortcuts), `looks.rs` (subtitle styles), `shortcuts.rs` (the key table), `draw.rs`, `icons.rs`, `data.rs`, `text.rs` (the four languages).
 - `rpv/src/settings.rs`, `rpv/src/tracks.rs`, `rpv/src/controls.rs`, `rpv/src/dnd.rs`: `rpv.conf` (`Settings`, `Key`), track choice (`choose`, `Preferences`), episode siblings (`siblings`, `natural_cmp`), Wayland drag and drop.
 - `rpv/src/timing.rs`, `rpv/src/bin/rpv-timing-check.rs`: per-frame CSV timing log and its analysis (`Row`, `Report`, `analyze`). `rpv-pktcmp.rs` compares packet streams.
 - `rpv/src/image_quality.rs`, `rpv/src/planar.rs`, `rpv/src/ffmpeg.rs`: image-quality cache, tight planar uploads (`Upload`), FFmpeg-or-Unsupported stubs.

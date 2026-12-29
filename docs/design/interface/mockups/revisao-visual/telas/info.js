@@ -1,0 +1,3 @@
+rpv(()=>{bg('../../clean/p1.png');dim(.18);corners({...SHW,tlw:0});infoShade();layer();
+ infoTree('Mushoku Tensei - Isekai Ittara Honki Dasu - S01E04 [BD - 1080p - x265] [DUAL] [BRF].mkv',[{label:'Decoding',value:'HEVC Main 10 · 10 bits',detail:'1920×1080',rate:'23.976',y:167},{label:'Picture',value:'Redrawn · Anime 2x',detail:'2.6 ms',budget:.062,rate:'23.976',y:307},{label:'Motion',value:'Camera',detail:'0 late',rate:'62.02',dense:1,y:447},{label:'Display',value:'2560×1440 · 62.02 Hz · SDR',detail:'0 missed',y:587}]);
+ winNew();barNew({play:'play',vol:100,tracks:TRK,open:'info'});timeNow({el:'10:56',du:'23:41',clock:'14:58 · ends 15:10'});progress(.4617)})

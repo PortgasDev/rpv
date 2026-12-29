@@ -1,0 +1,2 @@
+rpv(()=>{bg('../../clean/info1610.png');infoShade();layer();subtitle(['e quase destruir a sua família?'],1375);
+ infoTree('Mushoku Tensei - Isekai Ittara Honki Dasu - S01E04 [BD - 1080p - x265] [DUAL] [BRF].mkv',[{label:'Decoding',value:'HEVC Main 10 · 10 bits',detail:'1920×1080',rate:'23.976',y:167},{label:'Picture',value:'Redrawn',detail:'using Restored',why:'model missing',warn:1,rate:'23.976',ry:392,y:307},{label:'Motion',value:'Off',off:1,rate:'23.976',ry:534,y:480},{label:'Display',value:'2560×1440 · 61.46 Hz · SDR',detail:'17 missed',y:587}])})
