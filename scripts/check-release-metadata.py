@@ -114,6 +114,11 @@ def check_all(root: Path) -> list[str]:
             dates[f"{rel} release dd"] = m_dd.group(2)
             # pt-BR writes 49,0 MiB where the others write 49.0 MiB
             sizes[rel] = [n.replace(",", ".") for n in re.findall(r"([0-9]+[.,][0-9]) MiB", m_dd.group(3))]
+            # The cards and the text repeat the sizes, and release-bump.py does not touch them
+            stale = {n.replace(",", ".") for n in re.findall(r"([0-9]+[.,][0-9]) MiB", html)} - set(sizes[rel])
+            stale |= set(re.findall(r"\b([0-9]+) MB\b", html)) - {str(round(float(n))) for n in sizes[rel][:1]}
+            if stale:
+                errors.append(f"{rel} repeats sizes that are not in the release spec {sizes[rel]}: {sorted(stale)}")
     if len({tuple(v) for v in sizes.values()}) > 1:
         errors.append(f"release sizes differ between site languages: {sizes}")
 
