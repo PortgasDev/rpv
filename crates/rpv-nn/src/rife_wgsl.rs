@@ -1482,36 +1482,61 @@ dst[2u * hw * hh + 1u + id.y * cw + id.x] = vec4<f32>(sum.xy, (sum.z + 20.0) / m
 /// passes that know the camera (`p.h0..h5`). Up to half of `W` the pixel goes over to picture k on the network's own
 /// motion, and only then does that motion bend to the carried one: both at once would show two outlines on the way.
 /// Where picture k has slid off the frame, on either motion, the network's own picture stays, over 24 px: the next
-/// drawing beside this one would show a seam. A lone picture hands over to the other within 4 px of its own edge.
+/// drawing beside this one would show a seam. A slide under 32 px a pair comes to rest at the edge instead, over five
+/// times its length: there the network's motion is not the carried one and would cut a digit in two. From 36 px on
+/// the stretch shows, as a pillar that widens, and so does one the cells are too few for: they must still carry the
+/// picture three times the slide inside. A lone picture hands over to the other within 4 px of its own edge.
 const MEND: &str = "struct Mend { fl: vec4<f32>, m: f32, w: f32 }
 fn mend_cell(x: i32, y: i32) -> vec4<f32> {
  let cx = u32(clamp(x, 0, i32((p.iw + 7u) / 8u) - 1));
  let cy = u32(clamp(y, 0, i32((p.ih + 7u) / 8u) - 1));
  return hold[2u * (p.pw / 32u) * (p.ph / 32u) + 1u + cy * (p.pw / 8u) + cx];
 }
+// The cells at a pixel, between their centres.
+fn mend_at(x: f32, y: f32) -> vec4<f32> {
+ let u = vec2<f32>(x, y) * 0.125 - 0.5;
+ let c = vec2<i32>(floor(u));
+ let f = u - floor(u);
+ return mix4(mix4(mend_cell(c.x, c.y), mend_cell(c.x + 1, c.y), f.x),
+             mix4(mend_cell(c.x, c.y + 1), mend_cell(c.x + 1, c.y + 1), f.x), f.y);
+}
 // How much of a picture carried by `d` is left on one axis: 0 past the edge it slides away from, 1 from 24 px inside.
 fn left_over(at: f32, size: f32, d: f32) -> f32 {
  let u = clamp(select(size - at, at, d < 0.0) / 24.0, 0.0, 1.0);
  return mix1(1.0, u * u * (3.0 - 2.0 * u), clamp(abs(d) * 0.5, 0.0, 1.0));
 }
+// The share of `d` left near the edge it slides away from: none at the edge, all from five times `d` inside.
+fn slowed(at: f32, size: f32, d: f32) -> f32 {
+ let u = clamp(select(size - at, at, d < 0.0) / max(5.0 * abs(d), 1e-3), 0.0, 1.0);
+ return u * u * (3.0 - 2.0 * u);
+}
 fn mend(sx: f32, sy: f32, fl: vec4<f32>, m: f32) -> Mend {
  if ((p.flags & 1025u) != 1025u) { return Mend(fl, m, 0.0); }
- let u = (vec2<f32>(sx, sy) + 0.5) * 0.125 - 0.5;
- let c = vec2<i32>(floor(u));
- let f = u - floor(u);
- let v = mix4(mix4(mend_cell(c.x, c.y), mend_cell(c.x + 1, c.y), f.x),
-              mix4(mend_cell(c.x, c.y + 1), mend_cell(c.x + 1, c.y + 1), f.x), f.y);
+ let at = vec2<f32>(sx, sy) + 0.5;
+ let v = mend_at(at.x, at.y);
  if (v.w <= 0.0) { return Mend(fl, m, 0.0); }
  let cam = vec2<f32>(p.h0 * sx + p.h1 * sy + p.h2, p.h3 * sx + p.h4 * sy + p.h5);
- let move_by = (v.xy + 20.0 * cam) / (v.z + 20.0);
+ var move_by = (v.xy + 20.0 * cam) / (v.z + 20.0);
  let size = vec2<f32>(f32(p.iw), f32(p.ih));
+ let short = clamp((36.0 - max(abs(move_by.x), abs(move_by.y))) * 0.25, 0.0, 1.0);
+ var rest = vec2<f32>(short * short * (3.0 - 2.0 * short));
+ // Past 200 px from every edge nothing below reads `rest`: a stretch is 180 px at most.
+ if (rest.x > 0.0 && min(min(at.x, size.x - at.x), min(at.y, size.y - at.y)) < 200.0) {
+  let far = 3.0 * abs(move_by);
+  rest *= vec2<f32>(mend_at(select(size.x - far.x, far.x, move_by.x > 0.0), at.y).w,
+                    mend_at(at.x, select(size.y - far.y, far.y, move_by.y > 0.0)).w);
+ }
+ move_by *= vec2<f32>(mix1(1.0, slowed(at.x, size.x, -p.t * move_by.x), rest.x),
+                      mix1(1.0, slowed(at.y, size.y, -p.t * move_by.y), rest.y));
  let d = -p.t * move_by;
- let w = v.w * left_over(sx + 0.5 + d.x, size.x, d.x) * left_over(sy + 0.5 + d.y, size.y, d.y);
+ let w = v.w * mix1(left_over(at.x + d.x, size.x, d.x), 1.0, rest.x) * mix1(left_over(at.y + d.y, size.y, d.y), 1.0, rest.y);
  let bend = max(2.0 * w - 1.0, 0.0);
- let out = mix4(fl, vec4<f32>(d, (1.0 - p.t) * move_by), bend * bend * (3.0 - 2.0 * bend));
- let a = vec2<f32>(sx, sy) + 0.5 + out.xy;
- let b = vec2<f32>(sx, sy) + 0.5 + out.zw;
- let pic = min(2.0 * w, 1.0) * left_over(a.x, size.x, out.x) * left_over(a.y, size.y, out.y);
+ let bent = bend * bend * (3.0 - 2.0 * bend);
+ let out = mix4(fl, vec4<f32>(d, (1.0 - p.t) * move_by), bent);
+ let a = at + out.xy;
+ let b = at + out.zw;
+ let pic = min(2.0 * w, 1.0) * mix1(left_over(a.x, size.x, out.x), 1.0, rest.x * bent)
+           * mix1(left_over(a.y, size.y, out.y), 1.0, rest.y * bent);
  let in_a = clamp(min(min(a.x, size.x - a.x), min(a.y, size.y - a.y)) * 0.25, 0.0, 1.0);
  let in_b = clamp(min(min(b.x, size.x - b.x), min(b.y, size.y - b.y)) * 0.25, 0.0, 1.0);
  var mm = mix1(m, 0.999, pic);

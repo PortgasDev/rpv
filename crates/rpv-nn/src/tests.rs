@@ -2764,7 +2764,15 @@ fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
         assert_eq!(src.matches(" = mend(").count(), 2);
         assert!(src.contains("if ((p.flags & 1025u) != 1025u) { return Mend(fl, m, 0.0); }"));
         // Picture k alone before its motion bends: both at once draw two outlines.
-        assert!(src.contains("let pic = min(2.0 * w, 1.0) * left_over(a.x, size.x, out.x)"));
+        assert!(src.contains("let pic = min(2.0 * w, 1.0) * mix1(left_over(a.x, size.x, out.x)"));
+        // Only the bent motion stops at the edge: the network's may still leave the frame, and a hard step shows there.
+        assert!(src.contains("mix1(left_over(a.y, size.y, out.y), 1.0, rest.y * bent);"));
+        // A short slide comes to rest at the edge, in both pictures, instead of handing over to the network there.
+        assert!(src.contains("move_by *= vec2<f32>(mix1(1.0, slowed(at.x, size.x,"));
+        // A longer slide would show the stretch: a pillar at the edge that widens.
+        assert!(src.contains("clamp((36.0 - max(abs(move_by.x), abs(move_by.y))) * 0.25, 0.0, 1.0)"));
+        // ... and only where the cells carry the picture far enough inside for the stretch to end.
+        assert!(src.contains("let far = 3.0 * abs(move_by);"));
         assert!(src.contains("let bend = max(2.0 * w - 1.0, 0.0);"));
     }
     let hold = super::rife_wgsl::hold_wgsl();
