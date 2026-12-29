@@ -186,7 +186,7 @@ fn start(
     p.hit(rect, 0.0, Action::OpenPicker);
 }
 
-/// The widest caption of the list: the others and "Abrir O".
+/// The widest caption of the list: the others and "Abrir Ctrl+O".
 fn list_captions(p: &Page, others: &[Recent], measure: &mut Measure) -> f32 {
     let (number, rest) = caption_styles(p);
     let widest = others
@@ -204,7 +204,8 @@ fn list_captions(p: &Page, others: &[Recent], measure: &mut Measure) -> f32 {
             }
         })
         .fold(0.0, f32::max);
-    widest.max(measure(&open_style(p), Msg::Open.text(p.lang), 0.0) + p.v(14.0) + key_side(p))
+    let open = measure(&open_style(p), Msg::Open.text(p.lang), 0.0);
+    widest.max(open + p.v(14.0) + key_width(p, measure))
 }
 
 /// The others in a column from `top`: each picture with its caption beside it, centered on
@@ -447,7 +448,7 @@ fn open_picture(p: &mut Page, x: f32, top: f32) {
     );
 }
 
-/// `.card.open .cap`: "Abrir O".
+/// `.card.open .cap`: "Abrir Ctrl+O".
 fn open_caption(p: &mut Page, x: f32, baseline: f32, measure: &mut Measure) {
     let style = open_style(p);
     let open = Msg::Open.text(p.lang);
@@ -465,25 +466,35 @@ fn open_style(p: &Page) -> TextStyle {
     p.style_min(30.0, FLOOR_PRIMARY, 400.0, white(DIM))
 }
 
-/// Where the key's letter stands in its square, from the top.
+/// The key that opens a file, here and over a video; the `O` alone pins the controls.
+const KEY: &str = "Ctrl+O";
+
+/// Where the key's word stands in its cap, from the top.
 const KEY_BASELINE: f32 = 0.737;
 
-/// The side of the key's square: 38 px, or more with its letter at the text floor.
+fn key_style(p: &Page) -> TextStyle {
+    p.style(26.0, 400.0, white(0.9))
+}
+
+/// The cap's height: 38 px, or more with its word at the text floor.
 fn key_side(p: &Page) -> f32 {
     p.v(38.0).max(p.f(26.0, FLOOR_TEXT) * 38.0 / 26.0)
 }
 
-/// `.key`: "O" on a 38 px rounded square whose top left is `(left, top)`.
+/// The cap's width: its word with the air a single letter has.
+fn key_width(p: &Page, measure: &mut Measure) -> f32 {
+    measure(&key_style(p), KEY, 0.0) + 0.6 * key_side(p)
+}
+
+/// `.key`: [`KEY`] on a rounded cap whose top left is `(left, top)`.
 fn key(p: &mut Page, left: f32, top: f32, measure: &mut Measure) {
-    let side = key_side(p);
-    let rect = p.rect(left, top, left + side, top + side);
+    let (width, side) = (key_width(p, measure), key_side(p));
+    let rect = p.rect(left, top, left + width, top + side);
     p.shape(Shape::solid(rect, p.f(6.0, 3.0), white(0.14)));
-    let style = p.style(26.0, 400.0, white(0.9));
-    let advance = measure(&style, "O", 0.0);
     p.text(
-        style,
-        "O",
-        left + (side - advance) / 2.0,
+        key_style(p),
+        KEY,
+        left + 0.3 * side,
         top + side * KEY_BASELINE,
         0.0,
     );
@@ -560,7 +571,7 @@ fn home_settings_button(p: &mut Page, state: &UiState) {
 }
 
 /// `variant-c-primeira`: nothing watched yet. The logo, the invitation to drop a file and
-/// "Abrir arquivo O", centered on black.
+/// "Abrir arquivo Ctrl+O", centered on black.
 fn first(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
     let (w, h) = (p.width, p.height);
     p.fill(0.0, 0.0, w, h, super::draw::black(1.0));
@@ -585,7 +596,7 @@ fn first(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
     let label = Msg::OpenFile.text(p.lang);
     let advance = measure(&style, label, 0.0);
     let side = p.f(46.0, 20.0);
-    let row = side + p.v(18.0 + 28.0) + advance + key_side(p);
+    let row = side + p.v(18.0 + 28.0) + advance + key_width(p, measure);
     let left = cx - row / 2.0;
     let center = cy + p.v(201.8);
     let folder = p.icon_px(icons::FOLDER, left, center, side, 3.0, white(DIM));
@@ -774,7 +785,7 @@ mod tests {
                 "03",
                 "Black Clover",
                 "Abrir",
-                "O",
+                "Ctrl+O",
             ] {
                 assert!(words.contains(&word), "{word} at {width}x{height}");
             }

@@ -347,6 +347,25 @@ impl Page {
     pub(super) fn density(&self) -> f32 {
         self.density
     }
+    /// What the header's rows rise by off a Wide window: the half window's mockup has the
+    /// buttons on row 87, not 103.
+    fn header_lift(&self) -> f32 {
+        if self.class == Class::Wide {
+            0.0
+        } else {
+            self.v(16.0)
+        }
+    }
+    /// Where a panel starts: at one height for every panel, on the start screen too, and lower
+    /// only under a header that reaches it.
+    pub(super) fn panel_top(&self) -> f32 {
+        let (row, gap) = if self.class == Class::Wide {
+            (222.0, self.f(62.0, 16.0))
+        } else {
+            (198.0, self.f(24.0, 12.0))
+        };
+        self.v(row).max(self.header + gap)
+    }
     /// `design` pixels, never under `floor` logical pixels.
     pub(super) fn f(&self, design: f32, floor: f32) -> f32 {
         self.v(design).max(floor * self.density)
@@ -621,14 +640,8 @@ pub fn layout(
             .as_ref()
             .filter(|_| state.panel == Panel::Settings);
         let help = state.panel == Panel::Help;
-        super::home::layout(
-            &mut p,
-            state,
-            data,
-            home,
-            help || settings.is_some(),
-            measure,
-        );
+        let panel = help || settings.is_some();
+        super::home::layout(&mut p, state, data, home, panel, measure);
         if let Some(view) = settings {
             super::panels::settings(&mut p, state, view, data, measure);
         } else if help {
@@ -636,7 +649,7 @@ pub fn layout(
         }
         if let Some((notice, _)) = state.notice {
             p.set_layer(super::draw::LAYER_NOTICE);
-            quick_notice(&mut p, notice, data, measure);
+            quick_notice(&mut p, notice, data, panel, measure);
         }
         return (p.items, p.hits);
     }
@@ -779,10 +792,10 @@ pub fn layout(
                 .map_or(0.0, |c| c.height + p.f(14.0, 8.0));
         let num_sz = p.f(96.0, FLOOR_PRIMARY);
         let title_sz = p.f(44.0, FLOOR_PRIMARY);
-        let base_floor = p
-            .v(TITLE_BASELINE)
-            .max(p.v(64.0) + ASCENT * num_sz)
-            .max(p.v(64.0) + 1.25 * p.v(26.0) + 0.76 * title_sz);
+        let title_top = p.v(64.0) - p.header_lift();
+        let base_floor = (p.v(TITLE_BASELINE) - p.header_lift())
+            .max(title_top + ASCENT * num_sz)
+            .max(title_top + 1.25 * p.v(26.0) + 0.76 * title_sz);
         let header_floor = base_floor + (DESCENT * num_sz).max((DESCENT + 0.025) * title_sz);
         let top = (header_floor.max(p.header) + p.f(22.0, 10.0)).max(controls_top);
         let edge = p.v(EDGE);
@@ -800,7 +813,7 @@ pub fn layout(
     }
     if let Some((notice, _)) = state.notice {
         p.set_layer(super::draw::LAYER_NOTICE);
-        quick_notice(&mut p, notice, data, measure);
+        quick_notice(&mut p, notice, data, panel, measure);
     }
     (p.items, p.hits)
 }
@@ -1105,7 +1118,7 @@ pub(super) fn window_controls_metrics(p: &Page) -> (f32, i32, f32, (f32, f32)) {
     let inset = p.f(10.0, 8.0).ceil() + pad as f32 + side / 2.0;
     let close = (
         p.width - (p.v(EDGE) + 0.225 * side).max(inset),
-        p.v(HEADER_ROW).max(inset),
+        (p.v(HEADER_ROW) - p.header_lift()).max(inset),
     );
     (side, pad, step, close)
 }
@@ -1299,8 +1312,9 @@ fn episode(p: &mut Page, data: &UiData, clear: f32, measure: &mut Measure) {
     }
     // `align-items: last baseline` from 64 px under the top: the tallest of the number and
     // the stack sets the baseline, never higher than the mockup's.
-    let top = p.v(64.0);
-    let mut baseline = p.v(TITLE_BASELINE).max(top + 0.76 * title_style.size);
+    let top = p.v(64.0) - p.header_lift();
+    let row = p.v(TITLE_BASELINE) - p.header_lift();
+    let mut baseline = row.max(top + 0.76 * title_style.size);
     if number.is_some() {
         baseline = baseline.max(top + ASCENT * number_style.size);
     }
@@ -2092,17 +2106,83 @@ fn progress(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, measure: &m
     }
 }
 
-/// The style and baseline of the line a refused setting leaves over the panel.
-pub(super) fn setting_notice_line(p: &Page) -> (TextStyle, f32) {
+/// The style and baseline of the line a notice takes between an open panel and the time.
+pub(super) fn notice_line(p: &Page) -> (TextStyle, f32) {
     let style = p.style(34.0, 400.0, white(1.0)).italic();
     let baseline =
         (p.height - p.v(1440.0 - 1250.0)).min(p.bar_top() - p.f(40.0, 12.0) - DESCENT * style.size);
     (style, baseline)
 }
 
+/// Adds `text` to the last of `lines`, or to a new one: whole where it fits, else by its words,
+/// a word wider than a line by the parts of a file's name (its extension stays with the last
+/// one) and those by their letters.
+fn flow(lines: &mut Vec<String>, text: &str, level: u8, fits: &mut dyn FnMut(&str) -> bool) {
+    let last = lines.last_mut().unwrap();
+    if fits(&format!("{last}{text}")) {
+        return last.push_str(text);
+    }
+    if fits(text) || level == 3 {
+        return lines.push(text.to_owned());
+    }
+    let extension = text.rfind('.');
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        let gap = match level {
+            0 => c == ' ',
+            1 => matches!(c, '_' | '-' | ']') || c == '.' && Some(i) != extension,
+            _ => true,
+        };
+        if gap || end == text.len() {
+            flow(lines, &text[start..end], level + 1, fits);
+            start = end;
+        }
+    }
+}
+
+/// `text` on at most `max` lines of `room`. What does not fit leaves from the middle: the
+/// captures of an episode differ at the end of their names.
+fn wrap_name(
+    text: &str,
+    style: &TextStyle,
+    room: f32,
+    max: usize,
+    measure: &mut Measure,
+) -> Vec<String> {
+    let mut wrap = |text: &str| -> Vec<String> {
+        let mut lines = vec![String::new()];
+        flow(&mut lines, text, 0, &mut |line| {
+            measure(style, line.trim_end(), 0.0) <= room
+        });
+        lines.iter().map(|line| line.trim().to_owned()).collect()
+    };
+    let whole = wrap(text);
+    if whole.len() <= max {
+        return whole;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut cut = |keep: usize| {
+        let head: String = chars[..keep.div_ceil(2)].iter().collect();
+        let tail: String = chars[chars.len() - keep / 2..].iter().collect();
+        wrap(&format!("{}…{}", head.trim_end(), tail.trim_start()))
+    };
+    // The most letters that still fit.
+    let (mut kept, mut over) = (0, chars.len());
+    while over - kept > 1 {
+        let keep = kept.midpoint(over);
+        if cut(keep).len() <= max {
+            kept = keep;
+        } else {
+            over = keep;
+        }
+    }
+    cut(kept)
+}
+
 /// The one notice: what changed over its new value, right-aligned on the middle rows. Every
-/// notice has this size and this place.
-fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measure) {
+/// notice has this size and this place, but over an open `panel` it takes one line under it.
+fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, panel: bool, measure: &mut Measure) {
     let w = p.width;
     let setting = match notice {
         Notice::NotSaved => Some(Msg::NotSaved.text(p.lang)),
@@ -2112,20 +2192,12 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
     };
     if let Some(text) = setting {
         // One line at the right edge between the panel and the time, clamped to screen width.
-        let (style, baseline) = setting_notice_line(p);
+        let (style, baseline) = notice_line(p);
         let text = fit(text, &style, (w - 2.0 * p.v(EDGE)).max(0.0), measure);
         let x = w - p.v(EDGE) - measure(&style, &text, 0.0);
         p.text(style, &text, x, baseline, 0.0);
         return;
     }
-    // One continuous shade down the whole side, so the words read over a bright scene.
-    let side = p.rect(w - p.v(1060.0), 0.0, w, p.height);
-    p.vignette_in(
-        side,
-        GradientDir::Horizontal,
-        &[(0.0, 0.0), (0.35, 0.16), (0.62, 0.44), (1.0, 0.72)],
-        &[(0.0, 1.0), (1.0, 1.0)],
-    );
     let lang = p.lang;
     let masc = |on: bool| if on { Msg::OnMasc } else { Msg::OffMasc }.text(lang);
     let fem = |on: bool| if on { Msg::OnFem } else { Msg::OffFem }.text(lang);
@@ -2225,19 +2297,80 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         }
     };
     let right = w - p.v(EDGE);
+    if panel {
+        let (line, baseline) = notice_line(p);
+        let tone = |color, italic| TextStyle {
+            color,
+            italic,
+            ..line
+        };
+        let gap = 0.45 * line.size;
+        let mut room = (w - 2.0 * p.v(EDGE)).max(0.0);
+        let mut words = Vec::new();
+        for (style, text) in [
+            (tone(white(SOFT), true), label),
+            (tone(ink, false), &*value),
+        ] {
+            let text = fit(text, &style, room, measure);
+            let advance = measure(&style, &text, 0.0);
+            if advance > 0.0 {
+                room -= advance + gap;
+                words.push((style, text, advance));
+            }
+        }
+        // What does not fit the right column, a long file name, stays out: cut it says little,
+        // and whole it runs over the subtitles.
+        if let Some(text) = detail {
+            let style = tone(white(SOFT), false);
+            let advance = measure(&style, text, 0.0);
+            let used: f32 = words.iter().map(|w| w.2 + gap).sum();
+            if used + advance <= p.v(928.0) {
+                words.push((style, text.into(), advance));
+            }
+        }
+        let mut x = right;
+        for (style, text, advance) in words.iter().rev() {
+            x -= advance;
+            p.text(*style, text, x, baseline, 0.0);
+            x -= gap;
+        }
+        return;
+    }
+    let detail_style = p.style(38.0, 400.0, white(0.85));
+    let detail = wrap_name(
+        detail.unwrap_or_default(),
+        &detail_style,
+        p.v(760.0),
+        3,
+        measure,
+    );
+    let widest = detail
+        .iter()
+        .map(|line| measure(&detail_style, line, 0.0))
+        .fold(0.0, f32::max);
+    // One continuous shade down the whole side, so the words read over a bright scene: wide
+    // enough for the longest line to start where it is dark.
+    let reach = p.v(1060.0).max((p.v(EDGE) + widest) / 0.38).min(w);
+    let side = p.rect(w - reach, 0.0, w, p.height);
+    p.vignette_in(
+        side,
+        GradientDir::Horizontal,
+        &[(0.0, 0.0), (0.35, 0.16), (0.62, 0.44), (1.0, 0.72)],
+        &[(0.0, 1.0), (1.0, 1.0)],
+    );
     let label_style = p.style(38.0, 400.0, white(0.9)).italic();
     let value_style = p.style(84.0, 350.0, ink).opsz(72.0);
-    let detail_style = p.style(38.0, 400.0, white(0.85));
-    for (style, text, row) in [
-        (label_style, label, 678.0),
-        (value_style, &*value, 763.0),
-        (detail_style, detail.unwrap_or_default(), 826.0),
-    ] {
+    for (style, text, row) in [(label_style, label, 678.0), (value_style, &*value, 763.0)] {
         if !text.is_empty() {
             let text = fit(text, &style, p.v(760.0), measure);
             let x = right - measure(&style, &text, 0.0);
             p.text(style, &text, x, p.mid(row), 0.0);
         }
+    }
+    for (n, text) in detail.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+        let x = right - measure(&detail_style, text, 0.0);
+        let baseline = p.mid(826.0) + n as f32 * 1.2 * detail_style.size;
+        p.text(detail_style, text, x, baseline, 0.0);
     }
     if notice == Notice::Volume {
         let width = p.v(300.0);
@@ -2329,12 +2462,12 @@ fn stats_overlay(
         });
         lines.collect()
     };
-    let file_line = p.v(116.0);
+    let file_line = p.v(116.0) - p.header_lift();
     let first = |file: bool| {
         if file {
             file_line + 67.0 * k
         } else {
-            p.v(72.0) + 21.0 * k
+            p.v(72.0) - p.header_lift() + 21.0 * k
         }
     };
     // Too tall for the window: the stages close up first, then the file name goes, then the
@@ -2351,7 +2484,13 @@ fn stats_overlay(
         first(*file) + end <= bottom
     })
     .unwrap_or_else(|| (false, false, plan(false, false)));
-    let first = first(file);
+    let mut first = first(file);
+    if super::panels::one_column(p) {
+        // On the line where the other panels' section names stand, as far as the room goes.
+        let end = lines.last().map_or(0.0, |&(_, end)| end);
+        let names = p.panel_top() + super::panels::names_line(p) / 2.0;
+        first = first.max(names.min(bottom - end));
+    }
     let lines: Vec<(f32, f32)> = lines
         .into_iter()
         .map(|(line, end)| (first + line, first + end))
@@ -3980,6 +4119,136 @@ mod tests {
             .filter(|r| r.2 > 1200 && r.2 < 1300 && r.0 != line.0)
             .collect();
         assert!(near.is_empty(), "{near:?}");
+    }
+
+    #[test]
+    fn a_notice_over_an_open_panel_is_one_line_clear_of_its_rows() {
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let line = |s: &str| s.chars().count() as f32 * 17.0;
+        for screen in [
+            crate::ui::Screen::Faixas,
+            crate::ui::Screen::Config,
+            crate::ui::Screen::Ajuda,
+        ] {
+            let (mut state, mut data, _) = screen.fixture((2560, 1440)).unwrap();
+            data.volume = 130;
+            let quiet = texts(&layout(&state, &data, (2560, 1440), &mut fixed).0);
+            state.notice = Some((Notice::Volume, far));
+            let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+            let t = texts(&items);
+            let at = |s: &str| t.iter().find(|r| r.0 == s && r.2 == 1250).unwrap();
+            // The value keeps its color and ends at the margin, its name before it.
+            assert_eq!((at("130").1 + line("130"), at("130").3), (2464.0, AMBER));
+            assert!(at("Volume").1 + line("Volume") < at("130").1);
+            let near: Vec<_> = t
+                .iter()
+                .filter(|r| r.2 > 1200 && r.2 < 1300 && r.0 != "130" && r.0 != "Volume")
+                .collect();
+            assert!(near.is_empty(), "{screen:?} {near:?}");
+            // Every row of the panel stays as it was, as bright as before.
+            for row in quiet.iter().filter(|r| r.2 < 1200) {
+                assert!(t.contains(row), "{screen:?} {row:?}");
+            }
+            // A long file name would run over the subtitles: only its label and value show.
+            data.screenshot_name = Some("Bokurano - S01E18 - Realidade ".repeat(3) + ".png");
+            state.notice = Some((Notice::Screenshot, far));
+            let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+            let said: Vec<_> = texts(&items).into_iter().filter(|r| r.2 == 1250).collect();
+            assert_eq!(said.len(), 2, "{screen:?} {said:?}");
+        }
+    }
+
+    #[test]
+    fn the_panels_of_a_half_window_start_at_one_height() {
+        // Half of a 2560 x 1440 screen, as Hyprland tiles it.
+        let size = (1262, 1418);
+        let scale = 1262.0 / 1800.0;
+        let mut seen = Vec::new();
+        for (home, panel) in [
+            (true, Panel::Settings),
+            (true, Panel::Help),
+            (false, Panel::Settings),
+            (false, Panel::Tracks),
+            (false, Panel::Help),
+        ] {
+            let screen = if home {
+                crate::ui::Screen::Inicio
+            } else {
+                crate::ui::Screen::Config
+            };
+            let (mut state, mut data, _) = screen.fixture(size).unwrap();
+            state.panel = panel;
+            if home {
+                let (_, config, _) = crate::ui::Screen::Config.fixture(size).unwrap();
+                data.settings = config.settings;
+            }
+            let (items, hits) = layout(&state, &data, size, &mut fixed);
+            // The buttons stand on row 87 of the mockup, panel or not.
+            let (_, y) = center(&hits, Action::Close);
+            assert!((y - 87.0 * scale).abs() < 1.0, "{home} {panel:?}: {y}");
+            let first = match panel {
+                Panel::Help => Msg::HelpGroupPlayback.text(data.lang),
+                Panel::Tracks => Msg::Audio.text(data.lang),
+                _ => Msg::Picture.text(data.lang),
+            };
+            let row = texts(&items).into_iter().find(|t| t.0 == first);
+            seen.push((home, panel, row.unwrap().2));
+        }
+        let (low, high) = seen.iter().fold((i32::MAX, 0), |(low, high), r| {
+            (low.min(r.2), high.max(r.2))
+        });
+        assert!(high - low <= 2, "{seen:?}");
+    }
+
+    #[test]
+    fn a_file_name_in_a_notice_shows_whole_or_loses_its_middle() {
+        let (_, mut data, _) = crate::ui::Screen::Barra.fixture((2560, 1440)).unwrap();
+        let mut shown = |name: &str| -> Vec<String> {
+            data.screenshot_name = Some(name.to_owned());
+            let state = UiState {
+                notice: Some((Notice::Screenshot, std::time::Instant::now())),
+                ..Default::default()
+            };
+            let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+            let detail = texts(&items).into_iter().filter(|t| t.2 >= 826);
+            detail
+                .map(|(text, x, ..)| {
+                    let right = x + text.chars().count() as f32 * 19.0;
+                    assert!(
+                        x >= 2464.0 - 760.5 && (right - 2464.0).abs() < 0.5,
+                        "{text}"
+                    );
+                    text
+                })
+                .collect()
+        };
+        // 40 letters to a line.
+        assert_eq!(shown("Bokurano-18-655.png"), ["Bokurano-18-655.png"]);
+        assert_eq!(
+            shown("[Grupo] Bokurano - 18 - Realidade [BD 1080p]-20261228-224310-123.png"),
+            [
+                "[Grupo] Bokurano - 18 - Realidade [BD",
+                "1080p]-20261228-224310-123.png"
+            ]
+        );
+        // One word wider than the line breaks where a file's name can.
+        let dotted = "Bokurano.S01E18.Realidade.1080p.BluRay.x264-GRUPO-20261228-224310-123.png";
+        let lines = shown(dotted);
+        assert_eq!(lines.concat(), dotted);
+        assert!(
+            lines[0].ends_with('.') || lines[0].ends_with('-'),
+            "{lines:?}"
+        );
+        // Over three lines the start and the end stay: the end tells captures apart.
+        let long = format!(
+            "{}-20261228-224310-123.png",
+            "Bokurano episódio ".repeat(12)
+        );
+        let lines = shown(&long);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("Bokurano episódio"));
+        assert!(lines.concat().contains('…'));
+        assert!(lines[2].ends_with("-20261228-224310-123.png"), "{lines:?}");
     }
 
     #[test]

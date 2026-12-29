@@ -1513,7 +1513,7 @@ enum KeyAction {
     CancelNext,
     /// The start screen: play the newest unfinished file.
     Continue,
-    /// The start screen: choose a file to open.
+    /// Choose a file to open (`Ctrl+O`).
     OpenPicker,
     /// Adjust subtitle delay by delta ms (`z`/`x`).
     SubDelay(i32),
@@ -1562,14 +1562,22 @@ fn screenshot_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("rpv-screenshots")
 }
 
-/// The start screen's keys: Enter or space continues, `o` opens the picker, `s`/`,` opens
+/// The start screen's keys: Enter or space continues, `Ctrl+O` opens the picker, `s`/`,` opens
 /// Settings, `?`/`F1` opens shortcuts, `f` and Esc as while playing; the others wait for a file.
 #[cfg(test)]
 fn home_key_action(key: Key<&str>) -> Option<KeyAction> {
-    home_key_action_with(key, rpv::ui::Panel::None)
+    home_key_action_with(
+        key,
+        winit::keyboard::ModifiersState::empty(),
+        rpv::ui::Panel::None,
+    )
 }
 
-fn home_key_action_with(key: Key<&str>, panel: rpv::ui::Panel) -> Option<KeyAction> {
+fn home_key_action_with(
+    key: Key<&str>,
+    mods: winit::keyboard::ModifiersState,
+    panel: rpv::ui::Panel,
+) -> Option<KeyAction> {
     use KeyAction::*;
     let panel_open = panel != rpv::ui::Panel::None;
     Some(match key {
@@ -1581,7 +1589,7 @@ fn home_key_action_with(key: Key<&str>, panel: rpv::ui::Panel) -> Option<KeyActi
         Key::Named(NamedKey::Escape) => ExitFullscreen,
         Key::Character("?") => Panel(rpv::ui::Panel::Help),
         Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-            "o" if !panel_open => OpenPicker,
+            "o" if mods.control_key() => OpenPicker,
             "s" | "," => Panel(rpv::ui::Panel::Settings),
             "q" => Quit,
             "f" => Fullscreen,
@@ -1595,7 +1603,7 @@ fn home_key_action_with(key: Key<&str>, panel: rpv::ui::Panel) -> Option<KeyActi
 /// (settings), `z`/`x`/`Shift+Z` (subtitle delay), `Ctrl+-`/`=`/`0` (audio delay), `.`/`,`
 /// (frame step), `[`/`]`/`Backspace` (speed), `PageUp`/`PageDown` (chapters), `?`/`F1`
 /// (shortcuts), `Shift+S`/`Ctrl+Shift+S` (screenshots), `Shift+B` (A/B curtain), `o`/`t`/`l`/`a`,
-/// and `Ctrl+R` (reset overrides).
+/// `Ctrl+O` (open a file) and `Ctrl+R` (reset overrides).
 #[cfg(test)]
 fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Option<KeyAction> {
     key_action_with(
@@ -1622,6 +1630,7 @@ fn key_action_with(
             "=" | "+" => Some(AudioDelay(50)),
             "0" => Some(AudioDelayReset),
             "s" if mods.shift_key() => Some(Screenshot(true)),
+            "o" => Some(OpenPicker),
             "r" if !mods.shift_key() => Some(ResetOverrides),
             _ => None,
         };
@@ -2608,6 +2617,8 @@ impl App {
         }
         self.picker = None;
         if let Some(path) = path {
+            // `Ctrl+O` works over an open panel too, which would stay over the new file.
+            self.ui.close();
             if rpv::playlist::is_playlist_path(&path) {
                 self.open_playlist_path(&path);
             } else {
@@ -8514,9 +8525,11 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.home.is_some() {
-                    if let Some(action) =
-                        home_key_action_with(event.logical_key.as_ref(), self.ui.panel)
-                    {
+                    if let Some(action) = home_key_action_with(
+                        event.logical_key.as_ref(),
+                        self.modifiers,
+                        self.ui.panel,
+                    ) {
                         self.key(el, action);
                     }
                 } else if !self.session.audio_only
@@ -9915,7 +9928,6 @@ mod subtitle_clock_tests {
         let key = |k: Key<&str>| home_key_action(k);
         assert_eq!(key(Key::Named(NamedKey::Enter)), Some(Continue));
         assert_eq!(key(Key::Named(NamedKey::Space)), Some(Continue));
-        assert_eq!(key(Key::Character("o")), Some(OpenPicker));
         assert_eq!(key(Key::Named(NamedKey::Escape)), Some(ExitFullscreen));
         assert_eq!(key(Key::Character("q")), Some(Quit));
         assert_eq!(key(Key::Character("f")), Some(Fullscreen));
@@ -9929,11 +9941,19 @@ mod subtitle_clock_tests {
         ] {
             assert_eq!(key(other), None);
         }
-        // While playing, `o` pins/unpins the HUD (Home keeps `o` for OpenPicker).
+        // `o` has one meaning: it pins the controls. `Ctrl+O` opens a file everywhere, over the
+        // panel that lists it too.
+        assert_eq!(key(Key::Character("o")), None);
         assert_eq!(
             key_action(Key::Character("o"), rpv::ui::Panel::None, false),
             Some(HudPin)
         );
+        let ctrl = winit::keyboard::ModifiersState::CONTROL;
+        for panel in [rpv::ui::Panel::None, rpv::ui::Panel::Help] {
+            let o = || Key::Character("o");
+            assert_eq!(home_key_action_with(o(), ctrl, panel), Some(OpenPicker));
+            assert_eq!(key_action_with(o(), ctrl, panel, false), Some(OpenPicker));
+        }
         // Caps Lock uppercase shortcuts still trigger the same actions.
         assert_eq!(key(Key::Character("Q")), Some(Quit));
         assert_eq!(key(Key::Character("F")), Some(Fullscreen));
@@ -9963,15 +9983,27 @@ mod subtitle_clock_tests {
         );
         // Etapa 5.7 ergonomics shortcuts: Home Settings, subtitle/audio delay, frame step, speed, chapters.
         assert_eq!(
-            home_key_action_with(Key::Character("s"), rpv::ui::Panel::None),
+            home_key_action_with(
+                Key::Character("s"),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(rpv::ui::Panel::Settings))
         );
         assert_eq!(
-            home_key_action_with(Key::Character(","), rpv::ui::Panel::None),
+            home_key_action_with(
+                Key::Character(","),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(rpv::ui::Panel::Settings))
         );
         assert_eq!(
-            home_key_action_with(Key::Named(NamedKey::Escape), rpv::ui::Panel::Settings),
+            home_key_action_with(
+                Key::Named(NamedKey::Escape),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::Settings
+            ),
             Some(ClosePanel)
         );
         let ctrl = winit::keyboard::ModifiersState::CONTROL;
@@ -10331,23 +10363,43 @@ mod subtitle_clock_tests {
         assert_eq!(k(named(NamedKey::PageUp)), Some(Chapter(1)));
         assert_eq!(k(named(NamedKey::PageDown)), Some(Chapter(-1)));
         assert_eq!(
-            home_key_action_with(ch("s"), rpv::ui::Panel::None),
+            home_key_action_with(
+                ch("s"),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(P::Settings))
         );
         assert_eq!(
-            home_key_action_with(ch(","), rpv::ui::Panel::None),
+            home_key_action_with(
+                ch(","),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(P::Settings))
         );
         assert_eq!(
-            home_key_action_with(named(NamedKey::Escape), rpv::ui::Panel::Settings),
+            home_key_action_with(
+                named(NamedKey::Escape),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::Settings
+            ),
             Some(ClosePanel)
         );
         assert_eq!(
-            home_key_action_with(ch("?"), rpv::ui::Panel::None),
+            home_key_action_with(
+                ch("?"),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(P::Help))
         );
         assert_eq!(
-            home_key_action_with(named(NamedKey::F1), rpv::ui::Panel::None),
+            home_key_action_with(
+                named(NamedKey::F1),
+                winit::keyboard::ModifiersState::empty(),
+                rpv::ui::Panel::None
+            ),
             Some(Panel(P::Help))
         );
         assert_eq!(

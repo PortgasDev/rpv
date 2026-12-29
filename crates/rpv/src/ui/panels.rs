@@ -7,13 +7,12 @@
 //! left out whole and the rows near a cut edge fade, row by row.
 
 use super::data::{
-    FolderContentUi, LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiData, UiState,
-    UpdateUi,
+    FolderContentUi, LanguageChoice, LooksPage, SettingsView, TrackItem, UiData, UiState, UpdateUi,
 };
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
-    Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TEXT, HitRect,
-    Measure, Page, SOFT, baseline_in, choice_names, fit,
+    ASCENT, Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TEXT,
+    HitRect, Measure, Page, SOFT, baseline_in, choice_names, fit,
 };
 use super::text::{Msg, UiLang};
 use crate::settings::Key;
@@ -396,9 +395,34 @@ impl Names {
     }
 }
 
-/// Where a one-column panel goes: the window's edges and whether it is one.
-fn one_column(p: &Page) -> bool {
+/// Whether the window's panels go in one column.
+pub(super) fn one_column(p: &Page) -> bool {
     p.class == Class::Tall || p.compact
+}
+
+/// The style of a one-column panel's section names.
+fn names_style(p: &Page) -> TextStyle {
+    p.style_min(32.0, FLOOR_PRIMARY, 400.0, white(FAINT))
+}
+
+/// The height of a line of those names, the first one of the panel.
+pub(super) fn names_line(p: &Page) -> f32 {
+    (1.2 * names_style(p).size).max(FLOOR_TARGET * p.density())
+}
+
+/// The bottom of a panel's room, over the bar.
+fn room_bottom(p: &Page) -> f32 {
+    p.bar_top() - p.f(24.0, 16.0)
+}
+
+/// Where a panel's rows stop: over the notice's line too while one shows; the rest scrolls in.
+fn panel_bottom(p: &Page, state: &UiState) -> f32 {
+    let bottom = room_bottom(p);
+    if state.notice.is_none() {
+        return bottom;
+    }
+    let (style, baseline) = super::layout::notice_line(p);
+    bottom.min(baseline - ASCENT * style.size - p.f(10.0, 4.0))
 }
 
 // ------------------------------------------------------------------------------ settings
@@ -611,12 +635,12 @@ fn tabs(
     start: f32,
     measure: &mut Measure,
 ) -> f32 {
-    let secs = p.style_min(32.0, FLOOR_PRIMARY, 400.0, white(FAINT));
+    let secs = names_style(p);
     let (k, lead) = (secs.size / 32.0, cfg.text());
     let names = Names {
         gap: 42.0 * k,
         row_gap: 8.0 * k,
-        line: (1.2 * secs.size).max(FLOOR_TARGET * p.density()),
+        line: names_line(p),
         dot: 12.0 * k,
         lift: 0.11 * secs.size,
         hang: Some(lead - cfg.rail),
@@ -662,13 +686,7 @@ pub(super) fn settings(
     let one = one_column(p);
     let mut cfg = Cfg::new(p, one);
     let (w, u) = (p.width, p.v(1.0));
-    let start = p.header + p.f(62.0, 16.0);
-    let mut bottom = p.bar_top() - p.f(24.0, 16.0);
-    if let Some((Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen, _)) = state.notice {
-        // The rows stop over that line while it shows; the rest scrolls in.
-        let (style, baseline) = super::layout::setting_notice_line(p);
-        bottom = bottom.min(baseline - style.size - p.f(24.0, 8.0));
-    }
+    let (start, bottom) = (p.panel_top(), panel_bottom(p, state));
     let edge = p.v(EDGE);
     let (columns, first, top): (Vec<Column>, f32, f32) = if one {
         let width = w - 2.0 * edge;
@@ -1295,8 +1313,7 @@ pub(super) fn tracks(
     let one = one_column(p);
     let mut cfg = Cfg::new(p, one);
     let (w, u, edge) = (p.width, p.v(1.0), p.v(EDGE));
-    let start = p.header + p.f(62.0, 16.0);
-    let bottom = p.bar_top() - p.f(24.0, 16.0);
+    let (start, bottom) = (p.panel_top(), panel_bottom(p, state));
     let first = (291.0 * u).max(start + cfg.head.size + cfg.rise());
     let large = p
         .style_min(84.0, FLOOR_PRIMARY, 350.0, white(FAINT))
@@ -1367,7 +1384,8 @@ pub(super) fn tracks(
             .collect();
         let height: f32 = entries.iter().map(|(_, height)| height).sum();
         let under = if audio { 69.4 * n + cfg.row } else { 0.0 };
-        long |= !one && top + height + under > bottom + 0.5;
+        // A passing notice does not turn the names into the compact list.
+        long |= !one && top + height + under > room_bottom(p) + 0.5;
         lists.push(entries);
     }
     let name = if long {
@@ -1399,7 +1417,7 @@ pub(super) fn tracks(
         if !one {
             let baseline = first - cfg.rise();
             p.text(cfg.head, title, x, baseline, 0.0);
-            if end > bottom + 0.5 {
+            if end > room_bottom(p) + 0.5 {
                 // Tracks, not "Sem legenda".
                 let after = x + measure(&cfg.head, title, 0.0);
                 let plain = p.style_min(36.0, FLOOR_PRIMARY, 400.0, white(DIM));
@@ -1505,7 +1523,8 @@ pub(super) fn tracks(
 /// the settings' columns.
 pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
     use super::shortcuts::{Group, SHORTCUTS};
-    let cfg = Cfg::new(p, one_column(p));
+    let one = one_column(p);
+    let cfg = Cfg::new(p, one);
     let (w, u, edge, lang) = (p.width, p.v(1.0), p.v(EDGE), p.lang);
     let key = p.style_min(25.0, FLOOR_TEXT, 500.0, white(1.0));
     let label = p.style_min(28.0, FLOOR_TEXT, 400.0, white(0.92));
@@ -1528,10 +1547,16 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
         let start = keys + 24.0 * k;
         (start, start + words)
     };
-    let half = (w - 2.0 * edge - p.f(100.0, 32.0)) / 2.0;
-    let two = Group::TWO
-        .iter()
-        .all(|groups| extent(groups, measure).1 <= half);
+    // Equal columns between the margins, where the rows of each fit it.
+    let gap = p.f(100.0, 32.0);
+    let equal = |columns: &[&'static [Group]], measure: &mut Measure| {
+        let n = columns.len() as f32;
+        let width = (w - 2.0 * edge - gap * (n - 1.0)) / n;
+        let fits = columns.iter().all(|c| extent(c, measure).1 <= width);
+        let at = |i: usize| edge + i as f32 * (width + gap);
+        let placed = columns.iter().enumerate();
+        fits.then(|| placed.map(|(i, &c)| (at(i), width, c)).collect::<Vec<_>>())
+    };
     let columns: Vec<(f32, f32, &[Group])> = if p.class == Class::Wide && !p.compact {
         let extra = (w - 2560.0 * u).max(0.0);
         let at = [
@@ -1543,17 +1568,18 @@ pub(super) fn help(p: &mut Page, state: &UiState, measure: &mut Measure) {
             .zip(Group::THREE)
             .map(|((x, width), groups)| (x, width, groups))
             .collect()
-    } else if two {
-        [edge, w - edge - half]
-            .into_iter()
-            .zip(Group::TWO)
-            .map(|(x, groups)| (x, half, groups))
-            .collect()
     } else {
-        vec![(edge, w - 2.0 * edge, Group::ONE[0])]
+        equal(&Group::THREE, measure)
+            .or_else(|| equal(&Group::TWO, measure))
+            .unwrap_or_else(|| vec![(edge, w - 2.0 * edge, Group::ONE[0])])
     };
-    let first = (258.0 * u).max(p.header + p.f(62.0, 16.0) + cfg.head.size);
-    let bottom = p.bar_top() - p.f(24.0, 16.0);
+    let first = if one {
+        // On the line where the other panels' section names stand.
+        baseline_in(p.panel_top(), names_line(p), cfg.head.size)
+    } else {
+        (258.0 * u).max(p.panel_top() + cfg.head.size)
+    };
+    let bottom = panel_bottom(p, state);
     let mut rows = Rows::new_scrolled(p, first - cfg.head.size, bottom, state.scroll);
     let right = columns.last().map_or(w, |&(x, width, _)| x + width);
     for (x, width, groups) in columns {

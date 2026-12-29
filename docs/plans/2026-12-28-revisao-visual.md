@@ -15,9 +15,11 @@
 ## Etapas
 
 - [x] 1. Itens 1 a 7, 14 e 15: legenda sobre a sombra, barra fixa, tempo do mouse, início, aviso único, botões e selos, cortina, contagem. Prova: `cargo test -p rpv --lib ui::` (10 s) e captura de cada tela no Hyprland isolado (~5 min).
-- [ ] 2. Itens 8, 9, 10, 11, 12 e 13: ajustes, faixas, atalhos, informações, âmbar, "Motion". Mesma prova.
-- [ ] 3. Item 16: estilos de legenda. Mesma prova.
-- [ ] 4. Fechamento: biblioteca inteira (~3 min), larguras do projeto, quatro idiomas, página de antes e depois. 🔍 (o item 1 mexe no motor de desenho)
+- [x] 2. Itens 8, 9, 10, 11, 12 e 13: ajustes, faixas, atalhos, informações, âmbar, "Motion". Mesma prova.
+- [x] 3. Item 16: estilos de legenda. Mesma prova.
+- [x] 4. Fechamento: biblioteca inteira (~3 min), larguras do projeto, quatro idiomas, página de antes e depois. 🔍 (o item 1 mexe no motor de desenho)
+
+- [ ] 5. "corrija tudo" (Pedro, 28/12, sobre os pontos que o relato listou): painéis na mesma altura e botões na linha do desenho na meia janela, atalhos sem rolagem nela, nome inteiro no aviso de captura, aviso em uma linha sob o painel aberto, `Ctrl+O` para abrir arquivo. Prova: `cargo test --locked -p rpv --lib --bin rpv --test ui_scale` (~5 min) e captura das telas no Hyprland isolado (~5 min).
 
 ## Riscos
 
@@ -30,5 +32,11 @@
 - Faixas: o formato entra só quando o título ainda não o diz; as duas listas têm 928 de largura; se uma lista não cabe, as duas viram uma linha por faixa.
 - Legenda secundária e legenda ativa têm o mesmo ponto branco; a secundária se distingue pelo selo "2" cheio.
 - Informações: passo de 107, 140 e 173 entre etapas, conforme as linhas de cada uma; motivo por "qualidade de imagem desligada" continua âmbar, porque o usuário pediu movimento e não recebe.
+- A tecla U percorre os quatro modos de movimento: a tela e o guia dizem "trocar modo", e não o "ligar / desligar" do desenho.
+- Em 1280x720 lógicos e em inglês, "Keep window open at end" fica a 3 px do ponto da opção: não toca nem corta, sem ajuste.
 - Captura usa `cargo build --release` (sem LTO); `--profile dist` só para a build a instalar.
-- Fora de escopo, sem desenho aprovado: painéis em alturas diferentes na meia janela, aviso por cima do painel aberto, tecla O com dois sentidos.
+- Meia janela (etapa 5): o que tem lugar fixo no topo sobe 16 unidades fora do formato largo, para o 61 do desenho; os quatro painéis partem de `Page::panel_top`. Janela larga não muda.
+- Aviso com painel aberto (etapa 5): uma linha, na altura do aviso de ajuste não salvo; a lista para acima dela e o resto rola.
+- Nome da captura (etapa 5): até três linhas, quebrado por palavra e depois por parte do nome; o que não cabe sai do meio, porque as capturas de um episódio só diferem no fim.
+- Tecla O (etapa 5): `O` só fixa os controles; `Ctrl+O` abre arquivo em toda tela, inclusive sobre um painel.
+- Atalhos (etapa 5): fora da janela larga cheia, colunas iguais entre as margens, três onde cabem, senão duas, senão uma; em 1262x700 duas passavam 5 px do fim.

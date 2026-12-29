@@ -18,7 +18,7 @@ impl Group {
         &[Group::Navigation, Group::ImageMotion],
         &[Group::AudioSubtitles],
     ];
-    /// On two columns, fifteen keys each.
+    /// On two columns, about as many keys on each.
     pub const TWO: [&'static [Group]; 2] = [
         &[Group::Playback, Group::Navigation, Group::ImageMotion],
         &[Group::AudioSubtitles, Group::WindowPanels],
@@ -81,6 +81,7 @@ pub const SHORTCUTS: &[Shortcut] = {
         row(Playback, &[K("L")], HelpLoop),
         row(Playback, &[K("Ctrl+R")], HelpResetOverrides),
         row(WindowPanels, &[K("F"), L(HelpKeyDblClick)], HelpFullscreen),
+        row(WindowPanels, &[K("Ctrl+O")], OpenFile),
         row(WindowPanels, &[K("O")], HelpHudPin),
         row(WindowPanels, &[K("T")], HelpOnTop),
         row(WindowPanels, &[K("Tab")], HelpTracks),

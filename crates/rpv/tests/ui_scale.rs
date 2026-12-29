@@ -2,7 +2,7 @@
 //! with every text and icon inside the screen and clear of the others; and at every shape of
 //! window the responsive mockups draw, above the contract's floors.
 
-use rpv::ui::{DrawItem, Fonts, Screen, UiData, UiLang, UiState, layout};
+use rpv::ui::{Action, DrawItem, Fonts, Screen, UiData, UiLang, UiState, layout};
 
 /// The interface's four languages: every shape is checked in each.
 const LANGS: [UiLang; 4] = UiLang::ALL;
@@ -98,6 +98,35 @@ const SHAPES: [(u32, u32); 8] = [
     (3440, 1440),
     (480, 270),
 ];
+
+/// The shortcuts of a half window, and of a quarter of one, show without scrolling in every
+/// language, on a doubled desktop scale too.
+#[test]
+fn the_shortcuts_of_a_tiled_window_need_no_scrolling() {
+    let mut fonts = Fonts::new(None);
+    let mut scrolled = Vec::new();
+    for (size, density) in [
+        ((1262, 1418), 1.0),
+        ((1280, 1440), 1.0),
+        ((1262, 700), 1.0),
+        ((2560, 1440), 1.0),
+        ((2524, 2836), 2.0),
+    ] {
+        for lang in LANGS {
+            let (state, mut data, _) = Screen::Ajuda.fixture_in(size, lang).unwrap();
+            data.scale_factor = density;
+            let (_, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+                fonts.advance(style, text, tracking).unwrap()
+            });
+            if hits.iter().any(|h| matches!(h.action, Action::Scroll(..))) {
+                scrolled.push((size, density, lang));
+            }
+            inside_and_apart("Ajuda", size, &inks_of(&state, &data, size, &mut fonts));
+        }
+    }
+    assert!(scrolled.is_empty(), "{scrolled:?}");
+}
+
 /// The screens step 2 of the responsive plan lays out at every shape; the panels follow in
 /// step 3.
 const SHAPED: [Screen; 13] = [
