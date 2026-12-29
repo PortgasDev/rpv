@@ -16,9 +16,20 @@ document.querySelectorAll('.ab').forEach(f=>{
   r.addEventListener('input',()=>go(+r.value));
 });
 if(!still&&'requestVideoFrameCallback' in HTMLVideoElement.prototype)document.querySelectorAll('.ab video').forEach(v=>{
-  const f=v.parentElement,cs=[...f.querySelectorAll('img')].map(m=>{const c=document.createElement('canvas');c.width=1920;c.height=1080;return[c,m]});
+  const f=v.parentElement,ms=[...f.querySelectorAll('img')];
+  // Without GPU acceleration Firefox draws video on a canvas at about 5 fps, so there each half is a second view of the same stream.
+  if(v.mozCaptureStream)v.addEventListener('playing',()=>{
+    const s=v.mozCaptureStream();
+    ms.forEach((m,i)=>{
+      const c=document.createElement('video'),[x,y]=getComputedStyle(m).objectPosition.split(' ');
+      c.muted=c.autoplay=true;c.ariaHidden='true';c.srcObject=s;
+      c.style.cssText=`position:absolute;top:${i?0:'-100%'};width:100%;height:200%;object-fit:cover;object-position:${x} ${(parseFloat(y)+(i?0:100))/2}%;pointer-events:none`;
+      m.after(c);
+    });
+  },{once:true});
+  const cs=v.mozCaptureStream?[]:ms.map(m=>{const c=document.createElement('canvas');c.width=1920;c.height=1080;return[c,m]});
   const draw=()=>{cs.forEach(([c,m],i)=>{c.getContext('2d').drawImage(v,0,i?0:1080,1920,1080,0,0,1920,1080);c.isConnected||m.after(c)});v.requestVideoFrameCallback(draw)};
-  v.requestVideoFrameCallback(draw);
+  if(cs.length)v.requestVideoFrameCallback(draw);
   new IntersectionObserver(([e])=>e.isIntersecting&&!v.dataset.off?v.play().catch(()=>{}):v.pause()).observe(f);
 });
 if(still)document.querySelectorAll('video').forEach(v=>{v.removeAttribute('autoplay');v.pause()});

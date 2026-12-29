@@ -225,3 +225,8 @@ footer .cols{display:grid;grid-template-columns:repeat(4,1fr);gap:28px 20px;padd
 html:not(.live){scroll-behavior:auto}
 .get{scroll-margin-top:calc(40px - clamp(150px,18vw,260px))}
 @media(max-width:833px){.say p{margin-inline:0}} /* on the same left edge as every other text */
+/* Safari breaks this short text under `pretty`, even where it fits on one line. */
+.buy p{text-wrap:balance;word-break:keep-all}
+@media(max-width:360px){.buy{height:auto;min-height:64px;padding-block:7px}}
+/* Between a tablet and about 1200 px the opening line leaves room for the download bar beside it. */
+@media(min-width:834px){.cp h1{width:calc(var(--w) - 484px)}}
