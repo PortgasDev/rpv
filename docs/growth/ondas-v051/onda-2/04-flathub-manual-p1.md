@@ -16,7 +16,7 @@ Referência do repositório: [packaging/linux/flatpak/SUBMISSION-NOTES.md](../..
 6. Incluir **disclosure granular** no PR sobre o histórico upstream do `rpv`:
    - `1,193 / 2,009` commits (`59.4%`) em `origin/main` coautorados com Claude Code sob direção humana, validação Khronos Vulkan e revisão visual.
    - Manifesto Flatpak, `cargo-sources.json` e respostas da revisão: escritos 100% à mão pelo autor humano.
-   - Pesos 2x de anime ajustados offline sobre *AnimeJaNai SD Compact* (`CC BY-NC-SA 4.0`) e *Real-ESRGAN animevideov3* (`BSD-3`); código/shaders `GPL-3.0-or-later`; `RIFE 4.26` `MIT`.
+   - Pesos 2x de anime (modelo `v3`) treinados offline com *Real-ESRGAN animevideov3* (`BSD-3`) e degradações sintéticas; código/shaders `GPL-3.0-or-later`; `RIFE 4.26` `MIT`.
 
 ## Risco aceito
 

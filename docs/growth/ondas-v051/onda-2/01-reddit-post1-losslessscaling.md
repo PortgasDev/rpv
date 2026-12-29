@@ -26,7 +26,7 @@ Setup and numbers for v1.0.0: I ran every benchmark on Linux Wayland with an RTX
 
 The main limitation right now is that every timing above comes from one NVIDIA RTX 3080 Ti, and I have not tested AMD or Intel GPUs yet (hardware reports in Discussion #42 help a lot). There is no macOS build. The Windows GitHub installer is unsigned so SmartScreen warns on first launch, though Ed25519 checksums are included in every release and Scoop works out of the box (an MSIX Store package is planned). The live-action footage is from Tears of Steel (Blender Foundation | mango.blender.org, CC BY 3.0, 1920x800 SDR).
 
-On authorship and model weights, I used Claude Code to co-author 1,193 of 2,009 commits (59.4%) across Rust code, WGSL shaders, and tests under my direction and visual review. The shipped 2x anime restoration weights were fine-tuned offline on synthetic targets from AnimeJaNai SD Compact (CC BY-NC-SA 4.0) and Real-ESRGAN animevideov3 (BSD-3), while runtime code and shaders are GPL-3.0-or-later and RIFE 4.26 is MIT.
+On authorship and model weights, I used Claude Code to co-author 1,193 of 2,009 commits (59.4%) across Rust code, WGSL shaders, and tests under my direction and visual review. The shipped 2x anime restoration weights were trained offline on synthetic degradations with Real-ESRGAN animevideov3 (BSD-3) as the teacher, while runtime code and shaders are GPL-3.0-or-later and RIFE 4.26 is MIT.
 
 Release and source: https://github.com/pedronalis/rpv/releases/latest
 ```

@@ -35,5 +35,5 @@ Sentimento de LLM oscila mais que presença de menção, por isso rodar as 5 que
 ## 4. Elegibilidade para o próximo ciclo (`>= mar/2027`)
 
 - **`lissy93/awesome-privacy`:** reavaliar somente em **`>= abril/2027`** (repo `>= 4 meses`), com **`>= 100★`** e decisão clara sobre transparência de autoria/IA.
-- **`SignPath Foundation`:** reaplicar somente após sinais externos amplos (mais estrelas, forks, contribuidores, discussões independentes ou artigos) **e** decisão formal sobre o peso treinado offline em *AnimeJaNai SD Compact* (`CC BY-NC-SA 4.0`).
+- **`SignPath Foundation`:** reaplicar somente após sinais externos amplos (mais estrelas, forks, contribuidores, discussões independentes ou artigos) (o peso treinado sobre *AnimeJaNai SD Compact*, `CC BY-NC-SA 4.0`, saiu do pacote na `v1.0.1`).
 - **`rpvplayer.com` (~US$ 10–12/ano, Cloudflare Registrar):** confirmar se compensa para desambiguar `"rpv"` em buscas/LLMs (Plano B gratuito segue em `pedronalis.github.io/rpv/`).
