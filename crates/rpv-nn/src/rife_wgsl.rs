@@ -1353,6 +1353,7 @@ fn held(x: i32, y: i32) -> vec2<f32> {
 }
 "
         + MISFIT
+        + UNPACK_OWN
         + &spline("holds", "held", 32)
         + "@compute @workgroup_size(8, 8, 1)
 fn main(
@@ -1446,7 +1447,8 @@ if (li < 16u) {
  rows[li] = step3((m - 0.30) / 0.12);
 }
 workgroupBarrier();
-if (at.x >= rw || at.y >= rh) { return; }
+var mark = 0.0;
+if (at.x < rw && at.y < rh) {
 var soft = 0.0;
 for (var j = -3; j < 4; j++) {
  for (var i = -3; i < 4; i++) {
@@ -1474,6 +1476,153 @@ for (var j = 0u; j < 9u; j++) {
 }
 // The final pass reads the motion as (sum + 20 camera) / (weight + 20): a heavier weight slows it to a stop.
 dst[2u * hw * hh + 1u + id.y * cw + id.x] = vec4<f32>(sum.xy, (sum.z + 20.0) / max(1.0 - all, 1e-4) - 20.0, w);
+// For the grow pass: a drawing (not a flat cell) that the network moves elsewhere than the carried motion or that is
+// another one in the next picture (an edge there would close one eye of two), and a held cell.
+let own = fit[cw * ch * 4u + id.y * cw + id.x];
+let far = distance(own.yz, sum.xy / max(sum.z, 1.0)) > 4.0 * max(f32(p.w) / 1920.0, 0.5);
+let redrawn = misfit(unpack_own(own.w).x, whole.x) > 0.5;
+if (whole.z <= 0.08) {
+ mark = select(0.0, 1.0, (far || redrawn) && fit[(id.y * cw + id.x) * 4u + 1u].y > 384.0) + select(0.0, 32.0, w > 0.5);
+}
+}
+tile[512u + li] = mark;
+workgroupBarrier();
+if (li < 4u) {
+ let q = wg_id.xy * 2u + vec2<u32>(li % 2u, li / 2u);
+ var s = 0.0;
+ for (var k = 0u; k < 16u; k++) { s += tile[512u + (li / 2u * 4u + k / 4u) * 8u + li % 2u * 4u + k % 4u]; }
+ if (q.x < hw && q.y < hh) { dst[2u * hw * hh + 1u + cw * ch + q.y * hw + q.x] = vec4<f32>(s, 0.0, 0.0, 0.0); }
+}
+}
+"
+}
+
+/// Grow pass, one workgroup after the mend pass: the area carried whole must end where the two motions agree, or its
+/// edge crosses a drawing and tears it (half an arm on the network's motion, half on the carried one). From the held
+/// texels that hold a drawing the network moves elsewhere than the carried motion, or a redrawn one, the area spreads
+/// over the texels connected to them that hold one too, then one texel further, and closes the gaps of up to two texels
+/// left beside it: their edges would cross a drawing too. The marks are the mend pass's, one quad per hold texel past
+/// its cells: `.x` the count of such cells, plus 32 per held cell; this pass leaves in `.y` whether the texel is taken.
+///
+/// One bit per texel, a row in four words, so up to 4096 px each way (past that nothing grows); 32 rounds of one row
+/// and four texels sideways.
+pub fn grow_wgsl() -> String {
+    String::from(HEADER)
+        + "@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+var<workgroup> may: array<vec4<u32>, 128>;
+var<workgroup> held: array<vec4<u32>, 128>;
+var<workgroup> got: array<vec4<u32>, 256>;
+fn sides(v: vec4<u32>) -> vec4<u32> {
+ let up = (v << vec4<u32>(1u)) | vec4<u32>(0u, v.x >> 31u, v.y >> 31u, v.z >> 31u);
+ let down = (v >> vec4<u32>(1u)) | vec4<u32>(v.y << 31u, v.z << 31u, v.w << 31u, 0u);
+ return v | up | down;
+}
+fn row(from_: u32, y: i32) -> vec4<u32> {
+ if (y < 0 || y > 127) { return vec4<u32>(0u); }
+ return got[from_ + u32(y)];
+}
+fn wider(from_: u32, y: i32) -> vec4<u32> { return sides(row(from_, y - 1) | row(from_, y) | row(from_, y + 1)); }
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(local_invocation_index) li: u32) {
+let hw = p.pw / 32u;
+let hh = p.ph / 32u;
+let marks = 2u * hw * hh + 1u + (p.pw / 8u) * (p.ph / 8u);
+let fits = hw <= 128u && hh <= 128u;
+// The picture's own texels and cells: the padding past them is neither held nor free.
+let pic = (vec2<u32>(p.w, p.h) + 31u) / 32u;
+let cells = (vec2<u32>(p.w, p.h) + 7u) / 8u;
+for (var y = li; y < 128u; y += 64u) {
+ var m = vec4<u32>(0u);
+ var g = vec4<u32>(0u);
+ var h = vec4<u32>(0u);
+ if (fits && y < hh) {
+  for (var x = 0u; x < hw; x++) {
+   let v = u32(dst[marks + y * hw + x].x);
+   let own = min(cells - min(cells, vec2<u32>(x, y) * 4u), vec2<u32>(4u));
+   if (v >= 32u * max(own.x * own.y, 1u)) { h[x / 32u] |= 1u << (x % 32u); }
+   if ((v & 31u) >= 2u) {
+    m[x / 32u] |= 1u << (x % 32u);
+    if (v >= 32u) { g[x / 32u] |= 1u << (x % 32u); }
+   }
+  }
+ }
+ may[y] = m;
+ got[y] = g;
+ held[y] = h;
+}
+workgroupBarrier();
+for (var n = 0u; n < 32u; n++) {
+ let from_ = (n & 1u) * 128u;
+ for (var y = li; y < 128u; y += 64u) {
+  let m = may[y];
+  var g = got[from_ + y] | (wider(from_, i32(y)) & m);
+  for (var k = 0u; k < 3u; k++) { g |= sides(g) & m; }
+  got[128u - from_ + y] = g;
+ }
+ workgroupBarrier();
+}
+for (var y = li; y < 128u; y += 64u) { got[128u + y] = wider(0u, i32(y)); }
+workgroupBarrier();
+for (var y = li; y < 128u; y += 64u) { held[y] |= got[128u + y]; }
+workgroupBarrier();
+// What the taken and the held texels, one texel wider, leave free inside the picture.
+for (var y = li; y < 128u; y += 64u) {
+ var g = vec4<u32>(0u);
+ if (y < pic.y) {
+  g = held[y];
+  if (y > 0u) { g |= held[y - 1u]; }
+  if (y < 127u) { g |= held[y + 1u]; }
+  g = ~sides(g);
+  for (var k = 0u; k < 4u; k++) {
+   let n = clamp(i32(pic.x) - 32 * i32(k), 0, 32);
+   if (n < 32) { g[k] &= (1u << u32(n)) - 1u; }
+  }
+ }
+ got[y] = g;
+}
+workgroupBarrier();
+if (!fits) { return; }
+for (var y = li; y < hh; y += 64u) {
+ let g = got[128u + y] | (~wider(0u, i32(y)) & wider(128u, i32(y)));
+ for (var x = 0u; x < hw; x++) { dst[marks + y * hw + x].y = f32((g[x / 32u] >> (x % 32u)) & 1u); }
+}
+}
+"
+}
+
+/// Spread pass: the [`grow_wgsl`] texels onto the mend pass's cells, as a soft edge one texel wide on `W`. Their motion
+/// weighs up to 20 times more, so the final pass adds next to no camera to it: the texels were taken for the carried
+/// motion alone, and another one would not meet the network's at the edge. Only where most of the drawing around agrees
+/// on it (a weight of 150 to 200, of 225 at most): with less it is a guess, and the camera keeps it from tearing the
+/// drawing. The camera's share falls evenly between the two: a step from one cell to the next notches the drawing.
+pub fn spread_wgsl() -> String {
+    String::from(HEADER)
+        + "@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+let cw = p.pw / 8u;
+let ch = p.ph / 8u;
+if (id.x >= cw || id.y >= ch) { return; }
+let hw = i32(cw / 4u);
+let hh = i32(ch / 4u);
+let cells = 2u * u32(hw * hh) + 1u;
+let marks = cells + cw * ch;
+let u = (vec2<f32>(id.xy) + 0.5) * 0.25 - 0.5;
+let c = vec2<i32>(floor(u));
+let f = u - floor(u);
+var s = 0.0;
+for (var k = 0; k < 4; k++) {
+ let d = vec2<i32>(k % 2, k / 2);
+ let q = clamp(c + d, vec2<i32>(0), vec2<i32>(hw, hh) - 1);
+ let near = select(1.0 - f, f, d == vec2<i32>(1));
+ s += near.x * near.y * dst[marks + u32(q.y * hw + q.x)].y;
+}
+if (s <= 0.0) { return; }
+let at = cells + id.y * cw + id.x;
+s = s * s * (3.0 - 2.0 * s);
+let v = dst[at];
+let sure = clamp((v.z - 150.0) / 50.0, 0.0, 1.0);
+dst[at] = vec4<f32>(v.xyz / (1.0 - 0.95 * s * sure), max(v.w, s));
 }
 "
 }
@@ -1482,8 +1631,8 @@ dst[2u * hw * hh + 1u + id.y * cw + id.x] = vec4<f32>(sum.xy, (sum.z + 20.0) / m
 /// passes that know the camera (`p.h0..h5`). Up to half of `W` the pixel goes over to picture k on the network's own
 /// motion, and only then does that motion bend to the carried one: both at once would show two outlines on the way.
 /// Where picture k has slid off the frame, on either motion, the network's own picture stays, over 24 px: the next
-/// drawing beside this one would show a seam. A slide under 32 px a pair comes to rest at the edge instead, over five
-/// times its length: there the network's motion is not the carried one and would cut a digit in two. From 36 px on
+/// drawing beside this one would show a seam. A slide under 32 px a pair on that axis comes to rest at the edge instead,
+/// over five times its length: there the network's motion is not the carried one and would cut a digit in two. From 36 px on
 /// the stretch shows, as a pillar that widens, and so does one the cells are too few for: they must still carry the
 /// picture three times the slide inside. A lone picture hands over to the other within 4 px of its own edge.
 const MEND: &str = "struct Mend { fl: vec4<f32>, m: f32, w: f32 }
@@ -1518,10 +1667,10 @@ fn mend(sx: f32, sy: f32, fl: vec4<f32>, m: f32) -> Mend {
  let cam = vec2<f32>(p.h0 * sx + p.h1 * sy + p.h2, p.h3 * sx + p.h4 * sy + p.h5);
  var move_by = (v.xy + 20.0 * cam) / (v.z + 20.0);
  let size = vec2<f32>(f32(p.iw), f32(p.ih));
- let short = clamp((36.0 - max(abs(move_by.x), abs(move_by.y))) * 0.25, 0.0, 1.0);
- var rest = vec2<f32>(short * short * (3.0 - 2.0 * short));
+ let short = clamp((36.0 - abs(move_by)) * 0.25, vec2<f32>(0.0), vec2<f32>(1.0));
+ var rest = short * short * (3.0 - 2.0 * short);
  // Past 200 px from every edge nothing below reads `rest`: a stretch is 180 px at most.
- if (rest.x > 0.0 && min(min(at.x, size.x - at.x), min(at.y, size.y - at.y)) < 200.0) {
+ if (max(rest.x, rest.y) > 0.0 && min(min(at.x, size.x - at.x), min(at.y, size.y - at.y)) < 200.0) {
   let far = 3.0 * abs(move_by);
   rest *= vec2<f32>(mend_at(select(size.x - far.x, far.x, move_by.x > 0.0), at.y).w,
                     mend_at(at.x, select(size.y - far.y, far.y, move_by.y > 0.0)).w);
@@ -3290,7 +3439,7 @@ fn main(
     out
 }
 
-/// All 51 compiled RIFE passes (`rife.rs` includes them by index/name).
+/// All 53 compiled RIFE passes (`rife.rs` includes them by index/name).
 pub fn passes() -> Vec<(String, String)> {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl_mode(i, false))));
@@ -3321,6 +3470,8 @@ pub fn passes() -> Vec<(String, String)> {
     v.push(("close_r6".into(), close_wgsl_for(6)));
     v.push(("close_r8".into(), close_wgsl_for(8)));
     v.push(("mend".into(), mend_wgsl()));
+    v.push(("grow".into(), grow_wgsl()));
+    v.push(("spread".into(), spread_wgsl()));
     v
 }
 

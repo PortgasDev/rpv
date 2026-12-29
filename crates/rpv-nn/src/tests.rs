@@ -2039,13 +2039,16 @@ fn rife_steps_and_picture_cache() {
         steps[..push],
         [Step::Pass(0), Step::Head(0), Step::Head(1), Step::Head(2)]
     );
-    assert_eq!(steps.len(), push + 5 + 9 + 5);
+    assert_eq!(steps.len(), push + 5 + 9 + 7);
     assert_eq!(
         steps[push..push + 3],
         [Step::Pass(1), Step::Block(0, 0), Step::Block(0, 1)]
     );
-    // The fit, hold, close and mend passes feed the final pass.
-    assert_eq!(steps[steps.len() - 5..], [7, 8, 9, 10, 6].map(Step::Pass));
+    // The fit, hold, close, mend, grow and spread passes feed the final pass.
+    assert_eq!(
+        steps[steps.len() - 7..],
+        [7, 8, 9, 10, 11, 12, 6].map(Step::Pass)
+    );
     let mut c = Cache::default();
     // Every step the push handed out, recorded in order and submitted (what the player does).
     let all = |c: &mut Cache| {
@@ -2537,18 +2540,18 @@ fn rife_bundle_manifest_parses_with_the_vectors_sha() {
 }
 
 #[test]
-fn the_hold_switch_drops_the_hold_close_and_mend_passes_and_nothing_else() {
+fn the_hold_switch_drops_the_hold_to_spread_passes_and_nothing_else() {
     use super::rife::{RIFE_HOLD, Step, parse_hold, step_list};
     let (on, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let (off, push_off) = step_list(3, [2, 1, 1, 1, 4], false);
     assert_eq!(push, push_off);
     assert_eq!(
         on.iter()
-            .filter(|s| !matches!(s, Step::Pass(8..=10)))
+            .filter(|s| !matches!(s, Step::Pass(8..=12)))
             .collect::<Vec<_>>(),
         off.iter().collect::<Vec<_>>()
     );
-    assert_eq!(on.len(), off.len() + 3);
+    assert_eq!(on.len(), off.len() + 5);
     assert_eq!(off[off.len() - 2..], [Step::Pass(7), Step::Pass(6)]);
     assert!(parse_hold(None) == RIFE_HOLD && parse_hold(Some(" 1 ")) && !parse_hold(Some("0")));
     for bad in ["", "x", "2", "off"] {
@@ -2733,7 +2736,7 @@ fn parse_header_only_matches_full_parse_and_rejects_corrupted_weights() {
 #[test]
 fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
     let passes = super::rife_wgsl::passes();
-    assert_eq!(passes.len(), 51);
+    assert_eq!(passes.len(), 53);
     for (name, src) in &passes {
         let m = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name} wgsl parse: {}", e.emit_to_string(src)));
@@ -2770,7 +2773,10 @@ fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
         // A short slide comes to rest at the edge, in both pictures, instead of handing over to the network there.
         assert!(src.contains("move_by *= vec2<f32>(mix1(1.0, slowed(at.x, size.x,"));
         // A longer slide would show the stretch: a pillar at the edge that widens.
-        assert!(src.contains("clamp((36.0 - max(abs(move_by.x), abs(move_by.y))) * 0.25, 0.0, 1.0)"));
+        // Per axis: a long slide sideways must not switch off the rest of a one-pixel one up.
+        assert!(
+            src.contains("clamp((36.0 - abs(move_by)) * 0.25, vec2<f32>(0.0), vec2<f32>(1.0))")
+        );
         // ... and only where the cells carry the picture far enough inside for the stretch to end.
         assert!(src.contains("let far = 3.0 * abs(move_by);"));
         assert!(src.contains("let bend = max(2.0 * w - 1.0, 0.0);"));
