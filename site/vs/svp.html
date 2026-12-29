@@ -88,12 +88,12 @@
       </div>
       <figure>
         <img src="../assets/vs-motion-camera.webp" alt="60 fps midpoint frames comparing Original 24 fps, Full RIFE 4.26 smearing a 12 fps lip-flap drawing, and rpv Camera mode RIFE-Canvas keeping it crisp while smoothing an 8.0 px/frame pan" width="1920" height="1180" fetchpriority="high">
-        <figcaption>Engine midpoint dumps (t = 0.5) on 1080p Orb EP1 (RIFE-Canvas on RIFE 4.26, 1.63 ms warm per interpolated instant). Top row: Full RIFE 4.26 smears a 12 fps lip-flap drawing, while Camera mode holds the drawing crisp. Bottom row: on an 8.0 px/frame diagonal street pan, dashed vertical X-guides show midpoint displacement where 24 fps holds the previous frame.</figcaption>
+        <figcaption>Engine midpoint dumps (t = 0.5) on 1080p Orb EP1 (RIFE-Canvas on RIFE 4.26, 2.12 ms warm per interpolated instant). Top row: Full RIFE 4.26 smears a 12 fps lip-flap drawing, while Camera mode holds the drawing crisp. Bottom row: on an 8.0 px/frame diagonal street pan, dashed vertical X-guides show midpoint displacement where 24 fps holds the previous frame.</figcaption>
       </figure>
 
       <section>
         <h2>TL;DR</h2>
-        <p><strong>rpv</strong> is $0 under <code>GPL-3.0-or-later</code> (Windows 10/11 and Linux x86_64, Vulkan 1.3 required), playing 43 local extensions (19 video, 24 audio). Measured on RTX 3080 Ti (Linux Wayland, 1440p 165 Hz, 1080p): <code>RIFE-Canvas</code> Camera mode runs in <code>1.63 ms</code> warm / <code>5.28 ms</code> cold (330.5 ms over 66 frames, 0 frames &gt; 9 ms) across movies, series, and anime pans, and 2x neural anime redraw runs in <code>4.30 ms</code> (INT8). Limits: no macOS/mobile/TV, Full RIFE mode is anime-only, no NVIDIA Optical Flow/VR/BD3D, unsigned Windows installer (Ed25519 + Scoop). <strong>Choose SVP 4 ($12.99 lifetime) instead if</strong> you watch on macOS, mobile, or TV, need Full RIFE on live action, want to keep VLC/mpv/IINA, or rely on NVIDIA Optical Flow, VR, or BD3D.</p>
+        <p><strong>rpv</strong> is $0 under <code>GPL-3.0-or-later</code> (Windows 10/11 and Linux x86_64, Vulkan 1.3 required), playing 43 local extensions (19 video, 24 audio). Measured on RTX 3080 Ti (Linux Wayland, 1440p 165 Hz, 1080p): <code>RIFE-Canvas</code> Camera mode runs in <code>2.12 ms</code> warm / <code>8.53 ms</code> cold (293.3 ms over 45 frames, 0 frames &gt; 9 ms) across movies, series, and anime pans, and 2x neural anime redraw runs in <code>4.30 ms</code> (INT8). Limits: no macOS/mobile/TV, Full RIFE mode is anime-only, no NVIDIA Optical Flow/VR/BD3D, unsigned Windows installer (Ed25519 + Scoop). <strong>Choose SVP 4 ($12.99 lifetime) instead if</strong> you watch on macOS, mobile, or TV, need Full RIFE on live action, want to keep VLC/mpv/IINA, or rely on NVIDIA Optical Flow, VR, or BD3D.</p>
       </section>
 
       <section>
@@ -104,7 +104,7 @@
 
       <section>
         <h2>How does Camera mode treat anime motion differently?</h2>
-        <p>Camera mode runs unified <code>RIFE-Canvas</code> on RIFE 4.26, measured at 1.63 ms warm per interpolated instant at 1080p on an RTX 3080 Ti (Linux Wayland, 1440p 165 Hz) with adaptive stride up to 165 Hz, aligning camera pans so character drawings keep their authored timing. Full neural interpolation is reserved for a separate Full mode based on RIFE 4.26 on anime, so you choose per episode which behavior you want.</p>
+        <p>Camera mode runs unified <code>RIFE-Canvas</code> on RIFE 4.26, measured at 2.12 ms warm per interpolated instant at 1080p on an RTX 3080 Ti (Linux Wayland, 1440p 165 Hz) with adaptive stride up to 165 Hz, aligning camera pans so character drawings keep their authored timing. Full neural interpolation is reserved for a separate Full mode based on RIFE 4.26 on anime, so you choose per episode which behavior you want.</p>
         <p>As the midpoint dumps above show, full-frame neural interpolation (like RIFE 4.26) generates intermediate hand and limb ghosts whenever anime changes pose on 12 fps twos or 8 fps threes. Camera mode avoids that artifact on static-camera action while still interpolating continuous pans on movies, series, and anime.</p>
         <p>SVP also offers RIFE on all three systems it supports alongside NVIDIA Optical Flow. No side-by-side capture against SVP's own runtime has been published here, so compare both on the same panning and action scenes yourself.</p>
       </section>
@@ -122,7 +122,7 @@
             <tr><td>License</td><td>GPL-3.0-or-later, no ads, telemetry, or account</td><td>Paid license for Windows and macOS; Linux terms not stated on svp-team.com/get/</td></tr>
             <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+)</td><td>Windows 10+, macOS 13+, Linux</td></tr>
             <tr><td>GPU requirement</td><td>Vulkan 1.3</td><td>Not compared here</td></tr>
-            <tr><td>Interpolation modes</td><td>Camera (<code>RIFE-Canvas</code> on RIFE 4.26, 1.63 ms warm per instant at 1080p, adaptive stride up to 165 Hz, movies/series/anime pans) and Full (RIFE 4.26, anime)</td><td>RIFE on all three systems; NVIDIA Optical Flow on Windows and Linux</td></tr>
+            <tr><td>Interpolation modes</td><td>Camera (<code>RIFE-Canvas</code> on RIFE 4.26, 2.12 ms warm per instant at 1080p, adaptive stride up to 165 Hz, movies/series/anime pans) and Full (RIFE 4.26, anime)</td><td>RIFE on all three systems; NVIDIA Optical Flow on Windows and Linux</td></tr>
             <tr><td>Works inside</td><td>Its own player window</td><td>VLC, IINA, mpv on macOS; VLC, mpv on Linux; several players on Windows</td></tr>
             <tr><td>2x restoration</td><td>Built in, 4.3 ms per pass on an RTX 3080 Ti (Linux Wayland, 1440p 165 Hz)</td><td>Not compared here</td></tr>
             <tr><td>Subtitles</td><td>Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, DVB</td><td>Handled by the host player</td></tr>
@@ -137,7 +137,7 @@
       <section>
         <h2>Does rpv also clean up low-resolution anime?</h2>
         <p>Yes. Besides motion, rpv runs a 2x neural restoration pass that measured 4.3 ms per pass on an RTX 3080 Ti under Linux Wayland, targeting compression blocks, banding, and ringing in 480p and 720p sources. image-denoise stays off by default, so native animation grain is kept instead of being smoothed into a plastic texture.</p>
-        <p>That 4.3 ms figure covers 2x neural restoration on 1080p frames (1.26 ms at 720p, 0.63 ms at 480p); Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26) adds 1.63 ms warm per interpolated instant at 1080p with adaptive stride up to 165 Hz. Warm startup on the RTX 3080 Ti takes 0.6 to 1.0 s. See the <a href="anime4k.html">rpv vs mpv + Anime4K</a> page for 1440p restoration crops.</p>
+        <p>That 4.3 ms figure covers 2x neural restoration on 1080p frames (1.26 ms at 720p, 0.63 ms at 480p); Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26) adds 2.12 ms warm per interpolated instant at 1080p with adaptive stride up to 165 Hz. Warm startup on the RTX 3080 Ti takes 0.6 to 1.0 s. See the <a href="anime4k.html">rpv vs mpv + Anime4K</a> page for 1440p restoration crops.</p>
       </section>
 
       <section>

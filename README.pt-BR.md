@@ -120,7 +120,7 @@ chmod +x rpv-x86_64.AppImage
 - **mpv** roda no macOS, no Android e em BSDs, onde o rpv não tem versão. Se a maior parte dos seus arquivos é 1080p nativo, a fonte para a qual o Anime4K foi feito, o mpv com Anime4K, onde houver suporte, atende melhor, e o mpv deixa carregar seus próprios shaders GLSL com `--glsl-shaders`.
 - **SVP** atende melhor se você quer interpolação RIFE em filmes e live-action, onde o modo Completa do rpv ainda não roda, se assiste no macOS ou se quer o movimento suavizado no celular ou na TV pelos apps vendidos à parte. Ele também oferece NVIDIA Optical Flow e suporte a HDR.
 - **madVR** atende melhor se você já usa o MPC-HC no Windows e depende dos ajustes de mapeamento de HDR e de calibração de tela dele.
-- **Limites do próprio rpv:** precisa de placa com Vulkan 1.3, não tem versão para macOS, e o instalador do Windows ainda não tem assinatura Authenticode, então o SmartScreen avisa na primeira vez. Numa RTX 3080 Ti no Linux Wayland medimos 4,3 ms por passada de restauração 2x em 1080p (1,26 ms em 720p, 0,63 ms em 480p) e 1,63 ms aquecido por instante interpolado em 1080p no modo Câmera (`RIFE-Canvas` sobre RIFE 4.26, passo adaptativo até 165 Hz). Acima há capturas alinhadas em 1440p contra `mpv + Anime4K Mode A (HQ)`; SVP e madVR seguem apenas nas especificações oficiais.
+- **Limites do próprio rpv:** precisa de placa com Vulkan 1.3, não tem versão para macOS, e o instalador do Windows ainda não tem assinatura Authenticode, então o SmartScreen avisa na primeira vez. Numa RTX 3080 Ti no Linux Wayland medimos 4,3 ms por passada de restauração 2x em 1080p (1,26 ms em 720p, 0,63 ms em 480p) e 2,12 ms aquecido por instante interpolado em 1080p no modo Câmera (`RIFE-Canvas` sobre RIFE 4.26, passo adaptativo até 165 Hz). Acima há capturas alinhadas em 1440p contra `mpv + Anime4K Mode A (HQ)`; SVP e madVR seguem apenas nas especificações oficiais.
 
 </details>
 
@@ -131,7 +131,7 @@ chmod +x rpv-x86_64.AppImage
 | Passada / Build | 480p | 720p | 1080p | Notas |
 | --- | ---: | ---: | ---: | --- |
 | `Redesenhada 2x` (rede neural de 317 KB) | 0,63&nbsp;ms | 1,26&nbsp;ms | 4,30&nbsp;ms | RTX 3080 Ti, Vulkan `rgba16f`, grão mantido |
-| `Câmera` (`RIFE-Canvas` 4.26) | - | - | 1,63&nbsp;ms | GPU aquecida, pula quadros de personagem em 12 fps |
+| `Câmera` (`RIFE-Canvas` 4.26) | - | - | 2,12&nbsp;ms | GPU aquecida, pula quadros de personagem em 12 fps |
 | Abertura a quente | - | - | 0,6 a 1,0&nbsp;s | Cache de shaders aquecido, zero dependência de FFmpeg |
 | Binários (`v1.0.1`) | - | - | 26,0 / 27,0 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
 

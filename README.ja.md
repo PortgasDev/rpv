@@ -120,7 +120,7 @@ chmod +x rpv-x86_64.AppImage
 - **mpv** は macOS、Android、BSD で動きますが、rpv にはそれらの版がありません。手持ちのファイルの多くが、Anime4K の想定するネイティブ 1080p なら、対応環境で mpv と Anime4K を使うほうが合っています。mpv は `--glsl-shaders` で自分の GLSL シェーダーも読み込めます。
 - **SVP** は、rpv の完全モードがまだ動かない映画や実写で RIFE 補間を使いたい場合、macOS で観る場合、別売アプリでスマートフォンやテレビでも動きを滑らかにしたい場合に向いています。NVIDIA Optical Flow と HDR にも対応しています。
 - **madVR** は、Windows ですでに MPC-HC を使っていて、その HDR トーンマッピングやディスプレイのキャリブレーション設定に頼っている場合に向いています。
-- **rpv 自身の制限：** Vulkan 1.3 対応のグラフィックカードが必要で、macOS 版はなく、Windows インストーラーにはまだ Authenticode 署名がないため、初回起動時に SmartScreen の警告が出ます。Linux Wayland 上の RTX 3080 Ti で 1080p の 2 倍修復は 4.3 ms（720p で 1.26 ms、480p で 0.63 ms）、カメラワークモード（RIFE 4.26 上の `RIFE-Canvas`）は 1080p ウォーム時 1 補間あたり 1.63 ms（最大 165 Hz の適応ステップ）を計測しました。上に `mpv + Anime4K Mode A (HQ)` との同一フレーム 1440p 比較を掲載しており、SVP と madVR は公式仕様の比較にとどめています。
+- **rpv 自身の制限：** Vulkan 1.3 対応のグラフィックカードが必要で、macOS 版はなく、Windows インストーラーにはまだ Authenticode 署名がないため、初回起動時に SmartScreen の警告が出ます。Linux Wayland 上の RTX 3080 Ti で 1080p の 2 倍修復は 4.3 ms（720p で 1.26 ms、480p で 0.63 ms）、カメラワークモード（RIFE 4.26 上の `RIFE-Canvas`）は 1080p ウォーム時 1 補間あたり 2.12 ms（最大 165 Hz の適応ステップ）を計測しました。上に `mpv + Anime4K Mode A (HQ)` との同一フレーム 1440p 比較を掲載しており、SVP と madVR は公式仕様の比較にとどめています。
 
 </details>
 
@@ -131,7 +131,7 @@ chmod +x rpv-x86_64.AppImage
 | パス / ビルド | 480p | 720p | 1080p | 備考 |
 | --- | ---: | ---: | ---: | --- |
 | `Redrawn 2x`（317 KB） | 0.63&nbsp;ms | 1.26&nbsp;ms | 4.30&nbsp;ms | RTX 3080 Ti、Vulkan `rgba16f`、グレイン保持 |
-| `Camera`（`RIFE-Canvas` 4.26） | - | - | 1.63&nbsp;ms | ウォーム時、12 fps 作画を維持 |
+| `Camera`（`RIFE-Canvas` 4.26） | - | - | 2.12&nbsp;ms | ウォーム時、12 fps 作画を維持 |
 | ウォーム起動 | - | - | 0.6〜1.0&nbsp;s | シェーダーキャッシュ済み、FFmpeg 不要 |
 
 - **純 Rust 製デマルチプレクサー＆ソフトウェアデコーダー：** MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg、H.264（10bit Hi10p 含む）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora、AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA などを自前で処理。

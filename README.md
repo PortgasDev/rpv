@@ -120,7 +120,7 @@ chmod +x rpv-x86_64.AppImage
 - **mpv** runs on macOS, Android and BSDs, where rpv has no build. If most of your files are native 1080p, the source Anime4K is built for, mpv with Anime4K where supported is the closer fit, and mpv lets you load your own GLSL shaders with `--glsl-shaders`.
 - **SVP** fits if you want RIFE interpolation on movies and live action, where rpv's Full mode doesn't run yet, if you watch on macOS, or if you want motion smoothing on a phone or TV through its separately sold apps. It also offers NVIDIA Optical Flow and HDR support.
 - **madVR** fits if you already run MPC-HC on Windows and rely on its HDR tone mapping and display calibration settings.
-- **rpv's own limits:** it needs a Vulkan 1.3 graphics card, there is no macOS build, and the Windows installer is not Authenticode-signed yet, so SmartScreen warns on first launch. On an RTX 3080 Ti under Linux Wayland we measured 4.3 ms per 2x restoration pass at 1080p (1.26 ms at 720p, 0.63 ms at 480p) and 1.63 ms warm per interpolated instant at 1080p for Camera mode (`RIFE-Canvas` on RIFE 4.26, adaptive stride up to 165 Hz). Above we captured aligned 1440p frames against `mpv + Anime4K Mode A (HQ)`; SVP and madVR remain documented-spec comparisons only.
+- **rpv's own limits:** it needs a Vulkan 1.3 graphics card, there is no macOS build, and the Windows installer is not Authenticode-signed yet, so SmartScreen warns on first launch. On an RTX 3080 Ti under Linux Wayland we measured 4.3 ms per 2x restoration pass at 1080p (1.26 ms at 720p, 0.63 ms at 480p) and 2.12 ms warm per interpolated instant at 1080p for Camera mode (`RIFE-Canvas` on RIFE 4.26, adaptive stride up to 165 Hz). Above we captured aligned 1440p frames against `mpv + Anime4K Mode A (HQ)`; SVP and madVR remain documented-spec comparisons only.
 
 </details>
 
@@ -131,7 +131,7 @@ chmod +x rpv-x86_64.AppImage
 | Pass / Build | 480p | 720p | 1080p | Notes |
 | --- | ---: | ---: | ---: | --- |
 | `Redrawn 2x` (317 KB neural) | 0.63&nbsp;ms | 1.26&nbsp;ms | 4.30&nbsp;ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
-| `Camera` (`RIFE-Canvas` 4.26) | - | - | 1.63&nbsp;ms | Warm GPU, skips 12 fps character steps |
+| `Camera` (`RIFE-Canvas` 4.26) | - | - | 2.12&nbsp;ms | Warm GPU, skips 12 fps character steps |
 | Cold-to-warm launch | - | - | 0.6 to 1.0&nbsp;s | Shader cache warm, zero FFmpeg deps |
 | Binaries (`v1.0.1`) | - | - | 26.0 / 27.0 MiB | Linux AppImage / Windows setup, Ed25519-signed |
 

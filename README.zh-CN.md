@@ -122,7 +122,7 @@ chmod +x rpv-x86_64.AppImage
 - **mpv** 能在 macOS、Android 和 BSD 上运行，rpv 在这些系统上没有版本。如果你的文件大多是原生 1080p，也就是 Anime4K 针对的片源，那么在支持的平台上用 mpv 加 Anime4K 更合适，而且 mpv 可以用 `--glsl-shaders` 加载你自己的 GLSL 着色器。
 - **SVP** 适合想在电影和实拍内容上用 RIFE 插帧的人（rpv 的完整模式目前还不支持这类内容），也适合在 macOS 上看片，或想通过另售的应用在手机、电视上获得流畅画面的人。它还支持 NVIDIA Optical Flow 和 HDR。
 - **madVR** 适合已经在 Windows 上使用 MPC-HC、并依赖它的 HDR 色调映射和显示器校准设置的人。
-- **rpv 自身的限制：** 需要支持 Vulkan 1.3 的显卡，没有 macOS 版，Windows 安装程序也还没有 Authenticode 签名，所以首次运行时 SmartScreen 会弹出警告。在 Linux Wayland 下的 RTX 3080 Ti 上，1080p 单次 2 倍修复耗时 4.3 ms（720p 为 1.26 ms，480p 为 0.63 ms），运镜模式（基于 RIFE 4.26 的 `RIFE-Canvas`）1080p 热态每个插帧时刻耗时 1.63 ms（自适应步长最高 165 Hz）。上方展示了与 `mpv + Anime4K Mode A (HQ)` 的同帧 1440p 对比，SVP 与 madVR 仅列官方规格。
+- **rpv 自身的限制：** 需要支持 Vulkan 1.3 的显卡，没有 macOS 版，Windows 安装程序也还没有 Authenticode 签名，所以首次运行时 SmartScreen 会弹出警告。在 Linux Wayland 下的 RTX 3080 Ti 上，1080p 单次 2 倍修复耗时 4.3 ms（720p 为 1.26 ms，480p 为 0.63 ms），运镜模式（基于 RIFE 4.26 的 `RIFE-Canvas`）1080p 热态每个插帧时刻耗时 2.12 ms（自适应步长最高 165 Hz）。上方展示了与 `mpv + Anime4K Mode A (HQ)` 的同帧 1440p 对比，SVP 与 madVR 仅列官方规格。
 
 </details>
 
@@ -133,7 +133,7 @@ chmod +x rpv-x86_64.AppImage
 | 阶段 / 构建 | 480p | 720p | 1080p | 备注 |
 | --- | ---: | ---: | ---: | --- |
 | `Redrawn 2x`（317 KB） | 0.63&nbsp;ms | 1.26&nbsp;ms | 4.30&nbsp;ms | RTX 3080 Ti，Vulkan `rgba16f`，保留颗粒 |
-| `Camera`（`RIFE-Canvas` 4.26） | - | - | 1.63&nbsp;ms | 热态，跳过 12 fps 角色换帧 |
+| `Camera`（`RIFE-Canvas` 4.26） | - | - | 2.12&nbsp;ms | 热态，跳过 12 fps 角色换帧 |
 | 热启动 | - | - | 0.6–1.0&nbsp;s | 着色器已缓存，零 FFmpeg 依赖 |
 
 - **纯 Rust 解复用与软件解码器：** 支持 MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg；H.264（含 10-bit Hi10p）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora；AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA 等。

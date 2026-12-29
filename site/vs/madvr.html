@@ -93,7 +93,7 @@
 
       <section>
         <h2>TL;DR</h2>
-        <p><strong>rpv</strong> is $0 under <code>GPL-3.0-or-later</code> (Windows 10/11 and Linux x86_64, Vulkan 1.3 required), playing 43 local extensions (19 video, 24 audio) with zero DirectShow or FFmpeg setup. On RTX 3080 Ti (Linux Wayland, 1440p 165 Hz): <code>0.63 / 1.26 / 4.30 ms</code> for 2x anime neural redraw (480p/720p/1080p INT8) and <code>1.63 ms</code> warm / <code>5.28 ms</code> cold for 1080p <code>RIFE-Canvas</code> Camera mode. Limits: static BT.2390 HDR-to-SDR only (no dynamic tone mapping or 3DLUT), no macOS, local files only, unsigned Windows installer (Ed25519 + Scoop). <strong>Choose madVR instead if</strong> you run a Windows HTPC relying on per-frame dynamic HDR tone mapping, custom 3DLUT calibration, projector profiles, or existing DirectShow filter graphs.</p>
+        <p><strong>rpv</strong> is $0 under <code>GPL-3.0-or-later</code> (Windows 10/11 and Linux x86_64, Vulkan 1.3 required), playing 43 local extensions (19 video, 24 audio) with zero DirectShow or FFmpeg setup. On RTX 3080 Ti (Linux Wayland, 1440p 165 Hz): <code>0.63 / 1.26 / 4.30 ms</code> for 2x anime neural redraw (480p/720p/1080p INT8) and <code>2.12 ms</code> warm / <code>8.53 ms</code> cold for 1080p <code>RIFE-Canvas</code> Camera mode. Limits: static BT.2390 HDR-to-SDR only (no dynamic tone mapping or 3DLUT), no macOS, local files only, unsigned Windows installer (Ed25519 + Scoop). <strong>Choose madVR instead if</strong> you run a Windows HTPC relying on per-frame dynamic HDR tone mapping, custom 3DLUT calibration, projector profiles, or existing DirectShow filter graphs.</p>
       </section>
 
       <section>
@@ -114,7 +114,7 @@
             <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+)</td><td>Windows only (DirectShow / Direct3D 9 GPU path)</td></tr>
             <tr><td>Setup</td><td>One Windows installer (27.0 MiB), portable zip (24.6 MiB), or Linux AppImage (26.0 MiB)</td><td>Host player + LAV Filters + unzip madVR + admin <code>install.bat</code></td></tr>
             <tr><td>Anime restoration</td><td>2x neural redraw + block/banding/ringing cleanup with per-tile grain guard (4.3 ms at 1080p, 1.26 ms at 720p on RTX 3080 Ti, Linux Wayland, 1440p 165 Hz); shader cleanup runs on any video</td><td>NGU scaling, reduce compression artifacts, debanding, and sharpening options</td></tr>
-            <tr><td>Motion interpolation</td><td>Built-in Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26, 1.63 ms warm per instant at 1080p, adaptive stride up to 165 Hz, pans only) and Full mode (RIFE 4.26, anime)</td><td>Smooth motion frame blending (no neural RIFE / camera-pan separation)</td></tr>
+            <tr><td>Motion interpolation</td><td>Built-in Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26, 2.12 ms warm per instant at 1080p, adaptive stride up to 165 Hz, pans only) and Full mode (RIFE 4.26, anime)</td><td>Smooth motion frame blending (no neural RIFE / camera-pan separation)</td></tr>
             <tr><td>HDR and 3DLUT</td><td>Static BT.2390 IPT HDR-to-SDR tone mapping built in; no per-frame dynamic tone mapping, 3DLUT, or projector profiles</td><td>Extensive HDR dynamic tone mapping, 3DLUT calibration, and projector profiles</td></tr>
             <tr><td>Subtitles</td><td>Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB</td><td>Handled by the host player / XySubFilter</td></tr>
           </tbody>
