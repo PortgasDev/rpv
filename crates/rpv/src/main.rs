@@ -5036,6 +5036,11 @@ impl App {
         // proven in I3); everything else paces exactly when the screen allows it.
         // Non-1.0x playback speed suspends exact pacing and frame interpolation.
         let normal_speed = (self.session.speed - 1.0).abs() < 1e-3;
+        match gpu.retry_after_full_vram() {
+            Ok(false) => {}
+            Ok(true) => self.interp.reset(),
+            Err(e) => return self.fail(el, e),
+        }
         let interp_target = gpu.interp_target(self.settings.interp).ok();
         let building = normal_speed
             && self.interp.mode.between()

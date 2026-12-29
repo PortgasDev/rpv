@@ -41,6 +41,9 @@ impl EngineReason {
             || lower.contains("out_of_host_memory")
             || lower.contains("out of video memory")
             || lower.contains("out of memory")
+            // `rpv_nn::Error::TooLarge` and the plain text of a `vk::Result`.
+            || lower.contains("toolarge")
+            || lower.contains("memory allocation has failed")
         {
             Self::OutOfMemory
         } else if lower.contains("self-test") {
@@ -70,6 +73,12 @@ impl EngineReason {
             Self::Failed
         }
     }
+}
+
+/// The bytes a plan asked for when the card had no room for it, from the error's own text.
+pub fn bytes_asked(message: &str) -> Option<u64> {
+    let (_, needed) = message.split_once("TooLarge { needed: ")?;
+    needed.split(',').next()?.parse().ok()
 }
 
 /// Why video is drawn without the image graph.
@@ -368,6 +377,32 @@ mod tests {
         );
         assert_eq!(quality_off(true, true, false), Some(QualityOff::NoFloat));
         assert_eq!(quality_off(true, true, true), None);
+    }
+
+    #[test]
+    fn a_full_card_is_never_called_an_engine_error() {
+        use ash::vk::Result as Vk;
+        let too_large = rpv_nn::Error::TooLarge {
+            needed: 83_654_720,
+            budget: 46_137_344,
+        }
+        .to_string();
+        assert_eq!(bytes_asked(&too_large), Some(83_654_720));
+        for message in [
+            too_large,
+            rpv_nn::Error::Vulkan(Vk::ERROR_OUT_OF_DEVICE_MEMORY).to_string(),
+            Vk::ERROR_OUT_OF_DEVICE_MEMORY.to_string(),
+            Vk::ERROR_OUT_OF_HOST_MEMORY.to_string(),
+        ] {
+            assert_eq!(
+                EngineReason::classify(&message),
+                EngineReason::OutOfMemory,
+                "{message}"
+            );
+        }
+        let lost = Vk::ERROR_DEVICE_LOST.to_string();
+        assert_eq!(EngineReason::classify(&lost), EngineReason::Failed);
+        assert_eq!(bytes_asked(&lost), None);
     }
 
     #[test]
