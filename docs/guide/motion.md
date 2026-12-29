@@ -4,7 +4,7 @@
 
 <a id="english"></a>
 
-Open Settings from the gear icon and check the center **Motion** column (shown in [Picture and restoration](image.md)). You can also toggle interpolation quickly with the `u` key.
+Open Settings from the gear icon and check the center **Motion** column (shown in [Picture and restoration](image.md)). The `u` key cycles through the same four modes.
 
 ## The four Motion modes
 
@@ -33,7 +33,7 @@ Windows and Linux packages start with **Camera**, **Frame pacing** set to **Near
 
 <a id="português"></a>
 
-Abra as Configurações pelo ícone de engrenagem para ajustar a coluna central **Movimento** (ilustrada em [Imagem e restauração](image.md#português)). Você também pode alternar a interpolação rapidamente pela tecla `u`.
+Abra as Configurações pelo ícone de engrenagem para ajustar a coluna central **Movimento** (ilustrada em [Imagem e restauração](image.md#português)). A tecla `u` percorre os mesmos quatro modos.
 
 ## Os quatro modos de Movimento
 

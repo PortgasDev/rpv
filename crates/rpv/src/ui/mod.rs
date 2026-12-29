@@ -415,7 +415,7 @@ impl Screen {
         if self == Screen::Audio {
             data.volume = 125;
             data.subtitles.clear();
-            data.tracks = named("por");
+            data.tracks = data::audio_text(&por, &None, lang).unwrap_or_default();
         }
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.

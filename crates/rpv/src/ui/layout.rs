@@ -2745,19 +2745,20 @@ fn curtain(p: &mut Page, split: f32, treated: &str, measure: &mut Measure) {
     let (w, h) = (p.width, p.height);
     let x = (split.clamp(0.0, 1.0) * w).round();
     let half = p.density().round().max(1.0);
-    // The line fades out before the bar.
-    let solid = p.rect(x - half, 0.0, x + half, 0.7 * h);
-    p.shape(Shape::solid(solid, 0.0, white(0.8)));
-    p.shape(Shape {
-        color_b: white(0.0),
-        ..Shape::solid(
-            p.rect(x - half, 0.7 * h, x + half, 0.8 * h),
-            0.0,
-            white(0.8),
-        )
-    });
+    // The line fades out before the bar; its dark edge keeps it in sight over a white picture.
+    for (reach, color, faded) in [
+        (2.0 * half, black(0.45), black(0.0)),
+        (half, white(0.8), white(0.0)),
+    ] {
+        let solid = p.rect(x - reach, 0.0, x + reach, 0.7 * h);
+        p.shape(Shape::solid(solid, 0.0, color));
+        p.shape(Shape {
+            color_b: faded,
+            ..Shape::solid(p.rect(x - reach, 0.7 * h, x + reach, 0.8 * h), 0.0, color)
+        });
+    }
     let center = (h / 2.0).round();
-    let radius = p.f(13.0, 9.0).round();
+    let radius = p.f(11.0, 8.0).round();
     let stroke = p.f(1.0, 1.0).round().max(1.0);
     let disc = |r: f32| Rect {
         x: (x - r) as i32,
@@ -2765,9 +2766,9 @@ fn curtain(p: &mut Page, split: f32, treated: &str, measure: &mut Measure) {
         w: (2.0 * r) as u32,
         h: (2.0 * r) as u32,
     };
+    let edge = radius + stroke;
+    p.shape(Shape::solid(disc(edge), edge, black(0.45)));
     p.shape(Shape::solid(disc(radius), radius, white(0.92)));
-    let outer = radius + stroke;
-    p.shape(Shape::ring(disc(outer), outer, 2.0 * stroke, black(0.4)));
     let style = p.style_min(22.0, FLOOR_TEXT, 500.0, white(1.0));
     let (pad, away, height) = (p.f(16.0, 10.0), p.f(28.0, 18.0), p.f(37.0, 24.0).round());
     let base = pill_baseline(center, style.size);
@@ -4016,7 +4017,7 @@ mod tests {
             .rect;
         let names = [
             "Retomar de onde parou",
-            "Próximo episódio automático",
+            "Próximo automático",
             "Ligado",
             "Desligado",
         ];
@@ -4800,6 +4801,10 @@ mod tests {
         assert!(
             !found.iter().any(|s| s.contains("Sem legenda")),
             "audio mode must omit 'Sem legenda': {found:?}"
+        );
+        assert!(
+            found.iter().any(|s| s == "Áudio em português"),
+            "the bar says the language is the audio's: {found:?}"
         );
 
         for size in [(2560, 1440), (1264, 1418), (1280, 720), (800, 600)] {
