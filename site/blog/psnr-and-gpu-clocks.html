@@ -88,7 +88,7 @@
 
       <figure>
         <img src="../assets/720p-rpv.webp" alt="720p anime frame restored 2x by rpv to 1440p" width="2560" height="1440" loading="lazy">
-        <figcaption>720p output captured directly from rpv's 1440p GPU pipeline. One 2x neural pass runs in 4.3 ms on an RTX 3080 Ti (1.38 ms for the 720p network stage alone).</figcaption>
+        <figcaption>720p output captured directly from rpv's 1440p GPU pipeline. One 2x neural pass runs in 4.3 ms on an RTX 3080 Ti (1.38 ms in the Dec 12 build; 1.26 ms in v1.0.1).</figcaption>
       </figure>
 
       <h2>2. Redrawn fur on a camera pan froze like a stationary object</h2>
@@ -102,7 +102,7 @@
       <ul>
         <li>The Dec 12 pre-INT8 1080p full restoration pass measured <code>7.25 ms</code> warm, but <code>28.59 ms</code> cold right after idle (subsequent INT8 cooperative-matrix optimization reduced the warm pass to <code>4.30 ms</code>).</li>
         <li>The non-neural Restored pipeline measured <code>1.77 ms</code> warm at 1080p, versus <code>9.23 ms</code> after a 2-second idle pause.</li>
-        <li>Unified <code>RIFE-Canvas</code> Camera mode (measured later on RTX 3080 Ti, 1080p FP16) ran at <code>1.63 to 2.13 ms</code> warm and <code>5.28 ms</code> cold right after idle (<code>330.5 ms</code> across 66 frames, 0 frames over 9 ms).</li>
+        <li>Unified <code>RIFE-Canvas</code> Camera mode (measured on RTX 3080 Ti, 1080p FP16 in v1.0.1) ran at <code>2.12 ms</code> warm and <code>8.53 ms</code> cold after a 2-second idle pause (<code>293.3 ms</code> across 45 frames, 0 frames over 9 ms).</li>
       </ul>
       <p>Warm benchmarks alone would have approved frame budgets that drop frames right after unpausing. Automated cold-idle pacing gates and adaptive quality fallback keep restoration active and step heavy interpolation down first when GPU headroom tightens.</p>
 
