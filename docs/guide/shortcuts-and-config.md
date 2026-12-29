@@ -11,7 +11,7 @@
 | Key | Action |
 |---|---|
 | `Enter` / `Space` | Continue watching the newest item in recent history |
-| `O` | Open the file picker |
+| `Ctrl+O` | Open the file picker |
 | `F` | Toggle fullscreen |
 | `Esc` | Exit fullscreen (never quits) |
 | `Q` | Quit |
@@ -31,6 +31,8 @@
 | `M` | Mute or unmute |
 | `9` / `0` | Volume down / up |
 | `<` / `>` | Previous / next video in the same folder |
+| `Ctrl+O` | Open another file |
+| `O` | Pin or unpin the controls |
 | `F` | Toggle fullscreen |
 | `Esc` | Close open panel, cancel next-episode countdown, or exit fullscreen (never quits) |
 | `Q` | Quit |
@@ -94,7 +96,7 @@ Official releases (`v2026.12.3` and later) check stable GitHub Releases automati
 | Tecla | Ação |
 |---|---|
 | `Enter` / `Espaço` | Continua o vídeo mais recente do histórico |
-| `O` | Abre o seletor de arquivos |
+| `Ctrl+O` | Abre o seletor de arquivos |
 | `F` | Alterna tela cheia |
 | `Esc` | Sai apenas da tela cheia (nunca fecha o app) |
 | `Q` | Fecha o aplicativo |
@@ -114,6 +116,8 @@ Official releases (`v2026.12.3` and later) check stable GitHub Releases automati
 | `M` | Silencia ou restaura o som |
 | `9` / `0` | Diminui ou aumenta o volume |
 | `<` / `>` | Episódio anterior ou próximo na mesma pasta |
+| `Ctrl+O` | Abre outro arquivo |
+| `O` | Fixa ou solta os controles |
 | `F` | Alterna tela cheia |
 | `Esc` | Fecha painel aberto, cancela contagem do próximo episódio ou sai da tela cheia (nunca fecha o app) |
 | `Q` | Fecha o aplicativo |
