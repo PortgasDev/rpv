@@ -24,6 +24,7 @@ rpv は、パソコンにある動画（映画、ドラマ、アニメ、古い 
 Windows 10/11 向けは 27.0 MiB のインストーラー 1 つ（24.6 MiB のポータブル zip あり）、Linux 向けは 26.0 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[v1.0.0 リリース](https://github.com/pedronalis/rpv/releases/tag/v1.0.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
 
 <p align="center">
+  <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><img alt="Microsoft Store から入手" src="https://img.shields.io/badge/Windows-Microsoft%20Store-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
   <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
   <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.0/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
@@ -112,14 +113,14 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 ## インストール
 
-**Windows：** `rpv-setup.exe`（27.0 MiB）をダウンロードして開きます。リリースページには 24.6 MiB のポータブル zip もあり、Scoop からもインストールできます：
+**Windows：** [Microsoft Store](https://apps.microsoft.com/detail/9NGRKFDMGC6B) からインストールするか、`rpv-setup.exe`（27.0 MiB）をダウンロードして開きます。リリースページには 24.6 MiB のポータブル zip もあり、Scoop からもインストールできます：
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
 scoop install rpv
 ```
 
-インストーラーに Authenticode コード署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。
+インストーラーに Authenticode コード署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。Microsoft Store 版ではこの警告は出ません。
 
 <p align="center"><img alt="rpv のインストーラー" src="docs/readme/setup-ja.png" width="560"></p>
 
